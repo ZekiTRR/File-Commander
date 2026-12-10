@@ -10,6 +10,7 @@
 #include "fcui/PanelWidget.h"
 #include "fcui/SettingsDialog.h"
 #include "fcui/ThemeManager.h"
+#include "fcui/ViewerWindow.h"
 #include "fcwin/ShellContextMenu.h"
 
 #include <QAction>
@@ -209,6 +210,22 @@ void MainWindow::moveSelected()
     m_queue->enqueue(std::move(request));
 }
 
+void MainWindow::viewSelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to view"), 2000);
+        return;
+    }
+    auto* viewer = new ViewerWindow(paths.first(), this);
+    viewer->show();
+}
+
 void MainWindow::deleteSelected(bool permanent)
 {
     if (!m_activePanel)
@@ -350,6 +367,10 @@ void MainWindow::createActions()
     moveAction->setShortcut(QKeySequence(Qt::Key_F6));
     connect(moveAction, &QAction::triggered, this, &MainWindow::moveSelected);
 
+    auto* viewAction = new QAction(tr("View"), this);
+    viewAction->setShortcut(QKeySequence(Qt::Key_F3));
+    connect(viewAction, &QAction::triggered, this, &MainWindow::viewSelected);
+
     auto* newFolderAction = new QAction(tr("New Folder"), this);
     newFolderAction->setShortcut(QKeySequence(Qt::Key_F7));
     connect(newFolderAction, &QAction::triggered, this, &MainWindow::createFolder);
@@ -382,6 +403,7 @@ void MainWindow::createActions()
     });
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
+    fileMenu->addAction(viewAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(moveAction);
     fileMenu->addSeparator();
@@ -420,6 +442,10 @@ void MainWindow::closeEvent(QCloseEvent* event)
     saveSide("session/rightTabs", "session/rightActive", m_rightTabs);
     settings.setValue(QStringLiteral("session/activeSide"),
                       m_activeTabs == m_rightTabs ? QStringLiteral("right") : QStringLiteral("left"));
+    if (m_activePanel)
+    {
+        m_activePanel->saveViewState();
+    }
     settings.sync();
 
     QMainWindow::closeEvent(event);

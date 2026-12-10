@@ -18,6 +18,7 @@ inline constexpr char appearanceFontSize[] = "appearance/fontSize";
 inline constexpr char behaviorShowHidden[] = "behavior/showHidden";
 inline constexpr char behaviorConfirmPermanentDelete[] = "behavior/confirmPermanentDelete";
 inline constexpr char navigationBookmarks[] = "navigation/bookmarks";
+inline constexpr char navigationRecent[] = "navigation/recent";
 inline constexpr char previewCommand[] = "preview/command";
 } // namespace settingsKey
 

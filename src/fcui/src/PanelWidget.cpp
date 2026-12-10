@@ -142,7 +142,17 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     {
         m_view->setColumnWidth(entry.column, entry.width);
     }
-    m_view->sortByColumn(FileTableModel::NameColumn, Qt::AscendingOrder);
+
+    const Settings& settings = Settings::instance();
+    const QByteArray columnState = settings.value(QStringLiteral("view/columns")).toByteArray();
+    if (!columnState.isEmpty())
+    {
+        m_view->horizontalHeader()->restoreState(columnState);
+    }
+    const int sortColumn = settings.value(QStringLiteral("view/sortColumn"), FileTableModel::NameColumn).toInt();
+    const auto sortOrder = static_cast<Qt::SortOrder>(
+        settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
+    m_view->sortByColumn(sortColumn, sortOrder);
 
     m_tree = new DirectoryTree(this);
     m_tree->hide();
@@ -262,6 +272,15 @@ QStringList PanelWidget::selectedPaths() const
 void PanelWidget::focusView()
 {
     m_view->setFocus(Qt::OtherFocusReason);
+}
+
+void PanelWidget::saveViewState() const
+{
+    Settings& settings = Settings::instance();
+    settings.setValue(QStringLiteral("view/columns"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/sortColumn"), m_view->horizontalHeader()->sortIndicatorSection());
+    settings.setValue(QStringLiteral("view/sortOrder"),
+                      static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
 }
 
 void PanelWidget::navigateTo(const QString& path)
@@ -427,6 +446,18 @@ void PanelWidget::showBookmarksMenu()
     {
         menu.addSeparator();
     }
+    const QStringList recent =
+        Settings::instance().value(QLatin1String(settingsKey::navigationRecent)).toStringList();
+    if (!recent.isEmpty())
+    {
+        QMenu* recentMenu = menu.addMenu(tr("Recent"));
+        for (const QString& path : recent)
+        {
+            QAction* action = recentMenu->addAction(QDir::toNativeSeparators(path));
+            connect(action, &QAction::triggered, this, [this, path] { navigateTo(path); });
+        }
+        menu.addSeparator();
+    }
     QAction* addAction = menu.addAction(tr("Add Current Folder"));
     connect(addAction, &QAction::triggered, this, &PanelWidget::addBookmark);
     menu.exec(m_bookmarksButton->mapToGlobal(QPoint(0, m_bookmarksButton->height())));
@@ -446,6 +477,19 @@ void PanelWidget::addBookmark()
     }
     bookmarks.append(m_currentPath);
     settings.setValue(QLatin1String(settingsKey::navigationBookmarks), bookmarks);
+}
+
+void PanelWidget::recordRecentDirectory(const QString& path)
+{
+    Settings& settings = Settings::instance();
+    QStringList recent = settings.value(QLatin1String(settingsKey::navigationRecent)).toStringList();
+    recent.removeAll(path);
+    recent.prepend(path);
+    while (recent.size() > 20)
+    {
+        recent.removeLast();
+    }
+    settings.setValue(QLatin1String(settingsKey::navigationRecent), recent);
 }
 
 void PanelWidget::recordHistoryEntry(const QString& path)
@@ -510,6 +554,7 @@ void PanelWidget::loadDirectory(const QString& path)
                 m_watchedPath = m_currentPath;
                 m_directoryWatcher->addPath(m_watchedPath);
             }
+            recordRecentDirectory(m_currentPath);
         }
         else
         {

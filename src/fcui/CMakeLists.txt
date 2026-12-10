@@ -4,6 +4,7 @@ add_library(fcui STATIC
     include/fcui/ExternalPreviewer.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
+    include/fcui/HexView.h
     include/fcui/IconService.h
     include/fcui/MainWindow.h
     include/fcui/OperationsModel.h
@@ -12,11 +13,13 @@ add_library(fcui STATIC
     include/fcui/PanelWidget.h
     include/fcui/SettingsDialog.h
     include/fcui/ThemeManager.h
+    include/fcui/ViewerWindow.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
     src/ExternalPreviewer.cpp
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
+    src/HexView.cpp
     src/IconService.cpp
     src/OperationsModel.cpp
     src/OperationsPanel.cpp
@@ -24,6 +27,7 @@ add_library(fcui STATIC
     src/PanelWidget.cpp
     src/SettingsDialog.cpp
     src/ThemeManager.cpp
+    src/ViewerWindow.cpp
     src/MainWindow.cpp)
 
 target_include_directories(fcui PUBLIC include)

@@ -34,6 +34,7 @@ public:
     [[nodiscard]] FileTableModel* model() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
     void focusView();
+    void saveViewState() const;
 
 public slots:
     void navigateTo(const QString& path);
@@ -53,6 +54,7 @@ private:
     void loadDirectory(const QString& path);
     void activateIndex(const QModelIndex& index);
     void recordHistoryEntry(const QString& path);
+    void recordRecentDirectory(const QString& path);
     void updateNavigationButtons();
     void showQuickFilter();
     void hideQuickFilter();

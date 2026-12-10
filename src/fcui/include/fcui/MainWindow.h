@@ -40,6 +40,7 @@ private:
 
     void copySelected();
     void moveSelected();
+    void viewSelected();
     void deleteSelected(bool permanent);
     void createFolder();
     void renameSelected();
