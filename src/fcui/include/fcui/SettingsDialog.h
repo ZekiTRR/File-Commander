@@ -5,6 +5,7 @@
 class QCheckBox;
 class QComboBox;
 class QFontComboBox;
+class QLineEdit;
 class QSpinBox;
 
 namespace fc {
@@ -28,6 +29,7 @@ private:
     QSpinBox* m_fontSizeSpin = nullptr;
     QCheckBox* m_showHiddenCheck = nullptr;
     QCheckBox* m_confirmDeleteCheck = nullptr;
+    QLineEdit* m_previewCommandEdit = nullptr;
 };
 
 } // namespace fc

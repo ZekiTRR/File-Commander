@@ -36,6 +36,7 @@ private:
     void updateWindowTitle();
     void openSettings();
     void applySettings();
+    void restoreSession();
 
     void copySelected();
     void moveSelected();

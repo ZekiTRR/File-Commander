@@ -1,13 +1,18 @@
 #include "fcui/SettingsDialog.h"
 
 #include "fccore/Settings.h"
+#include "fcui/ExternalPreviewer.h"
 #include "fcui/ThemeManager.h"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFontComboBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -45,9 +50,40 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     behaviorForm->addRow(m_showHiddenCheck);
     behaviorForm->addRow(m_confirmDeleteCheck);
 
+    m_previewCommandEdit = new QLineEdit(this);
+    m_previewCommandEdit->setPlaceholderText(tr("e.g. C:\\Program Files\\QuickLook\\QuickLook.exe"));
+    auto* browsePreviewButton = new QPushButton(tr("Browse..."), this);
+    auto* detectPreviewButton = new QPushButton(tr("Detect"), this);
+    auto* previewRow = new QHBoxLayout();
+    previewRow->addWidget(m_previewCommandEdit, 1);
+    previewRow->addWidget(browsePreviewButton);
+    previewRow->addWidget(detectPreviewButton);
+
+    auto* previewPage = new QWidget(this);
+    auto* previewForm = new QFormLayout(previewPage);
+    previewForm->addRow(tr("Previewer command:"), previewRow);
+    previewForm->addRow(tr("The selected file is appended as one argument (Space previews)."), new QWidget(this));
+
+    connect(browsePreviewButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, tr("Select Previewer"), QString(),
+                                                          tr("Executables (*.exe);;All files (*.*)"));
+        if (!path.isEmpty())
+        {
+            m_previewCommandEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+    connect(detectPreviewButton, &QPushButton::clicked, this, [this] {
+        const QString detected = ExternalPreviewer::detectCommand();
+        if (!detected.isEmpty())
+        {
+            m_previewCommandEdit->setText(detected);
+        }
+    });
+
     auto* tabs = new QTabWidget(this);
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(behaviorPage, tr("Behavior"));
+    tabs->addTab(previewPage, tr("Preview"));
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
@@ -78,6 +114,7 @@ void SettingsDialog::load()
     m_showHiddenCheck->setChecked(settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
     m_confirmDeleteCheck->setChecked(
         settings.value(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), true).toBool());
+    m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
 }
 
 void SettingsDialog::save()
@@ -88,6 +125,7 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::appearanceFontSize), m_fontSizeSpin->value());
     settings.setValue(QLatin1String(settingsKey::behaviorShowHidden), m_showHiddenCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), m_confirmDeleteCheck->isChecked());
+    settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
     settings.sync();
 
     ThemeManager::applyFromSettings();

@@ -1,6 +1,7 @@
 add_library(fcui STATIC
     include/fcui/DirectoryTree.h
     include/fcui/DirectoryTreeModel.h
+    include/fcui/ExternalPreviewer.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
     include/fcui/IconService.h
@@ -13,6 +14,7 @@ add_library(fcui STATIC
     include/fcui/ThemeManager.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
+    src/ExternalPreviewer.cpp
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
     src/IconService.cpp

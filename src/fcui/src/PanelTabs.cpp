@@ -102,6 +102,33 @@ void PanelTabs::navigateTo(const QString& path)
     }
 }
 
+void PanelTabs::restoreTabs(const QStringList& paths, int activeIndex)
+{
+    for (const QString& path : paths)
+    {
+        addTab(path);
+    }
+    if (activeIndex >= 0 && activeIndex < m_tabs->count())
+    {
+        m_tabs->setCurrentIndex(activeIndex);
+    }
+}
+
+QStringList PanelTabs::tabPaths() const
+{
+    QStringList paths;
+    for (PanelWidget* panel : panels())
+    {
+        paths.append(panel->currentPath());
+    }
+    return paths;
+}
+
+int PanelTabs::currentIndex() const
+{
+    return m_tabs->currentIndex();
+}
+
 void PanelTabs::refreshAll()
 {
     for (PanelWidget* panel : panels())

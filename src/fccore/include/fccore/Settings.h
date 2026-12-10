@@ -18,6 +18,7 @@ inline constexpr char appearanceFontSize[] = "appearance/fontSize";
 inline constexpr char behaviorShowHidden[] = "behavior/showHidden";
 inline constexpr char behaviorConfirmPermanentDelete[] = "behavior/confirmPermanentDelete";
 inline constexpr char navigationBookmarks[] = "navigation/bookmarks";
+inline constexpr char previewCommand[] = "preview/command";
 } // namespace settingsKey
 
 // Application settings in INI format. Portable mode is used automatically

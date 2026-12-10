@@ -1,6 +1,7 @@
 #include "fcui/MainWindow.h"
 
 #include "fccore/Settings.h"
+#include "fcui/ExternalPreviewer.h"
 #include "fcui/ThemeManager.h"
 
 #include <QApplication>
@@ -13,6 +14,14 @@ int main(int argc, char* argv[])
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
 
     fc::Settings::instance().initialize();
+    if (fc::Settings::instance().value(QLatin1String(fc::settingsKey::previewCommand)).toString().isEmpty())
+    {
+        const QString detected = fc::ExternalPreviewer::detectCommand();
+        if (!detected.isEmpty())
+        {
+            fc::Settings::instance().setValue(QLatin1String(fc::settingsKey::previewCommand), detected);
+        }
+    }
     fc::ThemeManager::initialize();
     fc::ThemeManager::applyFromSettings();
 

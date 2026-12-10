@@ -58,6 +58,7 @@ private:
     void hideQuickFilter();
     void showContextMenu(const QPoint& viewportPosition);
     void setTreeVisible(bool visible);
+    void previewCurrent();
     void populateDrives();
     void updateDriveSelection();
     void showBookmarksMenu();

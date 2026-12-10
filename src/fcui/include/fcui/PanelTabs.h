@@ -23,6 +23,9 @@ public:
     [[nodiscard]] QList<PanelWidget*> panels() const;
 
     PanelWidget* addTab(const QString& path);
+    void restoreTabs(const QStringList& paths, int activeIndex);
+    [[nodiscard]] QStringList tabPaths() const;
+    [[nodiscard]] int currentIndex() const;
     void navigateTo(const QString& path);
     void refreshAll();
 

@@ -24,7 +24,6 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QSettings>
 #include <QSplitter>
 #include <QStatusBar>
 
@@ -68,24 +67,7 @@ MainWindow::MainWindow(QWidget* parent)
     });
 
     resize(1200, 800);
-    QSettings settings;
-    const QByteArray geometry = settings.value(QStringLiteral("mainWindow/geometry")).toByteArray();
-    if (!geometry.isEmpty())
-    {
-        restoreGeometry(geometry);
-    }
-    const QByteArray splitterState = settings.value(QStringLiteral("mainWindow/splitter")).toByteArray();
-    if (!splitterState.isEmpty())
-    {
-        m_splitter->restoreState(splitterState);
-    }
-
-    m_leftTabs->addTab(QDir::homePath());
-    m_rightTabs->addTab(QDir::homePath());
-    if (PanelWidget* panel = m_leftTabs->currentPanel())
-    {
-        panel->focusView();
-    }
+    restoreSession();
 }
 
 void MainWindow::openPath(const QString& path)
@@ -425,10 +407,59 @@ void MainWindow::createActions()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
-    QSettings settings;
-    settings.setValue(QStringLiteral("mainWindow/geometry"), saveGeometry());
-    settings.setValue(QStringLiteral("mainWindow/splitter"), m_splitter->saveState());
+    Settings& settings = Settings::instance();
+    settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
+    settings.setValue(QStringLiteral("window/splitter"), m_splitter->saveState());
+
+    const auto saveSide = [&settings](const char* tabsKey, const char* activeKey, const PanelTabs* tabs) {
+        const QStringList paths = tabs->tabPaths();
+        settings.setValue(QLatin1String(tabsKey), paths.join(u'\n'));
+        settings.setValue(QLatin1String(activeKey), tabs->currentIndex());
+    };
+    saveSide("session/leftTabs", "session/leftActive", m_leftTabs);
+    saveSide("session/rightTabs", "session/rightActive", m_rightTabs);
+    settings.setValue(QStringLiteral("session/activeSide"),
+                      m_activeTabs == m_rightTabs ? QStringLiteral("right") : QStringLiteral("left"));
+    settings.sync();
+
     QMainWindow::closeEvent(event);
+}
+
+void MainWindow::restoreSession()
+{
+    Settings& settings = Settings::instance();
+    const QByteArray geometry = settings.value(QStringLiteral("window/geometry")).toByteArray();
+    if (!geometry.isEmpty())
+    {
+        restoreGeometry(geometry);
+    }
+    const QByteArray splitterState = settings.value(QStringLiteral("window/splitter")).toByteArray();
+    if (!splitterState.isEmpty())
+    {
+        m_splitter->restoreState(splitterState);
+    }
+
+    const auto restoreSide = [&settings](const char* tabsKey, const char* activeKey, PanelTabs* tabs) {
+        const QStringList paths =
+            settings.value(QLatin1String(tabsKey)).toString().split(u'\n', Qt::SkipEmptyParts);
+        const int active = settings.value(QLatin1String(activeKey), 0).toInt();
+        if (paths.isEmpty())
+        {
+            tabs->addTab(QDir::homePath());
+            return;
+        }
+        tabs->restoreTabs(paths, active);
+    };
+    restoreSide("session/leftTabs", "session/leftActive", m_leftTabs);
+    restoreSide("session/rightTabs", "session/rightActive", m_rightTabs);
+
+    const QString activeSide =
+        settings.value(QStringLiteral("session/activeSide"), QStringLiteral("left")).toString();
+    PanelTabs* activeTabs = activeSide == QStringLiteral("right") ? m_rightTabs : m_leftTabs;
+    if (PanelWidget* panel = activeTabs->currentPanel())
+    {
+        panel->focusView();
+    }
 }
 
 void MainWindow::openSettings()

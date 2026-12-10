@@ -3,6 +3,7 @@
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 #include "fcui/DirectoryTree.h"
+#include "fcui/ExternalPreviewer.h"
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
@@ -193,6 +194,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     switchShortcut->setContext(Qt::WidgetShortcut);
     connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
 
+    auto* previewShortcut = new QShortcut(QKeySequence(Qt::Key_Space), m_view);
+    previewShortcut->setContext(Qt::WidgetShortcut);
+    connect(previewShortcut, &QShortcut::activated, this, &PanelWidget::previewCurrent);
+
     connect(m_filterEdit, &QLineEdit::textChanged, this, [this](const QString& text) { m_model->setFilter(text); });
     auto* filterShortcut = new QShortcut(QKeySequence::Find, this);
     filterShortcut->setContext(Qt::WidgetWithChildrenShortcut);
@@ -365,6 +370,17 @@ void PanelWidget::showContextMenu(const QPoint& viewportPosition)
         m_view->selectRow(index.row());
     }
     emit contextMenuRequested(m_view->viewport()->mapToGlobal(viewportPosition));
+}
+
+void PanelWidget::previewCurrent()
+{
+    const QModelIndex current = m_view->currentIndex();
+    if (!current.isValid())
+    {
+        return;
+    }
+    const QString path = QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(current).toString()));
+    ExternalPreviewer::preview(path);
 }
 
 void PanelWidget::populateDrives()
