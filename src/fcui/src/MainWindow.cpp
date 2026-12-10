@@ -333,26 +333,40 @@ bool MainWindow::ensureLocalPanel()
 
 void MainWindow::copySelected()
 {
-    if (!ensureLocalPanel())
+    if (!m_activePanel)
     {
         return;
     }
     const QStringList sources = m_activePanel->selectedPaths();
-    PanelWidget* target = otherPanel();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
         return;
     }
+    PanelWidget* target = otherPanel();
     if (target == nullptr)
     {
         return;
     }
     OperationRequest request;
-    request.type = OperationType::Copy;
-    request.sources = sources;
-    request.targetDirectory = target->currentPath();
-    request.conflictPolicy = ConflictPolicy::AutoRename;
+    if (m_activePanel->isArchivePath())
+    {
+        if (target->isArchivePath())
+        {
+            statusBar()->showMessage(tr("Cannot extract from one archive into another"), 2500);
+            return;
+        }
+        request.type = OperationType::Extract;
+        request.sources = sources;
+        request.targetDirectory = target->currentPath();
+    }
+    else
+    {
+        request.type = OperationType::Copy;
+        request.sources = sources;
+        request.targetDirectory = target->currentPath();
+        request.conflictPolicy = ConflictPolicy::AutoRename;
+    }
     m_queue->enqueue(std::move(request));
 }
 

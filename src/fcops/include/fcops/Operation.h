@@ -25,6 +25,7 @@ enum class OperationType
     Wipe,
     Split,
     Combine,
+    Extract,
 };
 
 enum class ConflictPolicy
@@ -111,6 +112,7 @@ private:
     void runWipe();
     void runSplit();
     void runCombine();
+    void runExtract();
 
     OperationRequest m_request;
     std::atomic<OperationStatus> m_status{OperationStatus::Queued};

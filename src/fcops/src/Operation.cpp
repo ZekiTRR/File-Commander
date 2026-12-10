@@ -4,6 +4,8 @@
 #include "fccore/Settings.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/Hash.h"
+#include "fpfs/ArchivePath.h"
+#include "fpfs/ArchiveProvider.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -82,6 +84,8 @@ QString Operation::title() const
         return tr("Split file");
     case OperationType::Combine:
         return tr("Combine parts");
+    case OperationType::Extract:
+        return tr("Extract %1 item(s)").arg(m_request.sources.size());
     }
     return {};
 }
@@ -648,6 +652,48 @@ void Operation::runCombine()
     }
 }
 
+void Operation::runExtract()
+{
+    QString currentArchive;
+    std::shared_ptr<ArchiveProvider> provider;
+    for (const QString& source : m_request.sources)
+    {
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        const ArchiveLocation location = parseArchivePath(source);
+        if (!location.isArchive)
+        {
+            addError(source + QStringLiteral(": not an archive path"));
+            continue;
+        }
+        if (location.archiveFile != currentArchive)
+        {
+            currentArchive = location.archiveFile;
+            provider.reset();
+            auto opened = ArchiveProvider::open(currentArchive);
+            if (!opened)
+            {
+                addError(opened.error());
+                continue;
+            }
+            provider = *opened;
+        }
+        if (provider == nullptr)
+        {
+            continue;
+        }
+        setCurrentFile(source);
+        if (auto result = provider->extract(location.inner, m_request.targetDirectory); !result)
+        {
+            addError(result.error());
+        }
+    }
+    m_processed.store(m_total.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
 void Operation::run()
 {
     setStatus(OperationStatus::Running);
@@ -682,6 +728,9 @@ void Operation::run()
         break;
     case OperationType::Combine:
         runCombine();
+        break;
+    case OperationType::Extract:
+        runExtract();
         break;
     }
 

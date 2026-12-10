@@ -3,6 +3,7 @@
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
+#include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
@@ -77,51 +78,8 @@ QString normalizePath(const QString& raw)
 }
 
 // Virtual paths inside archives: "archive://<local archive file>/<inner path>".
-// The scheme is kept intact through navigation; QDir::cleanPath must never see
-// it because it would collapse the "//".
+// Parsing lives in fpfs/ArchivePath.h.
 const QString archiveScheme = QStringLiteral("archive://");
-
-struct ArchiveLocation
-{
-    bool isArchive = false;
-    QString archiveFile;
-    QString inner;
-};
-
-ArchiveLocation parseArchivePath(const QString& path)
-{
-    ArchiveLocation location;
-    if (!path.startsWith(archiveScheme))
-    {
-        return location;
-    }
-    const QStringList parts = path.mid(archiveScheme.size()).split(u'/', Qt::SkipEmptyParts);
-    QString accumulated;
-    for (qsizetype index = 0; index < parts.size(); ++index)
-    {
-        accumulated = index == 0 ? parts.at(index) : accumulated + u'/' + parts.at(index);
-        if (ArchiveProvider::isSupportedArchive(accumulated))
-        {
-            location.isArchive = true;
-            location.archiveFile = accumulated;
-            if (index + 1 < parts.size())
-            {
-                location.inner = parts.mid(index + 1).join(u'/');
-            }
-            return location;
-        }
-    }
-    return location;
-}
-
-QString makeArchivePath(const QString& archiveFile, const QString& inner)
-{
-    if (inner.isEmpty())
-    {
-        return archiveScheme + archiveFile;
-    }
-    return archiveScheme + archiveFile + u'/' + inner;
-}
 
 QString normalizeInput(const QString& raw)
 {

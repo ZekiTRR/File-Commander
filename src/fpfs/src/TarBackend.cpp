@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -22,6 +23,80 @@ struct PaxOverrides
 {
     std::optional<QString> path;
     std::optional<std::int64_t> mtime;
+};
+
+// Random-access view over the bytes of a TAR image: a file on disk or an
+// already inflated GZIP payload.
+class TarDataSource
+{
+public:
+    TarDataSource() = default;
+    virtual ~TarDataSource() = default;
+    TarDataSource(const TarDataSource&) = delete;
+    TarDataSource& operator=(const TarDataSource&) = delete;
+
+    [[nodiscard]] virtual qint64 size() const = 0;
+    [[nodiscard]] virtual std::expected<QByteArray, QString> read(qint64 offset, qint64 size) const = 0;
+    [[nodiscard]] virtual QString description() const = 0;
+};
+
+class FileTarDataSource final : public TarDataSource
+{
+public:
+    explicit FileTarDataSource(QString path) : m_path(std::move(path)), m_file(m_path)
+    {
+        if (!m_file.open(QIODevice::ReadOnly)) {
+            m_openError = m_file.errorString();
+        }
+    }
+
+    [[nodiscard]] qint64 size() const override { return m_openError.isEmpty() ? m_file.size() : -1; }
+
+    [[nodiscard]] std::expected<QByteArray, QString> read(qint64 offset, qint64 size) const override
+    {
+        if (!m_openError.isEmpty()) {
+            return std::unexpected(QStringLiteral("Cannot open archive file %1: %2").arg(m_path, m_openError));
+        }
+        if (!m_file.seek(offset)) {
+            return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_path));
+        }
+        QByteArray data(static_cast<qsizetype>(size), Qt::Uninitialized);
+        if (!data.isEmpty() && m_file.read(data.data(), size) != size) {
+            return std::unexpected(QStringLiteral("Failed to read TAR data: %1").arg(m_path));
+        }
+        return data;
+    }
+
+    [[nodiscard]] QString description() const override { return m_path; }
+
+private:
+    QString m_path;
+    mutable QFile m_file;  // seek/read change the file position; the archive API is logically read-only
+    QString m_openError;
+};
+
+class MemoryTarDataSource final : public TarDataSource
+{
+public:
+    MemoryTarDataSource(QString displayName, QByteArray data) : m_displayName(std::move(displayName)), m_data(std::move(data))
+    {
+    }
+
+    [[nodiscard]] qint64 size() const override { return m_data.size(); }
+
+    [[nodiscard]] std::expected<QByteArray, QString> read(qint64 offset, qint64 size) const override
+    {
+        if (offset < 0 || size < 0 || offset > m_data.size() || size > m_data.size() - offset) {
+            return std::unexpected(QStringLiteral("Truncated TAR data: %1").arg(m_displayName));
+        }
+        return m_data.mid(static_cast<qsizetype>(offset), static_cast<qsizetype>(size));
+    }
+
+    [[nodiscard]] QString description() const override { return m_displayName; }
+
+private:
+    QString m_displayName;
+    QByteArray m_data;
 };
 
 QByteArray tarField(const TarHeader& header, std::size_t offset, std::size_t length)
@@ -128,18 +203,17 @@ void parsePax(const QByteArray& data, PaxOverrides& overrides)
 class TarBackend final : public ArchiveBackend
 {
 public:
-    explicit TarBackend(QString archivePath) : m_archivePath(std::move(archivePath)) {}
+    explicit TarBackend(std::shared_ptr<TarDataSource> source) : m_source(std::move(source)) {}
 
     std::expected<void, QString> scan(std::vector<BackendEntry>& entries)
     {
-        QFile file(m_archivePath);
-        if (!file.open(QIODevice::ReadOnly)) {
-            return std::unexpected(
-                QStringLiteral("Cannot open archive file %1: %2").arg(m_archivePath, file.errorString()));
+        const qint64 fileSize = m_source->size();
+        if (fileSize < 0) {
+            return std::unexpected(QStringLiteral("Cannot open archive file: %1").arg(m_source->description()));
         }
-        const qint64 fileSize = file.size();
         if (fileSize < 2 * tarBlockSize) {
-            return std::unexpected(QStringLiteral("Not a TAR archive (file is too small): %1").arg(m_archivePath));
+            return std::unexpected(
+                QStringLiteral("Not a TAR archive (file is too small): %1").arg(m_source->description()));
         }
 
         TarHeader header{};
@@ -150,32 +224,28 @@ public:
         auto readData = [&](std::uint64_t size) -> std::expected<QByteArray, QString> {
             const qint64 dataOffset = offset + tarBlockSize;
             if (size > static_cast<std::uint64_t>(fileSize - dataOffset)) {
-                return std::unexpected(QStringLiteral("Truncated TAR archive: %1").arg(m_archivePath));
+                return std::unexpected(QStringLiteral("Truncated TAR archive: %1").arg(m_source->description()));
             }
-            if (!file.seek(dataOffset)) {
-                return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_archivePath));
-            }
-            QByteArray data(static_cast<qsizetype>(size), Qt::Uninitialized);
-            if (!data.isEmpty() && file.read(data.data(), static_cast<qint64>(size)) != static_cast<qint64>(size)) {
-                return std::unexpected(QStringLiteral("Failed to read TAR data: %1").arg(m_archivePath));
-            }
-            return data;
+            return m_source->read(dataOffset, static_cast<qint64>(size));
         };
 
         for (;;) {
             if (offset + tarBlockSize > fileSize) {
                 break;  // tolerate archives without the trailing zero blocks
             }
-            if (!file.seek(offset) || file.read(header.data(), tarBlockSize) != tarBlockSize) {
-                return std::unexpected(
-                    QStringLiteral("Failed to read TAR header at offset %1: %2").arg(offset).arg(m_archivePath));
+            std::expected<QByteArray, QString> headerData = m_source->read(offset, tarBlockSize);
+            if (!headerData || headerData->size() != tarBlockSize) {
+                return std::unexpected(QStringLiteral("Failed to read TAR header at offset %1: %2")
+                                           .arg(offset)
+                                           .arg(m_source->description()));
             }
+            std::memcpy(header.data(), headerData->constData(), tarBlockSize);
             if (std::all_of(header.begin(), header.end(), [](char c) { return c == '\0'; })) {
                 break;  // end-of-archive marker
             }
             if (!tarChecksumMatches(header)) {
                 return std::unexpected(
-                    QStringLiteral("Corrupt TAR header at offset %1: %2").arg(offset).arg(m_archivePath));
+                    QStringLiteral("Corrupt TAR header at offset %1: %2").arg(offset).arg(m_source->description()));
             }
 
             const std::uint64_t size = parseTarNumber(reinterpret_cast<const unsigned char*>(header.data()) + 124, 12);
@@ -186,8 +256,9 @@ public:
             }
             const std::uint64_t paddedSize = ((size + tarBlockSize - 1) / tarBlockSize) * tarBlockSize;
             if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
-                return std::unexpected(
-                    QStringLiteral("Truncated TAR archive at offset %1: %2").arg(offset).arg(m_archivePath));
+                return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
+                                           .arg(offset)
+                                           .arg(m_source->description()));
             }
 
             if (typeflag == 'L') {
@@ -270,37 +341,35 @@ public:
 
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
-        QFile file(m_archivePath);
-        if (!file.open(QIODevice::ReadOnly)) {
-            return std::unexpected(
-                QStringLiteral("Cannot open archive file %1: %2").arg(m_archivePath, file.errorString()));
-        }
-        if (!file.seek(static_cast<qint64>(location.dataOffset))) {
-            return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_archivePath));
-        }
         if (location.size > static_cast<std::uint64_t>(std::numeric_limits<qsizetype>::max())) {
-            return std::unexpected(QStringLiteral("TAR entry is too large: %1").arg(m_archivePath));
+            return std::unexpected(QStringLiteral("TAR entry is too large: %1").arg(m_source->description()));
         }
-        QByteArray data(static_cast<qsizetype>(location.size), Qt::Uninitialized);
-        if (data.isEmpty()) {
-            return data;
-        }
-        const qint64 expected = static_cast<qint64>(data.size());
-        if (file.read(data.data(), expected) != expected) {
-            return std::unexpected(QStringLiteral("Unexpected end of archive while reading: %1").arg(m_archivePath));
-        }
-        return data;
+        return m_source->read(static_cast<qint64>(location.dataOffset), static_cast<qint64>(location.size));
     }
 
 private:
-    QString m_archivePath;
+    std::shared_ptr<TarDataSource> m_source;
 };
 
 }  // namespace
 
 std::expected<OpenedArchive, QString> openTarArchive(const QString& archivePath)
 {
-    auto backend = std::make_unique<TarBackend>(archivePath);
+    auto source = std::make_shared<FileTarDataSource>(archivePath);
+    auto backend = std::make_unique<TarBackend>(std::move(source));
+    OpenedArchive opened;
+    const std::expected<void, QString> result = backend->scan(opened.entries);
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    opened.backend = std::move(backend);
+    return opened;
+}
+
+std::expected<OpenedArchive, QString> openTarArchive(const QByteArray& data, const QString& displayName)
+{
+    auto source = std::make_shared<MemoryTarDataSource>(displayName, data);
+    auto backend = std::make_unique<TarBackend>(std::move(source));
     OpenedArchive opened;
     const std::expected<void, QString> result = backend->scan(opened.entries);
     if (!result) {

@@ -15,9 +15,9 @@ namespace fc::detail {
 // Identifies where an entry's payload lives inside its archive.
 struct EntryLocation
 {
-    std::uint64_t dataOffset = 0;  // TAR: offset of the payload in the archive file
-    std::uint64_t size = 0;        // TAR: stored payload size
-    std::uint32_t zipIndex = 0;    // ZIP: index in the central directory
+    std::uint64_t dataOffset = 0;  // TAR/ISO/GZ: offset of the payload in the archive data
+    std::uint64_t size = 0;        // TAR/ISO/GZ: stored payload size
+    std::uint32_t entryIndex = 0;  // ZIP/RAR/CAB: 0-based index in the archive's entry sequence
 };
 
 struct BackendEntry
@@ -49,5 +49,11 @@ struct OpenedArchive
 
 [[nodiscard]] std::expected<OpenedArchive, QString> openZipArchive(const QString& archivePath);
 [[nodiscard]] std::expected<OpenedArchive, QString> openTarArchive(const QString& archivePath);
+// Scans a TAR image already held in memory (used for TAR chained inside GZIP).
+[[nodiscard]] std::expected<OpenedArchive, QString> openTarArchive(const QByteArray& data, const QString& displayName);
+[[nodiscard]] std::expected<OpenedArchive, QString> openGzArchive(const QString& archivePath);
+[[nodiscard]] std::expected<OpenedArchive, QString> openIsoArchive(const QString& archivePath);
+[[nodiscard]] std::expected<OpenedArchive, QString> openCabArchive(const QString& archivePath);
+[[nodiscard]] std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath);
 
 }  // namespace fc::detail

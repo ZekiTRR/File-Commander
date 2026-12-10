@@ -67,7 +67,8 @@ ArchiveProvider::~ArchiveProvider() = default;
 bool ArchiveProvider::isSupportedArchive(const QString& filePath)
 {
     const QString suffix = QFileInfo(filePath).suffix().toLower();
-    return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar");
+    return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
+           suffix == QStringLiteral("iso") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
@@ -87,9 +88,14 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
     }
 
     const QString absolutePath = QDir::cleanPath(info.absoluteFilePath());
-    std::expected<detail::OpenedArchive, QString> opened = info.suffix().toLower() == QStringLiteral("zip")
-                                                               ? detail::openZipArchive(absolutePath)
-                                                               : detail::openTarArchive(absolutePath);
+    const QString suffix = info.suffix().toLower();
+    std::expected<detail::OpenedArchive, QString> opened =
+        suffix == QStringLiteral("zip")   ? detail::openZipArchive(absolutePath)
+        : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)
+        : suffix == QStringLiteral("gz")  ? detail::openGzArchive(absolutePath)
+        : suffix == QStringLiteral("iso") ? detail::openIsoArchive(absolutePath)
+        : suffix == QStringLiteral("cab") ? detail::openCabArchive(absolutePath)
+                                         : detail::openRarArchive(absolutePath);
     if (!opened) {
         return std::unexpected(opened.error());
     }

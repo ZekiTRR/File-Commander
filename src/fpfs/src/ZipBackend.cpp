@@ -95,7 +95,7 @@ public:
             item.entry.size = isDirectory ? 0 : static_cast<std::uint64_t>(stat.m_uncomp_size);
             const std::int64_t mtimeSeconds = static_cast<std::int64_t>(stat.m_time);
             item.entry.modifiedTicks = mtimeSeconds < 0 ? 0 : filetimeTicksFromUnixSeconds(mtimeSeconds);
-            item.location.zipIndex = index;
+            item.location.entryIndex = index;
             entries.push_back(std::move(item));
         }
         return {};
@@ -104,28 +104,28 @@ public:
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
         mz_zip_archive_file_stat stat{};
-        if (mz_zip_reader_file_stat(&m_archive, location.zipIndex, &stat) == 0) {
+        if (mz_zip_reader_file_stat(&m_archive, location.entryIndex, &stat) == 0) {
             return std::unexpected(QStringLiteral("ZIP entry %1 is unreadable: %2")
-                                       .arg(static_cast<qulonglong>(location.zipIndex))
+                                       .arg(static_cast<qulonglong>(location.entryIndex))
                                        .arg(lastError()));
         }
         if (stat.m_is_directory != 0) {
             return std::unexpected(
-                QStringLiteral("ZIP entry %1 is a directory").arg(static_cast<qulonglong>(location.zipIndex)));
+                QStringLiteral("ZIP entry %1 is a directory").arg(static_cast<qulonglong>(location.entryIndex)));
         }
         if (stat.m_uncomp_size > static_cast<mz_uint64>(std::numeric_limits<qsizetype>::max())) {
             return std::unexpected(
-                QStringLiteral("ZIP entry %1 is too large").arg(static_cast<qulonglong>(location.zipIndex)));
+                QStringLiteral("ZIP entry %1 is too large").arg(static_cast<qulonglong>(location.entryIndex)));
         }
 
         QByteArray data(static_cast<qsizetype>(stat.m_uncomp_size), Qt::Uninitialized);
         if (data.isEmpty()) {
             return data;
         }
-        if (mz_zip_reader_extract_to_mem(&m_archive, location.zipIndex, data.data(), static_cast<size_t>(data.size()),
+        if (mz_zip_reader_extract_to_mem(&m_archive, location.entryIndex, data.data(), static_cast<size_t>(data.size()),
                                          0) == 0) {
             return std::unexpected(QStringLiteral("Failed to extract ZIP entry %1: %2")
-                                       .arg(static_cast<qulonglong>(location.zipIndex))
+                                       .arg(static_cast<qulonglong>(location.entryIndex))
                                        .arg(lastError()));
         }
         return data;
