@@ -1,6 +1,7 @@
 #include "fcui/PanelWidget.h"
 
 #include "fccore/PathUtils.h"
+#include "fcui/DirectoryTree.h"
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
@@ -15,6 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QShortcut>
+#include <QSplitter>
 #include <QStyle>
 #include <QTableView>
 #include <QTimer>
@@ -23,6 +25,7 @@
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
+#include <algorithm>
 #include <expected>
 
 namespace fc {
@@ -63,7 +66,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_backButton = makeButton(QStyle::SP_ArrowBack, tr("Back (Alt+Left)"));
     m_forwardButton = makeButton(QStyle::SP_ArrowForward, tr("Forward (Alt+Right)"));
     m_upButton = makeButton(QStyle::SP_ArrowUp, tr("Up (Backspace)"));
-    auto* refreshButton = makeButton(QStyle::SP_BrowserReload, tr("Refresh (F5)"));
+    auto* refreshButton = makeButton(QStyle::SP_BrowserReload, tr("Refresh (Ctrl+R)"));
+
+    m_treeButton = new QToolButton(this);
+    m_treeButton->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
+    m_treeButton->setToolTip(tr("Directory Tree (Ctrl+Shift+T)"));
+    m_treeButton->setCheckable(true);
+    m_treeButton->setAutoRaise(true);
 
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
@@ -79,6 +88,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(m_forwardButton);
     toolbar->addWidget(m_upButton);
     toolbar->addWidget(refreshButton);
+    toolbar->addWidget(m_treeButton);
     toolbar->addWidget(m_pathEdit, 1);
 
     m_model = new FileTableModel(this);
@@ -92,6 +102,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_view->setWordWrap(false);
     m_view->setTextElideMode(Qt::ElideMiddle);
     m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_view->setContextMenuPolicy(Qt::CustomContextMenu);
     m_view->verticalHeader()->hide();
     m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 10);
@@ -114,21 +125,34 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     }
     m_view->sortByColumn(FileTableModel::NameColumn, Qt::AscendingOrder);
 
+    m_tree = new DirectoryTree(this);
+    m_tree->hide();
+
+    m_contentSplitter = new QSplitter(Qt::Horizontal, this);
+    m_contentSplitter->addWidget(m_tree);
+    m_contentSplitter->addWidget(m_view);
+    m_contentSplitter->setStretchFactor(0, 0);
+    m_contentSplitter->setStretchFactor(1, 1);
+    m_contentSplitter->setChildrenCollapsible(false);
+
     m_statusLabel = new QLabel(this);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addLayout(toolbar);
     layout->addWidget(m_filterEdit);
-    layout->addWidget(m_view, 1);
+    layout->addWidget(m_contentSplitter, 1);
     layout->addWidget(m_statusLabel);
 
     connect(m_backButton, &QToolButton::clicked, this, &PanelWidget::goBack);
     connect(m_forwardButton, &QToolButton::clicked, this, &PanelWidget::goForward);
     connect(m_upButton, &QToolButton::clicked, this, &PanelWidget::goUp);
     connect(refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
+    connect(m_treeButton, &QToolButton::toggled, this, &PanelWidget::setTreeVisible);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
     connect(m_view, &QAbstractItemView::activated, this, &PanelWidget::activateIndex);
+    connect(m_view, &QWidget::customContextMenuRequested, this, &PanelWidget::showContextMenu);
+    connect(m_tree, &DirectoryTree::pathActivated, this, &PanelWidget::navigateTo);
 
     if (icons != nullptr)
     {
@@ -151,6 +175,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), m_filterEdit);
     escapeShortcut->setContext(Qt::WidgetShortcut);
     connect(escapeShortcut, &QShortcut::activated, this, &PanelWidget::hideQuickFilter);
+
+    auto* treeShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
+    treeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(treeShortcut, &QShortcut::activated, this, [this] { setTreeVisible(!m_tree->isVisible()); });
 
     // QFileSystemWatcher is ReadDirectoryChangesW-backed on Windows; reloads
     // are debounced because one change often produces several notifications.
@@ -288,6 +316,27 @@ void PanelWidget::hideQuickFilter()
     m_view->setFocus(Qt::ShortcutFocusReason);
 }
 
+void PanelWidget::setTreeVisible(bool visible)
+{
+    m_treeButton->setChecked(visible);
+    m_tree->setVisible(visible);
+    if (visible)
+    {
+        m_contentSplitter->setSizes({250, std::max(1, m_contentSplitter->width() - 250)});
+        m_tree->setCurrentPath(m_currentPath);
+    }
+}
+
+void PanelWidget::showContextMenu(const QPoint& viewportPosition)
+{
+    const QModelIndex index = m_view->indexAt(viewportPosition);
+    if (index.isValid() && !m_view->selectionModel()->isRowSelected(index.row(), {}))
+    {
+        m_view->selectRow(index.row());
+    }
+    emit contextMenuRequested(m_view->viewport()->mapToGlobal(viewportPosition));
+}
+
 void PanelWidget::recordHistoryEntry(const QString& path)
 {
     if (m_historyPos >= 0 && m_history.at(m_historyPos) == path)
@@ -338,6 +387,8 @@ void PanelWidget::loadDirectory(const QString& path)
             m_model->setSnapshot(*result);
             m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
             emit pathChanged(m_currentPath, m_model->rowCount());
+
+            m_tree->setCurrentPath(m_currentPath);
 
             if (m_watchedPath != m_currentPath)
             {

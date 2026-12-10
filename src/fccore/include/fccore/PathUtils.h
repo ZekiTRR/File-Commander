@@ -20,6 +20,9 @@ namespace fc {
 // True for drive roots ("C:/", "C:"), "/" and UNC share roots ("//server/share").
 [[nodiscard]] bool isRootPath(const QString& path);
 
+// Volume/share root for a path: "C:/" for "C:/a/b", "//server/share" for UNC.
+[[nodiscard]] QString rootPathOf(const QString& path);
+
 // Parent directory using '/' separators; returns the path itself for roots,
 // and an empty string when there is no parent.
 [[nodiscard]] QString parentDirectory(const QString& path);

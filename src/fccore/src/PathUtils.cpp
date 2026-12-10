@@ -83,6 +83,26 @@ bool isRootPath(const QString& path)
     return false;
 }
 
+QString rootPathOf(const QString& path)
+{
+    const QString p = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    if (p.size() >= 2 && p[1] == u':')
+    {
+        return p.left(2) + u'/';
+    }
+    if (p.startsWith(QStringLiteral("//")))
+    {
+        const qsizetype serverEnd = p.indexOf(u'/', 2);
+        if (serverEnd > 0)
+        {
+            const qsizetype shareEnd = p.indexOf(u'/', serverEnd + 1);
+            return shareEnd < 0 ? p : p.left(shareEnd);
+        }
+        return p;
+    }
+    return QStringLiteral("/");
+}
+
 QString parentDirectory(const QString& path)
 {
     QString p = QDir::fromNativeSeparators(path);

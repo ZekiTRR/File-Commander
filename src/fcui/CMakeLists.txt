@@ -1,4 +1,6 @@
 add_library(fcui STATIC
+    include/fcui/DirectoryTree.h
+    include/fcui/DirectoryTreeModel.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
     include/fcui/IconService.h
@@ -7,6 +9,8 @@ add_library(fcui STATIC
     include/fcui/OperationsPanel.h
     include/fcui/PanelTabs.h
     include/fcui/PanelWidget.h
+    src/DirectoryTree.cpp
+    src/DirectoryTreeModel.cpp
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
     src/IconService.cpp

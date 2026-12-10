@@ -6,6 +6,7 @@
 #include "fcui/OperationsPanel.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
+#include "fcwin/ShellContextMenu.h"
 
 #include <QAction>
 #include <QApplication>
@@ -114,6 +115,13 @@ void MainWindow::connectPanel(PanelWidget* panel)
         }
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
+    connect(panel, &PanelWidget::contextMenuRequested, this, [this, panel](const QPoint& globalPosition) {
+        win::showShellContextMenu(reinterpret_cast<void*>(winId()),
+                                  globalPosition,
+                                  panel->selectedPaths(),
+                                  panel->currentPath());
+        panel->refresh(); // the menu may have renamed, moved or deleted files
+    });
 }
 
 void MainWindow::setActivePanel(PanelWidget* panel)
@@ -405,6 +413,20 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.setValue(QStringLiteral("mainWindow/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("mainWindow/splitter"), m_splitter->saveState());
     QMainWindow::closeEvent(event);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
+{
+    long long menuResult = 0;
+    if (win::handleShellMenuMessage(message, &menuResult))
+    {
+        if (result != nullptr)
+        {
+            *result = static_cast<qintptr>(menuResult);
+        }
+        return true;
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
 }
 
 } // namespace fc

@@ -9,6 +9,8 @@ class PathUtilsTest final : public QObject
 private slots:
     void parentDirectory_data();
     void parentDirectory();
+    void rootPathOf_data();
+    void rootPathOf();
     void detectsRoots();
     void prefixesLongWin32Paths();
     void keepsUncPrefix();
@@ -31,11 +33,31 @@ void PathUtilsTest::parentDirectory_data()
     QTest::newRow("single name") << "name" << "";
 }
 
+void PathUtilsTest::rootPathOf_data()
+{
+    QTest::addColumn<QString>("path");
+    QTest::addColumn<QString>("expected");
+
+    QTest::newRow("drive child") << "C:/a/b" << "C:/";
+    QTest::newRow("drive bare") << "C:" << "C:/";
+    QTest::newRow("drive root") << "C:/" << "C:/";
+    QTest::newRow("unc") << "//server/share/dir" << "//server/share";
+    QTest::newRow("unc root") << "//server/share" << "//server/share";
+    QTest::newRow("relative") << "a/b" << "/";
+}
+
 void PathUtilsTest::parentDirectory()
 {
     QFETCH(QString, path);
     QFETCH(QString, expected);
     QCOMPARE(fc::parentDirectory(path), expected);
+}
+
+void PathUtilsTest::rootPathOf()
+{
+    QFETCH(QString, path);
+    QFETCH(QString, expected);
+    QCOMPARE(fc::rootPathOf(path), expected);
 }
 
 void PathUtilsTest::detectsRoots()
