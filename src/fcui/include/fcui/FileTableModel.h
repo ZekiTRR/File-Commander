@@ -3,6 +3,7 @@
 #include "fccore/DirectorySnapshot.h"
 
 #include <QAbstractTableModel>
+#include <QString>
 #include <QStringView>
 
 #include <cstdint>
@@ -35,6 +36,8 @@ public:
     [[nodiscard]] DirectorySnapshotPtr snapshot() const noexcept;
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
+    void setFilter(const QString& filter);
+    [[nodiscard]] QString filter() const;
     [[nodiscard]] QStringView nameView(const QModelIndex& index) const noexcept;
     [[nodiscard]] const Entry* entryAt(const QModelIndex& index) const noexcept;
 
@@ -48,10 +51,15 @@ private:
     [[nodiscard]] const Entry& entryForRow(int row) const noexcept;
     [[nodiscard]] std::string_view nameKey(std::uint32_t entryIndex) const noexcept;
     [[nodiscard]] int compareEntries(std::uint32_t lhs, std::uint32_t rhs, int column) const noexcept;
+    [[nodiscard]] bool matchesFilter(std::uint32_t entryIndex) const;
     void buildNameKeys();
+    void fillOrder();
+    void sortOrder();
+    void rebuildUnsafe(); // fill + sort without emitting change signals (inside a reset)
 
     DirectorySnapshotPtr m_snapshot;
     QString m_directory;
+    QString m_filter;
     std::vector<std::uint32_t> m_order;
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointer>
 
 class QSplitter;
 
@@ -8,6 +9,7 @@ namespace fc {
 
 class IconService;
 class OperationQueue;
+class PanelTabs;
 class PanelWidget;
 
 class MainWindow final : public QMainWindow
@@ -25,9 +27,11 @@ protected:
 private:
     void createActions();
     void createOperationsDock();
+    void connectPanel(PanelWidget* panel);
     void setActivePanel(PanelWidget* panel);
-    [[nodiscard]] PanelWidget* panelForWidget(QWidget* widget) const;
-    [[nodiscard]] PanelWidget* otherPanel(PanelWidget* panel) const;
+    [[nodiscard]] PanelTabs* tabsForPanel(PanelWidget* panel) const;
+    [[nodiscard]] PanelWidget* otherPanel() const;
+    void switchPanel(PanelWidget* from);
     void updateWindowTitle();
 
     void copySelected();
@@ -39,9 +43,10 @@ private:
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
     QSplitter* m_splitter = nullptr;
-    PanelWidget* m_leftPanel = nullptr;
-    PanelWidget* m_rightPanel = nullptr;
-    PanelWidget* m_activePanel = nullptr;
+    PanelTabs* m_leftTabs = nullptr;
+    PanelTabs* m_rightTabs = nullptr;
+    PanelTabs* m_activeTabs = nullptr;
+    QPointer<PanelWidget> m_activePanel;
 };
 
 } // namespace fc

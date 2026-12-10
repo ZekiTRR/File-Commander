@@ -4,6 +4,7 @@
 #include "fcops/OperationQueue.h"
 #include "fcui/IconService.h"
 #include "fcui/OperationsPanel.h"
+#include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
 
 #include <QAction>
@@ -32,43 +33,34 @@ MainWindow::MainWindow(QWidget* parent)
     createOperationsDock();
 
     m_splitter = new QSplitter(Qt::Horizontal, this);
-    m_leftPanel = new PanelWidget(m_icons, m_splitter);
-    m_rightPanel = new PanelWidget(m_icons, m_splitter);
-    m_splitter->addWidget(m_leftPanel);
-    m_splitter->addWidget(m_rightPanel);
+    m_leftTabs = new PanelTabs(m_icons, m_splitter);
+    m_rightTabs = new PanelTabs(m_icons, m_splitter);
+    m_splitter->addWidget(m_leftTabs);
+    m_splitter->addWidget(m_rightTabs);
     m_splitter->setChildrenCollapsible(false);
     m_splitter->setSizes({600, 600});
     setCentralWidget(m_splitter);
 
-    m_activePanel = m_leftPanel;
+    for (PanelTabs* tabs : {m_leftTabs, m_rightTabs})
+    {
+        connect(tabs, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
+        connect(tabs, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
+        connect(tabs, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
+    }
+
     createActions();
 
     // The active panel follows keyboard/mouse focus.
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
-        PanelWidget* panel = panelForWidget(now);
-        if (panel != nullptr && panel != m_activePanel)
+        for (QWidget* current = now; current != nullptr; current = current->parentWidget())
         {
-            setActivePanel(panel);
+            if (auto* panel = qobject_cast<PanelWidget*>(current))
+            {
+                setActivePanel(panel);
+                break;
+            }
         }
     });
-
-    for (PanelWidget* panel : {m_leftPanel, m_rightPanel})
-    {
-        connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int count) {
-            statusBar()->showMessage(tr("%n item(s)", nullptr, count));
-            if (panel == m_activePanel)
-            {
-                updateWindowTitle();
-            }
-        });
-        connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] {
-            PanelWidget* other = otherPanel(panel);
-            if (other != nullptr)
-            {
-                other->focusView();
-            }
-        });
-    }
 
     resize(1200, 800);
     QSettings settings;
@@ -83,14 +75,20 @@ MainWindow::MainWindow(QWidget* parent)
         m_splitter->restoreState(splitterState);
     }
 
-    m_leftPanel->navigateTo(QDir::homePath());
-    m_rightPanel->navigateTo(QDir::homePath());
-    m_leftPanel->focusView();
+    m_leftTabs->addTab(QDir::homePath());
+    m_rightTabs->addTab(QDir::homePath());
+    if (PanelWidget* panel = m_leftTabs->currentPanel())
+    {
+        panel->focusView();
+    }
 }
 
 void MainWindow::openPath(const QString& path)
 {
-    m_activePanel->navigateTo(path);
+    if (m_activePanel)
+    {
+        m_activePanel->navigateTo(path);
+    }
 }
 
 void MainWindow::createOperationsDock()
@@ -101,65 +99,247 @@ void MainWindow::createOperationsDock()
     addDockWidget(Qt::BottomDockWidgetArea, dock);
 
     connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) {
-        m_leftPanel->refresh();
-        m_rightPanel->refresh();
+        m_leftTabs->refreshAll();
+        m_rightTabs->refreshAll();
     });
 }
 
-PanelWidget* MainWindow::panelForWidget(QWidget* widget) const
+void MainWindow::connectPanel(PanelWidget* panel)
 {
-    for (QWidget* current = widget; current != nullptr; current = current->parentWidget())
-    {
-        if (auto* panel = qobject_cast<PanelWidget*>(current))
+    connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int count) {
+        statusBar()->showMessage(tr("%n item(s)", nullptr, count));
+        if (panel == m_activePanel)
         {
-            return panel;
+            updateWindowTitle();
+        }
+    });
+    connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
+}
+
+void MainWindow::setActivePanel(PanelWidget* panel)
+{
+    if (panel == nullptr)
+    {
+        return;
+    }
+    m_activePanel = panel;
+    m_activeTabs = tabsForPanel(panel);
+    updateWindowTitle();
+}
+
+PanelTabs* MainWindow::tabsForPanel(PanelWidget* panel) const
+{
+    for (QWidget* current = panel; current != nullptr; current = current->parentWidget())
+    {
+        if (auto* tabs = qobject_cast<PanelTabs*>(current))
+        {
+            return tabs;
         }
     }
     return nullptr;
 }
 
-PanelWidget* MainWindow::otherPanel(PanelWidget* panel) const
+PanelWidget* MainWindow::otherPanel() const
 {
-    return panel == m_leftPanel ? m_rightPanel : m_leftPanel;
+    if (m_activeTabs == m_leftTabs)
+    {
+        return m_rightTabs->currentPanel();
+    }
+    return m_leftTabs->currentPanel();
 }
 
-void MainWindow::setActivePanel(PanelWidget* panel)
+void MainWindow::switchPanel(PanelWidget* from)
 {
-    if (panel == nullptr || panel == m_activePanel)
+    PanelTabs* target = tabsForPanel(from) == m_leftTabs ? m_rightTabs : m_leftTabs;
+    if (PanelWidget* panel = target->currentPanel())
     {
-        return;
+        panel->focusView();
     }
-    m_activePanel = panel;
-    updateWindowTitle();
 }
 
 void MainWindow::updateWindowTitle()
 {
-    const QString path = m_activePanel != nullptr ? m_activePanel->currentPath() : QString();
+    const QString path = m_activePanel ? m_activePanel->currentPath() : QString();
     setWindowTitle(tr("%1 - FileCommander").arg(QDir::toNativeSeparators(path)));
+}
+
+void MainWindow::copySelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    PanelWidget* target = otherPanel();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (target == nullptr)
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Copy;
+    request.sources = sources;
+    request.targetDirectory = target->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::moveSelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    PanelWidget* target = otherPanel();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (target == nullptr)
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Move;
+    request.sources = sources;
+    request.targetDirectory = target->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::deleteSelected(bool permanent)
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (permanent)
+    {
+        const auto answer = QMessageBox::question(
+            this,
+            tr("Delete Permanently"),
+            tr("Permanently delete %1 item(s)? This cannot be undone.").arg(sources.size()),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
+    OperationRequest request;
+    request.type = permanent ? OperationType::Delete : OperationType::Recycle;
+    request.sources = sources;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::createFolder()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, tr("New Folder"), tr("Name:"), QLineEdit::Normal, tr("New folder"), &accepted);
+    if (!accepted || name.isEmpty())
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::CreateDirectory;
+    request.sources = {QDir::cleanPath(m_activePanel->currentPath() + u'/' + name)};
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::renameSelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
+        return;
+    }
+    const QFileInfo info(paths.first());
+    bool accepted = false;
+    const QString newName = QInputDialog::getText(
+        this, tr("Rename"), tr("New name:"), QLineEdit::Normal, info.fileName(), &accepted);
+    if (!accepted || newName.isEmpty() || newName == info.fileName())
+    {
+        return;
+    }
+    const QString target = QDir(info.absolutePath()).filePath(newName);
+    if (!QFile::rename(info.absoluteFilePath(), target))
+    {
+        QMessageBox::warning(
+            this, tr("Rename"), tr("Could not rename:\n%1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
+        return;
+    }
+    m_leftTabs->refreshAll();
+    m_rightTabs->refreshAll();
 }
 
 void MainWindow::createActions()
 {
     auto* backAction = new QAction(tr("Back"), this);
     backAction->setShortcut(QKeySequence(QStringLiteral("Alt+Left")));
-    connect(backAction, &QAction::triggered, this, [this] { m_activePanel->goBack(); });
+    connect(backAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->goBack();
+        }
+    });
 
     auto* forwardAction = new QAction(tr("Forward"), this);
     forwardAction->setShortcut(QKeySequence(QStringLiteral("Alt+Right")));
-    connect(forwardAction, &QAction::triggered, this, [this] { m_activePanel->goForward(); });
+    connect(forwardAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->goForward();
+        }
+    });
 
     auto* upAction = new QAction(tr("Up"), this);
     upAction->setShortcut(QKeySequence(QStringLiteral("Alt+Up")));
-    connect(upAction, &QAction::triggered, this, [this] { m_activePanel->goUp(); });
+    connect(upAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->goUp();
+        }
+    });
 
     auto* refreshAction = new QAction(tr("Refresh"), this);
-    refreshAction->setShortcut(QKeySequence(Qt::Key_F5));
-    connect(refreshAction, &QAction::triggered, this, [this] { m_activePanel->refresh(); });
+    refreshAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
+    connect(refreshAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->refresh();
+        }
+    });
 
     auto* addressAction = new QAction(tr("Focus Address Bar"), this);
     addressAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+L")));
-    connect(addressAction, &QAction::triggered, this, [this] { m_activePanel->focusAddressBar(); });
+    connect(addressAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->focusAddressBar();
+        }
+    });
 
     auto* copyAction = new QAction(tr("Copy to Other Panel"), this);
     copyAction->setShortcut(QKeySequence(Qt::Key_F5));
@@ -217,107 +397,6 @@ void MainWindow::createActions()
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->addAction(aboutAction);
-}
-
-void MainWindow::copySelected()
-{
-    const QStringList sources = m_activePanel->selectedPaths();
-    if (sources.isEmpty())
-    {
-        statusBar()->showMessage(tr("Nothing selected"), 2000);
-        return;
-    }
-    OperationRequest request;
-    request.type = OperationType::Copy;
-    request.sources = sources;
-    request.targetDirectory = otherPanel(m_activePanel)->currentPath();
-    request.conflictPolicy = ConflictPolicy::AutoRename;
-    m_queue->enqueue(std::move(request));
-}
-
-void MainWindow::moveSelected()
-{
-    const QStringList sources = m_activePanel->selectedPaths();
-    if (sources.isEmpty())
-    {
-        statusBar()->showMessage(tr("Nothing selected"), 2000);
-        return;
-    }
-    OperationRequest request;
-    request.type = OperationType::Move;
-    request.sources = sources;
-    request.targetDirectory = otherPanel(m_activePanel)->currentPath();
-    request.conflictPolicy = ConflictPolicy::AutoRename;
-    m_queue->enqueue(std::move(request));
-}
-
-void MainWindow::deleteSelected(bool permanent)
-{
-    const QStringList sources = m_activePanel->selectedPaths();
-    if (sources.isEmpty())
-    {
-        statusBar()->showMessage(tr("Nothing selected"), 2000);
-        return;
-    }
-    if (permanent)
-    {
-        const auto answer = QMessageBox::question(
-            this,
-            tr("Delete Permanently"),
-            tr("Permanently delete %1 item(s)? This cannot be undone.").arg(sources.size()),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No);
-        if (answer != QMessageBox::Yes)
-        {
-            return;
-        }
-    }
-    OperationRequest request;
-    request.type = permanent ? OperationType::Delete : OperationType::Recycle;
-    request.sources = sources;
-    m_queue->enqueue(std::move(request));
-}
-
-void MainWindow::createFolder()
-{
-    bool accepted = false;
-    const QString name = QInputDialog::getText(
-        this, tr("New Folder"), tr("Name:"), QLineEdit::Normal, tr("New folder"), &accepted);
-    if (!accepted || name.isEmpty())
-    {
-        return;
-    }
-    OperationRequest request;
-    request.type = OperationType::CreateDirectory;
-    request.sources = {QDir::cleanPath(m_activePanel->currentPath() + u'/' + name)};
-    m_queue->enqueue(std::move(request));
-}
-
-void MainWindow::renameSelected()
-{
-    const QStringList paths = m_activePanel->selectedPaths();
-    if (paths.size() != 1)
-    {
-        statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
-        return;
-    }
-    const QFileInfo info(paths.first());
-    bool accepted = false;
-    const QString newName = QInputDialog::getText(
-        this, tr("Rename"), tr("New name:"), QLineEdit::Normal, info.fileName(), &accepted);
-    if (!accepted || newName.isEmpty() || newName == info.fileName())
-    {
-        return;
-    }
-    const QString target = QDir(info.absolutePath()).filePath(newName);
-    if (!QFile::rename(info.absoluteFilePath(), target))
-    {
-        QMessageBox::warning(
-            this, tr("Rename"), tr("Could not rename:\n%1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
-        return;
-    }
-    m_leftPanel->refresh();
-    m_rightPanel->refresh();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

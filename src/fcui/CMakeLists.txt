@@ -5,12 +5,14 @@ add_library(fcui STATIC
     include/fcui/MainWindow.h
     include/fcui/OperationsModel.h
     include/fcui/OperationsPanel.h
+    include/fcui/PanelTabs.h
     include/fcui/PanelWidget.h
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
     src/IconService.cpp
     src/OperationsModel.cpp
     src/OperationsPanel.cpp
+    src/PanelTabs.cpp
     src/PanelWidget.cpp
     src/MainWindow.cpp)
 

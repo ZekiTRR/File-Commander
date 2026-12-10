@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <execution>
+#include <limits>
 #include <numeric>
 
 namespace fc {
@@ -29,6 +30,8 @@ constexpr std::uint32_t attributeReparsePoint = 0x00000400;
 constexpr std::uint32_t attributeCompressed = 0x00000800;
 constexpr std::uint32_t attributeOffline = 0x00001000;
 constexpr std::uint32_t attributeEncrypted = 0x00004000;
+
+constexpr std::size_t parallelSortThreshold = 10000;
 
 QString formatSize(std::uint64_t bytes)
 {
@@ -106,19 +109,66 @@ void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
 {
     beginResetModel();
     m_snapshot = std::move(snapshot);
-    m_order.clear();
-    if (m_snapshot != nullptr)
-    {
-        m_order.resize(m_snapshot->size());
-        std::iota(m_order.begin(), m_order.end(), 0U);
-    }
-    endResetModel();
-
     buildNameKeys();
+    rebuildUnsafe();
+    endResetModel();
+}
 
-    if (m_order.size() > 1)
+DirectorySnapshotPtr FileTableModel::snapshot() const noexcept
+{
+    return m_snapshot;
+}
+
+void FileTableModel::setDirectory(const QString& directory)
+{
+    m_directory = directory;
+}
+
+QString FileTableModel::directory() const
+{
+    return m_directory;
+}
+
+void FileTableModel::setFilter(const QString& filter)
+{
+    if (m_filter == filter)
     {
-        sort(m_sortColumn, m_sortOrder);
+        return;
+    }
+    beginResetModel();
+    m_filter = filter;
+    rebuildUnsafe();
+    endResetModel();
+}
+
+QString FileTableModel::filter() const
+{
+    return m_filter;
+}
+
+bool FileTableModel::matchesFilter(std::uint32_t entryIndex) const
+{
+    if (m_filter.isEmpty())
+    {
+        return true;
+    }
+    return m_snapshot->nameAt(entryIndex).contains(QStringView(m_filter), Qt::CaseInsensitive);
+}
+
+void FileTableModel::fillOrder()
+{
+    m_order.clear();
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    m_order.reserve(m_snapshot->size());
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(m_snapshot->size()); ++index)
+    {
+        if (matchesFilter(index))
+        {
+            m_order.push_back(index);
+        }
     }
 }
 
@@ -149,19 +199,44 @@ std::string_view FileTableModel::nameKey(std::uint32_t entryIndex) const noexcep
     return std::string_view(m_nameKeyArena.data() + begin, end - begin);
 }
 
-DirectorySnapshotPtr FileTableModel::snapshot() const noexcept
+void FileTableModel::sortOrder()
 {
-    return m_snapshot;
+    if (m_order.size() < 2)
+    {
+        return;
+    }
+
+    const auto compare = [this](std::uint32_t lhs, std::uint32_t rhs) {
+        const Entry& lhsEntry = m_snapshot->entries()[lhs];
+        const Entry& rhsEntry = m_snapshot->entries()[rhs];
+        if (lhsEntry.isDirectory() != rhsEntry.isDirectory())
+        {
+            return lhsEntry.isDirectory(); // directories stay on top in both orders
+        }
+        int result = compareEntries(lhs, rhs, m_sortColumn);
+        if (result == 0)
+        {
+            result = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
+        }
+        return m_sortOrder == Qt::AscendingOrder ? result < 0 : result > 0;
+    };
+
+    // Parallel sort for big directories; the comparator only reads immutable
+    // snapshot data, so concurrent execution is safe.
+    if (m_order.size() >= parallelSortThreshold)
+    {
+        std::sort(std::execution::par_unseq, m_order.begin(), m_order.end(), compare);
+    }
+    else
+    {
+        std::ranges::sort(m_order, compare);
+    }
 }
 
-void FileTableModel::setDirectory(const QString& directory)
+void FileTableModel::rebuildUnsafe()
 {
-    m_directory = directory;
-}
-
-QString FileTableModel::directory() const
-{
-    return m_directory;
+    fillOrder();
+    sortOrder();
 }
 
 const Entry& FileTableModel::entryForRow(int row) const noexcept
@@ -317,38 +392,14 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     }
 
     emit layoutAboutToBeChanged();
-
     const QModelIndexList persistent = persistentIndexList();
     const std::vector<std::uint32_t> oldOrder = m_order;
 
-    const auto compare = [this, column, order](std::uint32_t lhs, std::uint32_t rhs) {
-        const Entry& lhsEntry = m_snapshot->entries()[lhs];
-        const Entry& rhsEntry = m_snapshot->entries()[rhs];
-        if (lhsEntry.isDirectory() != rhsEntry.isDirectory())
-        {
-            return lhsEntry.isDirectory(); // directories stay on top in both orders
-        }
-        int result = compareEntries(lhs, rhs, column);
-        if (result == 0)
-        {
-            result = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
-        }
-        return order == Qt::AscendingOrder ? result < 0 : result > 0;
-    };
+    sortOrder();
 
-    // Parallel sort for big directories; the comparator only reads immutable
-    // snapshot data, so concurrent execution is safe.
-    constexpr std::size_t parallelSortThreshold = 10000;
-    if (m_order.size() >= parallelSortThreshold)
-    {
-        std::sort(std::execution::par_unseq, m_order.begin(), m_order.end(), compare);
-    }
-    else
-    {
-        std::ranges::sort(m_order, compare);
-    }
-
-    std::vector<std::uint32_t> newPosition(m_order.size());
+    // All entries stay visible when only the order changes, so every
+    // persistent index maps to a valid new row.
+    std::vector<std::uint32_t> newPosition(m_snapshot->size());
     for (std::uint32_t row = 0; row < static_cast<std::uint32_t>(m_order.size()); ++row)
     {
         newPosition[m_order[row]] = row;

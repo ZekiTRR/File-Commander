@@ -8,6 +8,7 @@
 
 #include <QDesktopServices>
 #include <QDir>
+#include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -16,6 +17,7 @@
 #include <QShortcut>
 #include <QStyle>
 #include <QTableView>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -66,6 +68,11 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
 
+    m_filterEdit = new QLineEdit(this);
+    m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
+    m_filterEdit->setClearButtonEnabled(true);
+    m_filterEdit->hide();
+
     auto* toolbar = new QHBoxLayout();
     toolbar->setContentsMargins(0, 0, 0, 0);
     toolbar->addWidget(m_backButton);
@@ -112,6 +119,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addLayout(toolbar);
+    layout->addWidget(m_filterEdit);
     layout->addWidget(m_view, 1);
     layout->addWidget(m_statusLabel);
 
@@ -135,6 +143,30 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* switchShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), m_view);
     switchShortcut->setContext(Qt::WidgetShortcut);
     connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
+
+    connect(m_filterEdit, &QLineEdit::textChanged, this, [this](const QString& text) { m_model->setFilter(text); });
+    auto* filterShortcut = new QShortcut(QKeySequence::Find, this);
+    filterShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(filterShortcut, &QShortcut::activated, this, &PanelWidget::showQuickFilter);
+    auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), m_filterEdit);
+    escapeShortcut->setContext(Qt::WidgetShortcut);
+    connect(escapeShortcut, &QShortcut::activated, this, &PanelWidget::hideQuickFilter);
+
+    // QFileSystemWatcher is ReadDirectoryChangesW-backed on Windows; reloads
+    // are debounced because one change often produces several notifications.
+    m_directoryWatcher = new QFileSystemWatcher(this);
+    m_reloadTimer = new QTimer(this);
+    m_reloadTimer->setSingleShot(true);
+    m_reloadTimer->setInterval(300);
+    connect(m_reloadTimer, &QTimer::timeout, this, [this] {
+        if (!m_currentPath.isEmpty())
+        {
+            loadDirectory(m_currentPath);
+        }
+    });
+    connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
+        m_reloadTimer->start();
+    });
 
     updateNavigationButtons();
 }
@@ -184,6 +216,8 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     }
     m_currentPath = path;
     m_pathEdit->setText(QDir::toNativeSeparators(path));
+    m_filterEdit->clear(); // resets the model filter through textChanged
+    m_filterEdit->hide();
     if (recordHistory)
     {
         recordHistoryEntry(path);
@@ -240,6 +274,20 @@ void PanelWidget::focusAddressBar()
     m_pathEdit->selectAll();
 }
 
+void PanelWidget::showQuickFilter()
+{
+    m_filterEdit->show();
+    m_filterEdit->setFocus(Qt::ShortcutFocusReason);
+    m_filterEdit->selectAll();
+}
+
+void PanelWidget::hideQuickFilter()
+{
+    m_filterEdit->clear();
+    m_filterEdit->hide();
+    m_view->setFocus(Qt::ShortcutFocusReason);
+}
+
 void PanelWidget::recordHistoryEntry(const QString& path)
 {
     if (m_historyPos >= 0 && m_history.at(m_historyPos) == path)
@@ -290,6 +338,16 @@ void PanelWidget::loadDirectory(const QString& path)
             m_model->setSnapshot(*result);
             m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
             emit pathChanged(m_currentPath, m_model->rowCount());
+
+            if (m_watchedPath != m_currentPath)
+            {
+                if (!m_watchedPath.isEmpty())
+                {
+                    m_directoryWatcher->removePath(m_watchedPath);
+                }
+                m_watchedPath = m_currentPath;
+                m_directoryWatcher->addPath(m_watchedPath);
+            }
         }
         else
         {

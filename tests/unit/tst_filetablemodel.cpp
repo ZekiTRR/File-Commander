@@ -1,0 +1,110 @@
+#include "fcui/FileTableModel.h"
+
+#include <QTest>
+
+#include <vector>
+
+namespace {
+
+struct TestEntry
+{
+    const char16_t* name;
+    bool directory;
+    std::uint64_t size;
+};
+
+fc::DirectorySnapshotPtr makeSnapshot(const std::vector<TestEntry>& items)
+{
+    std::vector<fc::Entry> entries;
+    std::vector<char16_t> names;
+    for (const TestEntry& item : items)
+    {
+        fc::Entry entry;
+        const QStringView name(item.name);
+        entry.nameOffset = static_cast<std::uint32_t>(names.size());
+        entry.nameLength = static_cast<std::uint16_t>(name.size());
+        entry.size = item.size;
+        entry.kind = item.directory ? fc::EntryKind::Directory : fc::EntryKind::File;
+        names.insert(names.end(), name.utf16(), name.utf16() + name.size());
+        entries.push_back(entry);
+    }
+    return std::make_shared<const fc::DirectorySnapshot>(std::move(entries), std::move(names));
+}
+
+std::vector<TestEntry> sampleItems()
+{
+    return {{u"beta.txt", false, 40},
+            {u"alpha.txt", false, 10},
+            {u"gamma.log", false, 30},
+            {u"subdir", true, 0},
+            {u"Alpha2.txt", false, 20},
+            {u"alpha10.txt", false, 25}};
+}
+
+QString nameAt(const fc::FileTableModel& model, int row)
+{
+    return model.index(row, fc::FileTableModel::NameColumn).data().toString();
+}
+
+} // namespace
+
+class FileTableModelTest final : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void filtersByName();
+    void sortsDirectoriesFirst();
+    void sortsBySize();
+};
+
+void FileTableModelTest::filtersByName()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    QCOMPARE(model.rowCount(), 6);
+
+    model.setFilter(QStringLiteral("TXT")); // case-insensitive
+    QCOMPARE(model.rowCount(), 4);
+    for (int row = 0; row < model.rowCount(); ++row)
+    {
+        QVERIFY(nameAt(model, row).endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive));
+    }
+
+    model.setFilter(QString());
+    QCOMPARE(model.rowCount(), 6);
+}
+
+void FileTableModelTest::sortsDirectoriesFirst()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+    QCOMPARE(nameAt(model, 1), QStringLiteral("alpha.txt"));
+    // natural order: alpha2 < alpha10
+    QCOMPARE(nameAt(model, 2), QStringLiteral("Alpha2.txt"));
+    QCOMPARE(nameAt(model, 3), QStringLiteral("alpha10.txt"));
+
+    // Directories stay on top when the order is reversed.
+    model.sort(fc::FileTableModel::NameColumn, Qt::DescendingOrder);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+}
+
+void FileTableModelTest::sortsBySize()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::SizeColumn, Qt::AscendingOrder);
+
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir")); // directory first
+    QCOMPARE(nameAt(model, 1), QStringLiteral("alpha.txt"));
+    QCOMPARE(nameAt(model, 2), QStringLiteral("Alpha2.txt"));
+    QCOMPARE(nameAt(model, 3), QStringLiteral("alpha10.txt"));
+    QCOMPARE(nameAt(model, 4), QStringLiteral("gamma.log"));
+    QCOMPARE(nameAt(model, 5), QStringLiteral("beta.txt"));
+}
+
+QTEST_GUILESS_MAIN(FileTableModelTest)
+#include "tst_filetablemodel.moc"
