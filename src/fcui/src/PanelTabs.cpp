@@ -114,6 +114,17 @@ void PanelTabs::restoreTabs(const QStringList& paths, int activeIndex)
     }
 }
 
+void PanelTabs::resetTabs(const QStringList& paths, int activeIndex)
+{
+    while (m_tabs->count() > 0)
+    {
+        QWidget* widget = m_tabs->widget(0);
+        m_tabs->removeTab(0);
+        widget->deleteLater();
+    }
+    restoreTabs(paths, activeIndex);
+}
+
 QStringList PanelTabs::tabPaths() const
 {
     QStringList paths;

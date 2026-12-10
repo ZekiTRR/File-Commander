@@ -169,7 +169,6 @@ std::expected<QString, HashError> hashFile(const QString& path, const QString& a
     std::vector<unsigned char> buffer(chunkSize);
     for (;;)
     {
-
         DWORD read = 0;
         if (ReadFile(file.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) == 0)
         {

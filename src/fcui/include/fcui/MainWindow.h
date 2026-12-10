@@ -3,6 +3,9 @@
 #include <QMainWindow>
 #include <QPointer>
 
+#include <array>
+
+class QAction;
 class QSplitter;
 
 namespace fc {
@@ -28,7 +31,13 @@ protected:
 private:
     void createActions();
     void createOperationsDock();
+    void connectPane(PanelTabs* pane);
     void connectPanel(PanelWidget* panel);
+    void ensurePane(int index);
+    void setPaneCount(int count);
+    void refreshAllPanes();
+    [[nodiscard]] int paneIndexOf(PanelTabs* tabs) const;
+    [[nodiscard]] PanelTabs* partnerTabsOf(PanelTabs* tabs) const;
     void setActivePanel(PanelWidget* panel);
     [[nodiscard]] PanelTabs* tabsForPanel(PanelWidget* panel) const;
     [[nodiscard]] PanelWidget* otherPanel() const;
@@ -57,11 +66,14 @@ private:
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
-    QSplitter* m_splitter = nullptr;
-    PanelTabs* m_leftTabs = nullptr;
-    PanelTabs* m_rightTabs = nullptr;
+    QSplitter* m_outerSplitter = nullptr;
+    QSplitter* m_leftColumn = nullptr;
+    QSplitter* m_rightColumn = nullptr;
+    std::array<PanelTabs*, 4> m_panes{}; // 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
+    int m_paneCount = 2;
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
+    QAction* m_fourPanesAction = nullptr;
 };
 
 } // namespace fc

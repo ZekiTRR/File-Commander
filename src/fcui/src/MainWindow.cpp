@@ -32,6 +32,8 @@
 #include <QSplitter>
 #include <QStatusBar>
 
+#include <algorithm>
+
 namespace fc {
 
 MainWindow::MainWindow(QWidget* parent)
@@ -41,21 +43,23 @@ MainWindow::MainWindow(QWidget* parent)
     m_queue = new OperationQueue(this);
     createOperationsDock();
 
-    m_splitter = new QSplitter(Qt::Horizontal, this);
-    m_leftTabs = new PanelTabs(m_icons, m_splitter);
-    m_rightTabs = new PanelTabs(m_icons, m_splitter);
-    m_splitter->addWidget(m_leftTabs);
-    m_splitter->addWidget(m_rightTabs);
-    m_splitter->setChildrenCollapsible(false);
-    m_splitter->setSizes({600, 600});
-    setCentralWidget(m_splitter);
+    m_outerSplitter = new QSplitter(Qt::Horizontal, this);
+    m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
+    m_rightColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
+    m_outerSplitter->addWidget(m_leftColumn);
+    m_outerSplitter->addWidget(m_rightColumn);
+    m_outerSplitter->setChildrenCollapsible(false);
+    m_leftColumn->setChildrenCollapsible(false);
+    m_rightColumn->setChildrenCollapsible(false);
+    m_outerSplitter->setSizes({600, 600});
 
-    for (PanelTabs* tabs : {m_leftTabs, m_rightTabs})
-    {
-        connect(tabs, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
-        connect(tabs, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
-        connect(tabs, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
-    }
+    m_panes[0] = new PanelTabs(m_icons, m_leftColumn);
+    m_leftColumn->addWidget(m_panes[0]);
+    m_panes[1] = new PanelTabs(m_icons, m_rightColumn);
+    m_rightColumn->addWidget(m_panes[1]);
+    connectPane(m_panes[0]);
+    connectPane(m_panes[1]);
+    setCentralWidget(m_outerSplitter);
 
     createActions();
 
@@ -90,10 +94,7 @@ void MainWindow::createOperationsDock()
     dock->setWidget(new OperationsPanel(m_queue, dock));
     addDockWidget(Qt::BottomDockWidgetArea, dock);
 
-    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) {
-        m_leftTabs->refreshAll();
-        m_rightTabs->refreshAll();
-    });
+    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) { refreshAllPanes(); });
 }
 
 void MainWindow::connectPanel(PanelWidget* panel)
@@ -143,19 +144,117 @@ PanelTabs* MainWindow::tabsForPanel(PanelWidget* panel) const
 
 PanelWidget* MainWindow::otherPanel() const
 {
-    if (m_activeTabs == m_leftTabs)
+    PanelTabs* partner = partnerTabsOf(m_activeTabs);
+    return partner != nullptr ? partner->currentPanel() : nullptr;
+}
+
+int MainWindow::paneIndexOf(PanelTabs* tabs) const
+{
+    for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
     {
-        return m_rightTabs->currentPanel();
+        if (m_panes[static_cast<std::size_t>(index)] == tabs)
+        {
+            return index;
+        }
     }
-    return m_leftTabs->currentPanel();
+    return -1;
+}
+
+PanelTabs* MainWindow::partnerTabsOf(PanelTabs* tabs) const
+{
+    const int index = paneIndexOf(tabs);
+    if (index < 0 || index >= m_paneCount)
+    {
+        return nullptr;
+    }
+    const int partner = index ^ 1; // the other pane of the same row
+    if (partner >= m_paneCount)
+    {
+        return nullptr;
+    }
+    return m_panes[static_cast<std::size_t>(partner)];
+}
+
+void MainWindow::connectPane(PanelTabs* pane)
+{
+    connect(pane, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
+    connect(pane, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
+    connect(pane, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
+}
+
+void MainWindow::ensurePane(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_panes.size()) || m_panes[static_cast<std::size_t>(index)] != nullptr)
+    {
+        return;
+    }
+    QSplitter* column = (index % 2 == 0) ? m_leftColumn : m_rightColumn;
+    auto* pane = new PanelTabs(m_icons, column);
+    column->addWidget(pane);
+    m_panes[static_cast<std::size_t>(index)] = pane;
+    connectPane(pane);
+}
+
+void MainWindow::setPaneCount(int count)
+{
+    count = count == 4 ? 4 : 2;
+    if (count == 4)
+    {
+        ensurePane(2);
+        ensurePane(3);
+    }
+    for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        if (index >= count)
+        {
+            pane->hide();
+            continue;
+        }
+        pane->show();
+        if (pane->currentPanel() == nullptr)
+        {
+            pane->addTab(QDir::homePath());
+        }
+    }
+    m_paneCount = count;
+    Settings::instance().setValue(QStringLiteral("layout/paneCount"), count);
+
+    if (m_fourPanesAction != nullptr)
+    {
+        const QSignalBlocker blocker(m_fourPanesAction);
+        m_fourPanesAction->setChecked(count == 4);
+    }
+    if (m_activePanel == nullptr || m_activeTabs == nullptr || paneIndexOf(m_activeTabs) >= m_paneCount)
+    {
+        if (PanelWidget* panel = m_panes[0]->currentPanel())
+        {
+            panel->focusView();
+        }
+    }
+}
+
+void MainWindow::refreshAllPanes()
+{
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane != nullptr && pane->isVisible())
+        {
+            pane->refreshAll();
+        }
+    }
 }
 
 void MainWindow::switchPanel(PanelWidget* from)
 {
-    PanelTabs* target = tabsForPanel(from) == m_leftTabs ? m_rightTabs : m_leftTabs;
-    if (PanelWidget* panel = target->currentPanel())
+    PanelTabs* target = partnerTabsOf(tabsForPanel(from));
+    if (target != nullptr && target->currentPanel() != nullptr)
     {
-        panel->focusView();
+        target->currentPanel()->focusView();
     }
 }
 
@@ -313,8 +412,7 @@ void MainWindow::renameSelected()
             this, tr("Rename"), tr("Could not rename:\n%1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
         return;
     }
-    m_leftTabs->refreshAll();
-    m_rightTabs->refreshAll();
+    refreshAllPanes();
 }
 
 void MainWindow::createFile()
@@ -434,10 +532,7 @@ void MainWindow::openMultiRename()
         return;
     }
     MultiRenameDialog dialog(paths, this);
-    connect(&dialog, &MultiRenameDialog::renamed, this, [this] {
-        m_leftTabs->refreshAll();
-        m_rightTabs->refreshAll();
-    });
+    connect(&dialog, &MultiRenameDialog::renamed, this, [this] { refreshAllPanes(); });
     dialog.exec();
 }
 
@@ -508,6 +603,11 @@ void MainWindow::createActions()
     auto* orientationAction = new QAction(tr("Toggle Panel Arrangement"), this);
     orientationAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")));
     connect(orientationAction, &QAction::triggered, this, &MainWindow::toggleSplitOrientation);
+
+    m_fourPanesAction = new QAction(tr("Four Panels"), this);
+    m_fourPanesAction->setCheckable(true);
+    m_fourPanesAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+Q")));
+    connect(m_fourPanesAction, &QAction::toggled, this, [this](bool checked) { setPaneCount(checked ? 4 : 2); });
 
     auto* copyAction = new QAction(tr("Copy to Other Panel"), this);
     copyAction->setShortcut(QKeySequence(Qt::Key_F5));
@@ -627,6 +727,7 @@ void MainWindow::createActions()
     navigationMenu->addSeparator();
     navigationMenu->addAction(addressAction);
     navigationMenu->addAction(orientationAction);
+    navigationMenu->addAction(m_fourPanesAction);
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->addAction(aboutAction);
@@ -636,17 +737,22 @@ void MainWindow::closeEvent(QCloseEvent* event)
 {
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
-    settings.setValue(QStringLiteral("window/splitter"), m_splitter->saveState());
+    settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
 
-    const auto saveSide = [&settings](const char* tabsKey, const char* activeKey, const PanelTabs* tabs) {
-        const QStringList paths = tabs->tabPaths();
-        settings.setValue(QLatin1String(tabsKey), paths.join(u'\n'));
-        settings.setValue(QLatin1String(activeKey), tabs->currentIndex());
-    };
-    saveSide("session/leftTabs", "session/leftActive", m_leftTabs);
-    saveSide("session/rightTabs", "session/rightActive", m_rightTabs);
-    settings.setValue(QStringLiteral("session/activeSide"),
-                      m_activeTabs == m_rightTabs ? QStringLiteral("right") : QStringLiteral("left"));
+    for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
+    {
+        const PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        const QString prefix = QStringLiteral("session/pane%1").arg(index);
+        settings.setValue(prefix + QStringLiteral("Tabs"), pane->tabPaths().join(u'\n'));
+        settings.setValue(prefix + QStringLiteral("Active"), pane->currentIndex());
+    }
+    settings.setValue(QStringLiteral("session/activePane"), paneIndexOf(m_activeTabs));
+    settings.setValue(QStringLiteral("layout/paneCount"), m_paneCount);
+
     if (m_activePanel)
     {
         m_activePanel->saveViewState();
@@ -667,30 +773,40 @@ void MainWindow::restoreSession()
     const QByteArray splitterState = settings.value(QStringLiteral("window/splitter")).toByteArray();
     if (!splitterState.isEmpty())
     {
-        m_splitter->restoreState(splitterState);
+        m_outerSplitter->restoreState(splitterState);
     }
     const auto orientation = static_cast<Qt::Orientation>(
         settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
-    m_splitter->setOrientation(orientation);
+    m_outerSplitter->setOrientation(orientation);
 
-    const auto restoreSide = [&settings](const char* tabsKey, const char* activeKey, PanelTabs* tabs) {
+    setPaneCount(settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
+    for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        const QString prefix = QStringLiteral("session/pane%1").arg(index);
         const QStringList paths =
-            settings.value(QLatin1String(tabsKey)).toString().split(u'\n', Qt::SkipEmptyParts);
-        const int active = settings.value(QLatin1String(activeKey), 0).toInt();
+            settings.value(prefix + QStringLiteral("Tabs")).toString().split(u'\n', Qt::SkipEmptyParts);
+        const int active = settings.value(prefix + QStringLiteral("Active"), 0).toInt();
         if (paths.isEmpty())
         {
-            tabs->addTab(QDir::homePath());
-            return;
+            if (pane->currentPanel() == nullptr)
+            {
+                pane->addTab(QDir::homePath());
+            }
         }
-        tabs->restoreTabs(paths, active);
-    };
-    restoreSide("session/leftTabs", "session/leftActive", m_leftTabs);
-    restoreSide("session/rightTabs", "session/rightActive", m_rightTabs);
+        else
+        {
+            pane->resetTabs(paths, active);
+        }
+    }
 
-    const QString activeSide =
-        settings.value(QStringLiteral("session/activeSide"), QStringLiteral("left")).toString();
-    PanelTabs* activeTabs = activeSide == QStringLiteral("right") ? m_rightTabs : m_leftTabs;
-    if (PanelWidget* panel = activeTabs->currentPanel())
+    const int activePane =
+        std::clamp(settings.value(QStringLiteral("session/activePane"), 0).toInt(), 0, m_paneCount - 1);
+    if (PanelWidget* panel = m_panes[static_cast<std::size_t>(activePane)]->currentPanel())
     {
         panel->focusView();
     }
@@ -699,8 +815,8 @@ void MainWindow::restoreSession()
 void MainWindow::toggleSplitOrientation()
 {
     const Qt::Orientation orientation =
-        m_splitter->orientation() == Qt::Horizontal ? Qt::Vertical : Qt::Horizontal;
-    m_splitter->setOrientation(orientation);
+        m_outerSplitter->orientation() == Qt::Horizontal ? Qt::Vertical : Qt::Horizontal;
+    m_outerSplitter->setOrientation(orientation);
     Settings::instance().setValue(QStringLiteral("layout/orientation"), static_cast<int>(orientation));
 }
 
@@ -715,9 +831,13 @@ void MainWindow::applySettings()
 {
     const bool showHidden =
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
-    for (PanelTabs* tabs : {m_leftTabs, m_rightTabs})
+    for (PanelTabs* pane : m_panes)
     {
-        for (PanelWidget* panel : tabs->panels())
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        for (PanelWidget* panel : pane->panels())
         {
             panel->model()->setShowHidden(showHidden);
             panel->refresh();
