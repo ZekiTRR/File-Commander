@@ -1,0 +1,369 @@
+#include "fcui/FileTableModel.h"
+
+#include "fccore/NameUtils.h"
+#include "fccore/NaturalCompare.h"
+#include "fccore/TimeUtils.h"
+
+#include <QApplication>
+#include <QDateTime>
+#include <QIcon>
+#include <QStyle>
+
+#include <algorithm>
+#include <array>
+#include <execution>
+#include <numeric>
+
+namespace fc {
+namespace {
+
+// Mirror of the FILE_ATTRIBUTE_* values we display; kept local so the UI
+// layer does not include windows.h.
+constexpr std::uint32_t attributeDirectory = 0x00000010;
+constexpr std::uint32_t attributeArchive = 0x00000020;
+constexpr std::uint32_t attributeReadOnly = 0x00000001;
+constexpr std::uint32_t attributeHidden = 0x00000002;
+constexpr std::uint32_t attributeSystem = 0x00000004;
+constexpr std::uint32_t attributeTemporary = 0x00000100;
+constexpr std::uint32_t attributeReparsePoint = 0x00000400;
+constexpr std::uint32_t attributeCompressed = 0x00000800;
+constexpr std::uint32_t attributeOffline = 0x00001000;
+constexpr std::uint32_t attributeEncrypted = 0x00004000;
+
+QString formatSize(std::uint64_t bytes)
+{
+    constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
+    if (bytes < 1024)
+    {
+        return QString::number(bytes) + QStringLiteral(" B");
+    }
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit + 1 < static_cast<int>(unitNames.size()))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+    return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
+}
+
+QString typeText(const Entry& entry, QStringView name)
+{
+    if (entry.isDirectory())
+    {
+        return QCoreApplication::translate("FileTableModel", "Folder");
+    }
+    const QStringView extension = extensionOf(name);
+    if (extension.isEmpty())
+    {
+        return QCoreApplication::translate("FileTableModel", "File");
+    }
+    return extension.toString().toUpper() + u' ' + QCoreApplication::translate("FileTableModel", "File");
+}
+
+QString attributesText(std::uint32_t attributes)
+{
+    QString text;
+    const auto appendFlag = [&text](char16_t flag, std::uint32_t mask, std::uint32_t value) {
+        if ((value & mask) != 0)
+        {
+            text.append(QChar(flag));
+        }
+    };
+    appendFlag(u'D', attributeDirectory, attributes);
+    appendFlag(u'R', attributeReadOnly, attributes);
+    appendFlag(u'H', attributeHidden, attributes);
+    appendFlag(u'S', attributeSystem, attributes);
+    appendFlag(u'A', attributeArchive, attributes);
+    appendFlag(u'T', attributeTemporary, attributes);
+    appendFlag(u'P', attributeReparsePoint, attributes);
+    appendFlag(u'C', attributeCompressed, attributes);
+    appendFlag(u'O', attributeOffline, attributes);
+    appendFlag(u'E', attributeEncrypted, attributes);
+    return text;
+}
+
+const QIcon& folderIcon()
+{
+    static const QIcon icon = QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+    return icon;
+}
+
+const QIcon& fileIcon()
+{
+    static const QIcon icon = QApplication::style()->standardIcon(QStyle::SP_FileIcon);
+    return icon;
+}
+
+} // namespace
+
+FileTableModel::FileTableModel(QObject* parent)
+    : QAbstractTableModel(parent)
+{
+}
+
+void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
+{
+    beginResetModel();
+    m_snapshot = std::move(snapshot);
+    m_order.clear();
+    if (m_snapshot != nullptr)
+    {
+        m_order.resize(m_snapshot->size());
+        std::iota(m_order.begin(), m_order.end(), 0U);
+    }
+    endResetModel();
+
+    buildNameKeys();
+
+    if (m_order.size() > 1)
+    {
+        sort(m_sortColumn, m_sortOrder);
+    }
+}
+
+void FileTableModel::buildNameKeys()
+{
+    m_nameKeyArena.clear();
+    m_nameKeyOffsets.clear();
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    m_nameKeyOffsets.reserve(m_snapshot->size() + 1);
+    m_nameKeyOffsets.push_back(0);
+    std::string key;
+    for (std::size_t i = 0; i < m_snapshot->size(); ++i)
+    {
+        key.clear();
+        appendNaturalKey(m_snapshot->nameAt(i), key);
+        m_nameKeyArena.insert(m_nameKeyArena.end(), key.begin(), key.end());
+        m_nameKeyOffsets.push_back(static_cast<std::uint32_t>(m_nameKeyArena.size()));
+    }
+}
+
+std::string_view FileTableModel::nameKey(std::uint32_t entryIndex) const noexcept
+{
+    const std::uint32_t begin = m_nameKeyOffsets[entryIndex];
+    const std::uint32_t end = m_nameKeyOffsets[entryIndex + 1];
+    return std::string_view(m_nameKeyArena.data() + begin, end - begin);
+}
+
+DirectorySnapshotPtr FileTableModel::snapshot() const noexcept
+{
+    return m_snapshot;
+}
+
+void FileTableModel::setDirectory(const QString& directory)
+{
+    m_directory = directory;
+}
+
+QString FileTableModel::directory() const
+{
+    return m_directory;
+}
+
+const Entry& FileTableModel::entryForRow(int row) const noexcept
+{
+    return m_snapshot->entries()[m_order[static_cast<std::size_t>(row)]];
+}
+
+QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
+{
+    if (!index.isValid() || m_snapshot == nullptr)
+    {
+        return {};
+    }
+    return m_snapshot->name(entryForRow(index.row()));
+}
+
+const Entry* FileTableModel::entryAt(const QModelIndex& index) const noexcept
+{
+    if (!index.isValid() || m_snapshot == nullptr)
+    {
+        return nullptr;
+    }
+    return &entryForRow(index.row());
+}
+
+int FileTableModel::rowCount(const QModelIndex& parent) const
+{
+    if (parent.isValid())
+    {
+        return 0;
+    }
+    return static_cast<int>(m_order.size());
+}
+
+int FileTableModel::columnCount(const QModelIndex& parent) const
+{
+    if (parent.isValid())
+    {
+        return 0;
+    }
+    return ColumnCount;
+}
+
+QVariant FileTableModel::data(const QModelIndex& index, int role) const
+{
+    if (!index.isValid() || m_snapshot == nullptr || index.row() >= static_cast<int>(m_order.size()))
+    {
+        return {};
+    }
+
+    const Entry& entry = entryForRow(index.row());
+    const QStringView name = m_snapshot->name(entry);
+
+    switch (role)
+    {
+    case Qt::DisplayRole:
+        switch (index.column())
+        {
+        case NameColumn:
+            // Zero-copy: wraps the arena pointer in a QString without allocating.
+            // The returned string is valid while this model keeps the snapshot alive.
+            return QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
+        case ExtensionColumn:
+            return extensionOf(name).toString();
+        case SizeColumn:
+            return entry.isDirectory() ? QStringLiteral("<DIR>") : formatSize(entry.size);
+        case TypeColumn:
+            return typeText(entry, name);
+        case ModifiedColumn:
+            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+        case AttributesColumn:
+            return attributesText(entry.attributes);
+        default:
+            return {};
+        }
+    case Qt::DecorationRole:
+        if (index.column() == NameColumn)
+        {
+            return entry.isDirectory() ? folderIcon() : fileIcon();
+        }
+        return {};
+    case Qt::TextAlignmentRole:
+        if (index.column() == SizeColumn)
+        {
+            return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
+        }
+        return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+    default:
+        return {};
+    }
+}
+
+QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, int role) const
+{
+    if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+    {
+        return QAbstractTableModel::headerData(section, orientation, role);
+    }
+    switch (section)
+    {
+    case NameColumn:
+        return tr("Name");
+    case ExtensionColumn:
+        return tr("Extension");
+    case SizeColumn:
+        return tr("Size");
+    case TypeColumn:
+        return tr("Type");
+    case ModifiedColumn:
+        return tr("Modified");
+    case AttributesColumn:
+        return tr("Attributes");
+    default:
+        return {};
+    }
+}
+
+int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsIndex, int column) const noexcept
+{
+    const Entry& lhs = m_snapshot->entries()[lhsIndex];
+    const Entry& rhs = m_snapshot->entries()[rhsIndex];
+    const QStringView lhsName = m_snapshot->name(lhs);
+    const QStringView rhsName = m_snapshot->name(rhs);
+    switch (column)
+    {
+    case NameColumn:
+        return compareNaturalKeys(nameKey(lhsIndex), nameKey(rhsIndex));
+    case ExtensionColumn:
+    case TypeColumn:
+        return naturalCompare(extensionOf(lhsName), extensionOf(rhsName));
+    case SizeColumn:
+        return lhs.size < rhs.size ? -1 : (lhs.size > rhs.size ? 1 : 0);
+    case ModifiedColumn:
+        return lhs.times.modified < rhs.times.modified ? -1 : (lhs.times.modified > rhs.times.modified ? 1 : 0);
+    case AttributesColumn:
+        return lhs.attributes < rhs.attributes ? -1 : (lhs.attributes > rhs.attributes ? 1 : 0);
+    default:
+        return 0;
+    }
+}
+
+void FileTableModel::sort(int column, Qt::SortOrder order)
+{
+    if (column < 0 || column >= ColumnCount)
+    {
+        return;
+    }
+    m_sortColumn = column;
+    m_sortOrder = order;
+    if (m_snapshot == nullptr || m_order.size() < 2)
+    {
+        return;
+    }
+
+    emit layoutAboutToBeChanged();
+
+    const QModelIndexList persistent = persistentIndexList();
+    const std::vector<std::uint32_t> oldOrder = m_order;
+
+    const auto compare = [this, column, order](std::uint32_t lhs, std::uint32_t rhs) {
+        const Entry& lhsEntry = m_snapshot->entries()[lhs];
+        const Entry& rhsEntry = m_snapshot->entries()[rhs];
+        if (lhsEntry.isDirectory() != rhsEntry.isDirectory())
+        {
+            return lhsEntry.isDirectory(); // directories stay on top in both orders
+        }
+        int result = compareEntries(lhs, rhs, column);
+        if (result == 0)
+        {
+            result = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
+        }
+        return order == Qt::AscendingOrder ? result < 0 : result > 0;
+    };
+
+    // Parallel sort for big directories; the comparator only reads immutable
+    // snapshot data, so concurrent execution is safe.
+    constexpr std::size_t parallelSortThreshold = 10000;
+    if (m_order.size() >= parallelSortThreshold)
+    {
+        std::sort(std::execution::par_unseq, m_order.begin(), m_order.end(), compare);
+    }
+    else
+    {
+        std::ranges::sort(m_order, compare);
+    }
+
+    std::vector<std::uint32_t> newPosition(m_order.size());
+    for (std::uint32_t row = 0; row < static_cast<std::uint32_t>(m_order.size()); ++row)
+    {
+        newPosition[m_order[row]] = row;
+    }
+
+    QModelIndexList updated;
+    updated.reserve(persistent.size());
+    for (const QModelIndex& index : persistent)
+    {
+        const std::uint32_t file = oldOrder[static_cast<std::size_t>(index.row())];
+        updated.push_back(this->index(static_cast<int>(newPosition[file]), index.column()));
+    }
+    changePersistentIndexList(persistent, updated);
+
+    emit layoutChanged();
+}
+
+} // namespace fc

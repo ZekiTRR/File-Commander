@@ -1,0 +1,303 @@
+#include "fcui/PanelWidget.h"
+
+#include "fccore/PathUtils.h"
+#include "fcui/FileItemDelegate.h"
+#include "fcui/FileTableModel.h"
+#include "fcui/IconService.h"
+#include "fcwin/DirectoryReader.h"
+
+#include <QDesktopServices>
+#include <QDir>
+#include <QFutureWatcher>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QShortcut>
+#include <QStyle>
+#include <QTableView>
+#include <QToolButton>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QtConcurrentRun>
+
+#include <expected>
+
+namespace fc {
+namespace {
+
+using DirectoryResult = std::expected<DirectorySnapshotPtr, win::WinError>;
+
+constexpr qsizetype maxHistoryEntries = 100;
+
+QString normalizePath(const QString& raw)
+{
+    QString path = raw.trimmed();
+    if (path.size() >= 2 && path.startsWith(u'"') && path.endsWith(u'"'))
+    {
+        path = path.mid(1, path.size() - 2);
+    }
+    path = QDir::fromNativeSeparators(path);
+    if (path.size() == 2 && path[1] == u':')
+    {
+        path += u'/';
+    }
+    return QDir::cleanPath(path);
+}
+
+} // namespace
+
+PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
+    : QWidget(parent)
+{
+    const auto makeButton = [this](QStyle::StandardPixmap icon, const QString& tooltip) {
+        auto* button = new QToolButton(this);
+        button->setIcon(style()->standardIcon(icon));
+        button->setToolTip(tooltip);
+        button->setAutoRaise(true);
+        return button;
+    };
+
+    m_backButton = makeButton(QStyle::SP_ArrowBack, tr("Back (Alt+Left)"));
+    m_forwardButton = makeButton(QStyle::SP_ArrowForward, tr("Forward (Alt+Right)"));
+    m_upButton = makeButton(QStyle::SP_ArrowUp, tr("Up (Backspace)"));
+    auto* refreshButton = makeButton(QStyle::SP_BrowserReload, tr("Refresh (F5)"));
+
+    m_pathEdit = new QLineEdit(this);
+    m_pathEdit->setPlaceholderText(tr("Path"));
+
+    auto* toolbar = new QHBoxLayout();
+    toolbar->setContentsMargins(0, 0, 0, 0);
+    toolbar->addWidget(m_backButton);
+    toolbar->addWidget(m_forwardButton);
+    toolbar->addWidget(m_upButton);
+    toolbar->addWidget(refreshButton);
+    toolbar->addWidget(m_pathEdit, 1);
+
+    m_model = new FileTableModel(this);
+    m_view = new QTableView(this);
+    m_view->setModel(m_model);
+    m_view->setItemDelegate(new FileItemDelegate(icons, m_view));
+    m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_view->setSortingEnabled(true);
+    m_view->setShowGrid(false);
+    m_view->setWordWrap(false);
+    m_view->setTextElideMode(Qt::ElideMiddle);
+    m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_view->verticalHeader()->hide();
+    m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 10);
+    m_view->horizontalHeader()->setSectionsMovable(true);
+    m_view->horizontalHeader()->setSectionResizeMode(FileTableModel::NameColumn, QHeaderView::Stretch);
+    const struct
+    {
+        int column;
+        int width;
+    } fixedColumns[] = {
+        {FileTableModel::ExtensionColumn, 80},
+        {FileTableModel::SizeColumn, 110},
+        {FileTableModel::TypeColumn, 140},
+        {FileTableModel::ModifiedColumn, 150},
+        {FileTableModel::AttributesColumn, 110},
+    };
+    for (const auto& entry : fixedColumns)
+    {
+        m_view->setColumnWidth(entry.column, entry.width);
+    }
+    m_view->sortByColumn(FileTableModel::NameColumn, Qt::AscendingOrder);
+
+    m_statusLabel = new QLabel(this);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addLayout(toolbar);
+    layout->addWidget(m_view, 1);
+    layout->addWidget(m_statusLabel);
+
+    connect(m_backButton, &QToolButton::clicked, this, &PanelWidget::goBack);
+    connect(m_forwardButton, &QToolButton::clicked, this, &PanelWidget::goForward);
+    connect(m_upButton, &QToolButton::clicked, this, &PanelWidget::goUp);
+    connect(refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
+    connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
+    connect(m_view, &QAbstractItemView::activated, this, &PanelWidget::activateIndex);
+
+    if (icons != nullptr)
+    {
+        // Icon loads finish on the GUI thread; repaint visible rows only.
+        connect(icons, &IconService::iconReady, m_view->viewport(), qOverload<>(&QWidget::update));
+    }
+
+    auto* upShortcut = new QShortcut(QKeySequence(Qt::Key_Backspace), m_view);
+    upShortcut->setContext(Qt::WidgetShortcut);
+    connect(upShortcut, &QShortcut::activated, this, &PanelWidget::goUp);
+
+    auto* switchShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), m_view);
+    switchShortcut->setContext(Qt::WidgetShortcut);
+    connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
+
+    updateNavigationButtons();
+}
+
+QString PanelWidget::currentPath() const
+{
+    return m_currentPath;
+}
+
+FileTableModel* PanelWidget::model() const noexcept
+{
+    return m_model;
+}
+
+void PanelWidget::focusView()
+{
+    m_view->setFocus(Qt::OtherFocusReason);
+}
+
+void PanelWidget::navigateTo(const QString& path)
+{
+    navigate(path, true);
+}
+
+void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
+{
+    const QString path = normalizePath(rawPath);
+    if (path.isEmpty())
+    {
+        return;
+    }
+    m_currentPath = path;
+    m_pathEdit->setText(QDir::toNativeSeparators(path));
+    if (recordHistory)
+    {
+        recordHistoryEntry(path);
+    }
+    updateNavigationButtons();
+    loadDirectory(path);
+}
+
+void PanelWidget::goBack()
+{
+    if (m_historyPos <= 0)
+    {
+        return;
+    }
+    --m_historyPos;
+    navigate(m_history.at(m_historyPos), false);
+}
+
+void PanelWidget::goForward()
+{
+    if (m_historyPos < 0 || m_historyPos + 1 >= m_history.size())
+    {
+        return;
+    }
+    ++m_historyPos;
+    navigate(m_history.at(m_historyPos), false);
+}
+
+void PanelWidget::goUp()
+{
+    if (m_currentPath.isEmpty())
+    {
+        return;
+    }
+    const QString parent = parentDirectory(m_currentPath);
+    if (parent.isEmpty() || parent == m_currentPath)
+    {
+        return;
+    }
+    navigateTo(parent);
+}
+
+void PanelWidget::refresh()
+{
+    if (!m_currentPath.isEmpty())
+    {
+        loadDirectory(m_currentPath);
+    }
+}
+
+void PanelWidget::focusAddressBar()
+{
+    m_pathEdit->setFocus(Qt::ShortcutFocusReason);
+    m_pathEdit->selectAll();
+}
+
+void PanelWidget::recordHistoryEntry(const QString& path)
+{
+    if (m_historyPos >= 0 && m_history.at(m_historyPos) == path)
+    {
+        return;
+    }
+    while (m_history.size() > m_historyPos + 1)
+    {
+        m_history.removeLast();
+    }
+    m_history.append(path);
+    while (m_history.size() > maxHistoryEntries)
+    {
+        m_history.removeFirst();
+    }
+    m_historyPos = m_history.size() - 1;
+}
+
+void PanelWidget::updateNavigationButtons()
+{
+    m_backButton->setEnabled(m_historyPos > 0);
+    m_forwardButton->setEnabled(m_historyPos >= 0 && m_historyPos + 1 < m_history.size());
+    m_upButton->setEnabled(!m_currentPath.isEmpty() && !isRootPath(m_currentPath));
+}
+
+void PanelWidget::loadDirectory(const QString& path)
+{
+    const quint64 generation = ++m_loadGeneration;
+    if (m_watcher != nullptr)
+    {
+        m_watcher->deleteLater();
+        m_watcher = nullptr;
+    }
+
+    // Type-erased in the header; the concrete watcher type lives only here.
+    auto* watcher = new QFutureWatcher<DirectoryResult>(this);
+    m_watcher = watcher;
+
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+        if (generation != m_loadGeneration)
+        {
+            return;
+        }
+        const DirectoryResult result = watcher->result();
+        if (result)
+        {
+            m_model->setDirectory(m_currentPath);
+            m_model->setSnapshot(*result);
+            m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
+            emit pathChanged(m_currentPath, m_model->rowCount());
+        }
+        else
+        {
+            m_statusLabel->setText(result.error().message);
+        }
+    });
+
+    watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
+}
+
+void PanelWidget::activateIndex(const QModelIndex& index)
+{
+    const Entry* entry = m_model->entryAt(index);
+    if (entry == nullptr)
+    {
+        return;
+    }
+    const QString path = QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(index).toString()));
+    if (entry->isDirectory())
+    {
+        navigateTo(path);
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(path)));
+}
+
+} // namespace fc

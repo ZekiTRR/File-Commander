@@ -1,0 +1,87 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 30,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "E:/Qt/6.12.0/msvc2022_64",
+        "CMAKE_MAKE_PROGRAM": "E:/Qt/Tools/Ninja/ninja.exe"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "inherits": "base",
+      "displayName": "MSVC x64 Debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "inherits": "base",
+      "displayName": "MSVC x64 Release (LTO)",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "msvc-ci",
+      "inherits": "base",
+      "displayName": "MSVC x64 CI (warnings as errors)",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "FC_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "msvc-asan",
+      "inherits": "msvc-debug",
+      "displayName": "MSVC x64 Debug + AddressSanitizer",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "/fsanitize=address"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug"
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release"
+    },
+    {
+      "name": "msvc-ci",
+      "configurePreset": "msvc-ci"
+    },
+    {
+      "name": "msvc-asan",
+      "configurePreset": "msvc-asan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
