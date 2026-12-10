@@ -36,6 +36,7 @@ public:
     void initialize();
     [[nodiscard]] QVariant value(const QString& key, const QVariant& defaultValue = {}) const;
     void setValue(const QString& key, const QVariant& value);
+    [[nodiscard]] QStringList keys(const QString& group) const;
     void sync();
 
 signals:

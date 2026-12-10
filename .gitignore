@@ -7,3 +7,4 @@ CMakeUserPresets.json
 *.suo
 *.VC.db
 *.log
+*.lnk

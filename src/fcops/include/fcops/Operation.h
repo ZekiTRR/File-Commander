@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QList>
 #include <QObject>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -69,6 +71,14 @@ public:
     [[nodiscard]] QStringList errors() const;
     [[nodiscard]] bool isCancelled() const noexcept;
 
+    // Undo journal. It is filled on the worker thread while the operation runs
+    // and is safe to read from any thread afterwards. Created entries are in
+    // creation order, so an undo should remove them in reverse order.
+    [[nodiscard]] bool canUndo() const;
+    [[nodiscard]] QStringList undoCreatedTargets() const;
+    [[nodiscard]] QList<QPair<QString, QString>> undoMovedPairs() const;
+    [[nodiscard]] QStringList undoCreatedDirectories() const;
+
     void requestCancel();
     void setPaused(bool paused);
 
@@ -89,8 +99,12 @@ private:
 
     std::uint64_t computeTotalSize() const;
     QString resolveTarget(const QString& source, const QFileInfo& info) const;
-    void copyOneFile(const QString& source, const QString& target);
+    void copyOneFile(const QString& source, const QString& target, bool topLevel = true);
     void copyTree(const QString& sourceDirectory, const QString& targetDirectory);
+    void verifyCopy(const QString& source, const QString& target);
+    void recordCreatedTarget(const QString& path);
+    void recordMovedPair(const QString& source, const QString& target);
+    void recordCreatedDirectory(const QString& path);
     void runCopyOrMove();
     void runDelete(bool recycle);
     void runCreateDirectory();
@@ -109,6 +123,11 @@ private:
     QStringList m_errors;
     std::mutex m_pauseMutex;
     std::condition_variable m_pauseCondition;
+    mutable std::mutex m_journalMutex;
+    QStringList m_undoCreatedTargets;
+    QList<QPair<QString, QString>> m_undoMovedPairs;
+    QStringList m_undoCreatedDirectories;
+    bool m_verifyAfterCopy = false; // snapshotted from settings when enqueued
 };
 
 } // namespace fc

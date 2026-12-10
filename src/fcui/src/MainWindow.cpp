@@ -6,10 +6,13 @@
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/CompareDialog.h"
+#include "fcui/DeveloperToolsDialog.h"
+#include "fcui/FileCompareDialog.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/MultiRenameDialog.h"
+#include "fcui/OperationHistoryDialog.h"
 #include "fcui/OperationsPanel.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
@@ -22,23 +25,37 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
+#include <QDialog>
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QHash>
+#include <QHBoxLayout>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QProcess>
+#include <QPushButton>
 #include <QSplitter>
+#include <QStandardPaths>
 #include <QStatusBar>
+#include <QVBoxLayout>
 #include <QtConcurrentRun>
 
 #include <algorithm>
 #include <expected>
+#include <functional>
+#include <vector>
 
 namespace fc {
 
@@ -98,10 +115,39 @@ void MainWindow::createOperationsDock()
 {
     auto* dock = new QDockWidget(tr("Operations"), this);
     dock->setObjectName(QStringLiteral("operationsDock"));
-    dock->setWidget(new OperationsPanel(m_queue, dock));
+    auto* operationsPanel = new OperationsPanel(m_queue, dock);
+    connect(operationsPanel, &OperationsPanel::undoRequested, this, &MainWindow::undoLastOperation);
+    dock->setWidget(operationsPanel);
     addDockWidget(Qt::BottomDockWidgetArea, dock);
 
     connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) { refreshAllPanes(); });
+
+    auto* stagingDock = new QDockWidget(tr("Staging"), this);
+    stagingDock->setObjectName(QStringLiteral("stagingDock"));
+    auto* stagingWidget = new QWidget(stagingDock);
+    m_stagingList = new QListWidget(stagingWidget);
+    auto* addButton = new QPushButton(tr("Add Selection"), stagingWidget);
+    auto* copyButton = new QPushButton(tr("Copy to Other Panel"), stagingWidget);
+    auto* moveButton = new QPushButton(tr("Move to Other Panel"), stagingWidget);
+    auto* clearButton = new QPushButton(tr("Clear"), stagingWidget);
+    connect(addButton, &QPushButton::clicked, this, &MainWindow::addSelectionToStaging);
+    connect(copyButton, &QPushButton::clicked, this, [this] { copyStagedToOtherPanel(false); });
+    connect(moveButton, &QPushButton::clicked, this, [this] { copyStagedToOtherPanel(true); });
+    connect(clearButton, &QPushButton::clicked, this, [this] {
+        m_stagingPaths.clear();
+        updateStagingList();
+    });
+    auto* stagingButtons = new QHBoxLayout();
+    stagingButtons->addWidget(addButton);
+    stagingButtons->addWidget(copyButton);
+    stagingButtons->addWidget(moveButton);
+    stagingButtons->addWidget(clearButton);
+    stagingButtons->addStretch(1);
+    auto* stagingLayout = new QVBoxLayout(stagingWidget);
+    stagingLayout->addWidget(m_stagingList, 1);
+    stagingLayout->addLayout(stagingButtons);
+    stagingDock->setWidget(stagingWidget);
+    addDockWidget(Qt::RightDockWidgetArea, stagingDock);
 }
 
 void MainWindow::connectPanel(PanelWidget* panel)
@@ -609,6 +655,335 @@ void MainWindow::openCompareDialog()
     dialog->show();
 }
 
+void MainWindow::openDeveloperTools()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one file"), 2000);
+        return;
+    }
+    auto* dialog = new DeveloperToolsDialog(paths.first(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::compareFiles()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 2)
+    {
+        statusBar()->showMessage(tr("Select exactly two files"), 2000);
+        return;
+    }
+    auto* dialog = new FileCompareDialog(paths.at(0), paths.at(1), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::undoLastOperation()
+{
+    Operation* operation = m_queue->lastUndoable();
+    if (operation == nullptr)
+    {
+        statusBar()->showMessage(tr("Nothing to undo"), 2000);
+        return;
+    }
+
+    // Snapshot the journal before retiring the operation.
+    const QStringList createdTargets = operation->undoCreatedTargets();
+    const QList<QPair<QString, QString>> movedPairs = operation->undoMovedPairs();
+    const QStringList createdDirectories = operation->undoCreatedDirectories();
+    m_queue->clearFinished();
+
+    if (!createdTargets.isEmpty())
+    {
+        // Inverse of a copy: send the created targets to the Recycle Bin.
+        OperationRequest request;
+        request.type = OperationType::Recycle;
+        request.sources = createdTargets;
+        m_queue->enqueue(std::move(request));
+        return;
+    }
+    if (!movedPairs.isEmpty())
+    {
+        QHash<QString, QStringList> targetsByOrigin;
+        for (const auto& [source, target] : movedPairs)
+        {
+            targetsByOrigin[QFileInfo(source).absolutePath()].append(target);
+        }
+        for (auto it = targetsByOrigin.cbegin(); it != targetsByOrigin.cend(); ++it)
+        {
+            OperationRequest request;
+            request.type = OperationType::Move;
+            request.sources = it.value();
+            request.targetDirectory = QDir::fromNativeSeparators(it.key());
+            request.conflictPolicy = ConflictPolicy::AutoRename;
+            m_queue->enqueue(std::move(request));
+        }
+        return;
+    }
+    for (const QString& directory : createdDirectories)
+    {
+        QDir().rmdir(directory); // only removes it when empty
+    }
+    refreshAllPanes();
+}
+
+void MainWindow::showCommandPalette()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Command Palette"));
+    dialog.resize(520, 420);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* edit = new QLineEdit(&dialog);
+    edit->setPlaceholderText(tr("Type a command..."));
+    auto* list = new QListWidget(&dialog);
+    layout->addWidget(edit);
+    layout->addWidget(list, 1);
+
+    std::vector<QAction*> commands;
+    const std::function<void(QMenu*)> collect = [&commands, &collect](QMenu* menu) {
+        for (QAction* action : menu->actions())
+        {
+            if (action->isSeparator())
+            {
+                continue;
+            }
+            if (action->menu() != nullptr)
+            {
+                collect(action->menu());
+                continue;
+            }
+            commands.push_back(action);
+        }
+    };
+    for (QAction* menuAction : menuBar()->actions())
+    {
+        if (menuAction->menu() != nullptr)
+        {
+            collect(menuAction->menu());
+        }
+    }
+
+    const auto rebuild = [&] {
+        const QString needle = edit->text().trimmed();
+        list->clear();
+        for (QAction* action : commands)
+        {
+            const QString text = action->text().remove(u'&');
+            const QString shortcut = action->shortcut().toString(QKeySequence::NativeText);
+            if (!needle.isEmpty() && !text.contains(needle, Qt::CaseInsensitive) &&
+                !shortcut.contains(needle, Qt::CaseInsensitive))
+            {
+                continue;
+            }
+            auto* item = new QListWidgetItem(shortcut.isEmpty() ? text : QStringLiteral("%1    %2").arg(text, shortcut),
+                                            list);
+            item->setData(Qt::UserRole, QVariant::fromValue<QObject*>(action));
+        }
+        if (list->count() > 0)
+        {
+            list->setCurrentRow(0);
+        }
+    };
+    connect(edit, &QLineEdit::textChanged, &dialog, [&] { rebuild(); });
+
+    const auto trigger = [&] {
+        QListWidgetItem* item = list->currentItem();
+        if (item == nullptr)
+        {
+            return;
+        }
+        auto* action = qobject_cast<QAction*>(item->data(Qt::UserRole).value<QObject*>());
+        dialog.accept();
+        if (action != nullptr && action->isEnabled())
+        {
+            action->trigger();
+        }
+    };
+    connect(list, &QListWidget::itemActivated, &dialog, [&](QListWidgetItem*) { trigger(); });
+    connect(edit, &QLineEdit::returnPressed, &dialog, trigger);
+
+    rebuild();
+    dialog.exec();
+}
+
+QStringList MainWindow::workspaceNames() const
+{
+    return Settings::instance().keys(QStringLiteral("workspaces"));
+}
+
+void MainWindow::saveWorkspace()
+{
+    bool accepted = false;
+    const QString name =
+        QInputDialog::getText(this, tr("Save Workspace"), tr("Name:"), QLineEdit::Normal, QString(), &accepted);
+    if (!accepted || name.isEmpty())
+    {
+        return;
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("paneCount"), m_paneCount);
+    root.insert(QStringLiteral("orientation"), static_cast<int>(m_outerSplitter->orientation()));
+    QJsonArray panes;
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        QJsonObject paneObject;
+        paneObject.insert(QStringLiteral("tabs"), QJsonArray::fromStringList(pane->tabPaths()));
+        paneObject.insert(QStringLiteral("active"), pane->currentIndex());
+        panes.append(paneObject);
+    }
+    root.insert(QStringLiteral("panes"), panes);
+    root.insert(QStringLiteral("activePane"), paneIndexOf(m_activeTabs));
+
+    Settings::instance().setValue(QStringLiteral("workspaces/") + name,
+                                  QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+}
+
+void MainWindow::loadWorkspace(const QString& name)
+{
+    const QString json = Settings::instance().value(QStringLiteral("workspaces/") + name).toString();
+    if (json.isEmpty())
+    {
+        return;
+    }
+    const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
+    setPaneCount(root.value(QStringLiteral("paneCount")).toInt(2));
+    m_outerSplitter->setOrientation(static_cast<Qt::Orientation>(
+        root.value(QStringLiteral("orientation")).toInt(static_cast<int>(Qt::Horizontal))));
+
+    const QJsonArray panes = root.value(QStringLiteral("panes")).toArray();
+    for (qsizetype index = 0; index < panes.size() && index < 4; ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        const QJsonObject paneObject = panes.at(index).toObject();
+        QStringList paths;
+        for (const QJsonValue& value : paneObject.value(QStringLiteral("tabs")).toArray())
+        {
+            paths.append(value.toString());
+        }
+        if (!paths.isEmpty())
+        {
+            pane->resetTabs(paths, paneObject.value(QStringLiteral("active")).toInt());
+        }
+    }
+
+    const int activePane = root.value(QStringLiteral("activePane")).toInt();
+    if (activePane >= 0 && activePane < m_paneCount && m_panes[static_cast<std::size_t>(activePane)] != nullptr)
+    {
+        if (PanelWidget* panel = m_panes[static_cast<std::size_t>(activePane)]->currentPanel())
+        {
+            panel->focusView();
+        }
+    }
+}
+
+void MainWindow::addSelectionToStaging()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Not supported inside archives yet"), 2500);
+        return;
+    }
+    for (const QString& path : m_activePanel->selectedPaths())
+    {
+        if (!m_stagingPaths.contains(path))
+        {
+            m_stagingPaths.append(path);
+        }
+    }
+    updateStagingList();
+}
+
+void MainWindow::updateStagingList()
+{
+    if (m_stagingList == nullptr)
+    {
+        return;
+    }
+    m_stagingList->clear();
+    m_stagingList->addItems(m_stagingPaths);
+}
+
+void MainWindow::copyStagedToOtherPanel(bool move)
+{
+    PanelWidget* target = otherPanel();
+    if (target == nullptr || m_stagingPaths.isEmpty())
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = move ? OperationType::Move : OperationType::Copy;
+    request.sources = m_stagingPaths;
+    request.targetDirectory = target->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::copyCurrentPath()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    QApplication::clipboard()->setText(QDir::toNativeSeparators(m_activePanel->currentPath()));
+}
+
+void MainWindow::copySelectedNames()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    QStringList names;
+    for (const QString& path : m_activePanel->selectedPaths())
+    {
+        names.append(QFileInfo(path).fileName());
+    }
+    if (!names.isEmpty())
+    {
+        QApplication::clipboard()->setText(names.join(u'\n'));
+    }
+}
+
+void MainWindow::openTerminal()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QString directory = QDir::toNativeSeparators(m_activePanel->currentPath());
+    const QString windowsTerminal = QStandardPaths::findExecutable(QStringLiteral("wt.exe"));
+    if (!windowsTerminal.isEmpty())
+    {
+        QProcess::startDetached(windowsTerminal, {QStringLiteral("-d"), directory});
+        return;
+    }
+    QProcess::startDetached(QStringLiteral("cmd.exe"), {}, directory);
+}
+
 void MainWindow::wipeSelected()
 {
     if (!ensureLocalPanel())
@@ -856,6 +1231,24 @@ void MainWindow::createActions()
     compareAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
     connect(compareAction, &QAction::triggered, this, &MainWindow::openCompareDialog);
 
+    auto* developerToolsAction = new QAction(tr("Developer Tools..."), this);
+    developerToolsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+F3")));
+    connect(developerToolsAction, &QAction::triggered, this, &MainWindow::openDeveloperTools);
+
+    auto* compareFilesAction = new QAction(tr("Compare Files..."), this);
+    connect(compareFilesAction, &QAction::triggered, this, &MainWindow::compareFiles);
+
+    auto* undoAction = new QAction(tr("Undo Last Operation"), this);
+    undoAction->setShortcut(QKeySequence::Undo);
+    connect(undoAction, &QAction::triggered, this, &MainWindow::undoLastOperation);
+
+    auto* historyAction = new QAction(tr("Operation History..."), this);
+    connect(historyAction, &QAction::triggered, this, [this] {
+        auto* dialog = new OperationHistoryDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->show();
+    });
+
     auto* wipeAction = new QAction(tr("Wipe..."), this);
     connect(wipeAction, &QAction::triggered, this, &MainWindow::wipeSelected);
 
@@ -867,6 +1260,22 @@ void MainWindow::createActions()
 
     auto* streamsAction = new QAction(tr("Data Streams..."), this);
     connect(streamsAction, &QAction::triggered, this, &MainWindow::showDataStreams);
+
+    auto* commandPaletteAction = new QAction(tr("Command Palette..."), this);
+    commandPaletteAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+P")));
+    connect(commandPaletteAction, &QAction::triggered, this, &MainWindow::showCommandPalette);
+
+    auto* copyPathAction = new QAction(tr("Copy Path"), this);
+    copyPathAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+C")));
+    connect(copyPathAction, &QAction::triggered, this, &MainWindow::copyCurrentPath);
+
+    auto* copyNamesAction = new QAction(tr("Copy Names"), this);
+    copyNamesAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+N")));
+    connect(copyNamesAction, &QAction::triggered, this, &MainWindow::copySelectedNames);
+
+    auto* terminalAction = new QAction(tr("Open Terminal Here"), this);
+    terminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+T")));
+    connect(terminalAction, &QAction::triggered, this, &MainWindow::openTerminal);
 
     auto* quitAction = new QAction(tr("Quit"), this);
     quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
@@ -892,6 +1301,8 @@ void MainWindow::createActions()
     });
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
+    fileMenu->addAction(undoAction);
+    fileMenu->addSeparator();
     fileMenu->addAction(viewAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(moveAction);
@@ -905,6 +1316,10 @@ void MainWindow::createActions()
     fileMenu->addAction(openWithAction);
     fileMenu->addAction(propertiesAction);
     fileMenu->addSeparator();
+    fileMenu->addAction(copyPathAction);
+    fileMenu->addAction(copyNamesAction);
+    fileMenu->addAction(terminalAction);
+    fileMenu->addSeparator();
     fileMenu->addAction(settingsAction);
     fileMenu->addAction(newWindowAction);
     fileMenu->addAction(quitAction);
@@ -915,12 +1330,17 @@ void MainWindow::createActions()
     selectionMenu->addAction(invertAction);
 
     QMenu* toolsMenu = menuBar()->addMenu(tr("&Tools"));
+    toolsMenu->addAction(commandPaletteAction);
+    toolsMenu->addSeparator();
     toolsMenu->addAction(findAction);
     toolsMenu->addAction(multiRenameAction);
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
     toolsMenu->addAction(compareAction);
+    toolsMenu->addAction(developerToolsAction);
+    toolsMenu->addAction(compareFilesAction);
+    toolsMenu->addAction(historyAction);
     toolsMenu->addAction(wipeAction);
     toolsMenu->addAction(splitAction);
     toolsMenu->addAction(combineAction);
@@ -938,6 +1358,27 @@ void MainWindow::createActions()
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->addAction(aboutAction);
+
+    QMenu* workspacesMenu = menuBar()->addMenu(tr("&Workspaces"));
+    auto* saveWorkspaceAction = new QAction(tr("Save Current..."), this);
+    connect(saveWorkspaceAction, &QAction::triggered, this, &MainWindow::saveWorkspace);
+    workspacesMenu->addAction(saveWorkspaceAction);
+    QMenu* loadWorkspaceMenu = workspacesMenu->addMenu(tr("Load"));
+    connect(loadWorkspaceMenu, &QMenu::aboutToShow, this, [this, loadWorkspaceMenu] {
+        loadWorkspaceMenu->clear();
+        const QStringList names = workspaceNames();
+        if (names.isEmpty())
+        {
+            QAction* empty = loadWorkspaceMenu->addAction(tr("(none)"));
+            empty->setEnabled(false);
+            return;
+        }
+        for (const QString& name : names)
+        {
+            QAction* action = loadWorkspaceMenu->addAction(name);
+            connect(action, &QAction::triggered, this, [this, name] { loadWorkspace(name); });
+        }
+    });
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

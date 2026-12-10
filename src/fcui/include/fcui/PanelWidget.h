@@ -25,6 +25,7 @@ class QToolButton;
 namespace fc {
 
 class ArchiveProvider;
+class DirectorySizeService;
 class DirectoryTree;
 class FileTableModel;
 class IconService;
@@ -101,6 +102,7 @@ private:
     FileTableModel* m_model = nullptr;
     QLabel* m_statusLabel = nullptr;
     QComboBox* m_driveCombo = nullptr;
+    DirectorySizeService* m_directorySizes = nullptr;
     QToolButton* m_backButton = nullptr;
     QToolButton* m_forwardButton = nullptr;
     QToolButton* m_upButton = nullptr;

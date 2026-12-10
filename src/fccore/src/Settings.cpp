@@ -56,6 +56,18 @@ void Settings::setValue(const QString& key, const QVariant& value)
     emit changed(key);
 }
 
+QStringList Settings::keys(const QString& group) const
+{
+    if (m_settings == nullptr)
+    {
+        return {};
+    }
+    m_settings->beginGroup(group);
+    const QStringList result = m_settings->childKeys();
+    m_settings->endGroup();
+    return result;
+}
+
 void Settings::sync()
 {
     if (m_settings != nullptr)

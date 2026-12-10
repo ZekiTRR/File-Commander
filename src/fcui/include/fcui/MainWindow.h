@@ -6,6 +6,7 @@
 #include <array>
 
 class QAction;
+class QListWidget;
 class QSplitter;
 
 namespace fc {
@@ -66,6 +67,19 @@ private:
     void openHashDialog();
     void openDiskAnalyzer();
     void openCompareDialog();
+    void openDeveloperTools();
+    void compareFiles();
+    void undoLastOperation();
+    void showCommandPalette();
+    void saveWorkspace();
+    void loadWorkspace(const QString& name);
+    [[nodiscard]] QStringList workspaceNames() const;
+    void addSelectionToStaging();
+    void copyStagedToOtherPanel(bool move);
+    void updateStagingList();
+    void copyCurrentPath();
+    void copySelectedNames();
+    void openTerminal();
     void wipeSelected();
     void splitSelected();
     void combineSelected();
@@ -81,6 +95,8 @@ private:
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
     QAction* m_fourPanesAction = nullptr;
+    QListWidget* m_stagingList = nullptr;
+    QStringList m_stagingPaths;
     bool m_primary = true;
 };
 

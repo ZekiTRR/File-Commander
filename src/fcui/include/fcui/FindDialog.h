@@ -34,6 +34,7 @@ private:
     void startSearch();
     void stopSearch();
     void updateRunningState(bool running);
+    void updateFieldStates();
     [[nodiscard]] SearchQuery buildQuery() const;
 
     SearchEngine* m_engine = nullptr;
@@ -44,9 +45,15 @@ private:
     QSpinBox* m_minSizeSpin = nullptr;
     QSpinBox* m_maxSizeSpin = nullptr;
     QLineEdit* m_contentEdit = nullptr;
+    QLineEdit* m_hashEdit = nullptr;
+    QLineEdit* m_signatureEdit = nullptr;
     QCheckBox* m_hexCheck = nullptr;
     QCheckBox* m_caseCheck = nullptr;
     QCheckBox* m_subdirectoriesCheck = nullptr;
+    QCheckBox* m_duplicatesCheck = nullptr;
+    QCheckBox* m_emptyFilesCheck = nullptr;
+    QCheckBox* m_emptyDirsCheck = nullptr;
+    QCheckBox* m_archivesCheck = nullptr;
     QPushButton* m_searchButton = nullptr;
     QPushButton* m_stopButton = nullptr;
     QLabel* m_progressLabel = nullptr;

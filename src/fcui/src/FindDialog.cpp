@@ -212,13 +212,30 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     m_contentEdit = new QLineEdit(this);
     m_hexCheck = new QCheckBox(tr("Hex"), this);
     m_hexCheck->setEnabled(false);
-    connect(m_contentEdit, &QLineEdit::textChanged, m_hexCheck, [this](const QString& text) {
-        m_hexCheck->setEnabled(!text.isEmpty());
+    connect(m_contentEdit, &QLineEdit::textChanged, this, [this] {
+        updateFieldStates();
     });
     auto* contentRow = new QHBoxLayout();
     contentRow->setContentsMargins(0, 0, 0, 0);
     contentRow->addWidget(m_contentEdit, 1);
     contentRow->addWidget(m_hexCheck);
+
+    m_hashEdit = new QLineEdit(this);
+    m_hashEdit->setPlaceholderText(tr("abcd0123... or md5:..., sha1:..., sha256:..., sha512:..."));
+    m_signatureEdit = new QLineEdit(this);
+    m_signatureEdit->setPlaceholderText(tr("Magic bytes, e.g. 50 4B 03 04"));
+
+    m_duplicatesCheck = new QCheckBox(tr("Duplicates"), this);
+    m_emptyFilesCheck = new QCheckBox(tr("Empty files"), this);
+    m_emptyDirsCheck = new QCheckBox(tr("Empty dirs"), this);
+    m_archivesCheck = new QCheckBox(tr("Search inside archives"), this);
+    auto* modeRow = new QHBoxLayout();
+    modeRow->setContentsMargins(0, 0, 0, 0);
+    modeRow->addWidget(m_duplicatesCheck);
+    modeRow->addWidget(m_emptyFilesCheck);
+    modeRow->addWidget(m_emptyDirsCheck);
+    modeRow->addWidget(m_archivesCheck);
+    modeRow->addStretch(1);
 
     m_caseCheck = new QCheckBox(tr("Case sensitive"), this);
     m_subdirectoriesCheck = new QCheckBox(tr("Include subdirectories"), this);
@@ -235,6 +252,9 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     form->addRow(tr("Regular expression:"), m_regexEdit);
     form->addRow(tr("Size:"), sizeRow);
     form->addRow(tr("Content:"), contentRow);
+    form->addRow(tr("Hash:"), m_hashEdit);
+    form->addRow(tr("Signature:"), m_signatureEdit);
+    form->addRow(tr("Mode:"), modeRow);
     form->addRow(optionsRow);
 
     m_searchButton = new QPushButton(tr("Search"), this);
@@ -321,6 +341,12 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     connect(m_searchButton, &QPushButton::clicked, this, &FindDialog::startSearch);
     connect(m_stopButton, &QPushButton::clicked, this, &FindDialog::stopSearch);
     connect(closeButton, &QPushButton::clicked, this, &QDialog::reject);
+    for (QCheckBox* check : {m_duplicatesCheck, m_emptyFilesCheck, m_emptyDirsCheck, m_archivesCheck})
+    {
+        connect(check, &QCheckBox::toggled, this, [this] {
+            updateFieldStates();
+        });
+    }
     connect(m_resultsView, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
         if (!index.isValid())
         {
@@ -333,6 +359,7 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         }
     });
 
+    updateFieldStates();
     resize(760, 540);
 }
 
@@ -384,6 +411,30 @@ void FindDialog::updateRunningState(bool running)
     m_stopButton->setEnabled(running);
 }
 
+void FindDialog::updateFieldStates()
+{
+    const bool duplicates = m_duplicatesCheck->isChecked();
+    const bool emptyFiles = m_emptyFilesCheck->isChecked();
+    const bool emptyDirs = m_emptyDirsCheck->isChecked();
+    const bool modeActive = duplicates || emptyFiles || emptyDirs;
+
+    // Content, hash and signature checks do not combine with the special
+    // modes; duplicates mode computes its own hashes.
+    m_contentEdit->setEnabled(!modeActive);
+    m_hexCheck->setEnabled(!modeActive && !m_contentEdit->text().isEmpty());
+    m_hashEdit->setEnabled(!modeActive);
+    m_signatureEdit->setEnabled(!modeActive);
+    m_archivesCheck->setEnabled(!duplicates && !emptyDirs);
+
+    // Empty-directory searches ignore names and sizes unless files are wanted
+    // as well.
+    const bool namesRelevant = !emptyDirs || emptyFiles || duplicates;
+    m_maskEdit->setEnabled(namesRelevant);
+    m_regexEdit->setEnabled(namesRelevant);
+    m_minSizeSpin->setEnabled(namesRelevant);
+    m_maxSizeSpin->setEnabled(namesRelevant);
+}
+
 SearchQuery FindDialog::buildQuery() const
 {
     SearchQuery query;
@@ -396,10 +447,22 @@ SearchQuery FindDialog::buildQuery() const
     query.nameRegex = m_regexEdit->text().trimmed();
     query.minSize = static_cast<std::uint64_t>(m_minSizeSpin->value()) * 1024;
     query.maxSize = m_maxSizeSpin->value() == 0 ? 0 : static_cast<std::uint64_t>(m_maxSizeSpin->value()) * 1024;
-    query.contentText = m_contentEdit->text();
-    query.contentIsHex = m_hexCheck->isChecked();
     query.caseSensitive = m_caseCheck->isChecked();
     query.includeSubdirectories = m_subdirectoriesCheck->isChecked();
+    query.findDuplicates = m_duplicatesCheck->isChecked();
+    query.emptyFilesOnly = m_emptyFilesCheck->isChecked();
+    query.emptyDirectoriesOnly = m_emptyDirsCheck->isChecked();
+    query.searchInsideArchives = m_archivesCheck->isChecked();
+
+    // Disabled fields keep their text; ignore it while a mode owns the search.
+    const bool modeActive = query.findDuplicates || query.emptyFilesOnly || query.emptyDirectoriesOnly;
+    if (!modeActive)
+    {
+        query.contentText = m_contentEdit->text();
+        query.contentIsHex = m_hexCheck->isChecked();
+        query.expectedHash = m_hashEdit->text().trimmed();
+        query.signatureHex = m_signatureEdit->text().trimmed();
+    }
     return query;
 }
 

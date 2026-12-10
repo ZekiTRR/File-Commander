@@ -4,6 +4,7 @@
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
+#include "fcui/DirectorySizeService.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -131,6 +132,35 @@ void FileTableModel::setDirectory(const QString& directory)
 QString FileTableModel::directory() const
 {
     return m_directory;
+}
+
+void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
+{
+    if (m_directorySizes == service)
+    {
+        return;
+    }
+    if (m_directorySizes != nullptr)
+    {
+        disconnect(m_directorySizes, nullptr, this, nullptr);
+    }
+    m_directorySizes = service;
+    if (m_directorySizes == nullptr)
+    {
+        return;
+    }
+    connect(m_directorySizes, &DirectorySizeService::sizeReady, this, [this](const QString& path, quint64) {
+        for (int row = 0; row < static_cast<int>(m_order.size()); ++row)
+        {
+            const Entry& entry = entryForRow(row);
+            if (entry.isDirectory() && joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
+            {
+                const QModelIndex changed = index(row, FolderSizeColumn);
+                emit dataChanged(changed, changed);
+                break;
+            }
+        }
+    });
 }
 
 void FileTableModel::setFilter(const QString& filter)
@@ -335,6 +365,20 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         case AttributesColumn:
             return attributesText(entry.attributes);
+        case FolderSizeColumn:
+        {
+            if (!entry.isDirectory() || m_directorySizes == nullptr)
+            {
+                return {};
+            }
+            const QString path = joinPath(m_directory, name.toString());
+            if (const auto size = m_directorySizes->cachedSize(path))
+            {
+                return formatSize(*size);
+            }
+            m_directorySizes->request(path); // filled asynchronously, then dataChanged
+            return {};
+        }
         default:
             return {};
         }
@@ -375,6 +419,8 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         return tr("Modified");
     case AttributesColumn:
         return tr("Attributes");
+    case FolderSizeColumn:
+        return tr("Folder Size");
     default:
         return {};
     }
@@ -440,6 +486,16 @@ int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsInde
         return lhs.times.modified < rhs.times.modified ? -1 : (lhs.times.modified > rhs.times.modified ? 1 : 0);
     case AttributesColumn:
         return lhs.attributes < rhs.attributes ? -1 : (lhs.attributes > rhs.attributes ? 1 : 0);
+    case FolderSizeColumn:
+    {
+        const auto lhsSize = m_directorySizes != nullptr
+                                 ? m_directorySizes->cachedSize(joinPath(m_directory, lhsName.toString())).value_or(0)
+                                 : 0;
+        const auto rhsSize = m_directorySizes != nullptr
+                                 ? m_directorySizes->cachedSize(joinPath(m_directory, rhsName.toString())).value_or(0)
+                                 : 0;
+        return lhsSize < rhsSize ? -1 : (lhsSize > rhsSize ? 1 : 0);
+    }
     default:
         return 0;
     }

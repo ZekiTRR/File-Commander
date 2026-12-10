@@ -3,6 +3,7 @@
 #include "fcui/OperationsModel.h"
 
 #include "fcops/Operation.h"
+#include "fcops/OperationQueue.h"
 
 #include <QApplication>
 #include <QHBoxLayout>
@@ -58,8 +59,16 @@ public:
 
 OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     : QWidget(parent)
+    , m_queue(queue)
 {
     m_model = new OperationsModel(queue, this);
+
+    m_undoButton = new QPushButton(tr("Undo Last"), this);
+    m_undoButton->setEnabled(false);
+    connect(m_undoButton, &QPushButton::clicked, this, &OperationsPanel::undoRequested);
+    connect(queue, &OperationQueue::operationAdded, this, &OperationsPanel::updateUndoButton);
+    connect(queue, &OperationQueue::operationFinished, this, &OperationsPanel::updateUndoButton);
+    connect(queue, &OperationQueue::operationsCleared, this, &OperationsPanel::updateUndoButton);
 
     auto* clearButton = new QPushButton(tr("Clear finished"), this);
     connect(clearButton, &QPushButton::clicked, m_model, &OperationsModel::clearFinished);
@@ -92,6 +101,7 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
 
     auto* toolbar = new QHBoxLayout();
     toolbar->setContentsMargins(0, 0, 0, 0);
+    toolbar->addWidget(m_undoButton);
     toolbar->addWidget(pauseButton);
     toolbar->addWidget(resumeButton);
     toolbar->addWidget(cancelButton);
@@ -117,6 +127,11 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     layout->setContentsMargins(4, 4, 4, 4);
     layout->addLayout(toolbar);
     layout->addWidget(m_view, 1);
+}
+
+void OperationsPanel::updateUndoButton()
+{
+    m_undoButton->setEnabled(m_queue->lastUndoable() != nullptr);
 }
 
 } // namespace fc

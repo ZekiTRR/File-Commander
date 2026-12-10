@@ -27,6 +27,7 @@ public:
         TypeColumn,
         ModifiedColumn,
         AttributesColumn,
+        FolderSizeColumn,
         ColumnCount
     };
 
@@ -36,6 +37,7 @@ public:
     [[nodiscard]] DirectorySnapshotPtr snapshot() const noexcept;
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
+    void setDirectorySizeService(class DirectorySizeService* service);
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);
@@ -67,6 +69,7 @@ private:
     QString m_directory;
     QString m_filter;
     bool m_showHidden = false;
+    DirectorySizeService* m_directorySizes = nullptr;
     std::vector<std::uint32_t> m_order;
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)

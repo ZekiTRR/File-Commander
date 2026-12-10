@@ -1,7 +1,9 @@
 #include "fcops/Operation.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 #include "fcwin/FileOps.h"
+#include "fcwin/Hash.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -12,6 +14,9 @@
 
 namespace fc {
 namespace {
+
+constexpr char verifyAfterCopyKey[] = "operations/verifyAfterCopy";
+constexpr char verificationAlgorithm[] = "SHA256";
 
 QString statusToTarget(const OperationRequest& request)
 {
@@ -48,6 +53,7 @@ std::uint64_t partsTotalSize(const QString& firstPart)
 Operation::Operation(OperationRequest request, QObject* parent)
     : QObject(parent)
     , m_request(std::move(request))
+    , m_verifyAfterCopy(Settings::instance().value(QLatin1String(verifyAfterCopyKey), false).toBool())
 {
 }
 
@@ -110,6 +116,48 @@ QStringList Operation::errors() const
 bool Operation::isCancelled() const noexcept
 {
     return m_cancel.load(std::memory_order_relaxed);
+}
+
+bool Operation::canUndo() const
+{
+    const std::lock_guard lock(m_journalMutex);
+    return !m_undoCreatedTargets.isEmpty() || !m_undoMovedPairs.isEmpty() || !m_undoCreatedDirectories.isEmpty();
+}
+
+QStringList Operation::undoCreatedTargets() const
+{
+    const std::lock_guard lock(m_journalMutex);
+    return m_undoCreatedTargets;
+}
+
+QList<QPair<QString, QString>> Operation::undoMovedPairs() const
+{
+    const std::lock_guard lock(m_journalMutex);
+    return m_undoMovedPairs;
+}
+
+QStringList Operation::undoCreatedDirectories() const
+{
+    const std::lock_guard lock(m_journalMutex);
+    return m_undoCreatedDirectories;
+}
+
+void Operation::recordCreatedTarget(const QString& path)
+{
+    const std::lock_guard lock(m_journalMutex);
+    m_undoCreatedTargets.append(path);
+}
+
+void Operation::recordMovedPair(const QString& source, const QString& target)
+{
+    const std::lock_guard lock(m_journalMutex);
+    m_undoMovedPairs.append(qMakePair(source, target));
+}
+
+void Operation::recordCreatedDirectory(const QString& path)
+{
+    const std::lock_guard lock(m_journalMutex);
+    m_undoCreatedDirectories.append(path);
 }
 
 void Operation::requestCancel()
@@ -246,7 +294,7 @@ QString Operation::resolveTarget(const QString& source, const QFileInfo& info) c
     return {};
 }
 
-void Operation::copyOneFile(const QString& source, const QString& target)
+void Operation::copyOneFile(const QString& source, const QString& target, bool topLevel)
 {
     if (m_cancel.load(std::memory_order_relaxed))
     {
@@ -263,6 +311,7 @@ void Operation::copyOneFile(const QString& source, const QString& target)
     };
 
     const bool move = m_request.type == OperationType::Move;
+    const bool targetExisted = QFileInfo::exists(target);
     auto result = move ? win::moveFile(source, target, progress) : win::copyFile(source, target, progress);
     if (!result)
     {
@@ -274,6 +323,33 @@ void Operation::copyOneFile(const QString& source, const QString& target)
     }
     const std::uint64_t size = static_cast<std::uint64_t>(QFileInfo(source).size());
     report(base + size);
+
+    if (move)
+    {
+        if (topLevel)
+        {
+            recordMovedPair(source, target);
+        }
+        return;
+    }
+    if (!targetExisted)
+    {
+        recordCreatedTarget(target);
+    }
+    if (m_verifyAfterCopy)
+    {
+        verifyCopy(source, target);
+    }
+}
+
+void Operation::verifyCopy(const QString& source, const QString& target)
+{
+    const auto sourceHash = win::hashFile(source, QLatin1String(verificationAlgorithm));
+    const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
+    if (!sourceHash || !targetHash || *sourceHash != *targetHash)
+    {
+        addError(QStringLiteral("Verification failed: %1").arg(target));
+    }
 }
 
 void Operation::copyTree(const QString& sourceDirectory, const QString& targetDirectory)
@@ -294,12 +370,17 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         const QString targetPath = joinPath(targetDirectory, relative);
         if (info.isDir() && !info.isSymLink())
         {
+            const bool existed = QFileInfo::exists(targetPath);
             QDir().mkpath(targetPath);
+            if (!existed && m_request.type == OperationType::Copy)
+            {
+                recordCreatedTarget(targetPath);
+            }
         }
         else
         {
             QDir().mkpath(QFileInfo(targetPath).absolutePath());
-            copyOneFile(sourcePath, targetPath);
+            copyOneFile(sourcePath, targetPath, false);
         }
     }
 }
@@ -351,11 +432,23 @@ void Operation::runCopyOrMove()
                     {
                         addError(deleted.error().message);
                     }
+                    else
+                    {
+                        recordMovedPair(source, target);
+                    }
+                }
+                else
+                {
+                    recordMovedPair(source, target);
                 }
             }
             else
             {
-                QDir().mkpath(target);
+                const bool existed = QFileInfo::exists(target);
+                if (QDir().mkpath(target) && !existed)
+                {
+                    recordCreatedTarget(target);
+                }
                 copyTree(source, target);
             }
         }
@@ -406,9 +499,14 @@ void Operation::runCreateDirectory()
 {
     for (const QString& source : m_request.sources)
     {
+        const bool existed = QFileInfo::exists(source);
         if (!QDir().mkpath(source))
         {
             addError(source + QStringLiteral(": could not create folder"));
+        }
+        else if (!existed)
+        {
+            recordCreatedDirectory(source);
         }
     }
 }

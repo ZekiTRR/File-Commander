@@ -4,6 +4,7 @@
 #include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
 #include "fpfs/ArchiveProvider.h"
+#include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/FileItemDelegate.h"
@@ -312,6 +313,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(m_viewModeCombo);
 
     m_model = new FileTableModel(this);
+    m_directorySizes = new DirectorySizeService(this);
+    m_model->setDirectorySizeService(m_directorySizes);
     auto* tableView = new FileTableView(this);
     m_view = tableView;
     m_view->setModel(m_model);
@@ -339,6 +342,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {FileTableModel::TypeColumn, 140},
         {FileTableModel::ModifiedColumn, 150},
         {FileTableModel::AttributesColumn, 110},
+        {FileTableModel::FolderSizeColumn, 100},
     };
     for (const auto& entry : fixedColumns)
     {
