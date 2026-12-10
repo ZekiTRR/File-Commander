@@ -33,4 +33,17 @@ std::expected<void, FileOpError> deletePath(const QString& path, const ProgressF
 // Sends the paths to the Recycle Bin through IFileOperation (STA thread).
 std::expected<void, FileOpError> recyclePaths(const QStringList& paths);
 
+struct DataStream
+{
+    QString name; // e.g. ":$DATA" or ":zone.identifier:$DATA"
+    std::uint64_t size = 0;
+};
+
+// Lists NTFS alternate data streams (metadata query).
+std::expected<std::vector<DataStream>, FileOpError> listAlternateStreams(const QString& path);
+
+// Overwrites the file with zeros, flushes and deletes it (one pass; not a DoD
+// multi-pass wipe yet).
+std::expected<void, FileOpError> wipeFile(const QString& path, const ProgressFunction& progress);
+
 } // namespace fc::win

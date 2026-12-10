@@ -20,6 +20,9 @@ enum class OperationType
     Delete,
     Recycle,
     CreateDirectory,
+    Wipe,
+    Split,
+    Combine,
 };
 
 enum class ConflictPolicy
@@ -45,6 +48,7 @@ struct OperationRequest
     QStringList sources; // absolute paths (for CreateDirectory: the directories to create)
     QString targetDirectory; // destination for Copy/Move
     ConflictPolicy conflictPolicy = ConflictPolicy::AutoRename;
+    std::uint64_t option = 0; // operation-specific numeric option (Split: part size in bytes)
 };
 
 // One queued file operation. run() executes on a worker thread; progress and
@@ -90,6 +94,9 @@ private:
     void runCopyOrMove();
     void runDelete(bool recycle);
     void runCreateDirectory();
+    void runWipe();
+    void runSplit();
+    void runCombine();
 
     OperationRequest m_request;
     std::atomic<OperationStatus> m_status{OperationStatus::Queued};

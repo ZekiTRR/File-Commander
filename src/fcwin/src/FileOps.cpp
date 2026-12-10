@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 
 #include <wrl/client.h>
 
@@ -271,6 +272,87 @@ std::expected<void, FileOpError> recyclePaths(const QStringList& paths)
     if (aborted != FALSE)
     {
         return std::unexpected(FileOpError{ERROR_REQUEST_ABORTED, QStringLiteral("Recycle was aborted")});
+    }
+    return {};
+}
+
+std::expected<std::vector<DataStream>, FileOpError> listAlternateStreams(const QString& path)
+{
+    const QString win32Path = toWin32Path(path);
+    WIN32_FIND_STREAM_DATA data{};
+    HANDLE handle = FindFirstStreamW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), FindStreamInfoStandard, &data, 0);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+
+    std::vector<DataStream> streams;
+    do
+    {
+        streams.push_back(DataStream{QString::fromWCharArray(data.cStreamName),
+                                     static_cast<std::uint64_t>(data.StreamSize.QuadPart)});
+    } while (FindNextStreamW(handle, &data) != FALSE);
+    FindClose(handle);
+    return streams;
+}
+
+std::expected<void, FileOpError> wipeFile(const QString& path, const ProgressFunction& progress)
+{
+    const QString win32Path = toWin32Path(path);
+
+    struct HandleGuard
+    {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        ~HandleGuard()
+        {
+            if (handle != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(handle);
+            }
+        }
+    } guard{CreateFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16()),
+                       GENERIC_WRITE | GENERIC_READ,
+                       FILE_SHARE_READ,
+                       nullptr,
+                       OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL,
+                       nullptr)};
+    if (guard.handle == INVALID_HANDLE_VALUE)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(guard.handle, &size) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+
+    const std::vector<char> zeros(1024 * 1024, 0);
+    std::uint64_t written = 0;
+    const auto total = static_cast<std::uint64_t>(size.QuadPart);
+    while (written < total)
+    {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::uint64_t>(zeros.size(), total - written));
+        DWORD writtenNow = 0;
+        if (WriteFile(guard.handle, zeros.data(), chunk, &writtenNow, nullptr) == 0 || writtenNow == 0)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+        }
+        written += writtenNow;
+        if (progress && !progress(written, total))
+        {
+            return std::unexpected(FileOpError{ERROR_REQUEST_ABORTED, QStringLiteral("Wipe cancelled")});
+        }
+    }
+    FlushFileBuffers(guard.handle);
+    CloseHandle(guard.handle);
+    guard.handle = INVALID_HANDLE_VALUE;
+
+    SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
     }
     return {};
 }

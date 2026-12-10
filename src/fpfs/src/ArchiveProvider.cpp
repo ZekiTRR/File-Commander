@@ -1,0 +1,325 @@
+#include "fpfs/ArchiveProvider.h"
+
+#include "ArchiveBackend.h"
+#include "ArchiveUtils.h"
+
+#include "fccore/PathUtils.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QStringView>
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace fc {
+
+class ArchiveProvider::Impl
+{
+public:
+    QString archivePath;
+    std::vector<ArchiveEntry> entries;
+    std::vector<detail::EntryLocation> locations;
+    QHash<QString, qsizetype> indexByPath;
+    std::unique_ptr<detail::ArchiveBackend> backend;
+};
+
+namespace {
+
+std::expected<void, QString> writeFileContents(const QString& destination, const QByteArray& data)
+{
+    QFile file(toWin32Path(destination));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return std::unexpected(QStringLiteral("Cannot create file %1: %2").arg(destination, file.errorString()));
+    }
+    if (file.write(data) != data.size()) {
+        return std::unexpected(QStringLiteral("Failed to write file %1: %2").arg(destination, file.errorString()));
+    }
+    if (!file.flush()) {
+        return std::unexpected(QStringLiteral("Failed to flush file %1: %2").arg(destination, file.errorString()));
+    }
+    file.close();
+    return {};
+}
+
+// True when at least one entry lives below `path`, i.e. the path is (at least)
+// an implicit directory even without an explicit directory record.
+bool hasChildEntries(const std::vector<ArchiveEntry>& entries, const QString& path)
+{
+    if (path.isEmpty()) {
+        return !entries.empty();
+    }
+    const QString prefix = path + u'/';
+    return std::any_of(entries.begin(), entries.end(),
+                       [&prefix](const ArchiveEntry& entry) { return entry.path.startsWith(prefix); });
+}
+
+}  // namespace
+
+ArchiveProvider::ArchiveProvider(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
+
+ArchiveProvider::~ArchiveProvider() = default;
+
+bool ArchiveProvider::isSupportedArchive(const QString& filePath)
+{
+    const QString suffix = QFileInfo(filePath).suffix().toLower();
+    return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar");
+}
+
+std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
+{
+    if (archivePath.trimmed().isEmpty()) {
+        return std::unexpected(QStringLiteral("Archive path is empty"));
+    }
+    if (!isSupportedArchive(archivePath)) {
+        return std::unexpected(QStringLiteral("Unsupported archive format: %1").arg(archivePath));
+    }
+    const QFileInfo info(archivePath);
+    if (!info.exists()) {
+        return std::unexpected(QStringLiteral("Archive does not exist: %1").arg(archivePath));
+    }
+    if (!info.isFile()) {
+        return std::unexpected(QStringLiteral("Archive path is not a file: %1").arg(archivePath));
+    }
+
+    const QString absolutePath = QDir::cleanPath(info.absoluteFilePath());
+    std::expected<detail::OpenedArchive, QString> opened = info.suffix().toLower() == QStringLiteral("zip")
+                                                               ? detail::openZipArchive(absolutePath)
+                                                               : detail::openTarArchive(absolutePath);
+    if (!opened) {
+        return std::unexpected(opened.error());
+    }
+
+    auto impl = std::make_unique<Impl>();
+    impl->archivePath = absolutePath;
+    impl->backend = std::move(opened->backend);
+
+    // Keep one entry per normalized path (the last archive record wins) so the
+    // listing has no duplicates.
+    std::vector<detail::BackendEntry> unique;
+    unique.reserve(opened->entries.size());
+    QHash<QString, qsizetype> lastIndex;
+    lastIndex.reserve(static_cast<qsizetype>(opened->entries.size()));
+    for (detail::BackendEntry& item : opened->entries) {
+        const auto it = lastIndex.find(item.entry.path);
+        if (it == lastIndex.end()) {
+            lastIndex.insert(item.entry.path, static_cast<qsizetype>(unique.size()));
+            unique.push_back(std::move(item));
+        } else {
+            unique[static_cast<size_t>(it.value())] = std::move(item);
+        }
+    }
+    std::sort(unique.begin(), unique.end(), [](const detail::BackendEntry& lhs, const detail::BackendEntry& rhs) {
+        return detail::archiveEntryLess(lhs.entry, rhs.entry);
+    });
+
+    impl->entries.reserve(unique.size());
+    impl->locations.reserve(unique.size());
+    impl->indexByPath.reserve(static_cast<qsizetype>(unique.size()));
+    for (detail::BackendEntry& item : unique) {
+        impl->indexByPath.insert(item.entry.path, static_cast<qsizetype>(impl->entries.size()));
+        impl->entries.push_back(std::move(item.entry));
+        impl->locations.push_back(item.location);
+    }
+
+    return std::shared_ptr<ArchiveProvider>(new ArchiveProvider(std::move(impl)));
+}
+
+QString ArchiveProvider::archivePath() const
+{
+    return m_impl->archivePath;
+}
+
+std::span<const ArchiveEntry> ArchiveProvider::entries() const
+{
+    return std::span<const ArchiveEntry>(m_impl->entries.data(), m_impl->entries.size());
+}
+
+std::vector<ArchiveEntry> ArchiveProvider::list(const QString& innerDirectory) const
+{
+    const std::optional<QString> normalized = detail::normalizeArchivePath(innerDirectory, true);
+    if (!normalized) {
+        return {};
+    }
+    const QString directory = *normalized;
+    const QString prefix = directory.isEmpty() ? QString() : directory + u'/';
+
+    bool directoryExists = directory.isEmpty();
+    if (!directoryExists) {
+        for (const ArchiveEntry& entry : m_impl->entries) {
+            if (entry.path == directory || entry.path.startsWith(prefix)) {
+                directoryExists = true;
+                break;
+            }
+        }
+    }
+    if (!directoryExists) {
+        return {};
+    }
+
+    std::vector<ArchiveEntry> result;
+    QHash<QString, qsizetype> indexByName;
+    for (const ArchiveEntry& entry : m_impl->entries) {
+        if (!prefix.isEmpty() && !entry.path.startsWith(prefix)) {
+            continue;
+        }
+        const QStringView remainder = QStringView(entry.path).mid(prefix.size());
+        if (remainder.isEmpty()) {
+            continue;
+        }
+        const qsizetype slash = remainder.indexOf(u'/');
+        const QString childPath = prefix + (slash < 0 ? remainder.toString() : remainder.left(slash).toString());
+        const bool impliedDirectory = slash >= 0;
+
+        const auto it = indexByName.find(childPath);
+        if (it == indexByName.end()) {
+            ArchiveEntry child;
+            child.path = childPath;
+            child.isDirectory = impliedDirectory || entry.isDirectory;
+            if (!child.isDirectory) {
+                child.size = entry.size;
+                child.modifiedTicks = entry.modifiedTicks;
+            }
+            indexByName.insert(childPath, static_cast<qsizetype>(result.size()));
+            result.push_back(std::move(child));
+        } else if (impliedDirectory) {
+            ArchiveEntry& existing = result[static_cast<size_t>(it.value())];
+            if (!existing.isDirectory) {
+                existing.isDirectory = true;
+                existing.size = 0;
+                existing.modifiedTicks = 0;
+            }
+        }
+    }
+
+    std::sort(result.begin(), result.end(), detail::archiveEntryLess);
+    return result;
+}
+
+std::expected<QByteArray, QString> ArchiveProvider::readFile(const QString& innerPath) const
+{
+    const std::optional<QString> normalized = detail::normalizeArchivePath(innerPath);
+    if (!normalized) {
+        return std::unexpected(QStringLiteral("Invalid archive path: %1").arg(innerPath));
+    }
+    if (normalized->isEmpty()) {
+        return std::unexpected(QStringLiteral("Path is the archive root, not a file: %1").arg(innerPath));
+    }
+    const auto it = m_impl->indexByPath.constFind(*normalized);
+    if (it == m_impl->indexByPath.cend()) {
+        if (hasChildEntries(m_impl->entries, *normalized)) {
+            return std::unexpected(QStringLiteral("Entry is a directory, not a file: %1").arg(*normalized));
+        }
+        return std::unexpected(QStringLiteral("Entry not found in archive: %1").arg(*normalized));
+    }
+    const size_t index = static_cast<size_t>(it.value());
+    const ArchiveEntry& entry = m_impl->entries[index];
+    if (entry.isDirectory) {
+        return std::unexpected(QStringLiteral("Entry is a directory, not a file: %1").arg(entry.path));
+    }
+    std::expected<QByteArray, QString> data = m_impl->backend->read(m_impl->locations[index]);
+    if (!data) {
+        return std::unexpected(QStringLiteral("Cannot read %1: %2").arg(entry.path, data.error()));
+    }
+    return data;
+}
+
+std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, const QString& targetDirectory) const
+{
+    if (targetDirectory.trimmed().isEmpty()) {
+        return std::unexpected(QStringLiteral("Target directory is empty"));
+    }
+    const std::optional<QString> normalized = detail::normalizeArchivePath(innerPath, true);
+    if (!normalized) {
+        return std::unexpected(QStringLiteral("Invalid archive path: %1").arg(innerPath));
+    }
+    const QString path = *normalized;
+
+    const QString target = QDir::cleanPath(targetDirectory);
+    if (target.isEmpty() || !QDir().mkpath(target)) {
+        return std::unexpected(QStringLiteral("Cannot create target directory: %1").arg(targetDirectory));
+    }
+    const QString targetPrefix = target.endsWith(u'/') ? target : target + u'/';
+
+    auto destinationFor = [&](const QString& relativePath) -> std::expected<QString, QString> {
+        if (!detail::isSafeRelativePath(relativePath)) {
+            return std::unexpected(QStringLiteral("Refusing to extract unsafe path: %1").arg(relativePath));
+        }
+        const QString destination = QDir::cleanPath(target + u'/' + relativePath);
+        if (!destination.startsWith(targetPrefix, Qt::CaseInsensitive)) {
+            return std::unexpected(QStringLiteral("Refusing to write outside target directory: %1").arg(relativePath));
+        }
+        return destination;
+    };
+
+    auto createDirectory = [&](const QString& relativePath) -> std::expected<void, QString> {
+        std::expected<QString, QString> destination = destinationFor(relativePath);
+        if (!destination) {
+            return std::unexpected(destination.error());
+        }
+        if (!QDir().mkpath(*destination)) {
+            return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(*destination));
+        }
+        return {};
+    };
+
+    auto extractFile = [&](const ArchiveEntry& entry, const QString& relativePath) -> std::expected<void, QString> {
+        std::expected<QString, QString> destination = destinationFor(relativePath);
+        if (!destination) {
+            return std::unexpected(destination.error());
+        }
+        const QString parent = QFileInfo(*destination).absolutePath();
+        if (!parent.isEmpty() && !QDir().mkpath(parent)) {
+            return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(parent));
+        }
+        std::expected<QByteArray, QString> data = readFile(entry.path);
+        if (!data) {
+            return std::unexpected(data.error());
+        }
+        return writeFileContents(*destination, *data);
+    };
+
+    if (path.isEmpty()) {
+        for (const ArchiveEntry& entry : m_impl->entries) {
+            const std::expected<void, QString> result =
+                entry.isDirectory ? createDirectory(entry.path) : extractFile(entry, entry.path);
+            if (!result) {
+                return std::unexpected(result.error());
+            }
+        }
+        return {};
+    }
+
+    const auto it = m_impl->indexByPath.constFind(path);
+    const bool found = it != m_impl->indexByPath.cend();
+    const bool childrenExist = hasChildEntries(m_impl->entries, path);
+    if (!found && !childrenExist) {
+        return std::unexpected(QStringLiteral("Entry not found in archive: %1").arg(path));
+    }
+    if (found && !childrenExist && !m_impl->entries[static_cast<size_t>(it.value())].isDirectory) {
+        const ArchiveEntry& selected = m_impl->entries[static_cast<size_t>(it.value())];
+        return extractFile(selected, QFileInfo(selected.path).fileName());
+    }
+
+    const QString subtreePrefix = path + u'/';
+    for (const ArchiveEntry& entry : m_impl->entries) {
+        if (entry.path != path && !entry.path.startsWith(subtreePrefix)) {
+            continue;
+        }
+        if (entry.path == path && !entry.isDirectory && childrenExist) {
+            continue;  // an implicit directory wins over a conflicting file record
+        }
+        const std::expected<void, QString> result =
+            entry.isDirectory ? createDirectory(entry.path) : extractFile(entry, entry.path);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+    }
+    return {};
+}
+
+}  // namespace fc

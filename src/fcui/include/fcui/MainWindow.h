@@ -20,7 +20,7 @@ class MainWindow final : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    explicit MainWindow(bool primary = true, QWidget* parent = nullptr);
 
     void openPath(const QString& path);
 
@@ -47,6 +47,7 @@ private:
     void applySettings();
     void restoreSession();
     void toggleSplitOrientation();
+    [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
     void moveSelected();
@@ -63,6 +64,12 @@ private:
     void openFindDialog();
     void openMultiRename();
     void openHashDialog();
+    void openDiskAnalyzer();
+    void openCompareDialog();
+    void wipeSelected();
+    void splitSelected();
+    void combineSelected();
+    void showDataStreams();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
@@ -74,6 +81,7 @@ private:
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
     QAction* m_fourPanesAction = nullptr;
+    bool m_primary = true;
 };
 
 } // namespace fc

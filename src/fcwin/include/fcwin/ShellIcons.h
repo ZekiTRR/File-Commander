@@ -14,4 +14,8 @@ namespace fc::win {
 // per-file icon differs from the extension default).
 [[nodiscard]] QImage shellIconForPath(const QString& path, int pixelSize);
 
+// Shell thumbnail (image preview) for a concrete path, falling back to an
+// empty image when no thumbnail provider is available.
+[[nodiscard]] QImage shellThumbnailForPath(const QString& path, int pixelSize);
+
 } // namespace fc::win

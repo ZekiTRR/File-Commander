@@ -4,6 +4,8 @@
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
 #include "fcui/FindDialog.h"
+#include "fcui/DiskAnalyzerDialog.h"
+#include "fcui/CompareDialog.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/FileTableModel.h"
@@ -14,6 +16,7 @@
 #include "fcui/SettingsDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
+#include "fcwin/FileOps.h"
 #include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
 
@@ -24,6 +27,7 @@
 #include <QDockWidget>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
@@ -31,13 +35,16 @@
 #include <QMessageBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QtConcurrentRun>
 
 #include <algorithm>
+#include <expected>
 
 namespace fc {
 
-MainWindow::MainWindow(QWidget* parent)
+MainWindow::MainWindow(bool primary, QWidget* parent)
     : QMainWindow(parent)
+    , m_primary(primary)
 {
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
@@ -264,9 +271,23 @@ void MainWindow::updateWindowTitle()
     setWindowTitle(tr("%1 - FileCommander").arg(QDir::toNativeSeparators(path)));
 }
 
-void MainWindow::copySelected()
+bool MainWindow::ensureLocalPanel()
 {
     if (!m_activePanel)
+    {
+        return false;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Not supported inside archives yet"), 2500);
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::copySelected()
+{
+    if (!ensureLocalPanel())
     {
         return;
     }
@@ -291,7 +312,7 @@ void MainWindow::copySelected()
 
 void MainWindow::moveSelected()
 {
-    if (!m_activePanel)
+    if (!ensureLocalPanel())
     {
         return;
     }
@@ -326,13 +347,18 @@ void MainWindow::viewSelected()
         statusBar()->showMessage(tr("Select exactly one item to view"), 2000);
         return;
     }
+    if (m_activePanel->isArchivePath())
+    {
+        m_activePanel->openArchiveEntry(paths.first());
+        return;
+    }
     auto* viewer = new ViewerWindow(paths.first(), this);
     viewer->show();
 }
 
 void MainWindow::deleteSelected(bool permanent)
 {
-    if (!m_activePanel)
+    if (!ensureLocalPanel())
     {
         return;
     }
@@ -553,6 +579,144 @@ void MainWindow::openHashDialog()
     dialog->show();
 }
 
+void MainWindow::openDiskAnalyzer()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    auto* dialog = new DiskAnalyzerDialog(m_activePanel->currentPath(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::openCompareDialog()
+{
+    PanelWidget* left = m_panes[0] != nullptr ? m_panes[0]->currentPanel() : nullptr;
+    PanelWidget* right = m_panes[1] != nullptr ? m_panes[1]->currentPanel() : nullptr;
+    if (left == nullptr || right == nullptr)
+    {
+        return;
+    }
+    if (left->isArchivePath() || right->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Not supported inside archives yet"), 2500);
+        return;
+    }
+    auto* dialog = new CompareDialog(left->currentPath(), right->currentPath(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &CompareDialog::changed, this, [this] { refreshAllPanes(); });
+    dialog->show();
+}
+
+void MainWindow::wipeSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    const auto answer = QMessageBox::warning(
+        this,
+        tr("Wipe"),
+        tr("Overwrite and delete %1 item(s)? This cannot be undone.").arg(sources.size()),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Wipe;
+    request.sources = sources;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::splitSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.size() != 1 || QFileInfo(sources.first()).isDir())
+    {
+        statusBar()->showMessage(tr("Select exactly one file to split"), 2000);
+        return;
+    }
+    bool accepted = false;
+    const int megabytes =
+        QInputDialog::getInt(this, tr("Split File"), tr("Part size (MB):"), 100, 1, 1024 * 1024, 1, &accepted);
+    if (!accepted)
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Split;
+    request.sources = sources;
+    request.option = static_cast<std::uint64_t>(megabytes) * 1024 * 1024;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::combineSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.size() != 1 || !sources.first().endsWith(QStringLiteral(".001"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("Select the first part (.001)"), 2000);
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Combine;
+    request.sources = sources;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::showDataStreams()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item"), 2000);
+        return;
+    }
+    const QString path = sources.first();
+    auto* watcher = new QFutureWatcher<std::expected<std::vector<win::DataStream>, win::FileOpError>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (!result)
+        {
+            QMessageBox::warning(this, tr("Data Streams"), result.error().message);
+            return;
+        }
+        QStringList lines;
+        for (const win::DataStream& stream : *result)
+        {
+            lines.append(QStringLiteral("%1    %2 bytes").arg(stream.name).arg(stream.size));
+        }
+        if (lines.isEmpty())
+        {
+            lines.append(tr("No streams"));
+        }
+        QMessageBox::information(this, tr("Data Streams - %1").arg(QFileInfo(path).fileName()), lines.join(u'\n'));
+    });
+    watcher->setFuture(QtConcurrent::run(&win::listAlternateStreams, path));
+}
+
 void MainWindow::createActions()
 {
     auto* backAction = new QAction(tr("Back"), this);
@@ -677,9 +841,44 @@ void MainWindow::createActions()
     hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
     connect(hashAction, &QAction::triggered, this, &MainWindow::openHashDialog);
 
+    auto* exportAction = new QAction(tr("Export Listing..."), this);
+    connect(exportAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->exportListing();
+        }
+    });
+
+    auto* diskAnalyzerAction = new QAction(tr("Disk Analyzer..."), this);
+    connect(diskAnalyzerAction, &QAction::triggered, this, &MainWindow::openDiskAnalyzer);
+
+    auto* compareAction = new QAction(tr("Compare Directories..."), this);
+    compareAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
+    connect(compareAction, &QAction::triggered, this, &MainWindow::openCompareDialog);
+
+    auto* wipeAction = new QAction(tr("Wipe..."), this);
+    connect(wipeAction, &QAction::triggered, this, &MainWindow::wipeSelected);
+
+    auto* splitAction = new QAction(tr("Split File..."), this);
+    connect(splitAction, &QAction::triggered, this, &MainWindow::splitSelected);
+
+    auto* combineAction = new QAction(tr("Combine Parts"), this);
+    connect(combineAction, &QAction::triggered, this, &MainWindow::combineSelected);
+
+    auto* streamsAction = new QAction(tr("Data Streams..."), this);
+    connect(streamsAction, &QAction::triggered, this, &MainWindow::showDataStreams);
+
     auto* quitAction = new QAction(tr("Quit"), this);
     quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quitAction, &QAction::triggered, this, &QWidget::close);
+
+    auto* newWindowAction = new QAction(tr("New Window"), this);
+    newWindowAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
+    connect(newWindowAction, &QAction::triggered, this, [] {
+        auto* window = new MainWindow(false);
+        window->setAttribute(Qt::WA_DeleteOnClose);
+        window->show();
+    });
 
     auto* settingsAction = new QAction(tr("Settings..."), this);
     settingsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
@@ -707,6 +906,7 @@ void MainWindow::createActions()
     fileMenu->addAction(propertiesAction);
     fileMenu->addSeparator();
     fileMenu->addAction(settingsAction);
+    fileMenu->addAction(newWindowAction);
     fileMenu->addAction(quitAction);
 
     QMenu* selectionMenu = menuBar()->addMenu(tr("&Selection"));
@@ -718,6 +918,13 @@ void MainWindow::createActions()
     toolsMenu->addAction(findAction);
     toolsMenu->addAction(multiRenameAction);
     toolsMenu->addAction(hashAction);
+    toolsMenu->addAction(exportAction);
+    toolsMenu->addAction(diskAnalyzerAction);
+    toolsMenu->addAction(compareAction);
+    toolsMenu->addAction(wipeAction);
+    toolsMenu->addAction(splitAction);
+    toolsMenu->addAction(combineAction);
+    toolsMenu->addAction(streamsAction);
 
     QMenu* navigationMenu = menuBar()->addMenu(tr("&Navigation"));
     navigationMenu->addAction(backAction);
@@ -735,6 +942,11 @@ void MainWindow::createActions()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (!m_primary)
+    {
+        QMainWindow::closeEvent(event);
+        return;
+    }
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
@@ -764,6 +976,17 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
 void MainWindow::restoreSession()
 {
+    if (!m_primary)
+    {
+        // Extra windows start fresh and never overwrite the main session.
+        m_panes[0]->addTab(QDir::homePath());
+        m_panes[1]->addTab(QDir::homePath());
+        if (PanelWidget* panel = m_panes[0]->currentPanel())
+        {
+            panel->focusView();
+        }
+        return;
+    }
     Settings& settings = Settings::instance();
     const QByteArray geometry = settings.value(QStringLiteral("window/geometry")).toByteArray();
     if (!geometry.isEmpty())

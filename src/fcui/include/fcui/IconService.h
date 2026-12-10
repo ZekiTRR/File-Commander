@@ -36,6 +36,10 @@ public:
     [[nodiscard]] QPixmap
     iconFor(const QString& directory, QStringView name, bool isDirectory, int logicalSize, qreal devicePixelRatio);
 
+    // Shell thumbnail for a file (falls back to an empty pixmap when the
+    // system has no thumbnail provider for it).
+    [[nodiscard]] QPixmap thumbnailFor(const QString& directory, QStringView name, int logicalSize, qreal devicePixelRatio);
+
     // Internal callback from loader workers; always runs on the GUI thread.
     void onIconLoaded(const QString& key, const QImage& image, qreal devicePixelRatio);
 

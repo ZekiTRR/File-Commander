@@ -4,20 +4,27 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <memory>
+
+class QAbstractItemView;
 class QFileSystemWatcher;
 class QComboBox;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QListView;
 class QModelIndex;
 class QObject;
 class QSplitter;
+class QStackedWidget;
 class QTableView;
+class QTemporaryDir;
 class QTimer;
 class QToolButton;
 
 namespace fc {
 
+class ArchiveProvider;
 class DirectoryTree;
 class FileTableModel;
 class IconService;
@@ -30,12 +37,16 @@ class PanelWidget final : public QWidget
 
 public:
     explicit PanelWidget(IconService* icons, QWidget* parent = nullptr);
+    ~PanelWidget() override;
 
     [[nodiscard]] QString currentPath() const;
     [[nodiscard]] FileTableModel* model() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
+    [[nodiscard]] bool isArchivePath() const;
     void focusView();
     void saveViewState() const;
+    void exportListing();
+    void openArchiveEntry(const QString& virtualPath);
 
 public slots:
     void navigateTo(const QString& path);
@@ -57,6 +68,8 @@ signals:
 private:
     void navigate(const QString& path, bool recordHistory);
     void loadDirectory(const QString& path);
+    void loadArchiveDirectory(const QString& path, quint64 generation);
+    [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);
     void recordHistoryEntry(const QString& path);
     void recordRecentDirectory(const QString& path);
@@ -66,8 +79,9 @@ private:
     void hideAddressEdit();
     void showQuickFilter();
     void hideQuickFilter();
-    void showContextMenu(const QPoint& viewportPosition);
+    void showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition);
     void setTreeVisible(bool visible);
+    void setViewMode(int mode);
     void previewCurrent();
     void populateDrives();
     void updateDriveSelection();
@@ -79,6 +93,9 @@ private:
     QWidget* m_breadcrumbBar = nullptr;
     QHBoxLayout* m_breadcrumbLayout = nullptr;
     QTableView* m_view = nullptr;
+    QListView* m_listView = nullptr;
+    QStackedWidget* m_viewStack = nullptr;
+    QComboBox* m_viewModeCombo = nullptr;
     DirectoryTree* m_tree = nullptr;
     QSplitter* m_contentSplitter = nullptr;
     FileTableModel* m_model = nullptr;
@@ -97,6 +114,10 @@ private:
     QString m_currentPath;
     QString m_watchedPath;
     quint64 m_loadGeneration = 0;
+    std::shared_ptr<ArchiveProvider> m_archiveProvider;
+    QString m_archiveFile;
+    std::unique_ptr<QTemporaryDir> m_archiveTempDir;
+    int m_archiveTempCounter = 0;
 };
 
 } // namespace fc

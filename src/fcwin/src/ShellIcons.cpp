@@ -181,4 +181,29 @@ QImage shellIconForPath(const QString& path, int pixelSize)
     return image;
 }
 
+QImage shellThumbnailForPath(const QString& path, int pixelSize)
+{
+    ensureComInitialized();
+    const int size = clampSize(pixelSize);
+
+    Microsoft::WRL::ComPtr<IShellItemImageFactory> factory;
+    if (FAILED(SHCreateItemFromParsingName(reinterpret_cast<LPCWSTR>(path.utf16()),
+                                          nullptr,
+                                          IID_PPV_ARGS(&factory))))
+    {
+        return {};
+    }
+
+    HBITMAP bitmap = nullptr;
+    SIZE requested{size, size};
+    if (FAILED(factory->GetImage(
+            requested, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK, &bitmap)))
+    {
+        return {};
+    }
+    QImage image = imageFromHBitmap(bitmap);
+    DeleteObject(bitmap);
+    return image;
+}
+
 } // namespace fc::win

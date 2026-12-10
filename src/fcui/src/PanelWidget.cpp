@@ -2,11 +2,14 @@
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
+#include "fccore/TimeUtils.h"
+#include "fpfs/ArchiveProvider.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
+#include "fcui/ViewerWindow.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QComboBox>
@@ -15,21 +18,30 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QMenu>
 #include <QMimeData>
 #include <QRegularExpression>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStorageInfo>
 #include <QStyle>
 #include <QTableView>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
@@ -39,6 +51,7 @@
 #include <algorithm>
 #include <expected>
 #include <functional>
+#include <memory>
 
 namespace fc {
 namespace {
@@ -62,6 +75,81 @@ QString normalizePath(const QString& raw)
     return QDir::cleanPath(path);
 }
 
+// Virtual paths inside archives: "archive://<local archive file>/<inner path>".
+// The scheme is kept intact through navigation; QDir::cleanPath must never see
+// it because it would collapse the "//".
+const QString archiveScheme = QStringLiteral("archive://");
+
+struct ArchiveLocation
+{
+    bool isArchive = false;
+    QString archiveFile;
+    QString inner;
+};
+
+ArchiveLocation parseArchivePath(const QString& path)
+{
+    ArchiveLocation location;
+    if (!path.startsWith(archiveScheme))
+    {
+        return location;
+    }
+    const QStringList parts = path.mid(archiveScheme.size()).split(u'/', Qt::SkipEmptyParts);
+    QString accumulated;
+    for (qsizetype index = 0; index < parts.size(); ++index)
+    {
+        accumulated = index == 0 ? parts.at(index) : accumulated + u'/' + parts.at(index);
+        if (ArchiveProvider::isSupportedArchive(accumulated))
+        {
+            location.isArchive = true;
+            location.archiveFile = accumulated;
+            if (index + 1 < parts.size())
+            {
+                location.inner = parts.mid(index + 1).join(u'/');
+            }
+            return location;
+        }
+    }
+    return location;
+}
+
+QString makeArchivePath(const QString& archiveFile, const QString& inner)
+{
+    if (inner.isEmpty())
+    {
+        return archiveScheme + archiveFile;
+    }
+    return archiveScheme + archiveFile + u'/' + inner;
+}
+
+QString normalizeInput(const QString& raw)
+{
+    QString path = raw.trimmed();
+    if (path.size() >= 2 && path.startsWith(u'"') && path.endsWith(u'"'))
+    {
+        path = path.mid(1, path.size() - 2);
+    }
+    if (path.startsWith(archiveScheme))
+    {
+        const ArchiveLocation location = parseArchivePath(path);
+        if (!location.isArchive)
+        {
+            return {};
+        }
+        return makeArchivePath(QDir::cleanPath(location.archiveFile),
+                               location.inner.isEmpty() ? QString() : QDir::cleanPath(location.inner));
+    }
+    return normalizePath(path);
+}
+
+struct ArchiveListing
+{
+    std::shared_ptr<ArchiveProvider> provider;
+    std::vector<ArchiveEntry> entries;
+};
+
+using ArchiveResult = std::expected<ArchiveListing, QString>;
+
 // Table view that accepts files dragged from Explorer or another panel and
 // reports them to the panel, which turns them into queued operations.
 class FileTableView final : public QTableView
@@ -72,6 +160,9 @@ public:
     explicit FileTableView(QWidget* parent = nullptr)
         : QTableView(parent)
     {
+        m_typeAheadTimer.setSingleShot(true);
+        m_typeAheadTimer.setInterval(800);
+        connect(&m_typeAheadTimer, &QTimer::timeout, this, [this] { m_typeAhead.clear(); });
     }
 
     void setDropHandler(DropHandler handler)
@@ -111,8 +202,45 @@ protected:
         QTableView::dropEvent(event);
     }
 
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        const QString text = event->text();
+        if (!text.isEmpty() && text.at(0).isPrint() && (event->modifiers() & ~Qt::ShiftModifier) == Qt::NoModifier)
+        {
+            m_typeAhead += text;
+            m_typeAheadTimer.start();
+            if (selectByPrefix(m_typeAhead))
+            {
+                return;
+            }
+        }
+        QTableView::keyPressEvent(event);
+    }
+
 private:
+    bool selectByPrefix(const QString& prefix)
+    {
+        const auto* tableModel = qobject_cast<const FileTableModel*>(model());
+        if (tableModel == nullptr)
+        {
+            return false;
+        }
+        for (int row = 0; row < tableModel->rowCount(); ++row)
+        {
+            const QStringView name = tableModel->nameView(tableModel->index(row, 0));
+            if (name.startsWith(prefix, Qt::CaseInsensitive))
+            {
+                selectRow(row);
+                scrollTo(tableModel->index(row, 0));
+                return true;
+            }
+        }
+        return false;
+    }
+
     DropHandler m_dropHandler;
+    QString m_typeAhead;
+    QTimer m_typeAheadTimer;
 };
 
 } // namespace
@@ -159,6 +287,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_bookmarksButton->setAutoRaise(true);
     connect(m_bookmarksButton, &QToolButton::clicked, this, &PanelWidget::showBookmarksMenu);
 
+    m_viewModeCombo = new QComboBox(this);
+    m_viewModeCombo->addItem(tr("Details"), 0);
+    m_viewModeCombo->addItem(tr("List"), 1);
+    m_viewModeCombo->addItem(tr("Icons"), 2);
+    m_viewModeCombo->addItem(tr("Thumbnails"), 3);
+
     m_filterEdit = new QLineEdit(this);
     m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
     m_filterEdit->setClearButtonEnabled(true);
@@ -175,6 +309,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(m_breadcrumbBar, 1);
     toolbar->addWidget(m_pathEdit, 1);
     toolbar->addWidget(m_bookmarksButton);
+    toolbar->addWidget(m_viewModeCombo);
 
     m_model = new FileTableModel(this);
     auto* tableView = new FileTableView(this);
@@ -244,9 +379,22 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_tree = new DirectoryTree(this);
     m_tree->hide();
 
+    m_listView = new QListView(this);
+    m_listView->setModel(m_model);
+    m_listView->setSelectionModel(m_view->selectionModel());
+    m_listView->setItemDelegate(m_view->itemDelegate());
+    m_listView->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_listView->setUniformItemSizes(true);
+    m_listView->setWordWrap(false);
+    m_listView->setContextMenuPolicy(Qt::CustomContextMenu);
+
+    m_viewStack = new QStackedWidget(this);
+    m_viewStack->addWidget(m_view);
+    m_viewStack->addWidget(m_listView);
+
     m_contentSplitter = new QSplitter(Qt::Horizontal, this);
     m_contentSplitter->addWidget(m_tree);
-    m_contentSplitter->addWidget(m_view);
+    m_contentSplitter->addWidget(m_viewStack);
     m_contentSplitter->setStretchFactor(0, 0);
     m_contentSplitter->setStretchFactor(1, 1);
     m_contentSplitter->setChildrenCollapsible(false);
@@ -266,6 +414,9 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     connect(refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
     connect(m_treeButton, &QToolButton::toggled, this, &PanelWidget::setTreeVisible);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
+    connect(m_viewModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
+        setViewMode(m_viewModeCombo->itemData(index).toInt());
+    });
     connect(m_driveCombo, &QComboBox::activated, this, [this](int index) {
         const QString root = m_driveCombo->itemData(index).toString();
         if (!root.isEmpty())
@@ -274,7 +425,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
     });
     connect(m_view, &QAbstractItemView::activated, this, &PanelWidget::activateIndex);
-    connect(m_view, &QWidget::customContextMenuRequested, this, &PanelWidget::showContextMenu);
+    connect(m_listView, &QAbstractItemView::activated, this, &PanelWidget::activateIndex);
+    connect(m_view, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
+        showContextMenu(m_view, position);
+    });
+    connect(m_listView, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
+        showContextMenu(m_listView, position);
+    });
     connect(m_tree, &DirectoryTree::pathActivated, this, &PanelWidget::navigateTo);
 
     if (icons != nullptr)
@@ -283,17 +440,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         connect(icons, &IconService::iconReady, m_view->viewport(), qOverload<>(&QWidget::update));
     }
 
-    auto* upShortcut = new QShortcut(QKeySequence(Qt::Key_Backspace), m_view);
-    upShortcut->setContext(Qt::WidgetShortcut);
-    connect(upShortcut, &QShortcut::activated, this, &PanelWidget::goUp);
+    const auto installViewShortcuts = [this](QAbstractItemView* view) {
+        auto* upShortcut = new QShortcut(QKeySequence(Qt::Key_Backspace), view);
+        upShortcut->setContext(Qt::WidgetShortcut);
+        connect(upShortcut, &QShortcut::activated, this, &PanelWidget::goUp);
 
-    auto* switchShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), m_view);
-    switchShortcut->setContext(Qt::WidgetShortcut);
-    connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
+        auto* switchShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), view);
+        switchShortcut->setContext(Qt::WidgetShortcut);
+        connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
 
-    auto* previewShortcut = new QShortcut(QKeySequence(Qt::Key_Space), m_view);
-    previewShortcut->setContext(Qt::WidgetShortcut);
-    connect(previewShortcut, &QShortcut::activated, this, &PanelWidget::previewCurrent);
+        auto* previewShortcut = new QShortcut(QKeySequence(Qt::Key_Space), view);
+        previewShortcut->setContext(Qt::WidgetShortcut);
+        connect(previewShortcut, &QShortcut::activated, this, &PanelWidget::previewCurrent);
+    };
+    installViewShortcuts(m_view);
+    installViewShortcuts(m_listView);
 
     auto* addressEscape = new QShortcut(QKeySequence(Qt::Key_Escape), m_pathEdit);
     addressEscape->setContext(Qt::WidgetShortcut);
@@ -331,15 +492,16 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         m_reloadTimer->start();
     });
 
+    setViewMode(Settings::instance().value(QStringLiteral("view/mode"), 0).toInt());
     updateNavigationButtons();
 }
+
+PanelWidget::~PanelWidget() = default;
 
 QString PanelWidget::currentPath() const
 {
     return m_currentPath;
-}
-
-FileTableModel* PanelWidget::model() const noexcept
+}FileTableModel* PanelWidget::model() const noexcept
 {
     return m_model;
 }
@@ -374,6 +536,88 @@ void PanelWidget::saveViewState() const
                       static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
 }
 
+void PanelWidget::exportListing()
+{
+    if (m_model->rowCount() == 0)
+    {
+        return;
+    }
+    const QString path = QFileDialog::getSaveFileName(
+        this,
+        tr("Export Listing"),
+        QDir(m_currentPath).filePath(QStringLiteral("listing.csv")),
+        tr("CSV (*.csv);;Text (*.txt);;JSON (*.json)"));
+    if (path.isEmpty())
+    {
+        return;
+    }
+
+    QByteArray payload;
+    if (path.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive))
+    {
+        QJsonArray array;
+        for (int row = 0; row < m_model->rowCount(); ++row)
+        {
+            const QModelIndex index = m_model->index(row, 0);
+            const Entry* entry = m_model->entryAt(index);
+            if (entry == nullptr)
+            {
+                continue;
+            }
+            QJsonObject object;
+            object.insert(QStringLiteral("name"), m_model->nameView(index).toString());
+            object.insert(QStringLiteral("size"), static_cast<qint64>(entry->size));
+            object.insert(QStringLiteral("directory"), entry->isDirectory());
+            object.insert(QStringLiteral("modified"), fileTimeToDateTime(entry->times.modified).toString(Qt::ISODate));
+            array.append(object);
+        }
+        payload = QJsonDocument(array).toJson(QJsonDocument::Indented);
+    }
+    else
+    {
+        const bool csv = path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive);
+        QString text;
+        if (csv)
+        {
+            text += QStringLiteral("\"Name\",\"Size\",\"Type\",\"Modified\"\r\n");
+        }
+        for (int row = 0; row < m_model->rowCount(); ++row)
+        {
+            const QModelIndex index = m_model->index(row, 0);
+            const Entry* entry = m_model->entryAt(index);
+            if (entry == nullptr)
+            {
+                continue;
+            }
+            const QString name = m_model->nameView(index).toString();
+            const QString type = entry->isDirectory() ? QStringLiteral("Folder") : QStringLiteral("File");
+            const QString modified = fileTimeToDateTime(entry->times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            if (csv)
+            {
+                const auto quote = [](QString value) {
+                    value.replace(u'"', QStringLiteral("\"\""));
+                    return u'"' + value + u'"';
+                };
+                text += quote(name) + u',' + quote(QString::number(entry->size)) + u',' + quote(type) + u',' +
+                        quote(modified) + QStringLiteral("\r\n");
+            }
+            else
+            {
+                text += QStringLiteral("%1\t%2\t%3\t%4\r\n").arg(name, QString::number(entry->size), type, modified);
+            }
+        }
+        payload = text.toUtf8();
+    }
+
+    (void)QtConcurrent::run([path, payload] {
+        QFile file(path);
+        if (file.open(QIODevice::WriteOnly))
+        {
+            file.write(payload);
+        }
+    });
+}
+
 void PanelWidget::navigateTo(const QString& path)
 {
     navigate(path, true);
@@ -381,7 +625,7 @@ void PanelWidget::navigateTo(const QString& path)
 
 void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
 {
-    const QString path = normalizePath(rawPath);
+    const QString path = normalizeInput(rawPath);
     if (path.isEmpty())
     {
         return;
@@ -428,12 +672,32 @@ void PanelWidget::goUp()
     {
         return;
     }
-    const QString parent = parentDirectory(m_currentPath);
+    const QString parent = parentOfCurrentPath();
     if (parent.isEmpty() || parent == m_currentPath)
     {
         return;
     }
     navigateTo(parent);
+}
+
+QString PanelWidget::parentOfCurrentPath() const
+{
+    const ArchiveLocation location = parseArchivePath(m_currentPath);
+    if (location.isArchive)
+    {
+        if (location.inner.isEmpty())
+        {
+            return parentDirectory(location.archiveFile);
+        }
+        const qsizetype slash = location.inner.lastIndexOf(u'/');
+        return makeArchivePath(location.archiveFile, slash < 0 ? QString() : location.inner.left(slash));
+    }
+    return parentDirectory(m_currentPath);
+}
+
+bool PanelWidget::isArchivePath() const
+{
+    return parseArchivePath(m_currentPath).isArchive;
 }
 
 void PanelWidget::refresh()
@@ -482,9 +746,6 @@ void PanelWidget::updateBreadcrumbs()
         return;
     }
 
-    const QString root = rootPathOf(m_currentPath);
-    QString accumulated = root;
-
     const auto addComponent = [this](const QString& path, const QString& label, bool last) {
         auto* button = new QToolButton(m_breadcrumbBar);
         button->setText(label);
@@ -503,6 +764,31 @@ void PanelWidget::updateBreadcrumbs()
             m_breadcrumbLayout->addWidget(separator);
         }
     };
+
+    const ArchiveLocation archive = parseArchivePath(m_currentPath);
+    if (archive.isArchive)
+    {
+        const QString driveRoot = rootPathOf(archive.archiveFile);
+        addComponent(driveRoot, QDir::toNativeSeparators(driveRoot), false);
+        addComponent(makeArchivePath(archive.archiveFile, {}),
+                     QFileInfo(archive.archiveFile).fileName(),
+                     archive.inner.isEmpty());
+
+        QString accumulatedInner;
+        const QStringList innerParts = archive.inner.split(u'/', Qt::SkipEmptyParts);
+        for (qsizetype index = 0; index < innerParts.size(); ++index)
+        {
+            accumulatedInner = index == 0 ? innerParts.at(index) : accumulatedInner + u'/' + innerParts.at(index);
+            addComponent(makeArchivePath(archive.archiveFile, accumulatedInner),
+                         innerParts.at(index),
+                         index == innerParts.size() - 1);
+        }
+        m_breadcrumbLayout->addStretch(1);
+        return;
+    }
+
+    const QString root = rootPathOf(m_currentPath);
+    QString accumulated = root;
 
     QString rootLabel = QDir::toNativeSeparators(root);
     while (rootLabel.size() > 2 && rootLabel.endsWith(u'\\'))
@@ -599,14 +885,54 @@ void PanelWidget::setTreeVisible(bool visible)
     }
 }
 
-void PanelWidget::showContextMenu(const QPoint& viewportPosition)
+void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition)
 {
-    const QModelIndex index = m_view->indexAt(viewportPosition);
-    if (index.isValid() && !m_view->selectionModel()->isRowSelected(index.row(), {}))
+    const QModelIndex index = view->indexAt(viewportPosition);
+    if (index.isValid() && !view->selectionModel()->isRowSelected(index.row(), {}))
     {
-        m_view->selectRow(index.row());
+        view->setCurrentIndex(index);
+        view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     }
-    emit contextMenuRequested(m_view->viewport()->mapToGlobal(viewportPosition));
+    emit contextMenuRequested(view->viewport()->mapToGlobal(viewportPosition));
+}
+
+void PanelWidget::setViewMode(int mode)
+{
+    mode = std::clamp(mode, 0, 3);
+    if (mode == 0)
+    {
+        m_viewStack->setCurrentWidget(m_view);
+    }
+    else
+    {
+        m_viewStack->setCurrentWidget(m_listView);
+        const bool icons = mode >= 2;
+        m_listView->setViewMode(icons ? QListView::IconMode : QListView::ListMode);
+        m_listView->setProperty("thumbnailMode", mode == 3);
+        if (mode == 3)
+        {
+            m_listView->setIconSize(QSize(96, 96));
+            m_listView->setGridSize(QSize(140, 132));
+        }
+        else if (mode == 2)
+        {
+            m_listView->setIconSize(QSize(48, 48));
+            m_listView->setGridSize(QSize(180, 72));
+        }
+        else
+        {
+            m_listView->setIconSize(QSize(16, 16));
+            m_listView->setGridSize(QSize());
+        }
+    }
+
+    const int comboIndex = m_viewModeCombo->findData(mode);
+    if (comboIndex >= 0 && m_viewModeCombo->currentIndex() != comboIndex)
+    {
+        const QSignalBlocker blocker(m_viewModeCombo);
+        m_viewModeCombo->setCurrentIndex(comboIndex);
+    }
+    Settings::instance().setValue(QStringLiteral("view/mode"), mode);
 }
 
 void PanelWidget::previewCurrent()
@@ -616,8 +942,17 @@ void PanelWidget::previewCurrent()
     {
         return;
     }
-    const QString path = QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(current).toString()));
-    ExternalPreviewer::preview(path);
+    const QString path = joinPath(m_currentPath, m_model->nameView(current).toString());
+    if (parseArchivePath(m_currentPath).isArchive)
+    {
+        const Entry* entry = m_model->entryAt(current);
+        if (entry != nullptr && !entry->isDirectory())
+        {
+            openArchiveEntry(path);
+        }
+        return;
+    }
+    ExternalPreviewer::preview(QDir::cleanPath(path));
 }
 
 void PanelWidget::populateDrives()
@@ -732,7 +1067,8 @@ void PanelWidget::updateNavigationButtons()
 {
     m_backButton->setEnabled(m_historyPos > 0);
     m_forwardButton->setEnabled(m_historyPos >= 0 && m_historyPos + 1 < m_history.size());
-    m_upButton->setEnabled(!m_currentPath.isEmpty() && !isRootPath(m_currentPath));
+    const bool inArchive = parseArchivePath(m_currentPath).isArchive;
+    m_upButton->setEnabled(!m_currentPath.isEmpty() && (inArchive || !isRootPath(m_currentPath)));
 }
 
 void PanelWidget::loadDirectory(const QString& path)
@@ -742,6 +1078,12 @@ void PanelWidget::loadDirectory(const QString& path)
     {
         m_watcher->deleteLater();
         m_watcher = nullptr;
+    }
+
+    if (path.startsWith(archiveScheme))
+    {
+        loadArchiveDirectory(path, generation);
+        return;
     }
 
     // Type-erased in the header; the concrete watcher type lives only here.
@@ -783,6 +1125,116 @@ void PanelWidget::loadDirectory(const QString& path)
     watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
 }
 
+void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
+{
+    const ArchiveLocation location = parseArchivePath(path);
+    if (!location.isArchive)
+    {
+        return;
+    }
+
+    const std::shared_ptr<ArchiveProvider> cached =
+        m_archiveFile == location.archiveFile ? m_archiveProvider : nullptr;
+
+    auto* watcher = new QFutureWatcher<ArchiveResult>(this);
+    m_watcher = watcher;
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, location] {
+        if (generation != m_loadGeneration)
+        {
+            return;
+        }
+        const ArchiveResult result = watcher->result();
+        if (!result)
+        {
+            m_statusLabel->setText(result.error());
+            return;
+        }
+        m_archiveProvider = result->provider;
+        m_archiveFile = location.archiveFile;
+
+        std::vector<Entry> entries;
+        std::vector<char16_t> names;
+        entries.reserve(result->entries.size());
+        for (const ArchiveEntry& child : result->entries)
+        {
+            const QString childName = child.path.section(u'/', -1);
+            Entry entry;
+            entry.nameOffset = static_cast<std::uint32_t>(names.size());
+            entry.nameLength = static_cast<std::uint16_t>(childName.size());
+            entry.size = child.isDirectory ? 0 : child.size;
+            entry.times.modified = child.modifiedTicks;
+            entry.kind = child.isDirectory ? EntryKind::Directory : EntryKind::File;
+            names.insert(names.end(), childName.utf16(), childName.utf16() + childName.size());
+            entries.push_back(entry);
+        }
+
+        m_model->setDirectory(path);
+        m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+        m_statusLabel->setText(tr("%n item(s) in archive", nullptr, m_model->rowCount()));
+        emit pathChanged(path, m_model->rowCount());
+    });
+
+    watcher->setFuture(QtConcurrent::run([location, cached]() -> ArchiveResult {
+        std::shared_ptr<ArchiveProvider> provider = cached;
+        if (provider == nullptr)
+        {
+            auto opened = ArchiveProvider::open(location.archiveFile);
+            if (!opened)
+            {
+                return std::unexpected(opened.error());
+            }
+            provider = *opened;
+        }
+        return ArchiveListing{provider, provider->list(location.inner)};
+    }));
+}
+
+void PanelWidget::openArchiveEntry(const QString& virtualPath)
+{
+    const ArchiveLocation location = parseArchivePath(virtualPath);
+    if (!location.isArchive || m_archiveProvider == nullptr)
+    {
+        return;
+    }
+    const std::shared_ptr<ArchiveProvider> provider = m_archiveProvider;
+    const QString innerPath = location.inner;
+
+    auto* watcher = new QFutureWatcher<std::expected<QByteArray, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, innerPath] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (!result)
+        {
+            m_statusLabel->setText(result.error());
+            return;
+        }
+        if (!m_archiveTempDir || !m_archiveTempDir->isValid())
+        {
+            m_archiveTempDir = std::make_unique<QTemporaryDir>();
+        }
+        if (!m_archiveTempDir->isValid())
+        {
+            return;
+        }
+        const QString fileName = QFileInfo(innerPath).fileName();
+        const QString tempPath = joinPath(m_archiveTempDir->path(),
+                                          QStringLiteral("%1_%2").arg(++m_archiveTempCounter).arg(fileName));
+        QFile file(tempPath);
+        if (!file.open(QIODevice::WriteOnly))
+        {
+            return;
+        }
+        file.write(*result);
+        file.close();
+
+        auto* viewer = new ViewerWindow(tempPath, window());
+        viewer->show();
+    });
+    watcher->setFuture(QtConcurrent::run([provider, innerPath]() -> std::expected<QByteArray, QString> {
+        return provider->readFile(innerPath);
+    }));
+}
+
 void PanelWidget::activateIndex(const QModelIndex& index)
 {
     const Entry* entry = m_model->entryAt(index);
@@ -790,13 +1242,24 @@ void PanelWidget::activateIndex(const QModelIndex& index)
     {
         return;
     }
-    const QString path = QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(index).toString()));
+    const QString name = m_model->nameView(index).toString();
+    const QString path = joinPath(m_currentPath, name);
     if (entry->isDirectory())
     {
         navigateTo(path);
         return;
     }
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(path)));
+    if (ArchiveProvider::isSupportedArchive(path))
+    {
+        navigateTo(archiveScheme + path);
+        return;
+    }
+    if (parseArchivePath(m_currentPath).isArchive)
+    {
+        openArchiveEntry(path);
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(QDir::cleanPath(path))));
 }
 
 } // namespace fc

@@ -4,6 +4,7 @@
 #include "fcui/IconService.h"
 
 #include <QApplication>
+#include <QAbstractItemView>
 #include <QPainter>
 #include <QStyle>
 
@@ -38,9 +39,25 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         {
             const QRect iconRect = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &opt, widget);
             const qreal dpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
-            const int logicalSize = style->pixelMetric(QStyle::PM_SmallIconSize, nullptr, widget);
+            const int styleSize = style->pixelMetric(QStyle::PM_SmallIconSize, nullptr, widget);
+            int logicalSize = styleSize;
+            if (opt.decorationSize.isValid() && !opt.decorationSize.isEmpty())
+            {
+                logicalSize = opt.decorationSize.width();
+            }
+            else if (const auto* itemView = qobject_cast<const QAbstractItemView*>(widget))
+            {
+                if (itemView->iconSize().width() > 0)
+                {
+                    logicalSize = itemView->iconSize().width();
+                }
+            }
+            const bool thumbnailMode = widget != nullptr && widget->property("thumbnailMode").toBool();
             const QPixmap icon =
-                m_icons->iconFor(model->directory(), model->nameView(index), entry->isDirectory(), logicalSize, dpr);
+                thumbnailMode
+                    ? m_icons->thumbnailFor(model->directory(), model->nameView(index), logicalSize, dpr)
+                    : m_icons->iconFor(
+                          model->directory(), model->nameView(index), entry->isDirectory(), logicalSize, dpr);
             if (!icon.isNull())
             {
                 const QSizeF logical = icon.deviceIndependentSize();

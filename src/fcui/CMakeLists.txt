@@ -1,7 +1,9 @@
 add_library(fcui STATIC
     include/fcui/DirectoryTree.h
     include/fcui/DirectoryTreeModel.h
+    include/fcui/DiskAnalyzerDialog.h
     include/fcui/ExternalPreviewer.h
+    include/fcui/CompareDialog.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
     include/fcui/FindDialog.h
@@ -19,7 +21,9 @@ add_library(fcui STATIC
     include/fcui/ViewerWindow.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
+    src/DiskAnalyzerDialog.cpp
     src/ExternalPreviewer.cpp
+    src/CompareDialog.cpp
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
     src/FindDialog.cpp
@@ -37,6 +41,6 @@ add_library(fcui STATIC
     src/MainWindow.cpp)
 
 target_include_directories(fcui PUBLIC include)
-target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch Qt6::Widgets Qt6::Concurrent)
+target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent)
 
 fc_set_project_options(fcui)

@@ -1,4 +1,5 @@
 #include "fcops/Operation.h"
+#include "fcwin/FileOps.h"
 
 #include <QDir>
 #include <QFile>
@@ -26,6 +27,9 @@ private slots:
     void movesFile();
     void deletesRecursively();
     void createsDirectory();
+    void splitsAndCombines();
+    void wipesFile();
+    void listsAlternateStreams();
 };
 
 void FileOperationsTest::copiesFile()
@@ -132,6 +136,89 @@ void FileOperationsTest::createsDirectory()
 
     QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
     QVERIFY(QDir(path).exists());
+}
+
+void FileOperationsTest::splitsAndCombines()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("data.bin"));
+
+    QByteArray content(2 * 1024 * 1024 + 123, 'x');
+    for (qsizetype i = 0; i < content.size(); ++i)
+    {
+        content[i] = static_cast<char>(i % 251);
+    }
+    writeFile(source, content);
+
+    {
+        fc::OperationRequest request;
+        request.type = fc::OperationType::Split;
+        request.sources = {source};
+        request.option = 1024 * 1024;
+        fc::Operation operation(std::move(request));
+        operation.run();
+        QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    }
+    QVERIFY(QFile::exists(source + QStringLiteral(".001")));
+    QVERIFY(QFile::exists(source + QStringLiteral(".003")));
+    QVERIFY(!QFile::exists(source + QStringLiteral(".004")));
+
+    {
+        fc::OperationRequest request;
+        request.type = fc::OperationType::Combine;
+        request.sources = {source + QStringLiteral(".001")};
+        fc::Operation operation(std::move(request));
+        operation.run();
+        QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    }
+
+    QFile combined(source + QStringLiteral(".combined"));
+    QVERIFY(combined.open(QIODevice::ReadOnly));
+    QCOMPARE(combined.readAll(), content);
+}
+
+void FileOperationsTest::wipesFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString victim = dir.filePath(QStringLiteral("secret.bin"));
+    writeFile(victim, QByteArray(4096, 'z'));
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Wipe;
+    request.sources = {victim};
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QVERIFY(!QFile::exists(victim));
+}
+
+void FileOperationsTest::listsAlternateStreams()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("ads.txt"));
+    writeFile(path, "main");
+    {
+        QFile stream(path + QStringLiteral(":secret"));
+        QVERIFY(stream.open(QIODevice::WriteOnly));
+        stream.write("hidden");
+    }
+
+    const auto streams = fc::win::listAlternateStreams(path);
+    QVERIFY(streams.has_value());
+    bool found = false;
+    for (const fc::win::DataStream& stream : *streams)
+    {
+        if (stream.name.contains(QStringLiteral("secret")))
+        {
+            found = true;
+            QCOMPARE(stream.size, std::uint64_t{6});
+        }
+    }
+    QVERIFY(found);
 }
 
 QTEST_GUILESS_MAIN(FileOperationsTest)

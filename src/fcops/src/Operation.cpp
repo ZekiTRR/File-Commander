@@ -18,6 +18,31 @@ QString statusToTarget(const OperationRequest& request)
     return request.targetDirectory;
 }
 
+QString partPath(const QString& base, int index)
+{
+    return QStringLiteral("%1.%2").arg(base).arg(index, 3, 10, QLatin1Char('0'));
+}
+
+std::uint64_t partsTotalSize(const QString& firstPart)
+{
+    if (!firstPart.endsWith(QStringLiteral(".001"), Qt::CaseInsensitive))
+    {
+        return 0;
+    }
+    const QString base = firstPart.left(firstPart.size() - 4);
+    std::uint64_t total = 0;
+    for (int index = 1;; ++index)
+    {
+        const QFileInfo info(partPath(base, index));
+        if (!info.exists())
+        {
+            break;
+        }
+        total += static_cast<std::uint64_t>(info.size());
+    }
+    return total;
+}
+
 } // namespace
 
 Operation::Operation(OperationRequest request, QObject* parent)
@@ -45,6 +70,12 @@ QString Operation::title() const
         return tr("Recycle %1 item(s)").arg(m_request.sources.size());
     case OperationType::CreateDirectory:
         return tr("Create folder");
+    case OperationType::Wipe:
+        return tr("Wipe %1 item(s)").arg(m_request.sources.size());
+    case OperationType::Split:
+        return tr("Split file");
+    case OperationType::Combine:
+        return tr("Combine parts");
     }
     return {};
 }
@@ -382,10 +413,152 @@ void Operation::runCreateDirectory()
     }
 }
 
+void Operation::runWipe()
+{
+    for (const QString& source : m_request.sources)
+    {
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        setCurrentFile(source);
+        const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
+        const auto progress = [this, base](std::uint64_t done, std::uint64_t) {
+            report(base + done);
+            return !m_cancel.load(std::memory_order_relaxed);
+        };
+        if (auto result = win::wipeFile(source, progress); !result)
+        {
+            if (!m_cancel.load(std::memory_order_relaxed))
+            {
+                addError(result.error().message);
+            }
+        }
+    }
+}
+
+void Operation::runSplit()
+{
+    const QString source = m_request.sources.value(0);
+    const std::uint64_t partSize = m_request.option;
+    if (source.isEmpty() || partSize == 0)
+    {
+        addError(tr("Split needs a file and a part size"));
+        return;
+    }
+    QFile input(source);
+    if (!input.open(QIODevice::ReadOnly))
+    {
+        addError(source + QStringLiteral(": ") + input.errorString());
+        return;
+    }
+
+    constexpr std::uint64_t bufferSize = 1024 * 1024;
+    QByteArray buffer(static_cast<qsizetype>(std::min(bufferSize, partSize)), Qt::Uninitialized);
+    std::uint64_t written = 0;
+    int partIndex = 1;
+    while (!input.atEnd())
+    {
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        QFile part(partPath(source, partIndex));
+        if (!part.open(QIODevice::WriteOnly))
+        {
+            addError(part.fileName() + QStringLiteral(": ") + part.errorString());
+            return;
+        }
+        std::uint64_t partWritten = 0;
+        while (partWritten < partSize && !input.atEnd())
+        {
+            if (m_cancel.load(std::memory_order_relaxed))
+            {
+                return;
+            }
+            const auto toRead = static_cast<qint64>(
+                std::min(static_cast<std::uint64_t>(buffer.size()), partSize - partWritten));
+            const qint64 read = input.read(buffer.data(), toRead);
+            if (read <= 0)
+            {
+                break;
+            }
+            if (part.write(buffer.constData(), read) != read)
+            {
+                addError(part.fileName() + QStringLiteral(": write failed"));
+                return;
+            }
+            partWritten += static_cast<std::uint64_t>(read);
+            written += static_cast<std::uint64_t>(read);
+            report(written);
+        }
+        ++partIndex;
+    }
+}
+
+void Operation::runCombine()
+{
+    const QString firstPart = m_request.sources.value(0);
+    if (!firstPart.endsWith(QStringLiteral(".001"), Qt::CaseInsensitive))
+    {
+        addError(tr("Select the first part (.001)"));
+        return;
+    }
+    const QString base = firstPart.left(firstPart.size() - 4);
+    QString target = base;
+    if (QFileInfo::exists(target))
+    {
+        target = base + QStringLiteral(".combined");
+    }
+    QFile output(target);
+    if (!output.open(QIODevice::WriteOnly))
+    {
+        addError(target + QStringLiteral(": ") + output.errorString());
+        return;
+    }
+
+    std::uint64_t written = 0;
+    for (int index = 1;; ++index)
+    {
+        QFile part(partPath(base, index));
+        if (!part.open(QIODevice::ReadOnly))
+        {
+            break; // no more parts
+        }
+        while (!part.atEnd())
+        {
+            if (m_cancel.load(std::memory_order_relaxed))
+            {
+                return;
+            }
+            waitPauseAware();
+            const QByteArray chunk = part.read(1024 * 1024);
+            if (chunk.isEmpty())
+            {
+                break;
+            }
+            if (output.write(chunk) != chunk.size())
+            {
+                addError(target + QStringLiteral(": write failed"));
+                return;
+            }
+            written += static_cast<std::uint64_t>(chunk.size());
+            report(written);
+        }
+    }
+}
+
 void Operation::run()
 {
     setStatus(OperationStatus::Running);
-    m_total.store(computeTotalSize(), std::memory_order_relaxed);
+    std::uint64_t total = computeTotalSize();
+    if (m_request.type == OperationType::Combine)
+    {
+        total = partsTotalSize(m_request.sources.value(0));
+    }
+    m_total.store(total, std::memory_order_relaxed);
     emit progressChanged();
 
     switch (m_request.type)
@@ -402,6 +575,15 @@ void Operation::run()
         break;
     case OperationType::CreateDirectory:
         runCreateDirectory();
+        break;
+    case OperationType::Wipe:
+        runWipe();
+        break;
+    case OperationType::Split:
+        runSplit();
+        break;
+    case OperationType::Combine:
+        runCombine();
         break;
     }
 

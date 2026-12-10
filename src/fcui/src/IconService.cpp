@@ -18,6 +18,13 @@ bool needsPerFileIcon(const QString& extension)
            extension == QStringLiteral("ico") || extension == QStringLiteral("lnk");
 }
 
+enum class IconRequestKind
+{
+    Extension,
+    FilePath,
+    Thumbnail,
+};
+
 class IconLoaderRunnable final : public QRunnable
 {
 public:
@@ -25,14 +32,14 @@ public:
                        QString key,
                        QString payload,
                        bool isDirectory,
-                       bool perFile,
+                       IconRequestKind kind,
                        int pixelSize,
                        qreal devicePixelRatio)
         : m_service(std::move(service))
         , m_key(std::move(key))
         , m_payload(std::move(payload))
         , m_isDirectory(isDirectory)
-        , m_perFile(perFile)
+        , m_kind(kind)
         , m_pixelSize(pixelSize)
         , m_devicePixelRatio(devicePixelRatio)
     {
@@ -40,8 +47,19 @@ public:
 
     void run() override
     {
-        const QImage image = m_perFile ? win::shellIconForPath(m_payload, m_pixelSize)
-                                      : win::shellIconForExtension(m_payload, m_isDirectory, m_pixelSize);
+        QImage image;
+        switch (m_kind)
+        {
+        case IconRequestKind::Extension:
+            image = win::shellIconForExtension(m_payload, m_isDirectory, m_pixelSize);
+            break;
+        case IconRequestKind::FilePath:
+            image = win::shellIconForPath(m_payload, m_pixelSize);
+            break;
+        case IconRequestKind::Thumbnail:
+            image = win::shellThumbnailForPath(m_payload, m_pixelSize);
+            break;
+        }
 
         const QPointer<IconService> service = m_service;
         if (service == nullptr)
@@ -64,7 +82,7 @@ private:
     QString m_key;
     QString m_payload;
     bool m_isDirectory = false;
-    bool m_perFile = false;
+    IconRequestKind m_kind = IconRequestKind::Extension;
     int m_pixelSize = 16;
     qreal m_devicePixelRatio = 1.0;
 };
@@ -96,7 +114,7 @@ QPixmap IconService::iconFor(const QString& directory,
     const int pixelSize = qRound(static_cast<qreal>(logicalSize) * devicePixelRatio);
     const QString extension = fc::extensionOf(name).toString().toLower();
 
-    bool perFile = false;
+    IconRequestKind kind = IconRequestKind::Extension;
     QString payload;
     QString key;
     if (isDirectory)
@@ -105,7 +123,7 @@ QPixmap IconService::iconFor(const QString& directory,
     }
     else if (needsPerFileIcon(extension))
     {
-        perFile = true;
+        kind = IconRequestKind::FilePath;
         payload = joinPath(directory, name.toString());
         key = QStringLiteral("file:") + payload;
     }
@@ -126,7 +144,35 @@ QPixmap IconService::iconFor(const QString& directory,
     }
 
     m_inFlight.insert(key);
-    m_pool.start(new IconLoaderRunnable(this, key, payload, isDirectory, perFile, pixelSize, devicePixelRatio));
+    m_pool.start(new IconLoaderRunnable(this, key, payload, isDirectory, kind, pixelSize, devicePixelRatio));
+    return {};
+}
+
+QPixmap IconService::thumbnailFor(const QString& directory,
+                                  QStringView name,
+                                  int logicalSize,
+                                  qreal devicePixelRatio)
+{
+    if (logicalSize <= 0 || devicePixelRatio <= 0.0)
+    {
+        return {};
+    }
+    const int pixelSize = qRound(static_cast<qreal>(logicalSize) * devicePixelRatio);
+    const QString path = joinPath(directory, name.toString());
+    const QString key = QStringLiteral("thumb:") + path + u'@' + QString::number(pixelSize);
+
+    if (const QPixmap* cached = m_cache.object(key))
+    {
+        return *cached;
+    }
+    if (m_failed.contains(key) || m_inFlight.contains(key))
+    {
+        return {};
+    }
+
+    m_inFlight.insert(key);
+    m_pool.start(
+        new IconLoaderRunnable(this, key, path, false, IconRequestKind::Thumbnail, pixelSize, devicePixelRatio));
     return {};
 }
 
