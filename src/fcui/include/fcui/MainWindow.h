@@ -37,13 +37,23 @@ private:
     void openSettings();
     void applySettings();
     void restoreSession();
+    void toggleSplitOrientation();
 
     void copySelected();
     void moveSelected();
     void viewSelected();
     void deleteSelected(bool permanent);
     void createFolder();
+    void createFile();
+    void openWithSelected();
+    void showProperties();
     void renameSelected();
+    void selectByMask();
+    void invertSelection();
+    void handleDrop(const QStringList& sources, const QString& targetDirectory, bool move);
+    void openFindDialog();
+    void openMultiRename();
+    void openHashDialog();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;

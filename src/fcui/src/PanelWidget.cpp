@@ -12,6 +12,9 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
@@ -19,9 +22,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMimeData>
+#include <QRegularExpression>
 #include <QShortcut>
-#include <QSplitter>
 #include <QSignalBlocker>
+#include <QSplitter>
 #include <QStorageInfo>
 #include <QStyle>
 #include <QTableView>
@@ -33,6 +38,7 @@
 
 #include <algorithm>
 #include <expected>
+#include <functional>
 
 namespace fc {
 namespace {
@@ -55,6 +61,59 @@ QString normalizePath(const QString& raw)
     }
     return QDir::cleanPath(path);
 }
+
+// Table view that accepts files dragged from Explorer or another panel and
+// reports them to the panel, which turns them into queued operations.
+class FileTableView final : public QTableView
+{
+public:
+    using DropHandler = std::function<void(const QMimeData*, Qt::DropAction)>;
+
+    explicit FileTableView(QWidget* parent = nullptr)
+        : QTableView(parent)
+    {
+    }
+
+    void setDropHandler(DropHandler handler)
+    {
+        m_dropHandler = std::move(handler);
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasUrls())
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QTableView::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasUrls())
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QTableView::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (event->mimeData()->hasUrls() && m_dropHandler)
+        {
+            m_dropHandler(event->mimeData(), event->proposedAction());
+            event->acceptProposedAction();
+            return;
+        }
+        QTableView::dropEvent(event);
+    }
+
+private:
+    DropHandler m_dropHandler;
+};
 
 } // namespace
 
@@ -87,6 +146,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
 
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
+    m_pathEdit->hide();
+
+    m_breadcrumbBar = new QWidget(this);
+    m_breadcrumbLayout = new QHBoxLayout(m_breadcrumbBar);
+    m_breadcrumbLayout->setContentsMargins(0, 0, 0, 0);
+    m_breadcrumbLayout->setSpacing(2);
 
     m_bookmarksButton = new QToolButton(this);
     m_bookmarksButton->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
@@ -107,11 +172,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(refreshButton);
     toolbar->addWidget(m_treeButton);
     toolbar->addWidget(m_driveCombo);
+    toolbar->addWidget(m_breadcrumbBar, 1);
     toolbar->addWidget(m_pathEdit, 1);
     toolbar->addWidget(m_bookmarksButton);
 
     m_model = new FileTableModel(this);
-    m_view = new QTableView(this);
+    auto* tableView = new FileTableView(this);
+    m_view = tableView;
     m_view->setModel(m_model);
     m_view->setItemDelegate(new FileItemDelegate(icons, m_view));
     m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -153,6 +220,26 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     const auto sortOrder = static_cast<Qt::SortOrder>(
         settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
     m_view->sortByColumn(sortColumn, sortOrder);
+
+    tableView->setDragEnabled(true);
+    tableView->setAcceptDrops(true);
+    tableView->setDropIndicatorShown(true);
+    tableView->setDragDropMode(QAbstractItemView::DragDrop);
+    tableView->setDefaultDropAction(Qt::MoveAction);
+    tableView->setDropHandler([this](const QMimeData* mimeData, Qt::DropAction action) {
+        QStringList sources;
+        for (const QUrl& url : mimeData->urls())
+        {
+            if (url.isLocalFile())
+            {
+                sources.append(QDir::fromNativeSeparators(url.toLocalFile()));
+            }
+        }
+        if (!sources.isEmpty())
+        {
+            emit dropRequested(sources, m_currentPath, action == Qt::MoveAction);
+        }
+    });
 
     m_tree = new DirectoryTree(this);
     m_tree->hide();
@@ -207,6 +294,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* previewShortcut = new QShortcut(QKeySequence(Qt::Key_Space), m_view);
     previewShortcut->setContext(Qt::WidgetShortcut);
     connect(previewShortcut, &QShortcut::activated, this, &PanelWidget::previewCurrent);
+
+    auto* addressEscape = new QShortcut(QKeySequence(Qt::Key_Escape), m_pathEdit);
+    addressEscape->setContext(Qt::WidgetShortcut);
+    connect(addressEscape, &QShortcut::activated, this, &PanelWidget::hideAddressEdit);
 
     connect(m_filterEdit, &QLineEdit::textChanged, this, [this](const QString& text) { m_model->setFilter(text); });
     auto* filterShortcut = new QShortcut(QKeySequence::Find, this);
@@ -297,6 +388,9 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     }
     m_currentPath = path;
     m_pathEdit->setText(QDir::toNativeSeparators(path));
+    m_pathEdit->hide();
+    m_breadcrumbBar->show();
+    updateBreadcrumbs();
     updateDriveSelection();
     m_filterEdit->clear(); // resets the model filter through textChanged
     m_filterEdit->hide();
@@ -352,8 +446,132 @@ void PanelWidget::refresh()
 
 void PanelWidget::focusAddressBar()
 {
+    showAddressEdit();
+}
+
+void PanelWidget::showAddressEdit()
+{
+    m_breadcrumbBar->hide();
+    m_pathEdit->show();
     m_pathEdit->setFocus(Qt::ShortcutFocusReason);
     m_pathEdit->selectAll();
+}
+
+void PanelWidget::hideAddressEdit()
+{
+    m_pathEdit->hide();
+    m_breadcrumbBar->show();
+    m_view->setFocus(Qt::ShortcutFocusReason);
+}
+
+void PanelWidget::updateBreadcrumbs()
+{
+    while (QLayoutItem* item = m_breadcrumbLayout->takeAt(0))
+    {
+        // deleteLater: a breadcrumb button may be the sender of the click that
+        // triggered this rebuild.
+        if (QWidget* widget = item->widget())
+        {
+            widget->hide();
+            widget->deleteLater();
+        }
+        delete item;
+    }
+    if (m_currentPath.isEmpty())
+    {
+        return;
+    }
+
+    const QString root = rootPathOf(m_currentPath);
+    QString accumulated = root;
+
+    const auto addComponent = [this](const QString& path, const QString& label, bool last) {
+        auto* button = new QToolButton(m_breadcrumbBar);
+        button->setText(label);
+        button->setAutoRaise(true);
+        if (last)
+        {
+            QFont boldFont = button->font();
+            boldFont.setBold(true);
+            button->setFont(boldFont);
+        }
+        connect(button, &QToolButton::clicked, this, [this, path] { navigateTo(path); });
+        m_breadcrumbLayout->addWidget(button);
+        if (!last)
+        {
+            auto* separator = new QLabel(QStringLiteral("›"), m_breadcrumbBar);
+            m_breadcrumbLayout->addWidget(separator);
+        }
+    };
+
+    QString rootLabel = QDir::toNativeSeparators(root);
+    while (rootLabel.size() > 2 && rootLabel.endsWith(u'\\'))
+    {
+        rootLabel.chop(1);
+    }
+    addComponent(root, rootLabel, m_currentPath == root);
+
+    if (m_currentPath != root)
+    {
+        const QStringList parts = m_currentPath.mid(root.size()).split(u'/', Qt::SkipEmptyParts);
+        for (qsizetype index = 0; index < parts.size(); ++index)
+        {
+            accumulated = joinPath(accumulated, parts.at(index));
+            addComponent(accumulated, parts.at(index), index == parts.size() - 1);
+        }
+    }
+    m_breadcrumbLayout->addStretch(1);
+}
+
+void PanelWidget::selectByMask(const QString& mask)
+{
+    if (m_view->selectionModel() == nullptr)
+    {
+        return;
+    }
+    const QRegularExpression expression(
+        QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
+        QRegularExpression::CaseInsensitiveOption);
+    QItemSelection selection;
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        const QString name = m_model->nameView(m_model->index(row, FileTableModel::NameColumn)).toString();
+        if (expression.match(name).hasMatch())
+        {
+            selection.select(m_model->index(row, 0),
+                             m_model->index(row, FileTableModel::ColumnCount - 1));
+        }
+    }
+    m_view->selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+}
+
+void PanelWidget::invertSelection()
+{
+    if (m_view->selectionModel() == nullptr)
+    {
+        return;
+    }
+    QSet<int> selectedRows;
+    for (const QModelIndex& index : m_view->selectionModel()->selectedRows())
+    {
+        selectedRows.insert(index.row());
+    }
+    QItemSelection selection;
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        if (!selectedRows.contains(row))
+        {
+            selection.select(m_model->index(row, 0),
+                             m_model->index(row, FileTableModel::ColumnCount - 1));
+        }
+    }
+    m_view->selectionModel()->clearSelection();
+    m_view->selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+}
+
+void PanelWidget::selectAll()
+{
+    m_view->selectAll();
 }
 
 void PanelWidget::showQuickFilter()

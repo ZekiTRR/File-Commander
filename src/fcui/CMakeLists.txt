@@ -4,9 +4,12 @@ add_library(fcui STATIC
     include/fcui/ExternalPreviewer.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
+    include/fcui/FindDialog.h
+    include/fcui/HashDialog.h
     include/fcui/HexView.h
     include/fcui/IconService.h
     include/fcui/MainWindow.h
+    include/fcui/MultiRenameDialog.h
     include/fcui/OperationsModel.h
     include/fcui/OperationsPanel.h
     include/fcui/PanelTabs.h
@@ -19,8 +22,11 @@ add_library(fcui STATIC
     src/ExternalPreviewer.cpp
     src/FileTableModel.cpp
     src/FileItemDelegate.cpp
+    src/FindDialog.cpp
+    src/HashDialog.cpp
     src/HexView.cpp
     src/IconService.cpp
+    src/MultiRenameDialog.cpp
     src/OperationsModel.cpp
     src/OperationsPanel.cpp
     src/PanelTabs.cpp
@@ -31,6 +37,6 @@ add_library(fcui STATIC
     src/MainWindow.cpp)
 
 target_include_directories(fcui PUBLIC include)
-target_link_libraries(fcui PUBLIC fccore fcwin fcops Qt6::Widgets Qt6::Concurrent)
+target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch Qt6::Widgets Qt6::Concurrent)
 
 fc_set_project_options(fcui)

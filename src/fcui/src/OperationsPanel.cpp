@@ -2,6 +2,8 @@
 
 #include "fcui/OperationsModel.h"
 
+#include "fcops/Operation.h"
+
 #include <QApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -62,8 +64,37 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     auto* clearButton = new QPushButton(tr("Clear finished"), this);
     connect(clearButton, &QPushButton::clicked, m_model, &OperationsModel::clearFinished);
 
+    const auto selectedOperation = [this] -> Operation* {
+        const QModelIndex index = m_view->currentIndex();
+        return index.isValid() ? m_model->operationAt(index.row()) : nullptr;
+    };
+    auto* pauseButton = new QPushButton(tr("Pause"), this);
+    connect(pauseButton, &QPushButton::clicked, this, [selectedOperation] {
+        if (Operation* operation = selectedOperation())
+        {
+            operation->setPaused(true);
+        }
+    });
+    auto* resumeButton = new QPushButton(tr("Resume"), this);
+    connect(resumeButton, &QPushButton::clicked, this, [selectedOperation] {
+        if (Operation* operation = selectedOperation())
+        {
+            operation->setPaused(false);
+        }
+    });
+    auto* cancelButton = new QPushButton(tr("Cancel"), this);
+    connect(cancelButton, &QPushButton::clicked, this, [selectedOperation] {
+        if (Operation* operation = selectedOperation())
+        {
+            operation->requestCancel();
+        }
+    });
+
     auto* toolbar = new QHBoxLayout();
     toolbar->setContentsMargins(0, 0, 0, 0);
+    toolbar->addWidget(pauseButton);
+    toolbar->addWidget(resumeButton);
+    toolbar->addWidget(cancelButton);
     toolbar->addWidget(clearButton);
     toolbar->addStretch(1);
 

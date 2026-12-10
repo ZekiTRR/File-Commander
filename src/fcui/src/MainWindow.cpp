@@ -3,14 +3,18 @@
 #include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
+#include "fcui/FindDialog.h"
+#include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/FileTableModel.h"
+#include "fcui/MultiRenameDialog.h"
 #include "fcui/OperationsPanel.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/SettingsDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
+#include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
 
 #include <QAction>
@@ -104,6 +108,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
         }
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
+    connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
     connect(panel, &PanelWidget::contextMenuRequested, this, [this, panel](const QPoint& globalPosition) {
         win::showShellContextMenu(reinterpret_cast<void*>(winId()),
                                   globalPosition,
@@ -312,6 +317,147 @@ void MainWindow::renameSelected()
     m_rightTabs->refreshAll();
 }
 
+void MainWindow::createFile()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, tr("New File"), tr("Name:"), QLineEdit::Normal, QString(), &accepted);
+    if (!accepted || name.isEmpty())
+    {
+        return;
+    }
+    const QString path = QDir::cleanPath(m_activePanel->currentPath() + u'/' + name);
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+    {
+        QMessageBox::warning(
+            this, tr("New File"), tr("Could not create:\n%1").arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    file.close();
+    m_activePanel->refresh();
+}
+
+void MainWindow::openWithSelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    win::showOpenWithDialog(reinterpret_cast<void*>(winId()), paths);
+}
+
+void MainWindow::showProperties()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        return;
+    }
+    win::showPropertiesDialog(reinterpret_cast<void*>(winId()), paths);
+}
+
+void MainWindow::selectByMask()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    bool accepted = false;
+    const QString mask = QInputDialog::getText(
+        this, tr("Select by Mask"), tr("Mask:"), QLineEdit::Normal, QStringLiteral("*.*"), &accepted);
+    if (accepted && !mask.isEmpty())
+    {
+        m_activePanel->selectByMask(mask);
+    }
+}
+
+void MainWindow::invertSelection()
+{
+    if (m_activePanel)
+    {
+        m_activePanel->invertSelection();
+    }
+}
+
+void MainWindow::handleDrop(const QStringList& sources, const QString& targetDirectory, bool move)
+{
+    OperationRequest request;
+    request.type = move ? OperationType::Move : OperationType::Copy;
+    request.sources = sources;
+    request.targetDirectory = targetDirectory;
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::openFindDialog()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    auto* dialog = new FindDialog(m_activePanel->currentPath(), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &FindDialog::navigateRequested, this, [this](const QString& directory) {
+        if (m_activePanel)
+        {
+            m_activePanel->navigateTo(directory);
+        }
+    });
+    dialog->show();
+}
+
+void MainWindow::openMultiRename()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    MultiRenameDialog dialog(paths, this);
+    connect(&dialog, &MultiRenameDialog::renamed, this, [this] {
+        m_leftTabs->refreshAll();
+        m_rightTabs->refreshAll();
+    });
+    dialog.exec();
+}
+
+void MainWindow::openHashDialog()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    auto* dialog = new HashDialog(paths, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
 void MainWindow::createActions()
 {
     auto* backAction = new QAction(tr("Back"), this);
@@ -359,6 +505,10 @@ void MainWindow::createActions()
         }
     });
 
+    auto* orientationAction = new QAction(tr("Toggle Panel Arrangement"), this);
+    orientationAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")));
+    connect(orientationAction, &QAction::triggered, this, &MainWindow::toggleSplitOrientation);
+
     auto* copyAction = new QAction(tr("Copy to Other Panel"), this);
     copyAction->setShortcut(QKeySequence(Qt::Key_F5));
     connect(copyAction, &QAction::triggered, this, &MainWindow::copySelected);
@@ -387,6 +537,46 @@ void MainWindow::createActions()
     permanentDeleteAction->setShortcut(QKeySequence(QStringLiteral("Shift+Delete")));
     connect(permanentDeleteAction, &QAction::triggered, this, [this] { deleteSelected(true); });
 
+    auto* newFileAction = new QAction(tr("New File"), this);
+    newFileAction->setShortcut(QKeySequence(QStringLiteral("Shift+F4")));
+    connect(newFileAction, &QAction::triggered, this, &MainWindow::createFile);
+
+    auto* openWithAction = new QAction(tr("Open With..."), this);
+    connect(openWithAction, &QAction::triggered, this, &MainWindow::openWithSelected);
+
+    auto* propertiesAction = new QAction(tr("Properties"), this);
+    propertiesAction->setShortcut(QKeySequence(QStringLiteral("Alt+Return")));
+    connect(propertiesAction, &QAction::triggered, this, &MainWindow::showProperties);
+
+    auto* selectAllAction = new QAction(tr("Select All"), this);
+    selectAllAction->setShortcut(QKeySequence::SelectAll);
+    connect(selectAllAction, &QAction::triggered, this, [this] {
+        if (m_activePanel)
+        {
+            m_activePanel->selectAll();
+        }
+    });
+
+    auto* selectMaskAction = new QAction(tr("Select by Mask..."), this);
+    selectMaskAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+M")));
+    connect(selectMaskAction, &QAction::triggered, this, &MainWindow::selectByMask);
+
+    auto* invertAction = new QAction(tr("Invert Selection"), this);
+    invertAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
+    connect(invertAction, &QAction::triggered, this, &MainWindow::invertSelection);
+
+    auto* findAction = new QAction(tr("Find Files..."), this);
+    findAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F")));
+    connect(findAction, &QAction::triggered, this, &MainWindow::openFindDialog);
+
+    auto* multiRenameAction = new QAction(tr("Multi Rename..."), this);
+    multiRenameAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+M")));
+    connect(multiRenameAction, &QAction::triggered, this, &MainWindow::openMultiRename);
+
+    auto* hashAction = new QAction(tr("Calculate Hashes..."), this);
+    hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
+    connect(hashAction, &QAction::triggered, this, &MainWindow::openHashDialog);
+
     auto* quitAction = new QAction(tr("Quit"), this);
     quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quitAction, &QAction::triggered, this, &QWidget::close);
@@ -408,12 +598,26 @@ void MainWindow::createActions()
     fileMenu->addAction(moveAction);
     fileMenu->addSeparator();
     fileMenu->addAction(newFolderAction);
+    fileMenu->addAction(newFileAction);
     fileMenu->addAction(renameAction);
     fileMenu->addAction(deleteAction);
     fileMenu->addAction(permanentDeleteAction);
     fileMenu->addSeparator();
+    fileMenu->addAction(openWithAction);
+    fileMenu->addAction(propertiesAction);
+    fileMenu->addSeparator();
     fileMenu->addAction(settingsAction);
     fileMenu->addAction(quitAction);
+
+    QMenu* selectionMenu = menuBar()->addMenu(tr("&Selection"));
+    selectionMenu->addAction(selectAllAction);
+    selectionMenu->addAction(selectMaskAction);
+    selectionMenu->addAction(invertAction);
+
+    QMenu* toolsMenu = menuBar()->addMenu(tr("&Tools"));
+    toolsMenu->addAction(findAction);
+    toolsMenu->addAction(multiRenameAction);
+    toolsMenu->addAction(hashAction);
 
     QMenu* navigationMenu = menuBar()->addMenu(tr("&Navigation"));
     navigationMenu->addAction(backAction);
@@ -422,6 +626,7 @@ void MainWindow::createActions()
     navigationMenu->addAction(refreshAction);
     navigationMenu->addSeparator();
     navigationMenu->addAction(addressAction);
+    navigationMenu->addAction(orientationAction);
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->addAction(aboutAction);
@@ -464,6 +669,9 @@ void MainWindow::restoreSession()
     {
         m_splitter->restoreState(splitterState);
     }
+    const auto orientation = static_cast<Qt::Orientation>(
+        settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
+    m_splitter->setOrientation(orientation);
 
     const auto restoreSide = [&settings](const char* tabsKey, const char* activeKey, PanelTabs* tabs) {
         const QStringList paths =
@@ -486,6 +694,14 @@ void MainWindow::restoreSession()
     {
         panel->focusView();
     }
+}
+
+void MainWindow::toggleSplitOrientation()
+{
+    const Qt::Orientation orientation =
+        m_splitter->orientation() == Qt::Horizontal ? Qt::Vertical : Qt::Horizontal;
+    m_splitter->setOrientation(orientation);
+    Settings::instance().setValue(QStringLiteral("layout/orientation"), static_cast<int>(orientation));
 }
 
 void MainWindow::openSettings()

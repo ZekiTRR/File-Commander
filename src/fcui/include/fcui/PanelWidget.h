@@ -6,6 +6,7 @@
 
 class QFileSystemWatcher;
 class QComboBox;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QModelIndex;
@@ -21,8 +22,8 @@ class DirectoryTree;
 class FileTableModel;
 class IconService;
 
-// One file panel: navigation toolbar, quick filter, optional directory tree,
-// table view and status.
+// One file panel: navigation toolbar with breadcrumbs, quick filter, optional
+// directory tree, table view and status.
 class PanelWidget final : public QWidget
 {
     Q_OBJECT
@@ -43,11 +44,15 @@ public slots:
     void goUp();
     void refresh();
     void focusAddressBar();
+    void selectByMask(const QString& mask);
+    void invertSelection();
+    void selectAll();
 
 signals:
     void pathChanged(const QString& path, int itemCount);
     void switchPanelRequested();
     void contextMenuRequested(const QPoint& globalPosition);
+    void dropRequested(const QStringList& sources, const QString& targetDirectory, bool move);
 
 private:
     void navigate(const QString& path, bool recordHistory);
@@ -56,6 +61,9 @@ private:
     void recordHistoryEntry(const QString& path);
     void recordRecentDirectory(const QString& path);
     void updateNavigationButtons();
+    void updateBreadcrumbs();
+    void showAddressEdit();
+    void hideAddressEdit();
     void showQuickFilter();
     void hideQuickFilter();
     void showContextMenu(const QPoint& viewportPosition);
@@ -68,6 +76,8 @@ private:
 
     QLineEdit* m_pathEdit = nullptr;
     QLineEdit* m_filterEdit = nullptr;
+    QWidget* m_breadcrumbBar = nullptr;
+    QHBoxLayout* m_breadcrumbLayout = nullptr;
     QTableView* m_view = nullptr;
     DirectoryTree* m_tree = nullptr;
     QSplitter* m_contentSplitter = nullptr;

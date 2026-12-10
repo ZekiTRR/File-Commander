@@ -2,12 +2,16 @@
 
 #include "fccore/NameUtils.h"
 #include "fccore/NaturalCompare.h"
+#include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
 
 #include <QApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QIcon>
+#include <QMimeData>
 #include <QStyle>
+#include <QUrl>
 
 #include <algorithm>
 #include <array>
@@ -374,6 +378,47 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     default:
         return {};
     }
+}
+
+Qt::ItemFlags FileTableModel::flags(const QModelIndex& index) const
+{
+    Qt::ItemFlags result = QAbstractTableModel::flags(index);
+    if (index.isValid())
+    {
+        result |= Qt::ItemIsDragEnabled;
+    }
+    return result;
+}
+
+QStringList FileTableModel::mimeTypes() const
+{
+    return {QStringLiteral("text/uri-list")};
+}
+
+QMimeData* FileTableModel::mimeData(const QModelIndexList& indexes) const
+{
+    QList<QUrl> urls;
+    for (const QModelIndex& index : indexes)
+    {
+        if (!index.isValid() || index.column() != NameColumn)
+        {
+            continue;
+        }
+        const QString path = joinPath(m_directory, nameView(index).toString());
+        urls.append(QUrl::fromLocalFile(QDir::toNativeSeparators(path)));
+    }
+    if (urls.isEmpty())
+    {
+        return nullptr;
+    }
+    auto* mimeData = new QMimeData();
+    mimeData->setUrls(urls);
+    return mimeData;
+}
+
+Qt::DropActions FileTableModel::supportedDragActions() const
+{
+    return Qt::CopyAction | Qt::MoveAction;
 }
 
 int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsIndex, int column) const noexcept

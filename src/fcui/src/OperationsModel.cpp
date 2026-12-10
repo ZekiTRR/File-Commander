@@ -202,4 +202,13 @@ void OperationsModel::clearFinished()
     m_queue->clearFinished();
 }
 
+Operation* OperationsModel::operationAt(int row) const
+{
+    if (row < 0 || row >= static_cast<int>(m_operations.size()))
+    {
+        return nullptr;
+    }
+    return m_operations.at(row);
+}
+
 } // namespace fc

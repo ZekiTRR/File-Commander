@@ -1,6 +1,9 @@
 add_library(fcwin STATIC
+    include/fcwin/Hash.h
     src/DirectoryReader.cpp
     src/FileOps.cpp
+    src/Hash.cpp
+    src/ShellActions.cpp
     src/ShellContextMenu.cpp
     src/ShellIcons.cpp)
 
