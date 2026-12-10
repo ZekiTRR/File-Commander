@@ -1,11 +1,15 @@
 #include "fcui/MainWindow.h"
 
+#include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
 #include "fcui/IconService.h"
+#include "fcui/FileTableModel.h"
 #include "fcui/OperationsPanel.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/SettingsDialog.h"
+#include "fcui/ThemeManager.h"
 #include "fcwin/ShellContextMenu.h"
 
 #include <QAction>
@@ -107,6 +111,8 @@ void MainWindow::createOperationsDock()
 
 void MainWindow::connectPanel(PanelWidget* panel)
 {
+    panel->model()->setShowHidden(
+        Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int count) {
         statusBar()->showMessage(tr("%n item(s)", nullptr, count));
         if (panel == m_activePanel)
@@ -235,15 +241,20 @@ void MainWindow::deleteSelected(bool permanent)
     }
     if (permanent)
     {
-        const auto answer = QMessageBox::question(
-            this,
-            tr("Delete Permanently"),
-            tr("Permanently delete %1 item(s)? This cannot be undone.").arg(sources.size()),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        const bool confirm =
+            Settings::instance().value(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), true).toBool();
+        if (confirm)
         {
-            return;
+            const auto answer = QMessageBox::question(
+                this,
+                tr("Delete Permanently"),
+                tr("Permanently delete %1 item(s)? This cannot be undone.").arg(sources.size()),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+            if (answer != QMessageBox::Yes)
+            {
+                return;
+            }
         }
     }
     OperationRequest request;
@@ -377,6 +388,10 @@ void MainWindow::createActions()
     quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quitAction, &QAction::triggered, this, &QWidget::close);
 
+    auto* settingsAction = new QAction(tr("Settings..."), this);
+    settingsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+    connect(settingsAction, &QAction::triggered, this, &MainWindow::openSettings);
+
     auto* aboutAction = new QAction(tr("About FileCommander"), this);
     connect(aboutAction, &QAction::triggered, this, [this] {
         QMessageBox::about(this,
@@ -393,6 +408,7 @@ void MainWindow::createActions()
     fileMenu->addAction(deleteAction);
     fileMenu->addAction(permanentDeleteAction);
     fileMenu->addSeparator();
+    fileMenu->addAction(settingsAction);
     fileMenu->addAction(quitAction);
 
     QMenu* navigationMenu = menuBar()->addMenu(tr("&Navigation"));
@@ -413,6 +429,27 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.setValue(QStringLiteral("mainWindow/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("mainWindow/splitter"), m_splitter->saveState());
     QMainWindow::closeEvent(event);
+}
+
+void MainWindow::openSettings()
+{
+    SettingsDialog dialog(this);
+    connect(&dialog, &SettingsDialog::settingsApplied, this, &MainWindow::applySettings);
+    dialog.exec();
+}
+
+void MainWindow::applySettings()
+{
+    const bool showHidden =
+        Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
+    for (PanelTabs* tabs : {m_leftTabs, m_rightTabs})
+    {
+        for (PanelWidget* panel : tabs->panels())
+        {
+            panel->model()->setShowHidden(showHidden);
+            panel->refresh();
+        }
+    }
 }
 
 bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)

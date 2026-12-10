@@ -1,7 +1,9 @@
 add_library(fccore STATIC
+    include/fccore/Settings.h
     src/DirectorySnapshot.cpp
     src/NaturalCompare.cpp
-    src/PathUtils.cpp)
+    src/PathUtils.cpp
+    src/Settings.cpp)
 
 target_include_directories(fccore PUBLIC include)
 target_link_libraries(fccore PUBLIC Qt6::Core)

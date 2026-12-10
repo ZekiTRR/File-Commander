@@ -1,12 +1,14 @@
 #include "fcui/PanelWidget.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
 #include "fcwin/DirectoryReader.h"
 
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileSystemWatcher>
@@ -15,8 +17,11 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QShortcut>
 #include <QSplitter>
+#include <QSignalBlocker>
+#include <QStorageInfo>
 #include <QStyle>
 #include <QTableView>
 #include <QTimer>
@@ -74,8 +79,19 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeButton->setCheckable(true);
     m_treeButton->setAutoRaise(true);
 
+    m_driveCombo = new QComboBox(this);
+    m_driveCombo->setMinimumWidth(140);
+    m_driveCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    populateDrives();
+
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
+
+    m_bookmarksButton = new QToolButton(this);
+    m_bookmarksButton->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+    m_bookmarksButton->setToolTip(tr("Bookmarks (Ctrl+D adds the current folder)"));
+    m_bookmarksButton->setAutoRaise(true);
+    connect(m_bookmarksButton, &QToolButton::clicked, this, &PanelWidget::showBookmarksMenu);
 
     m_filterEdit = new QLineEdit(this);
     m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
@@ -89,7 +105,9 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(m_upButton);
     toolbar->addWidget(refreshButton);
     toolbar->addWidget(m_treeButton);
+    toolbar->addWidget(m_driveCombo);
     toolbar->addWidget(m_pathEdit, 1);
+    toolbar->addWidget(m_bookmarksButton);
 
     m_model = new FileTableModel(this);
     m_view = new QTableView(this);
@@ -150,6 +168,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     connect(refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
     connect(m_treeButton, &QToolButton::toggled, this, &PanelWidget::setTreeVisible);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
+    connect(m_driveCombo, &QComboBox::activated, this, [this](int index) {
+        const QString root = m_driveCombo->itemData(index).toString();
+        if (!root.isEmpty())
+        {
+            navigateTo(root);
+        }
+    });
     connect(m_view, &QAbstractItemView::activated, this, &PanelWidget::activateIndex);
     connect(m_view, &QWidget::customContextMenuRequested, this, &PanelWidget::showContextMenu);
     connect(m_tree, &DirectoryTree::pathActivated, this, &PanelWidget::navigateTo);
@@ -179,6 +204,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* treeShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
     treeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(treeShortcut, &QShortcut::activated, this, [this] { setTreeVisible(!m_tree->isVisible()); });
+
+    auto* bookmarkShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+D")), this);
+    bookmarkShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(bookmarkShortcut, &QShortcut::activated, this, &PanelWidget::addBookmark);
 
     // QFileSystemWatcher is ReadDirectoryChangesW-backed on Windows; reloads
     // are debounced because one change often produces several notifications.
@@ -244,6 +273,7 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     }
     m_currentPath = path;
     m_pathEdit->setText(QDir::toNativeSeparators(path));
+    updateDriveSelection();
     m_filterEdit->clear(); // resets the model filter through textChanged
     m_filterEdit->hide();
     if (recordHistory)
@@ -335,6 +365,71 @@ void PanelWidget::showContextMenu(const QPoint& viewportPosition)
         m_view->selectRow(index.row());
     }
     emit contextMenuRequested(m_view->viewport()->mapToGlobal(viewportPosition));
+}
+
+void PanelWidget::populateDrives()
+{
+    m_driveCombo->clear();
+    const QIcon driveIcon = style()->standardIcon(QStyle::SP_DriveHDIcon);
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (!storage.isValid() || !storage.isReady())
+        {
+            continue;
+        }
+        const QString root = QDir::fromNativeSeparators(storage.rootPath());
+        QString label = storage.displayName();
+        if (label.isEmpty())
+        {
+            label = root;
+        }
+        m_driveCombo->addItem(driveIcon, QStringLiteral("%1 (%2)").arg(label, root), root);
+    }
+}
+
+void PanelWidget::updateDriveSelection()
+{
+    const int index = m_driveCombo->findData(rootPathOf(m_currentPath));
+    if (index >= 0)
+    {
+        const QSignalBlocker blocker(m_driveCombo);
+        m_driveCombo->setCurrentIndex(index);
+    }
+}
+
+void PanelWidget::showBookmarksMenu()
+{
+    QMenu menu(this);
+    const QStringList bookmarks =
+        Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    for (const QString& bookmark : bookmarks)
+    {
+        QAction* action = menu.addAction(QDir::toNativeSeparators(bookmark));
+        connect(action, &QAction::triggered, this, [this, bookmark] { navigateTo(bookmark); });
+    }
+    if (!bookmarks.isEmpty())
+    {
+        menu.addSeparator();
+    }
+    QAction* addAction = menu.addAction(tr("Add Current Folder"));
+    connect(addAction, &QAction::triggered, this, &PanelWidget::addBookmark);
+    menu.exec(m_bookmarksButton->mapToGlobal(QPoint(0, m_bookmarksButton->height())));
+}
+
+void PanelWidget::addBookmark()
+{
+    if (m_currentPath.isEmpty())
+    {
+        return;
+    }
+    Settings& settings = Settings::instance();
+    QStringList bookmarks = settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    if (bookmarks.contains(m_currentPath))
+    {
+        return;
+    }
+    bookmarks.append(m_currentPath);
+    settings.setValue(QLatin1String(settingsKey::navigationBookmarks), bookmarks);
 }
 
 void PanelWidget::recordHistoryEntry(const QString& path)

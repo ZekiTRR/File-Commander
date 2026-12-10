@@ -34,6 +34,8 @@ private:
     [[nodiscard]] PanelWidget* otherPanel() const;
     void switchPanel(PanelWidget* from);
     void updateWindowTitle();
+    void openSettings();
+    void applySettings();
 
     void copySelected();
     void moveSelected();

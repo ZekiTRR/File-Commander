@@ -1,5 +1,8 @@
 #include "fcui/MainWindow.h"
 
+#include "fccore/Settings.h"
+#include "fcui/ThemeManager.h"
+
 #include <QApplication>
 
 int main(int argc, char* argv[])
@@ -8,6 +11,10 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+
+    fc::Settings::instance().initialize();
+    fc::ThemeManager::initialize();
+    fc::ThemeManager::applyFromSettings();
 
     fc::MainWindow window;
     window.show();

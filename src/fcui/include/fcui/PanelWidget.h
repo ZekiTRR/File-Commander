@@ -5,6 +5,7 @@
 #include <QWidget>
 
 class QFileSystemWatcher;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QModelIndex;
@@ -57,6 +58,10 @@ private:
     void hideQuickFilter();
     void showContextMenu(const QPoint& viewportPosition);
     void setTreeVisible(bool visible);
+    void populateDrives();
+    void updateDriveSelection();
+    void showBookmarksMenu();
+    void addBookmark();
 
     QLineEdit* m_pathEdit = nullptr;
     QLineEdit* m_filterEdit = nullptr;
@@ -65,10 +70,12 @@ private:
     QSplitter* m_contentSplitter = nullptr;
     FileTableModel* m_model = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QComboBox* m_driveCombo = nullptr;
     QToolButton* m_backButton = nullptr;
     QToolButton* m_forwardButton = nullptr;
     QToolButton* m_upButton = nullptr;
     QToolButton* m_treeButton = nullptr;
+    QToolButton* m_bookmarksButton = nullptr;
     QObject* m_watcher = nullptr;
     QFileSystemWatcher* m_directoryWatcher = nullptr;
     QTimer* m_reloadTimer = nullptr;

@@ -9,6 +9,8 @@ add_library(fcui STATIC
     include/fcui/OperationsPanel.h
     include/fcui/PanelTabs.h
     include/fcui/PanelWidget.h
+    include/fcui/SettingsDialog.h
+    include/fcui/ThemeManager.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
     src/FileTableModel.cpp
@@ -18,6 +20,8 @@ add_library(fcui STATIC
     src/OperationsPanel.cpp
     src/PanelTabs.cpp
     src/PanelWidget.cpp
+    src/SettingsDialog.cpp
+    src/ThemeManager.cpp
     src/MainWindow.cpp)
 
 target_include_directories(fcui PUBLIC include)

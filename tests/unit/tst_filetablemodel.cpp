@@ -11,6 +11,7 @@ struct TestEntry
     const char16_t* name;
     bool directory;
     std::uint64_t size;
+    std::uint32_t attributes = 0;
 };
 
 fc::DirectorySnapshotPtr makeSnapshot(const std::vector<TestEntry>& items)
@@ -24,6 +25,7 @@ fc::DirectorySnapshotPtr makeSnapshot(const std::vector<TestEntry>& items)
         entry.nameOffset = static_cast<std::uint32_t>(names.size());
         entry.nameLength = static_cast<std::uint16_t>(name.size());
         entry.size = item.size;
+        entry.attributes = item.attributes;
         entry.kind = item.directory ? fc::EntryKind::Directory : fc::EntryKind::File;
         names.insert(names.end(), name.utf16(), name.utf16() + name.size());
         entries.push_back(entry);
@@ -38,7 +40,8 @@ std::vector<TestEntry> sampleItems()
             {u"gamma.log", false, 30},
             {u"subdir", true, 0},
             {u"Alpha2.txt", false, 20},
-            {u"alpha10.txt", false, 25}};
+            {u"alpha10.txt", false, 25},
+            {u"hidden.dat", false, 5, 0x2}};
 }
 
 QString nameAt(const fc::FileTableModel& model, int row)
@@ -54,6 +57,7 @@ class FileTableModelTest final : public QObject
 
 private slots:
     void filtersByName();
+    void hidesHiddenEntries();
     void sortsDirectoriesFirst();
     void sortsBySize();
 };
@@ -72,6 +76,19 @@ void FileTableModelTest::filtersByName()
     }
 
     model.setFilter(QString());
+    QCOMPARE(model.rowCount(), 6);
+}
+
+void FileTableModelTest::hidesHiddenEntries()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    QCOMPARE(model.rowCount(), 6); // hidden.dat is filtered by default
+
+    model.setShowHidden(true);
+    QCOMPARE(model.rowCount(), 7);
+
+    model.setShowHidden(false);
     QCOMPARE(model.rowCount(), 6);
 }
 

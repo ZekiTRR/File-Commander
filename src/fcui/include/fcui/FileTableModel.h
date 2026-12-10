@@ -38,6 +38,8 @@ public:
     [[nodiscard]] QString directory() const;
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
+    void setShowHidden(bool show);
+    [[nodiscard]] bool showHidden() const;
     [[nodiscard]] QStringView nameView(const QModelIndex& index) const noexcept;
     [[nodiscard]] const Entry* entryAt(const QModelIndex& index) const noexcept;
 
@@ -60,6 +62,7 @@ private:
     DirectorySnapshotPtr m_snapshot;
     QString m_directory;
     QString m_filter;
+    bool m_showHidden = false;
     std::vector<std::uint32_t> m_order;
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)

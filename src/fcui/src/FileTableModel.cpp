@@ -146,13 +146,35 @@ QString FileTableModel::filter() const
     return m_filter;
 }
 
+void FileTableModel::setShowHidden(bool show)
+{
+    if (m_showHidden == show)
+    {
+        return;
+    }
+    beginResetModel();
+    m_showHidden = show;
+    rebuildUnsafe();
+    endResetModel();
+}
+
+bool FileTableModel::showHidden() const
+{
+    return m_showHidden;
+}
+
 bool FileTableModel::matchesFilter(std::uint32_t entryIndex) const
 {
+    const Entry& entry = m_snapshot->entries()[entryIndex];
+    if (!m_showHidden && (entry.attributes & attributeHidden) != 0)
+    {
+        return false;
+    }
     if (m_filter.isEmpty())
     {
         return true;
     }
-    return m_snapshot->nameAt(entryIndex).contains(QStringView(m_filter), Qt::CaseInsensitive);
+    return m_snapshot->name(entry).contains(QStringView(m_filter), Qt::CaseInsensitive);
 }
 
 void FileTableModel::fillOrder()
