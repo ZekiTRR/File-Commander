@@ -44,6 +44,7 @@ enable_testing()
 
 add_subdirectory(src/fccore)
 add_subdirectory(src/fcwin)
+add_subdirectory(src/fcops)
 add_subdirectory(src/fcui)
 add_subdirectory(apps/filecommander)
 add_subdirectory(tests)

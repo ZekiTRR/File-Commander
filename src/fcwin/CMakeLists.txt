@@ -1,5 +1,6 @@
 add_library(fcwin STATIC
     src/DirectoryReader.cpp
+    src/FileOps.cpp
     src/ShellIcons.cpp)
 
 target_include_directories(fcwin PUBLIC include)

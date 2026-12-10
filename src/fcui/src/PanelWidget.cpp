@@ -149,6 +149,22 @@ FileTableModel* PanelWidget::model() const noexcept
     return m_model;
 }
 
+QStringList PanelWidget::selectedPaths() const
+{
+    QStringList paths;
+    if (m_view->selectionModel() == nullptr)
+    {
+        return paths;
+    }
+    const QModelIndexList rows = m_view->selectionModel()->selectedRows();
+    paths.reserve(rows.size());
+    for (const QModelIndex& index : rows)
+    {
+        paths.append(QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(index).toString())));
+    }
+    return paths;
+}
+
 void PanelWidget::focusView()
 {
     m_view->setFocus(Qt::OtherFocusReason);

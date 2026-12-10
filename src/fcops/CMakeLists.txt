@@ -1,0 +1,10 @@
+add_library(fcops STATIC
+    include/fcops/Operation.h
+    include/fcops/OperationQueue.h
+    src/Operation.cpp
+    src/OperationQueue.cpp)
+
+target_include_directories(fcops PUBLIC include)
+target_link_libraries(fcops PUBLIC fccore fcwin Qt6::Core Qt6::Concurrent)
+
+fc_set_project_options(fcops)

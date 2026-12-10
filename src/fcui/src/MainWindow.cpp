@@ -1,12 +1,20 @@
 #include "fcui/MainWindow.h"
 
+#include "fcops/Operation.h"
+#include "fcops/OperationQueue.h"
 #include "fcui/IconService.h"
+#include "fcui/OperationsPanel.h"
 #include "fcui/PanelWidget.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
+#include <QDockWidget>
+#include <QFile>
+#include <QFileInfo>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -20,6 +28,8 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
     m_icons = new IconService(this);
+    m_queue = new OperationQueue(this);
+    createOperationsDock();
 
     m_splitter = new QSplitter(Qt::Horizontal, this);
     m_leftPanel = new PanelWidget(m_icons, m_splitter);
@@ -83,6 +93,19 @@ void MainWindow::openPath(const QString& path)
     m_activePanel->navigateTo(path);
 }
 
+void MainWindow::createOperationsDock()
+{
+    auto* dock = new QDockWidget(tr("Operations"), this);
+    dock->setObjectName(QStringLiteral("operationsDock"));
+    dock->setWidget(new OperationsPanel(m_queue, dock));
+    addDockWidget(Qt::BottomDockWidgetArea, dock);
+
+    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) {
+        m_leftPanel->refresh();
+        m_rightPanel->refresh();
+    });
+}
+
 PanelWidget* MainWindow::panelForWidget(QWidget* widget) const
 {
     for (QWidget* current = widget; current != nullptr; current = current->parentWidget())
@@ -138,6 +161,30 @@ void MainWindow::createActions()
     addressAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+L")));
     connect(addressAction, &QAction::triggered, this, [this] { m_activePanel->focusAddressBar(); });
 
+    auto* copyAction = new QAction(tr("Copy to Other Panel"), this);
+    copyAction->setShortcut(QKeySequence(Qt::Key_F5));
+    connect(copyAction, &QAction::triggered, this, &MainWindow::copySelected);
+
+    auto* moveAction = new QAction(tr("Move to Other Panel"), this);
+    moveAction->setShortcut(QKeySequence(Qt::Key_F6));
+    connect(moveAction, &QAction::triggered, this, &MainWindow::moveSelected);
+
+    auto* newFolderAction = new QAction(tr("New Folder"), this);
+    newFolderAction->setShortcut(QKeySequence(Qt::Key_F7));
+    connect(newFolderAction, &QAction::triggered, this, &MainWindow::createFolder);
+
+    auto* renameAction = new QAction(tr("Rename"), this);
+    renameAction->setShortcut(QKeySequence(Qt::Key_F2));
+    connect(renameAction, &QAction::triggered, this, &MainWindow::renameSelected);
+
+    auto* deleteAction = new QAction(tr("Delete to Recycle Bin"), this);
+    deleteAction->setShortcuts({QKeySequence(Qt::Key_F8), QKeySequence(QKeySequence::Delete)});
+    connect(deleteAction, &QAction::triggered, this, [this] { deleteSelected(false); });
+
+    auto* permanentDeleteAction = new QAction(tr("Delete Permanently"), this);
+    permanentDeleteAction->setShortcut(QKeySequence(QStringLiteral("Shift+Delete")));
+    connect(permanentDeleteAction, &QAction::triggered, this, [this] { deleteSelected(true); });
+
     auto* quitAction = new QAction(tr("Quit"), this);
     quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quitAction, &QAction::triggered, this, &QWidget::close);
@@ -150,6 +197,14 @@ void MainWindow::createActions()
     });
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
+    fileMenu->addAction(copyAction);
+    fileMenu->addAction(moveAction);
+    fileMenu->addSeparator();
+    fileMenu->addAction(newFolderAction);
+    fileMenu->addAction(renameAction);
+    fileMenu->addAction(deleteAction);
+    fileMenu->addAction(permanentDeleteAction);
+    fileMenu->addSeparator();
     fileMenu->addAction(quitAction);
 
     QMenu* navigationMenu = menuBar()->addMenu(tr("&Navigation"));
@@ -162,6 +217,107 @@ void MainWindow::createActions()
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->addAction(aboutAction);
+}
+
+void MainWindow::copySelected()
+{
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Copy;
+    request.sources = sources;
+    request.targetDirectory = otherPanel(m_activePanel)->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::moveSelected()
+{
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Move;
+    request.sources = sources;
+    request.targetDirectory = otherPanel(m_activePanel)->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::deleteSelected(bool permanent)
+{
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (permanent)
+    {
+        const auto answer = QMessageBox::question(
+            this,
+            tr("Delete Permanently"),
+            tr("Permanently delete %1 item(s)? This cannot be undone.").arg(sources.size()),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
+    OperationRequest request;
+    request.type = permanent ? OperationType::Delete : OperationType::Recycle;
+    request.sources = sources;
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::createFolder()
+{
+    bool accepted = false;
+    const QString name = QInputDialog::getText(
+        this, tr("New Folder"), tr("Name:"), QLineEdit::Normal, tr("New folder"), &accepted);
+    if (!accepted || name.isEmpty())
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::CreateDirectory;
+    request.sources = {QDir::cleanPath(m_activePanel->currentPath() + u'/' + name)};
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::renameSelected()
+{
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
+        return;
+    }
+    const QFileInfo info(paths.first());
+    bool accepted = false;
+    const QString newName = QInputDialog::getText(
+        this, tr("Rename"), tr("New name:"), QLineEdit::Normal, info.fileName(), &accepted);
+    if (!accepted || newName.isEmpty() || newName == info.fileName())
+    {
+        return;
+    }
+    const QString target = QDir(info.absolutePath()).filePath(newName);
+    if (!QFile::rename(info.absoluteFilePath(), target))
+    {
+        QMessageBox::warning(
+            this, tr("Rename"), tr("Could not rename:\n%1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
+        return;
+    }
+    m_leftPanel->refresh();
+    m_rightPanel->refresh();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

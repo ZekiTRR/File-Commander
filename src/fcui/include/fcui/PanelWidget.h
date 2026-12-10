@@ -26,6 +26,7 @@ public:
 
     [[nodiscard]] QString currentPath() const;
     [[nodiscard]] FileTableModel* model() const noexcept;
+    [[nodiscard]] QStringList selectedPaths() const;
     void focusView();
 
 public slots:

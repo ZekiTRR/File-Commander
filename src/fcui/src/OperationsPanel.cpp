@@ -1,0 +1,91 @@
+#include "fcui/OperationsPanel.h"
+
+#include "fcui/OperationsModel.h"
+
+#include <QApplication>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QPainter>
+#include <QPushButton>
+#include <QStyledItemDelegate>
+#include <QTableView>
+#include <QVBoxLayout>
+
+namespace fc {
+namespace {
+
+class OperationProgressDelegate final : public QStyledItemDelegate
+{
+public:
+    explicit OperationProgressDelegate(QObject* parent = nullptr)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        if (index.column() != OperationsModel::ProgressColumn)
+        {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
+
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, index);
+        opt.text.clear();
+        const QWidget* widget = opt.widget;
+        QStyle* style = widget != nullptr ? widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
+
+        const int percent = index.data(OperationsModel::ProgressRole).toInt();
+        QRect bar = opt.rect.adjusted(4, 4, -4, -4);
+        painter->save();
+        painter->setPen(opt.palette.color(QPalette::Mid));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRect(bar);
+        QRect fill = bar.adjusted(1, 1, -1, -1);
+        fill.setWidth(fill.width() * percent / 100);
+        painter->fillRect(fill, opt.palette.brush(QPalette::Highlight));
+        painter->setPen(opt.palette.color(QPalette::Text));
+        painter->drawText(opt.rect, Qt::AlignCenter, QString::number(percent) + u'%');
+        painter->restore();
+    }
+};
+
+} // namespace
+
+OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
+    : QWidget(parent)
+{
+    m_model = new OperationsModel(queue, this);
+
+    auto* clearButton = new QPushButton(tr("Clear finished"), this);
+    connect(clearButton, &QPushButton::clicked, m_model, &OperationsModel::clearFinished);
+
+    auto* toolbar = new QHBoxLayout();
+    toolbar->setContentsMargins(0, 0, 0, 0);
+    toolbar->addWidget(clearButton);
+    toolbar->addStretch(1);
+
+    m_view = new QTableView(this);
+    m_view->setModel(m_model);
+    m_view->setItemDelegate(new OperationProgressDelegate(m_view));
+    m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_view->setShowGrid(false);
+    m_view->setWordWrap(false);
+    m_view->verticalHeader()->hide();
+    m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 8);
+    m_view->horizontalHeader()->setSectionResizeMode(OperationsModel::TitleColumn, QHeaderView::Stretch);
+    m_view->setColumnWidth(OperationsModel::ProgressColumn, 160);
+    m_view->setColumnWidth(OperationsModel::StatusColumn, 110);
+    m_view->setColumnWidth(OperationsModel::SpeedColumn, 110);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(4, 4, 4, 4);
+    layout->addLayout(toolbar);
+    layout->addWidget(m_view, 1);
+}
+
+} // namespace fc
