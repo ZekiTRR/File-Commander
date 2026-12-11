@@ -58,7 +58,8 @@ struct FileIndexQuery
 // Files only: regular files (and symlinks to files) are indexed, matching
 // SearchEngine's walk. Directories are never indexed, so a query can never
 // return one -- callers that also need directory matches must fall back to
-// a live search for those.
+// a live search for those. The recursive directory reader's safety cap
+// (250k entries, directories included) bounds one rebuild/update.
 //
 // The object must live on the GUI thread: rebuild/update signals are queued
 // there. At most one rebuild/update runs at a time; calls made while
@@ -90,7 +91,7 @@ public:
     [[nodiscard]] QString databasePath() const;
     [[nodiscard]] bool isBusy() const;
 
-    // Rebuilds from scratch and update()s are ignored while busy.
+    // Rebuilds the index from scratch on a worker thread.
     void rebuildAsync();
     void updateAsync();
 

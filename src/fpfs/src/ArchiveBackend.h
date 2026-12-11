@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace fc::detail {
@@ -18,6 +19,15 @@ struct EntryLocation
     std::uint64_t dataOffset = 0;  // TAR/ISO/GZ: offset of the payload in the archive data
     std::uint64_t size = 0;        // TAR/ISO/GZ: stored payload size
     std::uint32_t entryIndex = 0;  // ZIP/RAR/CAB: 0-based index in the archive's entry sequence
+    // ISO9660 multi-extent files: concatenated (offset, length) extents in
+    // order. When non-empty, dataOffset/size describe the first extent/total
+    // and read() must concatenate the extents.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> extents;
+    // ISO9660 Rock Ridge symbolic links: the payload is not stored in the
+    // image; read() returns symlinkTarget (the link target, UTF-8) instead
+    // and size holds the target's byte length. False for other backends.
+    bool isSymlink = false;
+    QByteArray symlinkTarget;
 };
 
 struct BackendEntry
@@ -54,6 +64,24 @@ struct OpenedArchive
 [[nodiscard]] std::expected<OpenedArchive, QString> openGzArchive(const QString& archivePath);
 [[nodiscard]] std::expected<OpenedArchive, QString> openIsoArchive(const QString& archivePath);
 [[nodiscard]] std::expected<OpenedArchive, QString> openCabArchive(const QString& archivePath);
-[[nodiscard]] std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath);
+[[nodiscard]] std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath, const QString& password);
+// 7Z/XZ/BZIP2/LZMA reading and encrypted-ZIP reading via vendored libarchive.
+[[nodiscard]] std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archivePath,
+                                                                          const QString& password);
+
+// ZIP creation honoring a compression level (-1 = default, 0 = store,
+// 1..9). Implemented in ZipWriter.cpp next to createZip/addToZip.
+[[nodiscard]] std::expected<void, QString> createZipArchive(const QString& archivePath,
+                                                            const QStringList& sourcePaths, int compressionLevel,
+                                                            bool recursive);
+// TAR / TAR.GZ creation (options.password ignored for tar formats).
+[[nodiscard]] std::expected<void, QString> createTarArchive(const QString& archivePath,
+                                                            const QStringList& sourcePaths, bool gzip,
+                                                            int compressionLevel, bool recursive);
+// libarchive-backed creation: encrypted ZIP (AES-256 or ZipCrypto) and 7Z
+// (stored). Used when a password is set or the format is SevenZip.
+[[nodiscard]] std::expected<void, QString> createLibarchiveArchive(const QString& archivePath,
+                                                                   const QStringList& sourcePaths,
+                                                                   const CreateArchiveOptions& options);
 
 }  // namespace fc::detail

@@ -1,3 +1,5 @@
+#include "ArchiveBackend.h"
+
 #include "fpfs/ArchiveProvider.h"
 
 #include "fccore/PathUtils.h"
@@ -86,6 +88,11 @@ public:
         return {};
     }
 
+    void setCompressionLevel(int level)
+    {
+        m_level = level;
+    }
+
     std::expected<void, QString> beginAppend(std::FILE* file, mz_uint64 existingSize)
     {
         if (mz_zip_reader_init_cfile(&m_archive, file, existingSize, 0) == 0) {
@@ -129,8 +136,10 @@ public:
         if (size < 0 || _fseeki64(file.get(), 0, SEEK_SET) != 0) {
             return std::unexpected(QStringLiteral("Cannot determine size of %1").arg(entry.diskPath));
         }
+        const mz_uint levelAndFlags =
+            m_level < 0 ? static_cast<mz_uint>(MZ_DEFAULT_COMPRESSION) : static_cast<mz_uint>(m_level);
         if (mz_zip_writer_add_cfile(&m_archive, name.constData(), file.get(), static_cast<mz_uint64>(size), &modified,
-                                   nullptr, 0, static_cast<mz_uint>(MZ_DEFAULT_COMPRESSION), nullptr, 0, nullptr,
+                                   nullptr, 0, levelAndFlags, nullptr, 0, nullptr,
                                    0) == 0) {
             return std::unexpected(QStringLiteral("Cannot add file %1: %2").arg(entry.archiveName, lastError()));
         }
@@ -160,6 +169,7 @@ private:
 
     mz_zip_archive m_archive{};
     Mode m_mode = Mode::None;
+    int m_level = -1;
 };
 
 bool isReparsePoint(const QString& path)
@@ -307,6 +317,38 @@ std::expected<void, QString> ArchiveProvider::addToZip(const QString& archivePat
     if (!begun) {
         return begun;
     }
+    const std::expected<void, QString> added = addEntries(writer, *entries);
+    if (!added) {
+        return added;
+    }
+    return writer.finish();
+}
+
+std::expected<void, QString> detail::createZipArchive(const QString& archivePath, const QStringList& sourcePaths,
+                                                      int compressionLevel, bool recursive)
+{
+    if (archivePath.trimmed().isEmpty()) {
+        return std::unexpected(QStringLiteral("Archive path is empty"));
+    }
+    if (QFileInfo::exists(archivePath)) {
+        return std::unexpected(QStringLiteral("Archive already exists: %1").arg(archivePath));
+    }
+    std::expected<std::vector<SourceEntry>, QString> entries = collectAll(archivePath, sourcePaths, recursive);
+    if (!entries) {
+        return std::unexpected(entries.error());
+    }
+
+    StdioFile file;
+    const std::expected<void, QString> opened = file.open(archivePath, L"wb");
+    if (!opened) {
+        return opened;
+    }
+    ZipWriter writer;
+    const std::expected<void, QString> begun = writer.beginNew(file.get());
+    if (!begun) {
+        return begun;
+    }
+    writer.setCompressionLevel(compressionLevel);
     const std::expected<void, QString> added = addEntries(writer, *entries);
     if (!added) {
         return added;

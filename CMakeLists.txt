@@ -19,7 +19,7 @@ option(FC_ENABLE_LTO "Enable link-time optimization in Release builds" ON)
 include(CheckIPOSupported)
 check_ipo_supported(RESULT FC_IPO_SUPPORTED LANGUAGES CXX)
 
-find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Concurrent Test)
+find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Concurrent Sql Test)
 
 # Common compiler settings for every first-party target.
 function(fc_set_project_options target)

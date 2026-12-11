@@ -95,6 +95,14 @@ public:
             item.entry.size = isDirectory ? 0 : static_cast<std::uint64_t>(stat.m_uncomp_size);
             const std::int64_t mtimeSeconds = static_cast<std::int64_t>(stat.m_time);
             item.entry.modifiedTicks = mtimeSeconds < 0 ? 0 : filetimeTicksFromUnixSeconds(mtimeSeconds);
+            item.entry.compressedSize = stat.m_comp_size;
+            item.entry.crc32 = stat.m_crc32;
+            item.entry.isEncrypted = (stat.m_bit_flag & 1U) != 0;
+            item.entry.compressionMethod =
+                stat.m_method == 0 ? QStringLiteral("store")
+                : stat.m_method == 8
+                    ? QStringLiteral("deflate")
+                    : QStringLiteral("method-%1").arg(stat.m_method);
             item.location.entryIndex = index;
             entries.push_back(std::move(item));
         }

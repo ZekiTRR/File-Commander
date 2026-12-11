@@ -1,7 +1,11 @@
 #include "ArchiveBackend.h"
 #include "ArchiveUtils.h"
 
+#include "fccore/Settings.h"
+
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 
 #include <windows.h>
 
@@ -104,12 +108,14 @@ using RarCloseArchiveFn = int(WINAPI*)(HANDLE);
 struct RarReadContext
 {
     QByteArray data;
+    QByteArray password; // UTF-8 bytes for the narrow callback
+    std::wstring passwordWide;
 };
 
 int WINAPI rarReadCallback(UINT message, LPARAM userData, LPARAM parameter1, LPARAM parameter2)
 {
+    auto* context = reinterpret_cast<RarReadContext*>(userData);
     if (message == ucmProcessData) {
-        auto* context = reinterpret_cast<RarReadContext*>(userData);
         if (context != nullptr) {
             context->data.append(reinterpret_cast<const char*>(parameter1), static_cast<qsizetype>(parameter2));
         }
@@ -118,8 +124,29 @@ int WINAPI rarReadCallback(UINT message, LPARAM userData, LPARAM parameter1, LPA
     if (message == ucmChangeVolume || message == ucmChangeVolumeW) {
         return -1;  // multi-volume archives are not supported
     }
-    if (message == ucmNeedPassword || message == ucmNeedPasswordW) {
-        return -1;  // no interactive password prompt
+    if (message == ucmNeedPasswordW && context != nullptr && !context->passwordWide.empty()) {
+        auto* buffer = reinterpret_cast<wchar_t*>(parameter1);
+        const auto capacity = static_cast<std::size_t>(parameter2);
+        if (buffer != nullptr && capacity > 0) {
+            const std::size_t count =
+                capacity - 1 < context->passwordWide.size() ? capacity - 1 : context->passwordWide.size();
+            std::memcpy(buffer, context->passwordWide.data(), count * sizeof(wchar_t));
+            buffer[count] = L'\0';
+            return 1;
+        }
+        return 0;
+    }
+    if (message == ucmNeedPassword && context != nullptr && !context->password.isEmpty()) {
+        auto* buffer = reinterpret_cast<char*>(parameter1);
+        const auto capacity = static_cast<std::size_t>(parameter2);
+        if (buffer != nullptr && capacity > 0) {
+            const std::size_t passwordSize = static_cast<std::size_t>(context->password.size());
+            const std::size_t count = capacity - 1 < passwordSize ? capacity - 1 : passwordSize;
+            std::memcpy(buffer, context->password.constData(), count);
+            buffer[count] = '\0';
+            return 1;
+        }
+        return 0;
     }
     return 0;
 }
@@ -140,10 +167,29 @@ public:
 
     std::expected<void, QString> load()
     {
-        m_module = LoadLibraryW(L"unrar.dll");
+        // Search order: explicitly configured path, then next to the
+        // executable (unrar64.dll for current UnRAR, unrar.dll legacy), then PATH.
+        QStringList candidates;
+        const QString configured =
+            Settings::instance().value(QStringLiteral("archives/unrarPath")).toString();
+        if (!configured.isEmpty()) {
+            candidates.append(configured);
+        }
+        const QString exeDir = QCoreApplication::applicationDirPath();
+        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar64.dll")));
+        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar.dll")));
+        candidates.append(QStringLiteral("unrar64.dll"));
+        candidates.append(QStringLiteral("unrar.dll"));
+        for (const QString& candidate : candidates) {
+            m_module = LoadLibraryW(reinterpret_cast<LPCWSTR>(candidate.utf16()));
+            if (m_module != nullptr) {
+                break;
+            }
+        }
         if (m_module == nullptr) {
-            return std::unexpected(QStringLiteral("unrar.dll not found: RAR support requires unrar.dll next to "
-                                                  "the executable or on PATH"));
+            return std::unexpected(QStringLiteral("unrar64.dll not found: RAR support requires unrar64.dll "
+                                                  "(UnRAR) next to the executable, on PATH, or configured in "
+                                                  "Settings (archives/unrarPath)"));
         }
         m_openArchiveEx = reinterpret_cast<RarOpenArchiveExFn>(GetProcAddress(m_module, "RAROpenArchiveEx"));
         m_readHeaderEx = reinterpret_cast<RarReadHeaderExFn>(GetProcAddress(m_module, "RARReadHeaderEx"));
@@ -261,7 +307,11 @@ QString rarErrorText(int code)
 class RarBackend final : public ArchiveBackend
 {
 public:
-    explicit RarBackend(QString archivePath) : m_archivePath(std::move(archivePath)) {}
+    RarBackend(QString archivePath, QString password)
+        : m_archivePath(std::move(archivePath))
+        , m_password(std::move(password))
+    {
+    }
 
     std::expected<void, QString> init(std::vector<BackendEntry>& entries)
     {
@@ -269,8 +319,13 @@ public:
         if (!loaded) {
             return loaded;
         }
+        RarReadContext listContext;
+        listContext.password = m_password.toUtf8();
+        listContext.passwordWide = m_password.toStdWString();
         unsigned int openResult = 0;
-        RarArchiveHandle handle(m_api.closeArchive(), openRarHandle(m_api, m_archivePath, rarOmList, nullptr, 0, openResult));
+        RarArchiveHandle handle(m_api.closeArchive(),
+                                openRarHandle(m_api, m_archivePath, rarOmList, &rarReadCallback,
+                                              reinterpret_cast<LPARAM>(&listContext), openResult));
         if (handle.get() == nullptr) {
             return std::unexpected(
                 QStringLiteral("Cannot open RAR archive %1: %2").arg(m_archivePath, rarErrorText(static_cast<int>(openResult))));
@@ -299,6 +354,11 @@ public:
                                              : (static_cast<std::uint64_t>(header.unpSize) |
                                                 (static_cast<std::uint64_t>(header.unpSizeHigh) << 32U));
                 item.entry.modifiedTicks = rarModifiedTicks(header);
+                item.entry.compressedSize =
+                    static_cast<std::uint64_t>(header.packSize) | (static_cast<std::uint64_t>(header.packSizeHigh) << 32U);
+                item.entry.crc32 = header.fileCrc;
+                item.entry.isEncrypted = (header.flags & rarHeaderFlagEncrypted) != 0;
+                item.entry.compressionMethod = QStringLiteral("rar-%1").arg(header.method, 0, 16);
                 item.location.entryIndex = index;
                 entries.push_back(std::move(item));
             }
@@ -315,6 +375,8 @@ public:
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
         RarReadContext context;
+        context.password = m_password.toUtf8();
+        context.passwordWide = m_password.toStdWString();
         unsigned int openResult = 0;
         RarArchiveHandle handle(m_api.closeArchive(),
                                 openRarHandle(m_api, m_archivePath, rarOmExtract, &rarReadCallback,
@@ -333,7 +395,8 @@ public:
                 return std::unexpected(
                     QStringLiteral("Cannot read RAR archive %1: %2").arg(m_archivePath, rarErrorText(result)));
             }
-            if ((header.flags & rarHeaderFlagEncrypted) != 0 && index == location.entryIndex) {
+            if ((header.flags & rarHeaderFlagEncrypted) != 0 && index == location.entryIndex
+                && m_password.isEmpty()) {
                 return std::unexpected(QStringLiteral("RAR entry is password protected: %1").arg(m_archivePath));
             }
             if (index == location.entryIndex) {
@@ -355,14 +418,15 @@ public:
 
 private:
     QString m_archivePath;
+    QString m_password;
     RarApi m_api;
 };
 
 }  // namespace
 
-std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath)
+std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath, const QString& password)
 {
-    auto backend = std::make_unique<RarBackend>(archivePath);
+    auto backend = std::make_unique<RarBackend>(archivePath, password);
     OpenedArchive opened;
     const std::expected<void, QString> result = backend->init(opened.entries);
     if (!result) {

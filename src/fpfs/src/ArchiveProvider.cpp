@@ -68,10 +68,18 @@ bool ArchiveProvider::isSupportedArchive(const QString& filePath)
 {
     const QString suffix = QFileInfo(filePath).suffix().toLower();
     return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
-           suffix == QStringLiteral("iso") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
+           suffix == QStringLiteral("tgz") || suffix == QStringLiteral("xz") || suffix == QStringLiteral("bz2") ||
+           suffix == QStringLiteral("lzma") || suffix == QStringLiteral("7z") || suffix == QStringLiteral("iso") ||
+           suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
+{
+    return open(archivePath, QString{});
+}
+
+std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath,
+                                                                               const QString& password)
 {
     if (archivePath.trimmed().isEmpty()) {
         return std::unexpected(QStringLiteral("Archive path is empty"));
@@ -90,12 +98,16 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
     const QString absolutePath = QDir::cleanPath(info.absoluteFilePath());
     const QString suffix = info.suffix().toLower();
     std::expected<detail::OpenedArchive, QString> opened =
-        suffix == QStringLiteral("zip")   ? detail::openZipArchive(absolutePath)
+        suffix == QStringLiteral("zip")
+            ? (password.isEmpty() ? detail::openZipArchive(absolutePath)
+                                  : detail::openLibarchiveArchive(absolutePath, password))
         : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)
-        : suffix == QStringLiteral("gz")  ? detail::openGzArchive(absolutePath)
+        : suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz")
+            ? detail::openGzArchive(absolutePath)
         : suffix == QStringLiteral("iso") ? detail::openIsoArchive(absolutePath)
         : suffix == QStringLiteral("cab") ? detail::openCabArchive(absolutePath)
-                                         : detail::openRarArchive(absolutePath);
+        : suffix == QStringLiteral("rar") ? detail::openRarArchive(absolutePath, password)
+                                          : detail::openLibarchiveArchive(absolutePath, password);
     if (!opened) {
         return std::unexpected(opened.error());
     }
@@ -326,6 +338,91 @@ std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, 
         }
     }
     return {};
+}
+
+ArchiveInfo ArchiveProvider::info() const
+{
+    ArchiveInfo info;
+    const QString suffix = QFileInfo(m_impl->archivePath).suffix().toLower();
+    if (suffix == QStringLiteral("zip")) {
+        info.format = QStringLiteral("ZIP");
+    } else if (suffix == QStringLiteral("7z")) {
+        info.format = QStringLiteral("7Z");
+    } else if (suffix == QStringLiteral("tar")) {
+        info.format = QStringLiteral("TAR");
+    } else if (suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz")) {
+        info.format = QStringLiteral("GZIP");
+    } else if (suffix == QStringLiteral("xz")) {
+        info.format = QStringLiteral("XZ");
+    } else if (suffix == QStringLiteral("bz2")) {
+        info.format = QStringLiteral("BZIP2");
+    } else if (suffix == QStringLiteral("iso")) {
+        info.format = QStringLiteral("ISO9660");
+    } else if (suffix == QStringLiteral("cab")) {
+        info.format = QStringLiteral("CAB");
+    } else if (suffix == QStringLiteral("rar")) {
+        info.format = QStringLiteral("RAR");
+    } else {
+        info.format = suffix.toUpper();
+    }
+    info.entryCount = static_cast<qsizetype>(m_impl->entries.size());
+    bool allCompressedKnown = true;
+    bool anyFile = false;
+    for (const ArchiveEntry& entry : m_impl->entries) {
+        info.totalUncompressed += entry.size;
+        info.totalCompressed += entry.compressedSize;
+        info.anyEncrypted = info.anyEncrypted || entry.isEncrypted;
+        if (!entry.isDirectory) {
+            anyFile = true;
+            if (entry.size > 0 && entry.compressedSize == 0) {
+                allCompressedKnown = false;
+            }
+        }
+    }
+    info.hasCompressedSizes = anyFile && allCompressedKnown;
+    return info;
+}
+
+std::expected<void, QString> ArchiveProvider::verify() const
+{
+    for (const ArchiveEntry& entry : m_impl->entries) {
+        if (entry.isDirectory) {
+            continue;
+        }
+        const std::expected<QByteArray, QString> data = readFile(entry.path);
+        if (!data) {
+            return std::unexpected(QStringLiteral("Entry '%1': %2").arg(entry.path, data.error()));
+        }
+    }
+    return {};
+}
+
+std::expected<void, QString> ArchiveProvider::createArchive(const QString& archivePath,
+                                                            const QStringList& sourcePaths,
+                                                            const CreateArchiveOptions& options)
+{
+    if (archivePath.trimmed().isEmpty()) {
+        return std::unexpected(QStringLiteral("Archive path is empty"));
+    }
+    if (QFileInfo::exists(archivePath)) {
+        return std::unexpected(QStringLiteral("Archive already exists: %1").arg(archivePath));
+    }
+    switch (options.format) {
+    case CreateArchiveOptions::Format::Zip:
+        if (!options.password.isEmpty()) {
+            return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
+        }
+        return detail::createZipArchive(archivePath, sourcePaths, options.compressionLevel, options.recursive);
+    case CreateArchiveOptions::Format::Tar:
+        return detail::createTarArchive(archivePath, sourcePaths, false, options.compressionLevel,
+                                        options.recursive);
+    case CreateArchiveOptions::Format::TarGz:
+        return detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
+                                        options.recursive);
+    case CreateArchiveOptions::Format::SevenZip:
+        return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
+    }
+    return std::unexpected(QStringLiteral("Unsupported archive creation format"));
 }
 
 }  // namespace fc

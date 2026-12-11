@@ -16,6 +16,7 @@ add_library(fcui STATIC
     include/fcui/FilterDialog.h
     include/fcui/FindDialog.h
     include/fcui/HashDialog.h
+    include/fcui/HexEditorView.h
     include/fcui/HexView.h
     include/fcui/IconService.h
     include/fcui/MainWindow.h
@@ -52,6 +53,7 @@ add_library(fcui STATIC
     src/FileItemDelegate.cpp
     src/FindDialog.cpp
     src/HashDialog.cpp
+    src/HexEditorView.cpp
     src/HexView.cpp
     src/IconService.cpp
     src/MultiRenameDialog.cpp

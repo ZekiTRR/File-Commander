@@ -517,9 +517,9 @@ IndexWorkResult runIndexWork(const IndexWorkParams& params)
     return IndexWorkResult{resultCount, true};
 }
 
-// FTS term sanitization: keep [A-Za-z0-9_-family] alphanumeric/underscore
-// tokens (any other character separates tokens), joined with single spaces
-// so a multi-word term becomes an FTS5 phrase. Empty means no usable token.
+// FTS term sanitization: keep alphanumeric/underscore tokens (any other
+// character separates tokens), joined with single spaces so a multi-word
+// term becomes an FTS5 phrase. Empty means no usable token.
 QString sanitizeFtsTerm(const QString& term)
 {
     QStringList tokens;
@@ -687,7 +687,7 @@ QString FileIndex::databasePathForRoot(const QString& rootPath)
         return {};
     }
     const QString canonical =
-        QDir::cleanPath(QDir::fromNativeSeparators(rootPath)).toLower();
+        QDir::cleanPath(QDir::fromNativeSeparators(rootPath.trimmed())).toLower();
     const QString hex = QString::fromLatin1(
         QCryptographicHash::hash(canonical.toUtf8(), QCryptographicHash::Sha1).toHex());
     return QDir(indexDirectory()).filePath(hex + QStringLiteral(".db"));
@@ -825,7 +825,7 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
                 sql += u',';
             }
             sql += u'?';
-            parameters.append(extensions.at(static_cast<std::size_t>(i)));
+            parameters.append(extensions.at(i));
         }
         sql += u')';
     }

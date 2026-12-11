@@ -17,16 +17,44 @@ struct ArchiveEntry
 {
     QString path;  // relative to archive root, '/' separators
     bool isDirectory = false;
-    std::uint64_t size = 0;
+    std::uint64_t size = 0; // uncompressed size
     std::int64_t modifiedTicks = 0;  // FILETIME ticks when available, else 0
+    std::uint64_t compressedSize = 0; // stored size inside the archive (0 = unknown)
+    std::uint32_t crc32 = 0; // CRC-32 of the uncompressed data (0 = unknown)
+    bool isEncrypted = false;
+    QString compressionMethod; // e.g. "deflate", "store", "lzma2" (empty = unknown)
 };
 
-// Archive browser for ZIP, TAR, GZIP, ISO9660, CAB and RAR archives.
+// Summary of one opened archive, for properties dialogs.
+struct ArchiveInfo
+{
+    QString format; // "ZIP", "7Z", "TAR", ... (uppercase suffix/name)
+    qsizetype entryCount = 0;
+    std::uint64_t totalUncompressed = 0;
+    std::uint64_t totalCompressed = 0; // sum of known compressed sizes
+    bool anyEncrypted = false;
+    bool hasCompressedSizes = false;
+};
+
+// Options for archive creation.
+struct CreateArchiveOptions
+{
+    enum class Format { Zip, Tar, TarGz, SevenZip };
+    Format format = Format::Zip;
+    int compressionLevel = -1; // -1 = default, 0 = store, 1..9 (zip/tar.gz); clamped per format
+    QString password; // empty = no encryption (ZIP only for now)
+    bool recursive = true;
+};
+
+// Archive browser for ZIP, TAR, GZIP, ISO9660, CAB, RAR, 7Z, XZ and BZIP2
+// archives.
 //
 // ZIP and TAR (including the TAR chained inside a .gz) are handled by the
 // library itself; GZIP is inflated with miniz; ISO9660 is parsed directly; CAB
-// uses the Windows FDI API; RAR requires unrar.dll next to the executable or on
-// PATH. Only ZIP can be written; all other formats are read-only.
+// uses the Windows FDI API; RAR requires unrar64.dll/unrar.dll next to the
+// executable or on PATH (or a configured path); 7Z is read through vendored
+// libarchive; XZ/BZIP2 are single-stream decompressors (liblzma/bzip2).
+// ZIP and TAR/TAR.GZ can be written (see createArchive); 7Z is read-only.
 //
 // Thread safety: an ArchiveProvider instance is not thread-safe; use it from
 // one thread at a time. Separate instances may be used in parallel from
@@ -43,9 +71,26 @@ public:
     ArchiveProvider(const ArchiveProvider&) = delete;
     ArchiveProvider& operator=(const ArchiveProvider&) = delete;
 
-    // ".zip", ".tar", ".gz", ".iso", ".cab", ".rar" (case-insensitive).
+    // ".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".iso", ".cab", ".rar",
+    // ".7z" (case-insensitive).
     static bool isSupportedArchive(const QString& filePath);
     static std::expected<std::shared_ptr<ArchiveProvider>, QString> open(const QString& archivePath);
+    // Same, with a password for encrypted archives (ZIP/RAR/7Z). The password
+    // is kept only in memory by the provider instance.
+    static std::expected<std::shared_ptr<ArchiveProvider>, QString> open(const QString& archivePath,
+                                                                          const QString& password);
+
+    // Creates a new archive at archivePath from sourcePaths (stored relative
+    // to each source's parent; directories recursed into when
+    // options.recursive). Fails when the file already exists.
+    static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
+                                                      const CreateArchiveOptions& options = {});
+
+    // Summary (format, totals, encryption) of this archive.
+    [[nodiscard]] ArchiveInfo info() const;
+    // Reads every file entry fully to validate CRCs/checksums where the
+    // format provides them. Returns the first failure encountered.
+    [[nodiscard]] std::expected<void, QString> verify() const;
 
     // Creates a new ZIP archive containing sourcePaths, stored relative to each
     // source's parent directory. Directories are recursed into when recursive
