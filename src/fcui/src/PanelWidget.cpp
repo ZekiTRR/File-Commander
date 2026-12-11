@@ -36,6 +36,7 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QRegularExpression>
+#include <QResizeEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -259,6 +260,11 @@ private:
     DropHandler m_dropHandler;
 };
 
+// Column width floors. The Name column must never collapse to icon width in
+// narrow (multi-pane) layouts, and no column may be dragged away entirely.
+constexpr int minimumNameColumnWidth = 140;
+constexpr int minimumColumnWidth = 44;
+
 } // namespace
 
 PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
@@ -346,7 +352,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 10);
     m_view->horizontalHeader()->setSectionsMovable(true);
-    m_view->horizontalHeader()->setSectionResizeMode(FileTableModel::NameColumn, QHeaderView::Stretch);
+    // All columns are user-resizable (Interactive). The Name column used to
+    // be Stretch, which squeezed it to icon width whenever the fixed-width
+    // columns exceeded a narrow pane and made border-dragging feel broken;
+    // fitNameColumn() now grows/shrinks it to fill the leftover space.
+    m_view->horizontalHeader()->setMinimumSectionSize(minimumColumnWidth);
+    m_view->setColumnWidth(FileTableModel::NameColumn, 260);
     const struct
     {
         int column;
@@ -368,8 +379,51 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     const QByteArray columnState = settings.value(QStringLiteral("view/columns")).toByteArray();
     if (!columnState.isEmpty())
     {
+        // Restores column order/visibility (and legacy widths/modes).
         m_view->horizontalHeader()->restoreState(columnState);
     }
+    {
+        // Force predictable resize behaviour and clamp widths: legacy saved
+        // states may contain a Name width squeezed by a narrow multi-pane
+        // layout, which must not be resurrected.
+        auto* header = m_view->horizontalHeader();
+        header->setMinimumSectionSize(minimumColumnWidth);
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            header->setSectionResizeMode(logical, QHeaderView::Interactive);
+        }
+        const auto clampWidth = [](int logical, int width) {
+            const int floor = logical == FileTableModel::NameColumn ? minimumNameColumnWidth : minimumColumnWidth;
+            return std::clamp(width, floor, 4000);
+        };
+        const QStringList savedWidths =
+            settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts);
+        if (static_cast<int>(savedWidths.size()) == FileTableModel::ColumnCount)
+        {
+            for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+            {
+                header->resizeSection(logical, clampWidth(logical, savedWidths.at(logical).toInt()));
+            }
+        }
+        else
+        {
+            for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+            {
+                header->resizeSection(logical, clampWidth(logical, header->sectionSize(logical)));
+            }
+        }
+        fitNameColumn();
+    }
+    // Track user drags as the new preferred widths. Resizes performed by
+    // fitNameColumn() itself are flagged and ignored, so scaling columns
+    // down in a narrow pane never overwrites the user's chosen widths.
+    connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
+            [this](int logical, int /*oldSize*/, int newSize) {
+                if (!m_applyingColumnFit && logical >= 0 && logical < FileTableModel::ColumnCount)
+                {
+                    m_preferredWidths[static_cast<std::size_t>(logical)] = newSize;
+                }
+            });
     const int sortColumn = settings.value(QStringLiteral("view/sortColumn"), FileTableModel::NameColumn).toInt();
     const auto sortOrder = static_cast<Qt::SortOrder>(
         settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
@@ -564,10 +618,141 @@ void PanelWidget::focusView()
     m_view->setFocus(Qt::OtherFocusReason);
 }
 
+void PanelWidget::fitNameColumn()
+{
+    if (m_view == nullptr)
+    {
+        return;
+    }
+    auto* header = m_view->horizontalHeader();
+    const int viewportWidth = m_view->viewport()->width();
+    if (header == nullptr || viewportWidth <= 0)
+    {
+        return;
+    }
+    const int nameColumn = FileTableModel::NameColumn;
+
+    // Preferred widths are the source of truth (initialized from the header
+    // on first use); display widths are derived from them here.
+    if (m_preferredWidths[0] <= 0)
+    {
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            m_preferredWidths[static_cast<std::size_t>(logical)] = header->sectionSize(logical);
+        }
+    }
+
+    std::array<int, FileTableModel::ColumnCount> display{};
+    int preferredTotal = 0;
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        if (!header->isSectionHidden(logical))
+        {
+            preferredTotal += m_preferredWidths[static_cast<std::size_t>(logical)];
+        }
+    }
+
+    if (preferredTotal <= viewportWidth)
+    {
+        int othersWidth = 0;
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            if (logical == nameColumn || header->isSectionHidden(logical))
+            {
+                continue;
+            }
+            display[static_cast<std::size_t>(logical)] = m_preferredWidths[static_cast<std::size_t>(logical)];
+            othersWidth += display[static_cast<std::size_t>(logical)];
+        }
+        display[static_cast<std::size_t>(nameColumn)] = viewportWidth - othersWidth;
+    }
+    else
+    {
+        // Narrow pane (e.g. four-pane layout): scale every column down
+        // proportionally, respecting per-column floors, so all columns stay
+        // visible instead of crushing Name and pushing the rest off-screen.
+        const double scale = static_cast<double>(viewportWidth) / static_cast<double>(preferredTotal);
+        int total = 0;
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            if (header->isSectionHidden(logical))
+            {
+                continue;
+            }
+            const int floor = logical == nameColumn ? minimumNameColumnWidth : minimumColumnWidth;
+            const int scaled = static_cast<int>(
+                m_preferredWidths[static_cast<std::size_t>(logical)] * scale);
+            display[static_cast<std::size_t>(logical)] = std::max(floor, scaled);
+            total += display[static_cast<std::size_t>(logical)];
+        }
+        if (total < viewportWidth)
+        {
+            display[static_cast<std::size_t>(nameColumn)] += viewportWidth - total;
+            total = viewportWidth;
+        }
+        while (total > viewportWidth)
+        {
+            // Floors pushed us over: shave the widest non-Name column.
+            int widest = -1;
+            for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+            {
+                if (logical == nameColumn || header->isSectionHidden(logical) ||
+                    display[static_cast<std::size_t>(logical)] <= minimumColumnWidth)
+                {
+                    continue;
+                }
+                if (widest < 0 || display[static_cast<std::size_t>(logical)] >
+                                       display[static_cast<std::size_t>(widest)])
+                {
+                    widest = logical;
+                }
+            }
+            if (widest < 0)
+            {
+                break; // even the floors do not fit; horizontal scroll remains
+            }
+            const int excess = total - viewportWidth;
+            const int room = display[static_cast<std::size_t>(widest)] - minimumColumnWidth;
+            const int cut = std::min(excess, room);
+            display[static_cast<std::size_t>(widest)] -= cut;
+            total -= cut;
+        }
+    }
+
+    m_applyingColumnFit = true;
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        if (!header->isSectionHidden(logical) &&
+            display[static_cast<std::size_t>(logical)] != header->sectionSize(logical))
+        {
+            header->resizeSection(logical, display[static_cast<std::size_t>(logical)]);
+        }
+    }
+    m_applyingColumnFit = false;
+}
+
+void PanelWidget::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    fitNameColumn();
+}
+
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("view/columns"), m_view->horizontalHeader()->saveState());
+    // Explicit per-column widths (logical order). The header state above also
+    // carries sizes, but its legacy values may be squeezed by a narrow pane;
+    // the loader clamps these and prefers this key when present.
+    QStringList widths;
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        const std::size_t index = static_cast<std::size_t>(logical);
+        const int preferred = m_preferredWidths[index] > 0 ? m_preferredWidths[index]
+                                                           : m_view->horizontalHeader()->sectionSize(logical);
+        widths.append(QString::number(preferred));
+    }
+    settings.setValue(QStringLiteral("view/columnWidths"), widths.join(u','));
     settings.setValue(QStringLiteral("view/sortColumn"), m_view->horizontalHeader()->sortIndicatorSection());
     settings.setValue(QStringLiteral("view/sortOrder"),
                       static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
