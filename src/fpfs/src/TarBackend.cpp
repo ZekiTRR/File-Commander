@@ -2,6 +2,7 @@
 #include "ArchiveUtils.h"
 
 #include <QFile>
+#include <QFileInfo>
 
 #include <algorithm>
 #include <array>
@@ -43,25 +44,33 @@ public:
 class FileTarDataSource final : public TarDataSource
 {
 public:
-    explicit FileTarDataSource(QString path) : m_path(std::move(path)), m_file(m_path)
+    explicit FileTarDataSource(QString path) : m_path(std::move(path))
     {
-        if (!m_file.open(QIODevice::ReadOnly)) {
-            m_openError = m_file.errorString();
+        // Validate once, but do not hold the file open: panels cache the
+        // provider while browsing, and a held handle would block deleting
+        // or renaming the archive from elsewhere.
+        QFile probe(m_path);
+        if (!probe.open(QIODevice::ReadOnly)) {
+            m_openError = probe.errorString();
         }
     }
 
-    [[nodiscard]] qint64 size() const override { return m_openError.isEmpty() ? m_file.size() : -1; }
+    [[nodiscard]] qint64 size() const override
+    {
+        return m_openError.isEmpty() ? QFileInfo(m_path).size() : -1;
+    }
 
     [[nodiscard]] std::expected<QByteArray, QString> read(qint64 offset, qint64 size) const override
     {
-        if (!m_openError.isEmpty()) {
-            return std::unexpected(QStringLiteral("Cannot open archive file %1: %2").arg(m_path, m_openError));
+        QFile file(m_path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return std::unexpected(QStringLiteral("Cannot open archive file %1: %2").arg(m_path, file.errorString()));
         }
-        if (!m_file.seek(offset)) {
+        if (!file.seek(offset)) {
             return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_path));
         }
         QByteArray data(static_cast<qsizetype>(size), Qt::Uninitialized);
-        if (!data.isEmpty() && m_file.read(data.data(), size) != size) {
+        if (!data.isEmpty() && file.read(data.data(), size) != size) {
             return std::unexpected(QStringLiteral("Failed to read TAR data: %1").arg(m_path));
         }
         return data;
@@ -71,7 +80,6 @@ public:
 
 private:
     QString m_path;
-    mutable QFile m_file;  // seek/read change the file position; the archive API is logically read-only
     QString m_openError;
 };
 

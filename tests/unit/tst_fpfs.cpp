@@ -109,6 +109,8 @@ private slots:
     void xzBzip2Streams();
     void encryptedSevenZip();
     void multiMemberGzip();
+    void misnamedArchiveOpensByContent();
+    void openedArchiveDoesNotLockFile();
     void isoRockRidge();
     void spannedCabinet();
 };
@@ -348,6 +350,55 @@ void FpfsTest::multiMemberGzip()
     // the integrityread; either way the corruption must be reported.
     QVERIFY2(!damagedOpened.has_value() || !(*damagedOpened)->verify().has_value(),
              "corrupt member CRC must be detected");
+}
+
+void FpfsTest::misnamedArchiveOpensByContent()
+{
+    // Regression: a real 7z payload saved under a ".zip" name (the create
+    // dialog's suggested path used to keep .zip when 7Z format was picked)
+    // must still open, routed by content magic rather than suffix.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const QString misnamedPath = temp.path() + QStringLiteral("/actually7z.zip");
+
+    CreateArchiveOptions options;
+    options.format = CreateArchiveOptions::Format::SevenZip;
+    QVERIFY(ArchiveProvider::createArchive(misnamedPath, {sourceDir}, options).has_value());
+
+    auto opened = ArchiveProvider::open(misnamedPath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const ArchiveEntry* root = findEntry(**opened, QStringLiteral("root.txt"));
+    QVERIFY(root != nullptr);
+    const auto data = (*opened)->readFile(root->path);
+    QVERIFY(data.has_value());
+    QCOMPARE(*data, QByteArrayLiteral("hello archive"));
+}
+
+void FpfsTest::openedArchiveDoesNotLockFile()
+{
+    // Regression: backends used to hold the archive file open for the
+    // provider's lifetime, so a browsed .zip/.tar could not be deleted
+    // from the other panel (sharing violation).
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+
+    for (const char* suffix : {".zip", ".tar"})
+    {
+        const QString archivePath = temp.path() + QStringLiteral("/locked") + QLatin1String(suffix);
+        CreateArchiveOptions options;
+        options.format = QLatin1String(suffix) == QLatin1String(".tar") ? CreateArchiveOptions::Format::Tar
+                                                                        : CreateArchiveOptions::Format::Zip;
+        QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY(opened.has_value());
+        std::shared_ptr<ArchiveProvider> provider = *opened;
+        QVERIFY(!provider->entries().empty());
+        QVERIFY2(QFile::remove(archivePath),
+                 qPrintable(QStringLiteral("archive stays locked while provider is alive: %1").arg(archivePath)));
+    }
 }
 
 void FpfsTest::isoRockRidge()

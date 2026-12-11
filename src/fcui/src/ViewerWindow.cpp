@@ -201,7 +201,11 @@ void ViewerWindow::applyContent(const QByteArray& content)
     m_hexEditor->setReadOnly(truncated);
     m_saveButton->setEnabled(false);
 
-    if (looksLikeImage(m_path))
+    // Images open in Image mode: try by extension, and also by content for
+    // misnamed/extensionless files (any binary payload QImage can decode).
+    const bool binaryContent = !looksLikeText(content);
+    bool imageLoaded = false;
+    if (looksLikeImage(m_path) || binaryContent)
     {
         QImage image;
         if (image.loadFromData(content))
@@ -209,7 +213,13 @@ void ViewerWindow::applyContent(const QByteArray& content)
             m_imageData = image;
             // m_imagePage is the ImagePage created in the constructor.
             static_cast<ImagePage*>(m_imagePage)->setImage(image);
+            imageLoaded = true;
         }
+    }
+    if (imageLoaded)
+    {
+        setMode(Mode::Image);
+        return;
     }
 
     if (looksLikeText(content))

@@ -97,8 +97,30 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
 
     const QString absolutePath = QDir::cleanPath(info.absoluteFilePath());
     const QString suffix = info.suffix().toLower();
+
+    // Content sniffing for misnamed archives (e.g. a real 7z payload saved
+    // under a ".zip" name): magic bytes win over the suffix.
+    QString sniffed;
+    {
+        QFile probe(toWin32Path(absolutePath));
+        if (probe.open(QIODevice::ReadOnly)) {
+            const QByteArray head = probe.read(8);
+            if (head.startsWith(QByteArray("\x37\x7A\xBC\xAF\x27\x1C", 6))      // 7z
+                || head.startsWith(QByteArray("\xFD" "7zXZ" "\x00", 6))          // xz
+                || head.startsWith(QByteArrayLiteral("BZh"))) {                // bzip2
+                sniffed = QStringLiteral("libarchive");
+            } else if (head.startsWith(QByteArrayLiteral("Rar!"))) {
+                sniffed = QStringLiteral("rar");
+            }
+        }
+    }
+
     std::expected<detail::OpenedArchive, QString> opened =
-        suffix == QStringLiteral("zip")
+        sniffed == QStringLiteral("libarchive")
+            ? detail::openLibarchiveArchive(absolutePath, password)
+        : sniffed == QStringLiteral("rar")
+            ? detail::openRarArchive(absolutePath, password)
+        : suffix == QStringLiteral("zip")
             ? (password.isEmpty() ? detail::openZipArchive(absolutePath)
                                   : detail::openLibarchiveArchive(absolutePath, password))
         : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)

@@ -31,8 +31,52 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
         const auto format = static_cast<CreateArchiveOptions::Format>(m_formatCombo->currentData().toInt());
         // Only ZIP supports password protection (the 7z writer would ignore it).
         const bool passwordFormat = format == CreateArchiveOptions::Format::Zip;
-        m_passwordEdit->setEnabled(passwordFormat);
-        m_passwordConfirmEdit->setEnabled(passwordFormat);
+        if (m_passwordEdit != nullptr)
+        {
+            m_passwordEdit->setEnabled(passwordFormat);
+        }
+        if (m_passwordConfirmEdit != nullptr)
+        {
+            m_passwordConfirmEdit->setEnabled(passwordFormat && !m_passwordEdit->text().isEmpty());
+        }
+        // Keep the file extension in sync with the chosen format, so a
+        // 7z payload is never saved under a ".zip" name (which the
+        // suffix-based opener would then misread).
+        if (m_pathEdit != nullptr)
+        {
+            QString suffix;
+            switch (format)
+            {
+            case CreateArchiveOptions::Format::Zip:
+                suffix = QStringLiteral(".zip");
+                break;
+            case CreateArchiveOptions::Format::Tar:
+                suffix = QStringLiteral(".tar");
+                break;
+            case CreateArchiveOptions::Format::TarGz:
+                suffix = QStringLiteral(".tar.gz");
+                break;
+            case CreateArchiveOptions::Format::SevenZip:
+                suffix = QStringLiteral(".7z");
+                break;
+            }
+            QString current = m_pathEdit->text().trimmed();
+            const QString lower = current.toLower();
+            for (const QString& known : {QStringLiteral(".tar.gz"), QStringLiteral(".tgz"),
+                                         QStringLiteral(".zip"), QStringLiteral(".tar"),
+                                         QStringLiteral(".7z")})
+            {
+                if (lower.endsWith(known))
+                {
+                    current = current.left(current.size() - known.size());
+                    break;
+                }
+            }
+            if (!current.isEmpty())
+            {
+                m_pathEdit->setText(current + suffix);
+            }
+        }
     });
 
     m_levelCombo = new QComboBox(this);

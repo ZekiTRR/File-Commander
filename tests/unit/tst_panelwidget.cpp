@@ -3,6 +3,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/PreviewPane.h"
+#include "fcui/ViewerWindow.h"
 #include "fpfs/ArchiveProvider.h"
 
 #include <QApplication>
@@ -19,7 +20,9 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScrollBar>
+#include <QImage>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTextBrowser>
 #include <QWheelEvent>
 
@@ -74,6 +77,7 @@ private slots:
     void fontZoomScalesPanelFont();
     void panelSizesStableOnNavigate();
     void sideButtonsNavigateHistory();
+    void viewerOpensImageInImageMode();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -675,6 +679,29 @@ void PanelWidgetTest::sideButtonsNavigateHistory()
 
     sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton2, Qt::XButton2);
     QCOMPARE(panel.currentPath(), QDir::cleanPath(dirB));
+}
+
+void PanelWidgetTest::viewerOpensImageInImageMode()
+{
+    // Regression: an image file used to land in Hex mode because
+    // applyContent fell through to the text/hex decision after loading
+    // the image. Stack order is Text=0, Hex=1, Image=2.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString imagePath = temp.path() + QStringLiteral("/picture.png");
+    {
+        QImage image(8, 8, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(imagePath, "PNG"));
+    }
+
+    fc::ViewerWindow viewer(imagePath);
+    viewer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&viewer));
+
+    auto* stack = viewer.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
 }
 
 QTEST_MAIN(PanelWidgetTest)
