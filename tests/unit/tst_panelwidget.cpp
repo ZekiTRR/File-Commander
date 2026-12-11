@@ -668,7 +668,7 @@ void PanelWidgetTest::sideButtonsNavigateHistory()
     panel.navigateTo(dirA);
     QVERIFY(QTest::qWaitFor([&panel] { return panel.model()->rowCount() > 0; }, 5000));
     panel.navigateTo(dirB);
-    QVERIFY(QTest::qWaitFor([&panel] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
+    QVERIFY(QTest::qWaitFor([&panel, &dirB] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
 
     sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton1, Qt::XButton1);
     QCOMPARE(panel.currentPath(), QDir::cleanPath(dirA));
