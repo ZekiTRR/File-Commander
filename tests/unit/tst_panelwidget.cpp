@@ -21,6 +21,21 @@ void sendMouseEvent(QWidget* target, QEvent::Type type, const QPoint& position, 
     QApplication::sendEvent(target, &event);
 }
 
+// One complete drag of the Name column's right border by deltaX pixels
+// (negative shrinks Name). The border is re-grabbed on every call because
+// each drag moves it.
+void dragNameBorder(QHeaderView* header, int deltaX)
+{
+    const int y = header->height() / 2;
+    const int borderX = header->sectionViewportPosition(0) + header->sectionSize(0) - 2;
+    sendMouseEvent(header->viewport(), QEvent::MouseButtonPress, QPoint(borderX, y), Qt::LeftButton,
+                   Qt::LeftButton);
+    sendMouseEvent(header->viewport(), QEvent::MouseMove, QPoint(borderX + deltaX, y), Qt::NoButton,
+                   Qt::LeftButton);
+    sendMouseEvent(header->viewport(), QEvent::MouseButtonRelease, QPoint(borderX + deltaX, y),
+                   Qt::LeftButton, Qt::NoButton);
+}
+
 } // namespace
 
 class PanelWidgetTest final : public QObject
@@ -30,6 +45,7 @@ class PanelWidgetTest final : public QObject
 private slots:
     void nameColumnDragResizesNormally();
     void nameColumnDragKeepsPaneFilled();
+    void nameColumnCanBeMadeVeryNarrow();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -128,6 +144,35 @@ void PanelWidgetTest::nameColumnDragKeepsPaneFilled()
     // The Name/neighbor pair trade keeps the sum constant: no dead space and
     // no scrollbar appears from the drag itself.
     QCOMPARE(visibleTotal(), initialTotal);
+}
+
+void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
+{
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    QHeaderView* header = table->horizontalHeader();
+    QVERIFY(header != nullptr);
+
+    // There must be no special Name minimum: repeated leftward drags keep
+    // shrinking Name well below the old 140 px floor (and below 44 px).
+    int previous = header->sectionSize(0);
+    QVERIFY(previous > 200);
+    for (int step = 0; step < 4; ++step)
+    {
+        dragNameBorder(header, -70);
+        const int current = header->sectionSize(0);
+        QVERIFY2(current < previous,
+                 qPrintable(QStringLiteral("expected Name to keep shrinking, %1 -> %2").arg(previous).arg(current)));
+        previous = current;
+    }
+    QVERIFY2(previous < 44,
+             qPrintable(QStringLiteral("expected Name below the old limits, got %1").arg(previous)));
 }
 
 QTEST_MAIN(PanelWidgetTest)

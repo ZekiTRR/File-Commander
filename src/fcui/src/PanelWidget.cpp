@@ -362,10 +362,13 @@ protected:
     }
 };
 
-// Column width floors. The Name column must never collapse to icon width in
-// narrow (multi-pane) layouts, and no column may be dragged away entirely.
-constexpr int minimumNameColumnWidth = 140;
-constexpr int minimumColumnWidth = 44;
+// Small width floor shared by every column, Name included. There is no
+// special minimum for Name: it can be made almost arbitrarily narrow (and
+// grown back by dragging the neighboring border), exactly like in Double
+// Commander, where the AutoFill column is floored at 0. The header's global
+// minimumSectionSize uses the same value, so Qt's own drag clamping and our
+// pair-trade math agree instead of fighting over a larger floor.
+constexpr int minimumColumnWidth = 10;
 
 // Sets a flag for the scope and restores the previous value afterwards, so
 // nested programmatic resizes (compensation inside a fit) stay guarded.
@@ -524,9 +527,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {
             header->setSectionResizeMode(logical, QHeaderView::Interactive);
         }
-        const auto clampWidth = [](int logical, int width) {
-            const int floor = logical == FileTableModel::NameColumn ? minimumNameColumnWidth : minimumColumnWidth;
-            return std::clamp(width, floor, 4000);
+        const auto clampWidth = [](int /*logical*/, int width) {
+            return std::clamp(width, minimumColumnWidth, 4000);
         };
         const QStringList savedWidths = migratedColumnWidths(
             settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts));
@@ -606,9 +608,9 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 int neighborNew = pairSum - nameNew;
                 neighborNew = std::clamp(neighborNew, minimumColumnWidth, 4000);
                 nameNew = pairSum - neighborNew;
-                if (nameNew < minimumNameColumnWidth)
+                if (nameNew < minimumColumnWidth)
                 {
-                    nameNew = minimumNameColumnWidth;
+                    nameNew = minimumColumnWidth;
                     neighborNew = std::clamp(pairSum - nameNew, minimumColumnWidth, 4000);
                     nameNew = pairSum - neighborNew;
                 }
@@ -835,9 +837,9 @@ void PanelWidget::fitNameColumn()
 
     // Double Commander's AutoFillColumns algorithm: Name is the single
     // variable-size (SizePriority) column and always receives the space the
-    // fixed columns leave (client width minus their sum). One deliberate
-    // deviation from LCL: Name is floored at minimumNameColumnWidth instead
-    // of collapsing to 0 in tiny panes. Other columns keep exactly the
+    // fixed columns leave (client width minus their sum), floored only at
+    // the small shared minimumColumnWidth - there is no special Name limit,
+    // so it can be made arbitrarily narrow. Other columns keep exactly the
     // widths the user chose; if they alone overflow, the horizontal
     // scrollbar handles it instead of silently scaling user widths.
     std::array<int, FileTableModel::ColumnCount> display{};
@@ -859,7 +861,7 @@ void PanelWidget::fitNameColumn()
         }
         else if (total > viewportWidth)
         {
-            nameWidth = std::max(minimumNameColumnWidth, nameWidth - (total - viewportWidth));
+            nameWidth = std::max(minimumColumnWidth, nameWidth - (total - viewportWidth));
         }
         header->resizeSection(nameColumn, nameWidth);
     }

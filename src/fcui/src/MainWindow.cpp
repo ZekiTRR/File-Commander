@@ -58,6 +58,7 @@
 #include <QUrl>
 #include <QProcess>
 #include <QPushButton>
+#include <QScreen>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -142,6 +143,20 @@ std::uint64_t estimateTransferBytes(const QStringList& sources)
     return total;
 }
 
+// Sane windowed size/position for when there is no usable saved geometry
+// (first run, monitor disconnected, or a saved wide-short "strip"): three
+// quarters of the available screen area, centered - a normal-aspect window
+// like Total Commander's, never a strip and never larger than the screen.
+QRect defaultWindowRect(const QRect& available)
+{
+    const int maxWidth = std::max(available.width() - 8, 1);
+    const int maxHeight = std::max(available.height() - 8, 1);
+    const int width = std::clamp(available.width() * 3 / 4, std::min(640, maxWidth), maxWidth);
+    const int height = std::clamp(available.height() * 3 / 4, std::min(480, maxHeight), maxHeight);
+    const QPoint topLeft = available.center() - QPoint(width / 2, height / 2);
+    return {topLeft, QSize(width, height)};
+}
+
 QLineEdit* focusedLineEdit()
 {
     return qobject_cast<QLineEdit*>(QApplication::focusWidget());
@@ -212,7 +227,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         }
     });
 
-    resize(1200, 800);
+    if (const QScreen* screen = QGuiApplication::primaryScreen(); screen != nullptr)
+    {
+        const QRect rect = defaultWindowRect(screen->availableGeometry());
+        resize(rect.size());
+        move(rect.topLeft());
+    }
+    else
+    {
+        resize(1200, 800);
+    }
     restoreSession();
 }
 
@@ -2219,6 +2243,38 @@ void MainWindow::restoreSession()
     if (!windowState.isEmpty())
     {
         restoreState(windowState, 1); // docks and toolbars
+    }
+    // A saved geometry can be a pathological wide-short "strip" (e.g. a
+    // full-width 1917x587 normal rect): restoring it verbatim makes the
+    // window reappear as a thin strip whenever it is unmaximized. Detect
+    // that (or an off-screen rect) and fall back to a sane centered window
+    // instead, like Total Commander opening in a normal-aspect window. A
+    // maximized window with a sane normal rect, and any normal-aspect rect,
+    // are restored untouched.
+    {
+        const QRect restoredNormal = normalGeometry();
+        const QScreen* screen = QGuiApplication::screenAt(restoredNormal.center());
+        if (screen == nullptr)
+        {
+            screen = QGuiApplication::primaryScreen();
+        }
+        if (screen != nullptr)
+        {
+            const QRect available = screen->availableGeometry();
+            const bool usable = !restoredNormal.isEmpty() && restoredNormal.intersects(available)
+                                && this->geometry().intersects(available);
+            const bool strip = usable
+                               && (restoredNormal.width() > restoredNormal.height() * 5 / 2
+                                   || (restoredNormal.width() >= available.width() * 92 / 100
+                                       && restoredNormal.height() <= available.height() * 55 / 100));
+            if (!usable || strip)
+            {
+                setWindowState(Qt::WindowNoState);
+                const QRect rect = defaultWindowRect(available);
+                resize(rect.size());
+                move(rect.topLeft());
+            }
+        }
     }
     const auto orientation = static_cast<Qt::Orientation>(
         settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
