@@ -5,3 +5,14 @@ set_target_properties(filecommander PROPERTIES WIN32_EXECUTABLE ON)
 target_link_libraries(filecommander PRIVATE fcui)
 
 fc_set_project_options(filecommander)
+
+# Deploy the Qt runtime next to the executable so the installed app
+# launches from its shortcut without Qt being on PATH.
+if(WIN32 AND DEFINED Qt6Core_DIR)
+    get_filename_component(_fc_qt_bin_dir "${Qt6Core_DIR}/../../../bin" ABSOLUTE)
+    if(EXISTS "${_fc_qt_bin_dir}/windeployqt.exe")
+        add_custom_command(TARGET filecommander POST_BUILD
+            COMMAND "${_fc_qt_bin_dir}/windeployqt.exe" --no-translations "$<TARGET_FILE:filecommander>"
+            COMMENT "Deploying Qt runtime next to filecommander.exe")
+    endif()
+endif()
