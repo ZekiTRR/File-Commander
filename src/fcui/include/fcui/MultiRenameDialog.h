@@ -1,11 +1,18 @@
 #pragma once
 
+#include "fcui/MultiRenameEngine.h"
+
 #include <QAbstractTableModel>
 #include <QDialog>
+#include <QFutureWatcher>
+#include <QHash>
 #include <QList>
+#include <QMap>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QWidget>
 
 #include <expected>
 
@@ -16,10 +23,10 @@ class QLabel;
 class QLineEdit;
 class QProgressBar;
 class QPushButton;
-class QRegularExpression;
 class QSpinBox;
 class QTableView;
 class QTimer;
+class QToolButton;
 
 namespace fc {
 
@@ -35,7 +42,9 @@ struct MultiRenamePreviewRow
     bool changed = false;
 };
 
-// Small read-only model backing the preview table (no proxy models involved).
+// Small read-only model backing the preview table. The New Name column is
+// editable (Double Commander style): committing an edit is forwarded to the
+// dialog, which stores it as a manual override and recomputes conflicts.
 class MultiRenameModel final : public QAbstractTableModel
 {
     Q_OBJECT
@@ -59,6 +68,10 @@ public:
     [[nodiscard]] int columnCount(const QModelIndex& parent = {}) const override;
     [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override;
     [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
+    bool setData(const QModelIndex& index, const QVariant& value, int role) override;
+
+signals:
+    void newNameEdited(int row, const QString& text);
 
 private:
     QList<MultiRenamePreviewRow> m_rows;
@@ -66,6 +79,12 @@ private:
     bool m_hasChanges = false;
 };
 
+// Multi-rename dialog modeled on Double Commander's TfrmMultiRename:
+// separate name/extension masks with case styles, token insertion menus,
+// find & replace options, counter settings, named presets with persistence,
+// live (and directly editable) preview, rename logging, and the engine's
+// [=...] file functions backed by an internal EXIF/shell property cache
+// (external wdx plugins can plug into the same resolver later).
 class MultiRenameDialog final : public QDialog
 {
     Q_OBJECT
@@ -82,16 +101,10 @@ protected:
     void reject() override;
 
 private:
-    struct Entry
-    {
-        QString path;
-        QString name;
-    };
-
     struct UndoEntry
     {
         QString from; // path after the rename
-        QString to;   // path before the rename
+        QString to; // path before the rename
     };
 
     struct RenameOp
@@ -103,10 +116,26 @@ private:
     void buildUi();
     void schedulePreview();
     void refreshPreview();
-    [[nodiscard]] std::expected<QString, QString> computeNewName(const Entry& entry, int index, bool useRegex,
-                                                                 const QRegularExpression& regex) const;
-    [[nodiscard]] QString validateName(const QString& name) const;
     void updateButtons();
+
+    // Presets (mirrors DC's TMultiRenamePreset persistence).
+    [[nodiscard]] MultiRenamePreset currentPreset() const;
+    void applyPresetToControls(const MultiRenamePreset& preset);
+    void loadPresets();
+    void savePresets() const;
+    void refreshPresetCombo(const QString& selectName);
+    bool confirmDiscardIfModified(); // Save / Discard / Cancel guard for preset switches
+    void savePresetNamed(const QString& name);
+    void onPresetSelected(int index);
+    void onControlsChanged();
+
+    void loadNamesFromLines(const QStringList& lines, const QString& sourceDescription);
+
+    // [=...] file functions: resolves against the prefetched property cache.
+    [[nodiscard]] QString resolveFileFunction(const QString& path, const QString& expr) const;
+    void ensureFileProperties(const MultiRenamePreset& preset);
+
+    void writeRenameLog(const QList<RenameOp>& ops, bool undo);
 
     void applyRenames();
     void undoRenames();
@@ -115,11 +144,22 @@ private:
     void finishQueue();
     void setBusy(bool busy);
 
-    QList<Entry> m_entries;
+    QList<MultiRenameItem> m_entries;
+    QList<MultiRenamePreset> m_presets;
+    QString m_loadedPresetName;
+    bool m_presetDirty = false;
+    bool m_loadingPreset = false;
+    QHash<int, QString> m_manualNames;
+    MultiRenameContext m_context;
+    QHash<QString, QMap<QString, QString>> m_filePropsCache;
+    QPointer<QFutureWatcher<QHash<QString, QMap<QString, QString>>>> m_propsWatcher;
+    bool m_propsFetchRunning = false;
+
     QList<UndoEntry> m_undoList;
     QList<RenameOp> m_queue;
     QSet<QString> m_undonePaths;
     QStringList m_failures;
+    QStringList m_logLines;
     int m_queueIndex = 0;
     int m_succeeded = 0;
     bool m_queueIsUndo = false;
@@ -127,14 +167,25 @@ private:
     bool m_stopRequested = false;
 
     MultiRenameModel* m_model = nullptr;
-    QLineEdit* m_templateEdit = nullptr;
-    QLineEdit* m_searchEdit = nullptr;
+    QComboBox* m_presetCombo = nullptr;
+    QToolButton* m_presetMenuButton = nullptr;
+    QComboBox* m_nameMaskEdit = nullptr;
+    QComboBox* m_nameStyleCombo = nullptr;
+    QComboBox* m_extMaskEdit = nullptr;
+    QComboBox* m_extStyleCombo = nullptr;
+    QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;
+    QCheckBox* m_repExtCheck = nullptr;
     QCheckBox* m_regexCheck = nullptr;
-    QComboBox* m_caseCombo = nullptr;
+    QCheckBox* m_subsCheck = nullptr;
+    QCheckBox* m_caseSensCheck = nullptr;
+    QCheckBox* m_onlyFirstCheck = nullptr;
     QSpinBox* m_counterStart = nullptr;
-    QSpinBox* m_counterStep = nullptr;
-    QSpinBox* m_counterPadding = nullptr;
+    QSpinBox* m_counterInterval = nullptr;
+    QSpinBox* m_counterWidth = nullptr;
+    QCheckBox* m_logCheck = nullptr;
+    QLineEdit* m_logFileEdit = nullptr;
+    QCheckBox* m_logAppendCheck = nullptr;
     QTableView* m_table = nullptr;
     QLabel* m_statusLabel = nullptr;
     QProgressBar* m_progress = nullptr;
@@ -142,6 +193,7 @@ private:
     QPushButton* m_undoButton = nullptr;
     QTimer* m_previewTimer = nullptr;
     QTimer* m_chunkTimer = nullptr;
+    QList<QWidget*> m_controlWidgets;
 };
 
 } // namespace fc
