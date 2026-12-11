@@ -546,28 +546,28 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
         fitNameColumn();
     }
-    // Column dragging, Double Commander style: Name is the AutoFill
-    // column, so dragging any other column trades its delta against Name
-    // via fitNameColumn(). Name's own border is inverted - pulling it left
-    // makes Name wider, pulling right makes it narrower (only Name behaves
-    // this way) - trading the delta against the neighboring column. The
-    // trade is computed from drag-start snapshots taken on the first emit:
-    // QHeaderView reports sizes absolute from the grab point, so applying
-    // per-emit deltas against our own corrected sizes would accumulate
-    // error and make Name jump between extremes. Programmatic resizes are
-    // flagged and ignored.
+    // Column dragging: every column resizes normally (pull right = wider,
+    // pull left = narrower). Name is the AutoFill column, so after dragging
+    // any other column fitNameColumn() gives Name the remaining space.
+    // Dragging Name itself trades its width against the neighboring visible
+    // column, keeping the pane exactly filled. The trade is computed from
+    // drag-start snapshots taken on the first emit: QHeaderView reports
+    // sizes absolute from the grab point, so applying per-emit deltas
+    // against our own corrected sizes would accumulate error and make the
+    // column jump between extremes. Programmatic resizes are flagged and
+    // ignored.
     connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
             [this](int logical, int oldSize, int newSize) {
                 if (m_applyingColumnFit || logical < 0 || logical >= FileTableModel::ColumnCount)
                 {
                     return;
                 }
+                auto* header = m_view->horizontalHeader();
                 if (logical != FileTableModel::NameColumn)
                 {
                     fitNameColumn();
                     return;
                 }
-                auto* header = m_view->horizontalHeader();
                 if (!m_nameDragActive)
                 {
                     m_nameDragActive = true;
@@ -599,16 +599,18 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                     header->resizeSection(FileTableModel::NameColumn, m_nameDragStartName);
                     return;
                 }
-                const int cumulativeDelta = newSize - m_nameDragStartName;
-                int neighborNew =
-                    std::clamp(m_nameDragNeighborStart + cumulativeDelta, minimumColumnWidth, 4000);
-                int nameNew = m_nameDragStartName - (neighborNew - m_nameDragNeighborStart);
+                // Pair trade: the two columns always keep the sum they had
+                // when the drag started, so the pane stays exactly filled.
+                const int pairSum = m_nameDragStartName + m_nameDragNeighborStart;
+                int nameNew = newSize; // absolute from the grab point, no accumulation
+                int neighborNew = pairSum - nameNew;
+                neighborNew = std::clamp(neighborNew, minimumColumnWidth, 4000);
+                nameNew = pairSum - neighborNew;
                 if (nameNew < minimumNameColumnWidth)
                 {
                     nameNew = minimumNameColumnWidth;
-                    neighborNew = std::clamp(m_nameDragStartName + m_nameDragNeighborStart - nameNew,
-                                             minimumColumnWidth, 4000);
-                    nameNew = m_nameDragStartName + m_nameDragNeighborStart - neighborNew;
+                    neighborNew = std::clamp(pairSum - nameNew, minimumColumnWidth, 4000);
+                    nameNew = pairSum - neighborNew;
                 }
                 header->resizeSection(m_nameDragNeighbor, neighborNew);
                 header->resizeSection(FileTableModel::NameColumn, nameNew);
@@ -865,7 +867,10 @@ void PanelWidget::fitNameColumn()
 void PanelWidget::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
-    fitNameColumn();
+    if (!m_nameDragActive)
+    {
+        fitNameColumn();
+    }
 }
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
@@ -891,7 +896,11 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
     {
         // The viewport resizes when scrollbars appear/disappear even though
         // the panel itself does not; refitting keeps columns flush right.
-        fitNameColumn();
+        // Never refit mid-drag: it would fight the drag-start snapshot math.
+        if (!m_nameDragActive)
+        {
+            fitNameColumn();
+        }
     }
     return QWidget::eventFilter(watched, event);
 }
