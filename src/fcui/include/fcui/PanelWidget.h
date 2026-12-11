@@ -9,6 +9,7 @@
 
 class QEvent;
 class QResizeEvent;
+class QShowEvent;
 class QAbstractItemView;
 class QFileSystemWatcher;
 class QComboBox;
@@ -71,10 +72,16 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void fitNameColumn();
+    // One-time smart column sizing on the first loaded directory: widths are
+    // derived from the actual content on display instead of pixel widths
+    // saved by a previous session at a different window size.
+    void autoFitColumnsOnFirstLoad(bool force = false);
+    void scheduleAutoFitColumns(bool allowForcePass);
     void showColumnVisibilityMenu(const QPoint& headerPosition);
     void navigate(const QString& path, bool recordHistory);
     void loadDirectory(const QString& path);
@@ -107,6 +114,10 @@ private:
     int m_nameDragStartName = 0;
     int m_nameDragNeighbor = -1;
     int m_nameDragNeighborStart = 0;
+    bool m_firstSnapshotLoaded = false;
+    bool m_autoFitApplied = false;
+    bool m_userResizedColumns = false;
+    int m_autoFitViewportWidth = -1;
 
     QLineEdit* m_pathEdit = nullptr;
     QLineEdit* m_filterEdit = nullptr;

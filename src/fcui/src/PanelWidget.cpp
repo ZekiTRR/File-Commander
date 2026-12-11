@@ -26,6 +26,7 @@
 #include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QFontMetrics>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -40,6 +41,7 @@
 #include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -55,6 +57,7 @@
 #include <QtConcurrentRun>
 
 #include <algorithm>
+#include <cmath>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -564,6 +567,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 {
                     return;
                 }
+                m_userResizedColumns = true; // manual drag: stop startup auto-fitting
                 auto* header = m_view->horizontalHeader();
                 if (logical != FileTableModel::NameColumn)
                 {
@@ -870,12 +874,174 @@ void PanelWidget::fitNameColumn()
         header->resizeSection(nameColumn, nameWidth);
     }
 }
+void PanelWidget::autoFitColumnsOnFirstLoad(bool force)
+{
+    if ((!force && m_autoFitApplied) || (force && m_userResizedColumns) || !m_firstSnapshotLoaded
+        || m_model == nullptr || m_view == nullptr)
+    {
+        return;
+    }
+    auto* header = m_view->horizontalHeader();
+    const int viewportWidth = m_view->viewport()->width();
+    if (header == nullptr || viewportWidth < 200)
+    {
+        return; // not laid out yet (hidden tab / pre-show); retried later
+    }
+    if (force && viewportWidth == m_autoFitViewportWidth)
+    {
+        return; // already fitted at exactly this width
+    }
+
+    // Smart startup sizing: instead of resurrecting pixel widths saved by a
+    // previous session (possibly at a completely different window size),
+    // derive every column's width from what will actually be displayed in
+    // the first directory - header text and a strided sample of up to 100
+    // rows - then let the AutoFill logic hand the leftover to Name. If the
+    // content does not fit the pane, Name (middle-elided) absorbs the excess
+    // first; only when the fixed columns alone overflow does everything
+    // shrink proportionally above their floors. Applied on the first load (with one scheduled
+    // re-pass shortly after, while startup layout settles); afterwards the
+    // user's own drags are never second-guessed.
+    const QFontMetrics dataMetrics(m_view->font());
+    const QFontMetrics headerMetrics(header->font());
+    constexpr int cellPadding = 20; // delegate/header inset the text by 8px per side, plus safety
+    constexpr int nameIconAllowance = 20;
+    constexpr int sortArrowAllowance = 24;
+    constexpr int maxDesiredWidth = 500;
+    constexpr int maxSampledRows = 100;
+
+    std::array<int, FileTableModel::ColumnCount> desired{};
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        const auto slot = static_cast<std::size_t>(logical);
+        if (header->isSectionHidden(logical))
+        {
+            desired[slot] = header->sectionSize(logical);
+            continue;
+        }
+        int width = headerMetrics.horizontalAdvance(
+                        m_model->headerData(logical, Qt::Horizontal, Qt::DisplayRole).toString())
+                    + cellPadding;
+        if (logical == header->sortIndicatorSection())
+        {
+            width += sortArrowAllowance; // the sort arrow occupies the right inset
+        }
+        const int rowCount = m_model->rowCount();
+        const int stride = std::max(1, rowCount / maxSampledRows);
+        for (int row = 0; row < rowCount; row += stride)
+        {
+            int textWidth =
+                dataMetrics.horizontalAdvance(
+                    m_model->data(m_model->index(row, logical), Qt::DisplayRole).toString())
+                + cellPadding;
+            if (logical == FileTableModel::NameColumn)
+            {
+                textWidth += nameIconAllowance;
+            }
+            width = std::max(width, textWidth);
+        }
+        desired[slot] = std::clamp(width, minimumColumnWidth, maxDesiredWidth);
+    }
+
+    int totalDesired = 0;
+    int othersDesired = 0;
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        if (!header->isSectionHidden(logical))
+        {
+            totalDesired += desired[static_cast<std::size_t>(logical)];
+            if (logical != FileTableModel::NameColumn)
+            {
+                othersDesired += desired[static_cast<std::size_t>(logical)];
+            }
+        }
+    }
+    // Name is the flexible AutoFill column: a single very long file name
+    // must not force the fixed columns below their content width. Only when
+    // the other columns alone (plus Name's floor) overflow do we shrink
+    // everything proportionally.
+    const bool nameAbsorbsOverflow = totalDesired > viewportWidth
+                                     && othersDesired + minimumColumnWidth <= viewportWidth;
+    if (totalDesired > viewportWidth && !nameAbsorbsOverflow)
+    {
+        const int excess = totalDesired - viewportWidth;
+        double shrinkableTotal = 0.0;
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            if (!header->isSectionHidden(logical))
+            {
+                shrinkableTotal +=
+                    std::max(0, desired[static_cast<std::size_t>(logical)] - minimumColumnWidth);
+            }
+        }
+        if (shrinkableTotal > 0.0)
+        {
+            for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+            {
+                const auto slot = static_cast<std::size_t>(logical);
+                if (header->isSectionHidden(logical))
+                {
+                    continue;
+                }
+                const double share =
+                    static_cast<double>(std::max(0, desired[slot] - minimumColumnWidth)) / shrinkableTotal;
+                const int shrunk = static_cast<int>(std::round(desired[slot] - excess * share));
+                desired[slot] = std::clamp(shrunk, minimumColumnWidth, desired[slot]);
+            }
+        }
+    }
+
+    const ScopedFitGuard guard(m_applyingColumnFit);
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        if (logical != FileTableModel::NameColumn && !header->isSectionHidden(logical))
+        {
+            header->resizeSection(logical, desired[static_cast<std::size_t>(logical)]);
+        }
+    }
+    m_autoFitApplied = true;
+    m_autoFitViewportWidth = viewportWidth;
+    fitNameColumn(); // Name receives whatever the fitted columns leave
+}
+
+void PanelWidget::scheduleAutoFitColumns(bool allowForcePass)
+{
+    // First pass on the next tick, when startup layout has settled; a second
+    // forced pass shortly after catches panels whose splitter/dock geometry
+    // was still changing during the first pass - unless the user has
+    // already dragged a column border by hand. The forced pass is only
+    // scheduled for the first load, so later navigation never refits.
+    QTimer::singleShot(0, this, [this] { autoFitColumnsOnFirstLoad(); });
+    if (allowForcePass)
+    {
+        QTimer::singleShot(300, this, [this] { autoFitColumnsOnFirstLoad(true); });
+    }
+}
+
 void PanelWidget::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
     if (!m_nameDragActive)
     {
+        // Until the user drags a column border by hand, keep the smart fit
+        // in sync with the pane width (startup layout settles through a
+        // burst of resizes; fitted widths are width-stable thereafter).
+        if (m_firstSnapshotLoaded && !m_userResizedColumns)
+        {
+            autoFitColumnsOnFirstLoad(true);
+        }
         fitNameColumn();
+    }
+}
+
+void PanelWidget::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    if (m_firstSnapshotLoaded)
+    {
+        // Panels in hidden tabs load invisibly; fit once they become visible
+        // at their real width, after layout settles.
+        scheduleAutoFitColumns(!m_autoFitApplied);
     }
 }
 
@@ -1318,6 +1484,7 @@ void PanelWidget::setViewMode(int mode)
     if (mode == 0)
     {
         m_viewStack->setCurrentWidget(m_view);
+        autoFitColumnsOnFirstLoad(); // no-op after the first successful fit
         fitNameColumn(); // viewport may have a stale width while hidden in the stack
     }
     else
@@ -1517,6 +1684,11 @@ void PanelWidget::loadDirectory(const QString& path)
         {
             m_model->setDirectory(m_currentPath);
             m_model->setSnapshot(*result);
+            m_firstSnapshotLoaded = true;
+            m_autoFitViewportWidth = -1; // new content: refit allowed on resize
+            // Defer so startup layout (restored window geometry,
+            // splitter/dock settlement) reaches its final width first.
+            scheduleAutoFitColumns(!m_autoFitApplied);
             m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
             emit pathChanged(m_currentPath, m_model->rowCount());
 
@@ -1587,6 +1759,9 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
 
         m_model->setDirectory(path);
         m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+        m_firstSnapshotLoaded = true;
+        m_autoFitViewportWidth = -1;
+        scheduleAutoFitColumns(!m_autoFitApplied);
         m_statusLabel->setText(tr("%n item(s) in archive", nullptr, m_model->rowCount()));
         emit pathChanged(path, m_model->rowCount());
     });

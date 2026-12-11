@@ -1,12 +1,19 @@
+#include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
 #include "fcui/PanelWidget.h"
 
 #include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QFontMetrics>
 #include <QHeaderView>
 #include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTableView>
+#include <QTemporaryDir>
 #include <QTest>
+
+#include <algorithm>
 
 namespace {
 
@@ -46,6 +53,8 @@ private slots:
     void nameColumnDragResizesNormally();
     void nameColumnDragKeepsPaneFilled();
     void nameColumnCanBeMadeVeryNarrow();
+    void startupAutoFitsColumnsToContent();
+    void startupAutoFitShrinksNameBeforeOthers();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -173,6 +182,140 @@ void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
     }
     QVERIFY2(previous < 44,
              qPrintable(QStringLiteral("expected Name below the old limits, got %1").arg(previous)));
+}
+
+void PanelWidgetTest::startupAutoFitsColumnsToContent()
+{
+    fc::IconService icons;
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const auto makeFile = [&tempDir](const QString& name, qsizetype bytes) {
+        QFile file(QDir(tempDir.path()).filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write(QByteArray(bytes, 'x')) == bytes;
+    };
+    QVERIFY(makeFile(QStringLiteral("a.txt"), 5));
+    QVERIFY(makeFile(QStringLiteral("a-very-long-file-name-for-autofit.txt"), 2048));
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    QHeaderView* header = table->horizontalHeader();
+    QVERIFY(header != nullptr);
+    QCOMPARE(header->count(), 5); // no Folder Size column anymore
+
+    panel.navigateTo(tempDir.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+
+    const auto contentMaxAdvance = [&panel, table](int logical) {
+        const QFontMetrics metrics(table->font());
+        int widest = 0;
+        for (int row = 0; row < panel.model()->rowCount(); ++row)
+        {
+            widest = std::max(widest,
+                              metrics.horizontalAdvance(
+                                  panel.model()->index(row, logical).data().toString()));
+        }
+        return widest;
+    };
+    const QFontMetrics headerMetrics(header->font());
+
+    // The first load auto-fits the columns: the visible total fills the
+    // viewport exactly (Name absorbs the leftover, as usual).
+    const auto fillsViewport = [header, table] {
+        int total = 0;
+        for (int logical = 0; logical < header->count(); ++logical)
+        {
+            if (!header->isSectionHidden(logical))
+            {
+                total += header->sectionSize(logical);
+            }
+        }
+        return total == table->viewport()->width();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(fillsViewport(), 5000);
+
+    // Fixed columns match their content (plus the 8px-per-side cell inset),
+    // not the inherited default pixel widths.
+    const int modifiedExpected = contentMaxAdvance(fc::FileTableModel::ModifiedColumn) + 16;
+    QVERIFY2(qAbs(header->sectionSize(fc::FileTableModel::ModifiedColumn) - modifiedExpected) <= 32,
+             qPrintable(QStringLiteral("Modified: got %1, content needs ~%2")
+                            .arg(header->sectionSize(fc::FileTableModel::ModifiedColumn))
+                            .arg(modifiedExpected)));
+    const int attributesExpected =
+        std::max(contentMaxAdvance(fc::FileTableModel::AttributesColumn),
+                 headerMetrics.horizontalAdvance(QStringLiteral("Attributes")))
+        + 16;
+    QVERIFY2(qAbs(header->sectionSize(fc::FileTableModel::AttributesColumn) - attributesExpected) <= 32,
+             qPrintable(QStringLiteral("Attributes: got %1, content needs ~%2")
+                            .arg(header->sectionSize(fc::FileTableModel::AttributesColumn))
+                            .arg(attributesExpected)));
+
+    // Name is at least wide enough for the longest file name (plus icon).
+    QVERIFY(header->sectionSize(fc::FileTableModel::NameColumn)
+            >= contentMaxAdvance(fc::FileTableModel::NameColumn) + 20);
+}
+
+void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
+{
+    fc::IconService icons;
+
+    // Short path on purpose: the breadcrumb bar sets the panel's minimum
+    // width, and a deep %TEMP% path would keep the panel wide.
+    QDir root(QStringLiteral("C:/fcwtest-af"));
+    root.removeRecursively();
+    QVERIFY(root.mkpath(QStringLiteral(".")));
+    const auto makeFile = [&root](const QString& name, qsizetype bytes) {
+        QFile file(root.filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write(QByteArray(bytes, 'x')) == bytes;
+    };
+    QVERIFY(makeFile(QStringLiteral("a.txt"), 5));
+    QVERIFY(makeFile(QStringLiteral("a-very-long-file-name-for-autofit-") + QString(50, u'x') + QStringLiteral(".txt"),
+                     2048));
+
+    // Narrow pane: the long name cannot fit alongside the other columns.
+    // The fixed columns must keep their content widths and Name (the
+    // AutoFill column, middle-elided) absorbs the excess instead.
+    fc::PanelWidget panel(&icons);
+    panel.resize(500, 400);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    QHeaderView* header = table->horizontalHeader();
+    QVERIFY(header != nullptr);
+
+    panel.navigateTo(root.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+    QTest::qWait(400); // let the deferred/forced auto-fit passes run
+
+    const auto contentMaxAdvance = [&panel, table](int logical) {
+        const QFontMetrics cellMetrics(table->font());
+        int widest = 0;
+        for (int row = 0; row < panel.model()->rowCount(); ++row)
+        {
+            widest = std::max(widest, cellMetrics.horizontalAdvance(
+                                          panel.model()->index(row, logical).data().toString()));
+        }
+        return widest;
+    };
+
+    const int modifiedExpected = contentMaxAdvance(fc::FileTableModel::ModifiedColumn) + 20;
+    QVERIFY2(qAbs(header->sectionSize(fc::FileTableModel::ModifiedColumn) - modifiedExpected) <= 32,
+             qPrintable(QStringLiteral("Modified: got %1, content needs ~%2")
+                            .arg(header->sectionSize(fc::FileTableModel::ModifiedColumn))
+                            .arg(modifiedExpected)));
+    QVERIFY2(header->sectionSize(fc::FileTableModel::NameColumn)
+                 < contentMaxAdvance(fc::FileTableModel::NameColumn),
+             qPrintable(QStringLiteral("expected Name to absorb the overflow, got %1 for content %2")
+                            .arg(header->sectionSize(fc::FileTableModel::NameColumn))
+                            .arg(contentMaxAdvance(fc::FileTableModel::NameColumn))));
+    root.removeRecursively();
 }
 
 QTEST_MAIN(PanelWidgetTest)
