@@ -53,6 +53,20 @@ struct CabContext
 // thread for the duration of one FDICopy() call.
 thread_local CabContext* activeContext = nullptr;
 
+// Env-gated diagnostics for FDI callback troubleshooting (FC_CAB_DEBUG=1).
+bool cabDebugEnabled()
+{
+    static const bool enabled = [] {
+        char* value = nullptr;
+        std::size_t length = 0;
+        _dupenv_s(&value, &length, "FC_CAB_DEBUG");
+        const bool on = value != nullptr && value[0] != '\0';
+        std::free(value);
+        return on;
+    }();
+    return enabled;
+}
+
 class ScopedCabContext
 {
 public:
@@ -134,7 +148,7 @@ FNOPEN(cabOpen)
             path = requestedPath;
         }
     }
-    if (std::getenv("FC_CAB_DEBUG") != nullptr) {
+    if (cabDebugEnabled()) {
         std::fprintf(stderr, "[cabOpen] psz=%s chosen=%s\n", pszFile ? pszFile : "(null)",
                      path.toUtf8().constData());
     }
@@ -156,7 +170,7 @@ FNREAD(cabRead)
     if (!ReadFile(reinterpret_cast<HANDLE>(hf), pv, cb, &bytesRead, nullptr)) {
         return 0;
     }
-    if (std::getenv("FC_CAB_DEBUG") != nullptr) {
+    if (cabDebugEnabled()) {
         LARGE_INTEGER pos{};
         LARGE_INTEGER cur{};
         cur.QuadPart = 0;
@@ -210,7 +224,7 @@ FNSEEK(cabSeek)
     if (!SetFilePointerEx(reinterpret_cast<HANDLE>(hf), distance, &newPosition, method)) {
         return -1;
     }
-    if (std::getenv("FC_CAB_DEBUG") != nullptr) {
+    if (cabDebugEnabled()) {
         std::fprintf(stderr, "[cabSeek] hf=%lld dist=%d type=%d newPos=%lld\n",
                      static_cast<long long>(hf), static_cast<int>(dist), static_cast<int>(seektype),
                      static_cast<long long>(newPosition.QuadPart));
@@ -274,7 +288,7 @@ FNFDINOTIFY(cabNotify)
                                                 : context->cabinetDirectory;
         const QString nextName = decodeCabName(pfdin->psz1);
         const QString nextPath = nextName.isEmpty() ? QString() : joinCabinetPath(directory, nextName);
-        if (std::getenv("FC_CAB_DEBUG") != nullptr) {
+        if (cabDebugEnabled()) {
             std::fprintf(stderr, "[cabNext] psz1=%s psz2=%s psz3in=%s fdie=%d next=%s\n",
                          pfdin->psz1 ? pfdin->psz1 : "(null)", pfdin->psz2 ? pfdin->psz2 : "(null)",
                          pfdin->psz3 ? pfdin->psz3 : "(null)", static_cast<int>(pfdin->fdie),
@@ -371,7 +385,7 @@ std::int64_t dosDateTimeToTicks(std::uint16_t date, std::uint16_t time)
     const int second = (time & 0x1F) * 2;
     const int minute = (time >> 5) & 0x3F;
     const int hour = (time >> 11) & 0x1F;
-    const QDateTime dateTime(QDate(year, month, day), QTime(hour, minute, second), Qt::UTC);
+    const QDateTime dateTime(QDate(year, month, day), QTime(hour, minute, second), QTimeZone::utc());
     if (!dateTime.isValid())
     {
         return 0;

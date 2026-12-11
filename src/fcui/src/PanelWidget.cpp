@@ -1978,7 +1978,7 @@ void PanelWidget::updateBreadcrumbs()
     {
         VirtualFolderKind kind;
         QString name;
-        parseVirtualFolderPath(m_currentPath, kind, name);
+        [[maybe_unused]] const bool parsed = parseVirtualFolderPath(m_currentPath, kind, name);
         const QString label = kind == VirtualFolderKind::SmartFolder
                                   ? tr("Smart Folder: %1").arg(name)
                                   : tr("Collection: %1").arg(name);

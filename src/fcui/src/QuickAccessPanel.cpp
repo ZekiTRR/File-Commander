@@ -567,7 +567,7 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
     {
         VirtualFolderKind virtualKind;
         QString virtualName;
-        parseVirtualFolderPath(path, virtualKind, virtualName);
+        [[maybe_unused]] const bool parsedSmart = parseVirtualFolderPath(path, virtualKind, virtualName);
         QAction* editAction = menu.addAction(tr("Edit Search..."));
         connect(editAction, &QAction::triggered, this, [this, virtualName] {
             const std::optional<SmartFolderDef> existing = findSmartFolder(virtualName);
@@ -598,7 +598,7 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
     {
         VirtualFolderKind virtualKind;
         QString virtualName;
-        parseVirtualFolderPath(path, virtualKind, virtualName);
+        [[maybe_unused]] const bool parsedCollection = parseVirtualFolderPath(path, virtualKind, virtualName);
         QAction* removeAction = menu.addAction(tr("Remove"));
         connect(removeAction, &QAction::triggered, this, [this, virtualName] {
             removeCollection(virtualName);
