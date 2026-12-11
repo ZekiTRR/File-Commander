@@ -1,0 +1,194 @@
+#include "fcwin/VfsProvider.h"
+
+#include "fcwin/RegistryProvider.h"
+#include "fcwin/SftpProvider.h"
+#include "fcwin/WebDavProvider.h"
+#ifdef FCWIN_HAVE_FTP
+#include "fcwin/FtpProvider.h"
+#endif
+#ifdef FCWIN_HAVE_MTP
+#include "fcwin/MtpProvider.h"
+#endif
+
+#include <QUrl>
+
+#include <windows.h>
+#include <wincred.h>
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace fc::win {
+namespace {
+
+constexpr wchar_t credentialPrefix[] = L"FileCommander/";
+
+std::wstring credentialTarget(const QString& authority)
+{
+    return std::wstring(credentialPrefix) + authority.toStdWString();
+}
+
+} // namespace
+
+bool isVfsPath(const QString& path)
+{
+    return !vfsSchemeOf(path).isEmpty();
+}
+
+QString vfsSchemeOf(const QString& path)
+{
+    static const QStringList schemes = {QStringLiteral("webdav"), QStringLiteral("webdavs"),
+                                        QStringLiteral("ftp"), QStringLiteral("sftp"), QStringLiteral("mtp"),
+                                        QStringLiteral("registry")};
+    const qsizetype separator = path.indexOf(QStringLiteral("://"));
+    if (separator <= 0)
+    {
+        return {};
+    }
+    const QString scheme = path.left(separator).toLower();
+    for (const QString& known : schemes)
+    {
+        if (scheme == known)
+        {
+            return scheme;
+        }
+    }
+    return {};
+}
+
+std::pair<QString, QString> splitVfsPath(const QString& path)
+{
+    const qsizetype separator = path.indexOf(QStringLiteral("://"));
+    if (separator < 0)
+    {
+        return {QString{}, path};
+    }
+    const qsizetype authorityEnd = path.indexOf(u'/', separator + 3);
+    if (authorityEnd < 0)
+    {
+        return {path, QStringLiteral("/")};
+    }
+    return {path.left(authorityEnd), path.mid(authorityEnd)};
+}
+
+void storeCredential(const QString& authority, const VfsCredentials& credentials)
+{
+    const QByteArray passwordBytes = credentials.password.toUtf8();
+    const std::wstring targetName = credentialTarget(authority);
+    const std::wstring userName = credentials.username.toStdWString();
+    CREDENTIALW credential{};
+    credential.Type = CRED_TYPE_GENERIC;
+    credential.TargetName = const_cast<LPWSTR>(targetName.c_str());
+    credential.CredentialBlobSize = static_cast<DWORD>(passwordBytes.size());
+    credential.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<char*>(passwordBytes.constData()));
+    credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    credential.UserName = const_cast<LPWSTR>(userName.c_str());
+    CredWriteW(&credential, 0);
+}
+
+std::optional<VfsCredentials> readCredential(const QString& authority)
+{
+    PCREDENTIALW stored = nullptr;
+    if (!CredReadW(credentialTarget(authority).c_str(), CRED_TYPE_GENERIC, 0, &stored) || stored == nullptr)
+    {
+        return std::nullopt;
+    }
+    VfsCredentials credentials;
+    credentials.username = QString::fromWCharArray(stored->UserName);
+    if (stored->CredentialBlob != nullptr && stored->CredentialBlobSize > 0)
+    {
+        credentials.password =
+            QString::fromUtf8(reinterpret_cast<const char*>(stored->CredentialBlob), stored->CredentialBlobSize);
+    }
+    CredFree(stored);
+    return credentials;
+}
+
+void eraseCredential(const QString& authority)
+{
+    CredDeleteW(credentialTarget(authority).c_str(), CRED_TYPE_GENERIC, 0);
+}
+
+std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
+    const QString& vfsPath,
+    const std::function<std::optional<VfsCredentials>(const QString& authority)>& credentialsProvider)
+{
+    const QString scheme = vfsSchemeOf(vfsPath);
+    if (scheme.isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Not a virtual-filesystem path: %1").arg(vfsPath));
+    }
+
+    const auto [authority, remainder] = splitVfsPath(vfsPath);
+    Q_UNUSED(remainder);
+
+    const auto resolveCredentials = [&]() -> std::expected<VfsCredentials, QString> {
+        if (std::optional<VfsCredentials> stored = readCredential(authority))
+        {
+            return *stored;
+        }
+        if (!credentialsProvider)
+        {
+            return std::unexpected(QStringLiteral("Credentials required for %1").arg(authority));
+        }
+        std::optional<VfsCredentials> provided = credentialsProvider(authority);
+        if (!provided)
+        {
+            return std::unexpected(QStringLiteral("Credentials required for %1").arg(authority));
+        }
+        return *provided;
+    };
+
+    if (scheme == QStringLiteral("registry"))
+    {
+        return createRegistryProvider(authority);
+    }
+
+    if (scheme == QStringLiteral("mtp"))
+    {
+#ifdef FCWIN_HAVE_MTP
+        return createMtpProvider(authority);
+#else
+        return std::unexpected(QStringLiteral("MTP provider is not available in this build"));
+#endif
+    }
+
+    if (scheme == QStringLiteral("webdav") || scheme == QStringLiteral("webdavs"))
+    {
+        auto credentials = resolveCredentials();
+        if (!credentials)
+        {
+            return std::unexpected(credentials.error());
+        }
+        return createWebDavProvider(QUrl(authority), *credentials);
+    }
+
+    if (scheme == QStringLiteral("ftp"))
+    {
+#ifdef FCWIN_HAVE_FTP
+        auto credentials = resolveCredentials();
+        if (!credentials)
+        {
+            return std::unexpected(credentials.error());
+        }
+        return createFtpProvider(QUrl(authority), *credentials);
+#else
+        return std::unexpected(QStringLiteral("FTP provider is not available in this build"));
+#endif
+    }
+
+    if (scheme == QStringLiteral("sftp"))
+    {
+        auto credentials = resolveCredentials();
+        if (!credentials)
+        {
+            return std::unexpected(credentials.error());
+        }
+        return createSftpProvider(QUrl(authority), *credentials);
+    }
+
+    return std::unexpected(QStringLiteral("Unsupported virtual-filesystem scheme: %1").arg(scheme));
+}
+
+} // namespace fc::win

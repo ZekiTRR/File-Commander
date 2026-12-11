@@ -22,6 +22,7 @@ add_library(fcui STATIC
     include/fcui/MainWindow.h
     include/fcui/MultiRenameDialog.h
     include/fcui/MultiRenameEngine.h
+    include/fcui/ArchiveDialog.h
     include/fcui/AttributesDialog.h
     include/fcui/BookmarksDialog.h
     include/fcui/ConflictDialog.h
@@ -58,6 +59,7 @@ add_library(fcui STATIC
     src/IconService.cpp
     src/MultiRenameDialog.cpp
     src/MultiRenameEngine.cpp
+    src/ArchiveDialog.cpp
     src/AttributesDialog.cpp
     src/BookmarksDialog.cpp
     src/ConflictDialog.cpp

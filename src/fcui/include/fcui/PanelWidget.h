@@ -196,6 +196,7 @@ private:
     qsizetype m_historyPos = -1;
     QString m_currentPath;
     QString m_watchedPath;
+    QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;
     std::shared_ptr<ArchiveProvider> m_archiveProvider;
     QString m_archiveFile;

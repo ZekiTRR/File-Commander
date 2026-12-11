@@ -91,6 +91,9 @@ private:
     void pasteFilesFromClipboard();
     void openFindDialog();
     void openMultiRename();
+    void createArchiveFromSelected();
+    void testSelectedArchive();
+    void showArchiveProperties();
     void openHashDialog();
     void openDiskAnalyzer();
     void openCompareDialog();

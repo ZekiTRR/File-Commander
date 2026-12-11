@@ -5,6 +5,7 @@
 #include "fccore/TimeUtils.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
+#include "fcui/ArchiveDialog.h"
 #include "fcui/BookmarksDialog.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
@@ -2693,10 +2694,12 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
 
     const std::shared_ptr<ArchiveProvider> cached =
         m_archiveFile == location.archiveFile ? m_archiveProvider : nullptr;
+    const QString password = m_archivePasswordForNextOpen;
+    m_archivePasswordForNextOpen.clear();
 
     auto* watcher = new QFutureWatcher<ArchiveResult>(this);
     m_watcher = watcher;
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, location] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, location, password] {
         if (generation != m_loadGeneration)
         {
             return;
@@ -2704,8 +2707,33 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         const ArchiveResult result = watcher->result();
         if (!result)
         {
-            m_statusLabel->setText(result.error());
+            const QString errorText = result.error();
+            const bool passwordProblem =
+                errorText.contains(QStringLiteral("password"), Qt::CaseInsensitive)
+                || errorText.contains(QStringLiteral("passphrase"), Qt::CaseInsensitive)
+                || errorText.contains(QStringLiteral("encrypted"), Qt::CaseInsensitive);
+            if (password.isEmpty() && passwordProblem)
+            {
+                if (const std::optional<QString> entered = promptArchivePassword(location.archiveFile, this))
+                {
+                    m_archivePasswordForNextOpen = *entered;
+                    loadDirectory(m_currentPath);
+                    return;
+                }
+            }
+            m_statusLabel->setText(errorText);
             return;
+        }
+        if (password.isEmpty() && result->provider != nullptr && result->provider->info().anyEncrypted)
+        {
+            if (const std::optional<QString> entered = promptArchivePassword(location.archiveFile, this))
+            {
+                m_archivePasswordForNextOpen = *entered;
+                m_archiveProvider.reset();
+                m_archiveFile.clear();
+                loadDirectory(m_currentPath);
+                return;
+            }
         }
         m_archiveProvider = result->provider;
         m_archiveFile = location.archiveFile;
@@ -2736,11 +2764,11 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         emit pathChanged(path, m_model->rowCount());
     });
 
-    watcher->setFuture(QtConcurrent::run([location, cached]() -> ArchiveResult {
+    watcher->setFuture(QtConcurrent::run([location, cached, password]() -> ArchiveResult {
         std::shared_ptr<ArchiveProvider> provider = cached;
         if (provider == nullptr)
         {
-            auto opened = ArchiveProvider::open(location.archiveFile);
+            auto opened = ArchiveProvider::open(location.archiveFile, password);
             if (!opened)
             {
                 return std::unexpected(opened.error());

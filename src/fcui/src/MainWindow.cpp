@@ -11,6 +11,7 @@
 #include "fcui/CompareDialog.h"
 #include "fcui/DeveloperToolsDialog.h"
 #include "fcui/FileCompareDialog.h"
+#include "fcui/ArchiveDialog.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/FileColorsDialog.h"
@@ -26,6 +27,7 @@
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
+#include "fcwin/VfsProvider.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
@@ -61,6 +63,7 @@
 #include <QUrl>
 #include <QProcess>
 #include <QFont>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QWheelEvent>
@@ -1191,6 +1194,174 @@ void MainWindow::openMultiRename()
     dialog.exec();
 }
 
+void MainWindow::createArchiveFromSelected()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    QStringList paths;
+    for (const QString& path : m_activePanel->selectedPaths())
+    {
+        if (path.startsWith(QStringLiteral("archive://")) || win::isVfsPath(path))
+        {
+            continue; // archiving works on local files only
+        }
+        paths.append(path);
+    }
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+
+    QString suggestedBase = QStringLiteral("archive");
+    if (paths.size() == 1 && QFileInfo(paths.first()).isDir())
+    {
+        suggestedBase = QFileInfo(paths.first()).fileName();
+    }
+    const QString suggested =
+        QDir(m_activePanel->currentPath()).filePath(suggestedBase + QStringLiteral(".zip"));
+
+    ArchiveDialog dialog(suggested, this);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    const QString target = dialog.archivePath();
+    const CreateArchiveOptions options = dialog.options();
+
+    auto* progress = new QProgressDialog(tr("Creating archive..."), {}, 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setCancelButton(nullptr);
+    progress->show();
+
+    auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, progress, target] {
+        const std::expected<void, QString> result = watcher->result();
+        watcher->deleteLater();
+        progress->deleteLater();
+        if (!result)
+        {
+            QMessageBox::warning(this, tr("Create Archive"), result.error());
+            return;
+        }
+        statusBar()->showMessage(tr("Archive created: %1").arg(QFileInfo(target).fileName()), 4000);
+        refreshAllPanes();
+    });
+    watcher->setFuture(QtConcurrent::run(
+        [target, paths, options] { return ArchiveProvider::createArchive(target, paths, options); }));
+}
+
+namespace {
+
+std::shared_ptr<ArchiveProvider> openArchiveWithPasswordPrompt(const QString& path, QWidget* parent)
+{
+    auto opened = ArchiveProvider::open(path);
+    if (!opened)
+    {
+        if (const std::optional<QString> password = promptArchivePassword(path, parent))
+        {
+            opened = ArchiveProvider::open(path, *password);
+        }
+    }
+    if (opened && (*opened)->info().anyEncrypted)
+    {
+        if (const std::optional<QString> password = promptArchivePassword(path, parent))
+        {
+            if (auto unlocked = ArchiveProvider::open(path, *password))
+            {
+                opened = unlocked;
+            }
+        }
+    }
+    return opened ? std::shared_ptr<ArchiveProvider>(*opened) : nullptr;
+}
+
+QString singleSelectedArchivePath(PanelWidget* panel)
+{
+    if (panel == nullptr)
+    {
+        return {};
+    }
+    const QStringList paths = panel->selectedPaths();
+    if (paths.size() != 1 || !ArchiveProvider::isSupportedArchive(paths.first())
+        || paths.first().startsWith(QStringLiteral("archive://")))
+    {
+        return {};
+    }
+    return paths.first();
+}
+
+} // namespace
+
+void MainWindow::testSelectedArchive()
+{
+    const QString path = singleSelectedArchivePath(m_activePanel);
+    if (path.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select a single archive file first"), 3000);
+        return;
+    }
+    std::shared_ptr<ArchiveProvider> provider = openArchiveWithPasswordPrompt(path, this);
+    if (provider == nullptr)
+    {
+        QMessageBox::warning(this, tr("Test Archive"), tr("Could not open the archive."));
+        return;
+    }
+    auto* progress = new QProgressDialog(tr("Testing archive..."), {}, 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setCancelButton(nullptr);
+    progress->show();
+
+    auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, progress, provider] {
+        const std::expected<void, QString> result = watcher->result();
+        watcher->deleteLater();
+        progress->deleteLater();
+        if (!result)
+        {
+            QMessageBox::warning(this, tr("Test Archive"), tr("Archive test failed:\n%1").arg(result.error()));
+            return;
+        }
+        QMessageBox::information(this, tr("Test Archive"),
+                                 tr("Archive is intact (%1 entries).").arg(provider->info().entryCount));
+    });
+    watcher->setFuture(QtConcurrent::run([provider] { return provider->verify(); }));
+}
+
+void MainWindow::showArchiveProperties()
+{
+    const QString path = singleSelectedArchivePath(m_activePanel);
+    if (path.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select a single archive file first"), 3000);
+        return;
+    }
+    std::shared_ptr<ArchiveProvider> provider = openArchiveWithPasswordPrompt(path, this);
+    if (provider == nullptr)
+    {
+        QMessageBox::warning(this, tr("Archive Properties"), tr("Could not open the archive."));
+        return;
+    }
+    const ArchiveInfo info = provider->info();
+    const QString ratio = info.totalUncompressed > 0
+                              ? QString::number(100.0 * static_cast<double>(info.totalCompressed)
+                                                    / static_cast<double>(info.totalUncompressed), 'f', 1)
+                                    + QStringLiteral(" %")
+                              : tr("unknown");
+    QMessageBox::information(this, tr("Archive Properties"),
+                             tr("File: %1\nFormat: %2\nEntries: %3\nUncompressed: %4 bytes\nCompressed: %5 bytes\n"
+                                "Compression ratio: %6\nEncrypted: %7")
+                                 .arg(QDir::toNativeSeparators(path), info.format)
+                                 .arg(info.entryCount)
+                                 .arg(info.totalUncompressed)
+                                 .arg(info.totalCompressed)
+                                 .arg(ratio, info.anyEncrypted ? tr("yes") : tr("no")));
+}
+
 void MainWindow::openHashDialog()
 {
     if (!m_activePanel)
@@ -2171,6 +2342,13 @@ void MainWindow::createActions()
     multiRenameAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+M")));
     connect(multiRenameAction, &QAction::triggered, this, &MainWindow::openMultiRename);
 
+    auto* createArchiveAction = new QAction(tr("Create Archive from Selected..."), this);
+    connect(createArchiveAction, &QAction::triggered, this, &MainWindow::createArchiveFromSelected);
+    auto* testArchiveAction = new QAction(tr("Test Archive"), this);
+    connect(testArchiveAction, &QAction::triggered, this, &MainWindow::testSelectedArchive);
+    auto* archivePropertiesAction = new QAction(tr("Archive Properties..."), this);
+    connect(archivePropertiesAction, &QAction::triggered, this, &MainWindow::showArchiveProperties);
+
     auto* hashAction = new QAction(tr("Calculate Hashes..."), this);
     hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
     connect(hashAction, &QAction::triggered, this, &MainWindow::openHashDialog);
@@ -2345,6 +2523,9 @@ void MainWindow::createActions()
     toolsMenu->addSeparator();
     toolsMenu->addAction(findAction);
     toolsMenu->addAction(multiRenameAction);
+    toolsMenu->addAction(createArchiveAction);
+    toolsMenu->addAction(testArchiveAction);
+    toolsMenu->addAction(archivePropertiesAction);
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);

@@ -1,0 +1,74 @@
+#pragma once
+
+#include "fcwin/VfsProvider.h"
+
+#include <QUrl>
+
+#include <memory>
+
+namespace fc::win {
+
+// Synchronous FTP provider built on the WinINet FTP API (wininet.lib).
+//
+// One WinINet session handle and one FTP connect handle are created per
+// instance (in the constructor, from the authority URL and credentials) and
+// closed by the destructor. Instances are used from one worker thread at a
+// time, like every VfsProvider. Paths handed to the provider are
+// provider-relative ("/dir/file", "" or "/" is the root); the login
+// directory reported by the server after connecting is captured as the
+// anchor every relative path is resolved against, so operations never
+// depend on wherever a previous directory change left the session.
+//
+// The factory never returns null: the connection is attempted in the
+// constructor and, when it failed, every operation reports the stored
+// connection error instead (isConnected() lets callers probe eagerly).
+class FtpProvider final : public VfsProvider
+{
+public:
+    FtpProvider(const QUrl& authorityUrl, const VfsCredentials& credentials);
+    ~FtpProvider() override;
+
+    FtpProvider(const FtpProvider&) = delete;
+    FtpProvider& operator=(const FtpProvider&) = delete;
+    FtpProvider(FtpProvider&&) = delete;
+    FtpProvider& operator=(FtpProvider&&) = delete;
+
+    [[nodiscard]] bool isConnected() const noexcept { return m_connect != nullptr; }
+    [[nodiscard]] const QString& connectionError() const noexcept { return m_connectionError; }
+
+    [[nodiscard]] std::expected<std::vector<VfsEntryInfo>, QString>
+    listDirectory(const QString& path) override;
+    [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& path,
+                                                              std::uint64_t maxBytes) override;
+    [[nodiscard]] std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) override;
+    [[nodiscard]] std::expected<void, QString> makeDirectory(const QString& path) override;
+    [[nodiscard]] std::expected<void, QString> removePath(const QString& path, bool recursive) override;
+    [[nodiscard]] std::expected<void, QString> renamePath(const QString& from, const QString& to) override;
+
+private:
+    void openConnection(const QUrl& authorityUrl, const VfsCredentials& credentials);
+    [[nodiscard]] std::expected<void, QString> ensureConnected() const;
+    // Provider-relative path -> server path anchored at the login directory.
+    [[nodiscard]] QString serverPathFor(const QString& providerPath) const;
+    // Manual LIST fallback for listDirectory: FtpCommandW "LIST" first, then
+    // InternetOpenUrl on an ftp:// URL for the directory. The cwd must
+    // already be the target directory when this is called from listDirectory.
+    [[nodiscard]] std::expected<std::vector<VfsEntryInfo>, QString>
+    listViaListCommand(const QString& normalizedPath) const;
+
+    void* m_session = nullptr; // HINTERNET (opaque here; wininet.h stays in the .cpp)
+    void* m_connect = nullptr; // HINTERNET, FTP service handle
+    QString m_host;
+    int m_port = 21;
+    QString m_username;
+    QString m_password; // retained only for the InternetOpenUrl LIST fallback
+    QString m_rootPath = QStringLiteral("/"); // server login directory anchor
+    QString m_connectionError;
+};
+
+// authorityUrl looks like "ftp://host" or "ftp://host:2121" (default port
+// 21); any userinfo in the URL is used only when credentials are empty.
+[[nodiscard]] std::unique_ptr<VfsProvider> createFtpProvider(const QUrl& authorityUrl,
+                                                             const VfsCredentials& credentials);
+
+} // namespace fc::win
