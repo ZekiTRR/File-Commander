@@ -73,6 +73,7 @@ private slots:
     void wheelScrollsByRowsInIconMode();
     void fontZoomScalesPanelFont();
     void panelSizesStableOnNavigate();
+    void sideButtonsNavigateHistory();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -635,6 +636,45 @@ void PanelWidgetTest::panelSizesStableOnNavigate()
     QTest::qWait(600);
     QCOMPARE(splitter.sizes(), before);
     QVERIFY(left->isArchivePath());
+}
+
+void PanelWidgetTest::sideButtonsNavigateHistory()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+    {
+        QFile file(dirA + QStringLiteral("/a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("a") == 1);
+    }
+    {
+        QFile file(dirB + QStringLiteral("/b.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("b") == 1);
+    }
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    auto* viewport = panel.findChild<QTableView*>()->viewport();
+    QVERIFY(viewport != nullptr);
+
+    panel.navigateTo(dirA);
+    QVERIFY(QTest::qWaitFor([&panel] { return panel.model()->rowCount() > 0; }, 5000));
+    panel.navigateTo(dirB);
+    QVERIFY(QTest::qWaitFor([&panel] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
+
+    sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton1, Qt::XButton1);
+    QCOMPARE(panel.currentPath(), QDir::cleanPath(dirA));
+
+    sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton2, Qt::XButton2);
+    QCOMPARE(panel.currentPath(), QDir::cleanPath(dirB));
 }
 
 QTEST_MAIN(PanelWidgetTest)
