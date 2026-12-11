@@ -155,7 +155,7 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
             const Entry& entry = entryForRow(row);
             if (entry.isDirectory() && joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
             {
-                const QModelIndex changed = index(row, FolderSizeColumn);
+                const QModelIndex changed = index(row, SizeColumn);
                 emit dataChanged(changed, changed);
                 break;
             }
@@ -356,18 +356,18 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             // The returned string is valid while this model keeps the snapshot alive.
             return QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
         case SizeColumn:
-            return entry.isDirectory() ? QStringLiteral("<DIR>") : formatSize(entry.size);
-        case TypeColumn:
-            return typeText(entry, name);
-        case ModifiedColumn:
-            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
-        case AttributesColumn:
-            return attributesText(entry.attributes);
-        case FolderSizeColumn:
         {
-            if (!entry.isDirectory() || m_directorySizes == nullptr)
+            if (!entry.isDirectory())
             {
-                return {};
+                return formatSize(entry.size);
+            }
+            // Folders show their computed total size here too, not a separate
+            // column. While the size is still being computed (or no size
+            // service is attached) the cell keeps the familiar <DIR> marker;
+            // the async result replaces it through dataChanged.
+            if (m_directorySizes == nullptr)
+            {
+                return QStringLiteral("<DIR>");
             }
             const QString path = joinPath(m_directory, name.toString());
             if (const auto size = m_directorySizes->cachedSize(path))
@@ -375,8 +375,14 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
                 return formatSize(*size);
             }
             m_directorySizes->request(path); // filled asynchronously, then dataChanged
-            return {};
+            return QStringLiteral("<DIR>");
         }
+        case TypeColumn:
+            return typeText(entry, name);
+        case ModifiedColumn:
+            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+        case AttributesColumn:
+            return attributesText(entry.attributes);
         default:
             return {};
         }
@@ -424,8 +430,6 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         return tr("Modified");
     case AttributesColumn:
         return tr("Attributes");
-    case FolderSizeColumn:
-        return tr("Folder Size");
     default:
         return {};
     }
@@ -485,21 +489,29 @@ int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsInde
     case TypeColumn:
         return naturalCompare(extensionOf(lhsName), extensionOf(rhsName));
     case SizeColumn:
-        return lhs.size < rhs.size ? -1 : (lhs.size > rhs.size ? 1 : 0);
+    {
+        // Unified size: files by their own size, folders by their computed
+        // total (0 while unknown). Sorting keeps the directory group first,
+        // so this only ever compares sizes within one group.
+        const auto effectiveSize = [this](const Entry& entry, const QStringView name) -> std::uint64_t {
+            if (!entry.isDirectory())
+            {
+                return entry.size;
+            }
+            if (m_directorySizes == nullptr)
+            {
+                return 0;
+            }
+            return m_directorySizes->cachedSize(joinPath(m_directory, name.toString())).value_or(0);
+        };
+        const std::uint64_t lhsSize = effectiveSize(lhs, lhsName);
+        const std::uint64_t rhsSize = effectiveSize(rhs, rhsName);
+        return lhsSize < rhsSize ? -1 : (lhsSize > rhsSize ? 1 : 0);
+    }
     case ModifiedColumn:
         return lhs.times.modified < rhs.times.modified ? -1 : (lhs.times.modified > rhs.times.modified ? 1 : 0);
     case AttributesColumn:
         return lhs.attributes < rhs.attributes ? -1 : (lhs.attributes > rhs.attributes ? 1 : 0);
-    case FolderSizeColumn:
-    {
-        const auto lhsSize = m_directorySizes != nullptr
-                                 ? m_directorySizes->cachedSize(joinPath(m_directory, lhsName.toString())).value_or(0)
-                                 : 0;
-        const auto rhsSize = m_directorySizes != nullptr
-                                 ? m_directorySizes->cachedSize(joinPath(m_directory, rhsName.toString())).value_or(0)
-                                 : 0;
-        return lhsSize < rhsSize ? -1 : (lhsSize > rhsSize ? 1 : 0);
-    }
     default:
         return 0;
     }
@@ -546,31 +558,53 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
 
 int migratedSortColumn(int oldSortColumn)
 {
-    // Old: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
-    // New: Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5.
+    // Original: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
+    // Current:  Name=0, Size=1, Type=2, Modified=3, Attributes=4.
     if (oldSortColumn == 1)
     {
         return FileTableModel::TypeColumn; // was Extension; Type sorts by extension too
     }
+    if (oldSortColumn == 6)
+    {
+        return FileTableModel::SizeColumn; // was Folder Size; sizes now live in Size
+    }
     const int mapped = oldSortColumn > 1 ? oldSortColumn - 1 : oldSortColumn;
     return std::clamp(mapped, 0, FileTableModel::ColumnCount - 1);
+}
+
+int migratedSortColumnV2(int oldSortColumn)
+{
+    // V2: Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5.
+    // Current: Name=0, Size=1, Type=2, Modified=3, Attributes=4.
+    if (oldSortColumn == FileTableModel::ColumnCount) // was FolderSize (5)
+    {
+        return FileTableModel::SizeColumn; // folder sizes now live in Size
+    }
+    return std::clamp(oldSortColumn, 0, FileTableModel::ColumnCount - 1);
 }
 
 QStringList migratedColumnWidths(const QStringList& oldWidths)
 {
     if (static_cast<int>(oldWidths.size()) == FileTableModel::ColumnCount)
     {
-        return oldWidths; // already in the new numbering
+        return oldWidths; // already in the current numbering
     }
-    if (oldWidths.size() != FileTableModel::ColumnCount + 1)
+    if (oldWidths.size() == FileTableModel::ColumnCount + 1)
+    {
+        // V2 list: drop the trailing Folder Size width.
+        return oldWidths.mid(0, FileTableModel::ColumnCount);
+    }
+    if (oldWidths.size() != FileTableModel::ColumnCount + 2)
     {
         return {}; // unknown shape: caller falls back to defaults
     }
+    // Original list: drop the Extension width (index 1) and the trailing
+    // Folder Size width.
     QStringList migrated;
-    migrated.reserve(oldWidths.size() - 1);
-    for (qsizetype index = 0; index < oldWidths.size(); ++index)
+    migrated.reserve(FileTableModel::ColumnCount);
+    for (qsizetype index = 0; index < oldWidths.size() - 1; ++index)
     {
-        if (index != 1) // drop the Extension width
+        if (index != 1)
         {
             migrated.append(oldWidths.at(index));
         }

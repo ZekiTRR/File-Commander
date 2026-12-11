@@ -500,7 +500,6 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {FileTableModel::TypeColumn, 140},
         {FileTableModel::ModifiedColumn, 150},
         {FileTableModel::AttributesColumn, 110},
-        {FileTableModel::FolderSizeColumn, 100},
     };
     for (const auto& entry : fixedColumns)
     {
@@ -508,9 +507,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     }
 
     const Settings& settings = Settings::instance();
-    // V2 key: the pre-Extension-removal header state cannot be mapped
-    // reliably (Qt state is opaque), so it is intentionally not restored.
-    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV2")).toByteArray();
+    // V3 key: the pre-Folder-Size-removal (V2 and older) header state cannot
+    // be mapped reliably (Qt state is opaque), so it is intentionally not
+    // restored; explicit column widths below still migrate.
+    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV3")).toByteArray();
     if (!columnState.isEmpty())
     {
         // Restores column order/visibility (and legacy widths/modes).
@@ -621,12 +621,16 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_view->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_view->horizontalHeader(), &QWidget::customContextMenuRequested, this,
             [this](const QPoint& position) { showColumnVisibilityMenu(position); });
-    const QVariant savedSortColumn = settings.value(QStringLiteral("view/sortColumnV2"));
+    const QVariant savedSortColumn = settings.value(QStringLiteral("view/sortColumnV3"));
+    const QVariant savedSortColumnV2 = settings.value(QStringLiteral("view/sortColumnV2"));
     const int sortColumn = savedSortColumn.isValid()
-                               ? savedSortColumn.toInt()
-                               : migratedSortColumn(
-                                     settings.value(QStringLiteral("view/sortColumn"), FileTableModel::NameColumn)
-                                         .toInt());
+                               ? std::clamp(savedSortColumn.toInt(), 0, FileTableModel::ColumnCount - 1)
+                               : savedSortColumnV2.isValid()
+                                     ? migratedSortColumnV2(savedSortColumnV2.toInt())
+                                     : migratedSortColumn(
+                                           settings.value(QStringLiteral("view/sortColumn"),
+                                                          FileTableModel::NameColumn)
+                                               .toInt());
     const auto sortOrder = static_cast<Qt::SortOrder>(
         settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
     m_view->sortByColumn(sortColumn, sortOrder);
@@ -933,7 +937,7 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
-    settings.setValue(QStringLiteral("view/columnsV2"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/columnsV3"), m_view->horizontalHeader()->saveState());
     // Explicit per-column widths (logical order). The header state above also
     // carries sizes, but its legacy values may be squeezed by a narrow pane;
     // the loader clamps these and prefers this key when present.
@@ -943,7 +947,7 @@ void PanelWidget::saveViewState() const
         widths.append(QString::number(m_view->horizontalHeader()->sectionSize(logical)));
     }
     settings.setValue(QStringLiteral("view/columnWidths"), widths.join(u','));
-    settings.setValue(QStringLiteral("view/sortColumnV2"), m_view->horizontalHeader()->sortIndicatorSection());
+    settings.setValue(QStringLiteral("view/sortColumnV3"), m_view->horizontalHeader()->sortIndicatorSection());
     settings.setValue(QStringLiteral("view/sortOrder"),
                       static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
 }

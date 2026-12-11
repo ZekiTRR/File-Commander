@@ -27,7 +27,6 @@ public:
         TypeColumn,
         ModifiedColumn,
         AttributesColumn,
-        FolderSizeColumn,
         ColumnCount
     };
 
@@ -77,17 +76,24 @@ private:
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
 };
 
-// Migrations for view settings written before the Extension column was
-// removed (the Name column already shows the full name including extension,
-// and sorting by Type sorts by extension). Old column indices were:
-// Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
-// Maps an old sort column to the new numbering; a sort by Extension becomes
-// a sort by Type, which preserves the user's intent.
+// Migrations for view settings written before the Extension and Folder Size
+// columns were removed. Folder sizes are now computed into the Size column,
+// exactly like file sizes. Column numbering by generation:
+//   original: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6
+//   after Extension removal (V2): Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5
+//   current: Name=0, Size=1, Type=2, Modified=3, Attributes=4
+// Maps an original-generation sort column to the current numbering; a sort by
+// Extension becomes a sort by Type and a sort by Folder Size becomes a sort
+// by Size, which preserves the user's intent.
 [[nodiscard]] int migratedSortColumn(int oldSortColumn);
 
-// Maps an old persisted width list (7 values, Extension at index 1) to the
-// new 6-value list. A list that already has the new length passes through;
-// anything else yields an empty list (caller falls back to defaults).
+// Same for a V2-generation sort column (FolderSize=5 becomes Size).
+[[nodiscard]] int migratedSortColumnV2(int oldSortColumn);
+
+// Maps old persisted width lists (7 values with Extension at index 1, or
+// 6 values with Folder Size last) to the current 5-value list. A list that
+// already has the current length passes through; anything else yields an
+// empty list (caller falls back to defaults).
 [[nodiscard]] QStringList migratedColumnWidths(const QStringList& oldWidths);
 
 } // namespace fc

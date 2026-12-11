@@ -163,7 +163,7 @@ void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
     // shrinking Name well below the old 140 px floor (and below 44 px).
     int previous = header->sectionSize(0);
     QVERIFY(previous > 200);
-    for (int step = 0; step < 4; ++step)
+    for (int step = 0; step < 10 && previous > 60; ++step)
     {
         dragNameBorder(header, -70);
         const int current = header->sectionSize(0);

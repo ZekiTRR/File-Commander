@@ -1,3 +1,5 @@
+#include "fccore/PathUtils.h"
+#include "fcui/DirectorySizeService.h"
 #include "fcui/FileTableModel.h"
 
 #include <QHeaderView>
@@ -64,6 +66,7 @@ private slots:
     void sortsBySize();
     void columnLayout();
     void migratesLegacyColumnSettings();
+    void folderSizesShownInSizeColumn();
     void headerClickSortsByColumn();
 };
 
@@ -130,9 +133,10 @@ void FileTableModelTest::sortsBySize()
 
 void FileTableModelTest::columnLayout()
 {
-    // The Extension column was removed: Name shows the full name including
-    // the extension, and ColumnCount reflects the remaining six columns.
-    QCOMPARE(fc::FileTableModel::ColumnCount, 6);
+    // The Extension and Folder Size columns were removed: Name shows the
+    // full name including the extension, folder sizes live in Size, and
+    // ColumnCount reflects the remaining five columns.
+    QCOMPARE(fc::FileTableModel::ColumnCount, 5);
     QCOMPARE(fc::FileTableModel::NameColumn, 0);
     QCOMPARE(fc::FileTableModel::SizeColumn, 1);
     QCOMPARE(fc::FileTableModel::TypeColumn, 2);
@@ -146,27 +150,82 @@ void FileTableModelTest::columnLayout()
 
 void FileTableModelTest::migratesLegacyColumnSettings()
 {
-    // Old indices: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
+    // Original indices: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
     QCOMPARE(fc::migratedSortColumn(0), fc::FileTableModel::NameColumn);
     QCOMPARE(fc::migratedSortColumn(1), fc::FileTableModel::TypeColumn); // Extension -> Type
     QCOMPARE(fc::migratedSortColumn(2), fc::FileTableModel::SizeColumn);
     QCOMPARE(fc::migratedSortColumn(3), fc::FileTableModel::TypeColumn);
     QCOMPARE(fc::migratedSortColumn(4), fc::FileTableModel::ModifiedColumn);
     QCOMPARE(fc::migratedSortColumn(5), fc::FileTableModel::AttributesColumn);
-    QCOMPARE(fc::migratedSortColumn(6), fc::FileTableModel::FolderSizeColumn);
+    QCOMPARE(fc::migratedSortColumn(6), fc::FileTableModel::SizeColumn); // FolderSize -> Size
     QCOMPARE(fc::migratedSortColumn(-3), fc::FileTableModel::NameColumn);
-    QCOMPARE(fc::migratedSortColumn(99), fc::FileTableModel::FolderSizeColumn);
+    QCOMPARE(fc::migratedSortColumn(99), fc::FileTableModel::AttributesColumn);
 
-    const QStringList oldWidths = {QStringLiteral("260"), QStringLiteral("80"), QStringLiteral("110"),
-                                   QStringLiteral("140"), QStringLiteral("150"), QStringLiteral("110"),
-                                   QStringLiteral("100")};
-    QCOMPARE(fc::migratedColumnWidths(oldWidths),
+    // V2 indices (after Extension removal): Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5.
+    QCOMPARE(fc::migratedSortColumnV2(0), fc::FileTableModel::NameColumn);
+    QCOMPARE(fc::migratedSortColumnV2(1), fc::FileTableModel::SizeColumn);
+    QCOMPARE(fc::migratedSortColumnV2(2), fc::FileTableModel::TypeColumn);
+    QCOMPARE(fc::migratedSortColumnV2(3), fc::FileTableModel::ModifiedColumn);
+    QCOMPARE(fc::migratedSortColumnV2(4), fc::FileTableModel::AttributesColumn);
+    QCOMPARE(fc::migratedSortColumnV2(5), fc::FileTableModel::SizeColumn); // FolderSize -> Size
+    QCOMPARE(fc::migratedSortColumnV2(-3), fc::FileTableModel::NameColumn);
+    QCOMPARE(fc::migratedSortColumnV2(99), fc::FileTableModel::AttributesColumn);
+
+    const QStringList originalWidths = {QStringLiteral("260"), QStringLiteral("80"), QStringLiteral("110"),
+                                        QStringLiteral("140"), QStringLiteral("150"), QStringLiteral("110"),
+                                        QStringLiteral("100")};
+    QCOMPARE(fc::migratedColumnWidths(originalWidths),
              QStringList({QStringLiteral("260"), QStringLiteral("110"), QStringLiteral("140"),
-                          QStringLiteral("150"), QStringLiteral("110"), QStringLiteral("100")}));
-    const QStringList newWidths = {QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
-                                   QStringLiteral("145"), QStringLiteral("95"), QStringLiteral("85")};
-    QCOMPARE(fc::migratedColumnWidths(newWidths), newWidths); // already new: passes through
+                          QStringLiteral("150"), QStringLiteral("110")}));
+    const QStringList v2Widths = {QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
+                                  QStringLiteral("145"), QStringLiteral("95"), QStringLiteral("85")};
+    QCOMPARE(fc::migratedColumnWidths(v2Widths),
+             QStringList({QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
+                          QStringLiteral("145"), QStringLiteral("95")}));
+    const QStringList newWidths = {QStringLiteral("310"), QStringLiteral("95"), QStringLiteral("125"),
+                                   QStringLiteral("150"), QStringLiteral("100")};
+    QCOMPARE(fc::migratedColumnWidths(newWidths), newWidths); // already current: passes through
     QVERIFY(fc::migratedColumnWidths({QStringLiteral("1"), QStringLiteral("2")}).isEmpty());
+}
+
+void FileTableModelTest::folderSizesShownInSizeColumn()
+{
+    const std::vector<TestEntry> items = {
+        {u"bigdir", true, 0}, {u"smalldir", true, 0}, {u"afile.txt", false, 10}, {u"bfile.txt", false, 20}};
+
+    // Without a size service a folder keeps the <DIR> marker in Size.
+    {
+        fc::FileTableModel model;
+        model.setSnapshot(makeSnapshot(items));
+        model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+        QCOMPARE(nameAt(model, 0), QStringLiteral("bigdir"));
+        QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("<DIR>"));
+        QCOMPARE(model.index(2, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("10 B"));
+    }
+
+    // With computed sizes cached, Size shows the folder total exactly like a
+    // file size, and sorting by Size orders folders (still first as a group)
+    // by those totals.
+    fc::DirectorySizeService service;
+    fc::FileTableModel model;
+    const QString directory = QStringLiteral("C:/fc-test");
+    model.setDirectory(directory);
+    model.setDirectorySizeService(&service);
+    model.setSnapshot(makeSnapshot(items));
+    service.onSizeReady(fc::joinPath(directory, QStringLiteral("bigdir")), 3072);
+    service.onSizeReady(fc::joinPath(directory, QStringLiteral("smalldir")), 1024);
+
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("bigdir"));
+    QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("3.0 KB"));
+    QCOMPARE(nameAt(model, 1), QStringLiteral("smalldir"));
+    QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("1.0 KB"));
+
+    model.sort(fc::FileTableModel::SizeColumn, Qt::AscendingOrder);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("smalldir")); // folders first, by computed size
+    QCOMPARE(nameAt(model, 1), QStringLiteral("bigdir"));
+    QCOMPARE(nameAt(model, 2), QStringLiteral("afile.txt"));
+    QCOMPARE(nameAt(model, 3), QStringLiteral("bfile.txt"));
 }
 
 void FileTableModelTest::headerClickSortsByColumn()
