@@ -686,6 +686,7 @@ private:
     int m_deviceIndex = -1;
     GUID m_clientGuid{};
     bool m_connected = false;
+    std::thread::id m_connectedThread;
     std::wstring m_pnpDeviceId;
     std::vector<ObjectInfo> m_storages;
     bool m_storagesCached = false;
@@ -709,6 +710,7 @@ void MtpProvider::resetConnection()
         m_device.Reset();
     }
     m_connected = false;
+    m_connectedThread = {};
     m_pnpDeviceId.clear();
     m_storages.clear();
     m_storagesCached = false;
@@ -723,10 +725,12 @@ std::expected<void, QString> MtpProvider::ensureConnected()
         return std::unexpected(QStringLiteral("MTP device index out of range"));
     }
     if (m_connected && m_device != nullptr && m_content != nullptr && m_properties != nullptr
-        && m_resources != nullptr)
+        && m_resources != nullptr && m_connectedThread == std::this_thread::get_id())
     {
         return {};
     }
+    // Not connected yet, half-connected, or connected from another
+    // thread: drop any cached COM pointers and reconnect here.
     resetConnection();
 
     auto devices = enumerateDevices();
@@ -824,6 +828,7 @@ std::expected<void, QString> MtpProvider::ensureConnected()
     }
 
     m_pnpDeviceId = pnpDeviceId;
+    m_connectedThread = std::this_thread::get_id();
     m_connected = true;
     return {};
 }
@@ -1473,4 +1478,4 @@ QStringList mtpDeviceNames()
     return names;
 }
 
-} // 
+} // namespace fc::win
