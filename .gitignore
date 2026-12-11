@@ -1,5 +1,7 @@
-build/
-out/
+# Root build output only; vendored trees keep sources under their own
+# build/ directories (e.g. third_party/libarchive/build/version).
+/build/
+/out/
 .vs/
 .vscode/
 CMakeUserPresets.json
