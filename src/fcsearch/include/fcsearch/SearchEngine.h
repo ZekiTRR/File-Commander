@@ -3,13 +3,23 @@
 #include "fcsearch/SearchQuery.h"
 
 #include <QFuture>
+#include <QList>
 #include <QObject>
 #include <QString>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 
 namespace fc {
+
+struct SearchMatchRecord
+{
+    QString path;
+    qint64 size = 0;
+    qint64 modifiedTicks = 0;
+    bool operator==(const SearchMatchRecord&) const = default;
+};
 
 // Runs one recursive file search at a time on the global thread pool.
 //
@@ -27,11 +37,19 @@ public:
 
     SearchEngine(const SearchEngine&) = delete;
     SearchEngine& operator=(const SearchEngine&) = delete;
+    SearchEngine(SearchEngine&&) = delete;
+    SearchEngine& operator=(SearchEngine&&) = delete;
 
     // Cancels the current search (if any) and starts a new one.
     void start(const SearchQuery& query);
     void cancel();
     [[nodiscard]] bool isRunning() const;
+
+    // Synchronous variant for Smart Folders / collections refresh: runs the
+    // whole search on the caller thread (no signals) and returns all matches.
+    // `cancelled` may be null; when given it must outlive the call.
+    [[nodiscard]] static QList<SearchMatchRecord> runSearchSync(const SearchQuery& query,
+                                                                const std::atomic<bool>* cancelled = nullptr);
 
 signals:
     void matchFound(const QString& path, qint64 size, qint64 modifiedTicks);

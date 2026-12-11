@@ -1,22 +1,30 @@
 #include "fcui/FindDialog.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
 #include "fcsearch/SearchEngine.h"
 #include "fcsearch/SearchQuery.h"
 
 #include <QAbstractTableModel>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDateTimeEdit>
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableView>
 #include <QVBoxLayout>
@@ -225,16 +233,132 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     m_signatureEdit = new QLineEdit(this);
     m_signatureEdit->setPlaceholderText(tr("Magic bytes, e.g. 50 4B 03 04"));
 
+    // Saved searches row.
+    m_savedCombo = new QComboBox(this);
+    auto* savePresetButton = new QPushButton(tr("Save..."), this);
+    auto* deletePresetButton = new QPushButton(tr("Delete"), this);
+    auto* savedRow = new QHBoxLayout();
+    savedRow->setContentsMargins(0, 0, 0, 0);
+    savedRow->addWidget(m_savedCombo, 1);
+    savedRow->addWidget(savePresetButton);
+    savedRow->addWidget(deletePresetButton);
+    connect(savePresetButton, &QPushButton::clicked, this, [this] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Save search"), tr("Name:"), QLineEdit::Normal,
+                                                   m_savedCombo->currentText(), &ok).trimmed();
+        if (!ok || name.isEmpty())
+        {
+            return;
+        }
+        const SearchQuery query = buildQuery();
+        bool replaced = false;
+        for (auto& existing : m_savedQueries)
+        {
+            if (existing.first.compare(name, Qt::CaseInsensitive) == 0)
+            {
+                existing.second = query;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+        {
+            m_savedQueries.append({name, query});
+        }
+        saveSavedQueries();
+        refreshSavedCombo(name);
+    });
+    connect(deletePresetButton, &QPushButton::clicked, this, [this] {
+        const QString name = m_savedCombo->currentText();
+        if (name.isEmpty()
+            || QMessageBox::question(this, tr("Delete saved search"),
+                                     tr("Delete saved search '%1'?").arg(name)) != QMessageBox::Yes)
+        {
+            return;
+        }
+        m_savedQueries.removeIf([&name](const QPair<QString, SearchQuery>& entry) {
+            return entry.first.compare(name, Qt::CaseInsensitive) == 0;
+        });
+        saveSavedQueries();
+        refreshSavedCombo(m_savedQueries.isEmpty() ? QString{} : m_savedQueries.first().first);
+    });
+    connect(m_savedCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (m_loadingPreset || index < 0 || index >= m_savedQueries.size())
+        {
+            return;
+        }
+        applyQueryToControls(m_savedQueries.at(index).second);
+    });
+
+    // Date range row.
+    const auto makeDateEdit = [this] {
+        auto* edit = new QDateTimeEdit(QDate::currentDate(), this);
+        edit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+        edit->setCalendarPopup(true);
+        edit->setEnabled(false);
+        return edit;
+    };
+    m_modifiedAfterCheck = new QCheckBox(tr("After"), this);
+    m_modifiedAfterEdit = makeDateEdit();
+    m_modifiedBeforeCheck = new QCheckBox(tr("Before"), this);
+    m_modifiedBeforeEdit = makeDateEdit();
+    connect(m_modifiedAfterCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_modifiedAfterEdit->setEnabled(checked);
+    });
+    connect(m_modifiedBeforeCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_modifiedBeforeEdit->setEnabled(checked);
+    });
+    auto* dateRow = new QHBoxLayout();
+    dateRow->setContentsMargins(0, 0, 0, 0);
+    dateRow->addWidget(m_modifiedAfterCheck);
+    dateRow->addWidget(m_modifiedAfterEdit);
+    dateRow->addWidget(new QLabel(tr("to"), this));
+    dateRow->addWidget(m_modifiedBeforeCheck);
+    dateRow->addWidget(m_modifiedBeforeEdit);
+    dateRow->addStretch(1);
+
+    // Required attributes row (FILE_ATTRIBUTE_* bits).
+    m_attrArchiveCheck = new QCheckBox(tr("Archive"), this);
+    m_attrReadonlyCheck = new QCheckBox(tr("Read-only"), this);
+    m_attrHiddenCheck = new QCheckBox(tr("Hidden"), this);
+    m_attrSystemCheck = new QCheckBox(tr("System"), this);
+    auto* attributesRow = new QHBoxLayout();
+    attributesRow->setContentsMargins(0, 0, 0, 0);
+    attributesRow->addWidget(new QLabel(tr("Must have:"), this));
+    attributesRow->addWidget(m_attrArchiveCheck);
+    attributesRow->addWidget(m_attrReadonlyCheck);
+    attributesRow->addWidget(m_attrHiddenCheck);
+    attributesRow->addWidget(m_attrSystemCheck);
+    attributesRow->addStretch(1);
+
+    m_excludeDirsEdit = new QLineEdit(this);
+    m_excludeDirsEdit->setPlaceholderText(tr("node_modules; .git; build"));
+    m_excludeExtEdit = new QLineEdit(this);
+    m_excludeExtEdit->setPlaceholderText(tr("tmp, bak, log"));
+    m_excludeNamesEdit = new QLineEdit(this);
+    m_excludeNamesEdit->setPlaceholderText(tr("*.tmp; *~ (empty = none)"));
+    m_metadataEdit = new QLineEdit(this);
+    m_metadataEdit->setPlaceholderText(tr("exif.make=Canon; exif.width>=1000; audio.artist contains Bach"));
+
     m_duplicatesCheck = new QCheckBox(tr("Duplicates"), this);
     m_emptyFilesCheck = new QCheckBox(tr("Empty files"), this);
     m_emptyDirsCheck = new QCheckBox(tr("Empty dirs"), this);
     m_archivesCheck = new QCheckBox(tr("Search inside archives"), this);
+    m_archiveDepthSpin = new QSpinBox(this);
+    m_archiveDepthSpin->setRange(1, 3);
+    m_archiveDepthSpin->setValue(1);
+    m_archiveDepthSpin->setSuffix(tr(" level(s)"));
+    m_archiveDepthSpin->setEnabled(false);
+    connect(m_archivesCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_archiveDepthSpin->setEnabled(checked);
+    });
     auto* modeRow = new QHBoxLayout();
     modeRow->setContentsMargins(0, 0, 0, 0);
     modeRow->addWidget(m_duplicatesCheck);
     modeRow->addWidget(m_emptyFilesCheck);
     modeRow->addWidget(m_emptyDirsCheck);
     modeRow->addWidget(m_archivesCheck);
+    modeRow->addWidget(m_archiveDepthSpin);
     modeRow->addStretch(1);
 
     m_caseCheck = new QCheckBox(tr("Case sensitive"), this);
@@ -247,10 +371,17 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     optionsRow->addStretch(1);
 
     auto* form = new QFormLayout();
+    form->addRow(tr("Saved search:"), savedRow);
     form->addRow(tr("Directory:"), directoryRow);
     form->addRow(tr("File mask:"), m_maskEdit);
     form->addRow(tr("Regular expression:"), m_regexEdit);
     form->addRow(tr("Size:"), sizeRow);
+    form->addRow(tr("Modified:"), dateRow);
+    form->addRow(tr("Attributes:"), attributesRow);
+    form->addRow(tr("Exclude dirs:"), m_excludeDirsEdit);
+    form->addRow(tr("Exclude ext:"), m_excludeExtEdit);
+    form->addRow(tr("Exclude names:"), m_excludeNamesEdit);
+    form->addRow(tr("Metadata:"), m_metadataEdit);
     form->addRow(tr("Content:"), contentRow);
     form->addRow(tr("Hash:"), m_hashEdit);
     form->addRow(tr("Signature:"), m_signatureEdit);
@@ -359,8 +490,10 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         }
     });
 
+    loadSavedQueries();
+    refreshSavedCombo(Settings::instance().value(QStringLiteral("search/lastSaved")).toString());
     updateFieldStates();
-    resize(760, 540);
+    resize(820, 640);
 }
 
 void FindDialog::browseDirectory()
@@ -453,6 +586,89 @@ SearchQuery FindDialog::buildQuery() const
     query.emptyFilesOnly = m_emptyFilesCheck->isChecked();
     query.emptyDirectoriesOnly = m_emptyDirsCheck->isChecked();
     query.searchInsideArchives = m_archivesCheck->isChecked();
+    query.archiveDepth = m_archiveDepthSpin->value();
+
+    if (m_modifiedAfterCheck->isChecked())
+    {
+        query.modifiedAfter = m_modifiedAfterEdit->dateTime();
+    }
+    if (m_modifiedBeforeCheck->isChecked())
+    {
+        // Inclusive "before" date: search up to the end of that day.
+        query.modifiedBefore = m_modifiedBeforeEdit->dateTime().addDays(1).addMSecs(-1);
+    }
+    std::uint32_t requiredAttributes = 0;
+    if (m_attrArchiveCheck->isChecked())
+    {
+        requiredAttributes |= 0x00000020;
+    }
+    if (m_attrReadonlyCheck->isChecked())
+    {
+        requiredAttributes |= 0x00000001;
+    }
+    if (m_attrHiddenCheck->isChecked())
+    {
+        requiredAttributes |= 0x00000002;
+    }
+    if (m_attrSystemCheck->isChecked())
+    {
+        requiredAttributes |= 0x00000004;
+    }
+    query.attributeRequired = requiredAttributes;
+
+    query.excludeDirectories = m_excludeDirsEdit->text().split(u';', Qt::SkipEmptyParts);
+    query.excludeExtensions = m_excludeExtEdit->text().split(u',', Qt::SkipEmptyParts);
+    query.excludeNameMask = m_excludeNamesEdit->text().trimmed();
+
+    // Metadata predicates: "key op value" separated by ';' (value may itself
+    // contain spaces; ops are recognized longest-first).
+    for (const QString& rawPart : m_metadataEdit->text().split(u';', Qt::SkipEmptyParts))
+    {
+        const QString part = rawPart.trimmed();
+        if (part.isEmpty())
+        {
+            continue;
+        }
+        static const QStringList ops = {QStringLiteral(">="), QStringLiteral("<="), QStringLiteral("!="),
+                                        QStringLiteral("<>"), QStringLiteral(">"), QStringLiteral("<"),
+                                        QStringLiteral("=")};
+        MetadataPredicate predicate;
+        bool parsed = false;
+        for (const QString& op : ops)
+        {
+            const qsizetype at = part.indexOf(op);
+            if (at > 0)
+            {
+                predicate.key = part.left(at).trimmed();
+                predicate.op = op;
+                predicate.value = part.mid(at + op.size()).trimmed();
+                parsed = true;
+                break;
+            }
+        }
+        if (!parsed)
+        {
+            // "key contains value" / bare "key" (exists).
+            const QStringList words = part.split(u' ', Qt::SkipEmptyParts);
+            if (words.size() >= 3 && words.at(1).compare(QStringLiteral("contains"), Qt::CaseInsensitive) == 0)
+            {
+                predicate.key = words.at(0);
+                predicate.op = QStringLiteral("contains");
+                predicate.value = part.mid(part.indexOf(words.at(2))).trimmed();
+                parsed = true;
+            }
+            else if (words.size() == 1)
+            {
+                predicate.key = words.at(0);
+                predicate.op = QStringLiteral("exists");
+                parsed = true;
+            }
+        }
+        if (parsed && !predicate.key.isEmpty())
+        {
+            query.metadataPredicates.append(predicate);
+        }
+    }
 
     // Disabled fields keep their text; ignore it while a mode owns the search.
     const bool modeActive = query.findDuplicates || query.emptyFilesOnly || query.emptyDirectoriesOnly;
@@ -464,6 +680,124 @@ SearchQuery FindDialog::buildQuery() const
         query.signatureHex = m_signatureEdit->text().trimmed();
     }
     return query;
+}
+
+void FindDialog::applyQueryToControls(const SearchQuery& query)
+{
+    const QSignalBlocker blockers[] = {QSignalBlocker(m_directoryEdit), QSignalBlocker(m_maskEdit),
+                                       QSignalBlocker(m_regexEdit), QSignalBlocker(m_contentEdit),
+                                       QSignalBlocker(m_hashEdit), QSignalBlocker(m_signatureEdit)};
+    (void)blockers;
+    m_loadingPreset = true;
+    if (!query.rootPath.isEmpty())
+    {
+        m_directoryEdit->setText(QDir::toNativeSeparators(query.rootPath));
+    }
+    m_maskEdit->setText(query.nameMask);
+    m_regexEdit->setText(query.nameRegex);
+    m_minSizeSpin->setValue(static_cast<int>(std::min<std::uint64_t>(query.minSize / 1024, INT_MAX)));
+    m_maxSizeSpin->setValue(query.maxSize == 0
+                                 ? 0
+                                 : static_cast<int>(std::min<std::uint64_t>(query.maxSize / 1024, INT_MAX)));
+    m_modifiedAfterCheck->setChecked(query.modifiedAfter.isValid());
+    if (query.modifiedAfter.isValid())
+    {
+        m_modifiedAfterEdit->setDateTime(query.modifiedAfter);
+    }
+    m_modifiedBeforeCheck->setChecked(query.modifiedBefore.isValid());
+    if (query.modifiedBefore.isValid())
+    {
+        m_modifiedBeforeEdit->setDateTime(query.modifiedBefore);
+    }
+    m_attrArchiveCheck->setChecked((query.attributeRequired & 0x00000020u) != 0);
+    m_attrReadonlyCheck->setChecked((query.attributeRequired & 0x00000001u) != 0);
+    m_attrHiddenCheck->setChecked((query.attributeRequired & 0x00000002u) != 0);
+    m_attrSystemCheck->setChecked((query.attributeRequired & 0x00000004u) != 0);
+    m_excludeDirsEdit->setText(query.excludeDirectories.join(QStringLiteral("; ")));
+    m_excludeExtEdit->setText(query.excludeExtensions.join(QStringLiteral(", ")));
+    m_excludeNamesEdit->setText(query.excludeNameMask);
+    QStringList predicateTexts;
+    for (const MetadataPredicate& predicate : query.metadataPredicates)
+    {
+        predicateTexts.append(predicate.op == QStringLiteral("exists")
+                                  ? predicate.key
+                                  : QStringLiteral("%1%2%3").arg(predicate.key, predicate.op, predicate.value));
+    }
+    m_metadataEdit->setText(predicateTexts.join(QStringLiteral("; ")));
+    m_contentEdit->setText(query.contentText);
+    m_hexCheck->setChecked(query.contentIsHex);
+    m_hashEdit->setText(query.expectedHash);
+    m_signatureEdit->setText(query.signatureHex);
+    m_duplicatesCheck->setChecked(query.findDuplicates);
+    m_emptyFilesCheck->setChecked(query.emptyFilesOnly);
+    m_emptyDirsCheck->setChecked(query.emptyDirectoriesOnly);
+    m_archivesCheck->setChecked(query.searchInsideArchives);
+    m_archiveDepthSpin->setValue(std::clamp(query.archiveDepth, 1, 3));
+    m_archiveDepthSpin->setEnabled(query.searchInsideArchives);
+    m_caseCheck->setChecked(query.caseSensitive);
+    m_subdirectoriesCheck->setChecked(query.includeSubdirectories);
+    m_loadingPreset = false;
+    updateFieldStates();
+}
+
+void FindDialog::loadSavedQueries()
+{
+    m_savedQueries.clear();
+    const QString stored = Settings::instance().value(QStringLiteral("search/savedQueriesV1")).toString();
+    if (stored.isEmpty())
+    {
+        return;
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(stored.toUtf8());
+    if (!document.isArray())
+    {
+        return;
+    }
+    for (const QJsonValue& value : document.array())
+    {
+        if (!value.isObject())
+        {
+            continue;
+        }
+        const QJsonObject object = value.toObject();
+        const QString name = object.value(QStringLiteral("name")).toString();
+        const QJsonValue queryValue = object.value(QStringLiteral("query"));
+        if (!name.isEmpty() && queryValue.isObject())
+        {
+            m_savedQueries.append({name, searchQueryFromJson(queryValue.toObject())});
+        }
+    }
+}
+
+void FindDialog::saveSavedQueries() const
+{
+    QJsonArray array;
+    for (const auto& [name, query] : m_savedQueries)
+    {
+        array.append(QJsonObject{{QStringLiteral("name"), name}, {QStringLiteral("query"), searchQueryToJson(query)}});
+    }
+    Settings::instance().setValue(QStringLiteral("search/savedQueriesV1"),
+                                  QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+}
+
+void FindDialog::refreshSavedCombo(const QString& selectName)
+{
+    const QSignalBlocker blocker(m_savedCombo);
+    m_savedCombo->clear();
+    int selected = -1;
+    for (int i = 0; i < m_savedQueries.size(); ++i)
+    {
+        m_savedCombo->addItem(m_savedQueries.at(i).first);
+        if (m_savedQueries.at(i).first.compare(selectName, Qt::CaseInsensitive) == 0)
+        {
+            selected = i;
+        }
+    }
+    if (selected >= 0)
+    {
+        m_savedCombo->setCurrentIndex(selected);
+        Settings::instance().setValue(QStringLiteral("search/lastSaved"), selectName);
+    }
 }
 
 } // namespace fc

@@ -2,9 +2,12 @@
 
 #include "fccore/DirectorySnapshot.h"
 #include "fccore/Entry.h"
+#include "fccore/NameUtils.h"
 #include "fccore/PathUtils.h"
 #include "fcwin/DirectoryReader.h"
+#include "fcwin/FileMetadata.h"
 #include "fcwin/Hash.h"
+#include "fcwin/ShellProperties.h"
 
 // fcsearch does not link fpfs in its own CMake target, so the archive provider
 // header is reached relative to this file; the final executable links fpfs
@@ -13,13 +16,19 @@
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QMetaObject>
 #include <QRegularExpression>
 #include <QStringConverter>
 #include <QStringList>
 #include <QStringView>
+#include <QTemporaryFile>
 #include <QThreadPool>
+#include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
@@ -419,6 +428,249 @@ private:
     QList<QRegularExpression> m_masks;
 };
 
+qint64 ticksFromDateTime(const QDateTime& dateTime)
+{
+    // FILETIME ticks are 100ns units since 1601-01-01.
+    return (dateTime.toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
+}
+
+bool dateMatches(qint64 modifiedTicks, const SearchQuery& query)
+{
+    if (query.modifiedAfter.isValid() && modifiedTicks < ticksFromDateTime(query.modifiedAfter))
+    {
+        return false;
+    }
+    if (query.modifiedBefore.isValid() && modifiedTicks > ticksFromDateTime(query.modifiedBefore))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool attributesMatch(std::uint32_t attributes, const SearchQuery& query)
+{
+    return (attributes & query.attributeRequired) == query.attributeRequired
+           && (attributes & query.attributeForbidden) == 0;
+}
+
+struct CompiledExclusions
+{
+    QStringList extensions; // lowercase, without dot
+    QList<QRegularExpression> namePatterns;
+    QList<QRegularExpression> directoryPatterns;
+};
+
+QList<QRegularExpression> compileWildcardList(const QStringList& masks)
+{
+    QList<QRegularExpression> compiled;
+    for (const QString& raw : masks)
+    {
+        const QString mask = raw.trimmed();
+        if (mask.isEmpty())
+        {
+            continue;
+        }
+        const QString pattern = QRegularExpression::anchoredPattern(
+            QRegularExpression::wildcardToRegularExpression(mask));
+        compiled.append(QRegularExpression(pattern, QRegularExpression::CaseInsensitiveOption));
+    }
+    return compiled;
+}
+
+CompiledExclusions buildExclusions(const SearchQuery& query)
+{
+    CompiledExclusions exclusions;
+    for (const QString& raw : query.excludeExtensions)
+    {
+        QString ext = raw.trimmed();
+        while (ext.startsWith(u'.'))
+        {
+            ext.removeFirst();
+        }
+        ext = ext.toLower();
+        if (!ext.isEmpty() && !exclusions.extensions.contains(ext))
+        {
+            exclusions.extensions.append(ext);
+        }
+    }
+    exclusions.namePatterns =
+        compileWildcardList(query.excludeNameMask.split(u';', Qt::SkipEmptyParts));
+    exclusions.directoryPatterns = compileWildcardList(query.excludeDirectories);
+    return exclusions;
+}
+
+bool matchesAnyPattern(const QList<QRegularExpression>& patterns, const QString& text)
+{
+    return std::ranges::any_of(patterns, [&text](const QRegularExpression& pattern) {
+        return pattern.match(text).hasMatch();
+    });
+}
+
+bool isNameExcluded(const CompiledExclusions& exclusions, QStringView name)
+{
+    return matchesAnyPattern(exclusions.namePatterns, name.toString());
+}
+
+bool isExtensionExcluded(const CompiledExclusions& exclusions, QStringView name)
+{
+    if (exclusions.extensions.isEmpty())
+    {
+        return false;
+    }
+    return exclusions.extensions.contains(extensionOf(name).toString().toLower());
+}
+
+bool isExcludedDirectory(const CompiledExclusions& exclusions, const QString& rootPath, const QString& fullPath,
+                         const QString& leafName)
+{
+    if (exclusions.directoryPatterns.isEmpty())
+    {
+        return false;
+    }
+    if (matchesAnyPattern(exclusions.directoryPatterns, leafName))
+    {
+        return true;
+    }
+    QString relative = fullPath;
+    if (relative.startsWith(rootPath, Qt::CaseInsensitive))
+    {
+        relative = relative.mid(rootPath.size());
+    }
+    while (relative.startsWith(u'/') || relative.startsWith(u'\\'))
+    {
+        relative.removeFirst();
+    }
+    relative.replace(u'\\', u'/');
+    return !relative.isEmpty() && relative != leafName
+           && matchesAnyPattern(exclusions.directoryPatterns, relative);
+}
+
+// Evaluates SearchQuery metadata predicates against shell/version file
+// properties, computed lazily per path and cached for the whole search.
+class MetadataMatcher
+{
+public:
+    explicit MetadataMatcher(const SearchQuery& query)
+        : m_predicates(query.metadataPredicates)
+    {
+    }
+
+    [[nodiscard]] bool enabled() const { return !m_predicates.isEmpty(); }
+
+    [[nodiscard]] bool matches(const QString& path)
+    {
+        if (m_predicates.isEmpty())
+        {
+            return true;
+        }
+        const QMap<QString, QString>& props = propertiesFor(path);
+        for (const MetadataPredicate& predicate : m_predicates)
+        {
+            const QString key = predicate.key.trimmed().toLower();
+            QString actual;
+            bool found = false;
+            if (props.contains(key))
+            {
+                actual = props.value(key);
+                found = true;
+            }
+            else
+            {
+                for (auto it = props.constBegin(); it != props.constEnd(); ++it)
+                {
+                    if (it.key().endsWith(u'.' + key))
+                    {
+                        actual = it.value();
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            const QString op = predicate.op.trimmed().toLower();
+            if (op == QStringLiteral("exists"))
+            {
+                if (!found || actual.isEmpty())
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (!evaluate(actual, op, predicate.value))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    static bool evaluate(const QString& actual, const QString& op, const QString& expected)
+    {
+        if (op == QStringLiteral("=") || op == QStringLiteral("=="))
+        {
+            return actual.compare(expected, Qt::CaseInsensitive) == 0;
+        }
+        if (op == QStringLiteral("!=") || op == QStringLiteral("<>"))
+        {
+            return actual.compare(expected, Qt::CaseInsensitive) != 0;
+        }
+        if (op == QStringLiteral("contains"))
+        {
+            return actual.contains(expected, Qt::CaseInsensitive);
+        }
+        bool actualNumericOk = false;
+        bool expectedNumericOk = false;
+        const double actualNumber = actual.toDouble(&actualNumericOk);
+        const double expectedNumber = expected.toDouble(&expectedNumericOk);
+        const int comparison = (actualNumericOk && expectedNumericOk)
+                                   ? (actualNumber < expectedNumber ? -1 : (actualNumber > expectedNumber ? 1 : 0))
+                                   : actual.compare(expected, Qt::CaseInsensitive);
+        if (op == QStringLiteral(">"))
+        {
+            return comparison > 0;
+        }
+        if (op == QStringLiteral("<"))
+        {
+            return comparison < 0;
+        }
+        if (op == QStringLiteral(">="))
+        {
+            return comparison >= 0;
+        }
+        if (op == QStringLiteral("<="))
+        {
+            return comparison <= 0;
+        }
+        return false;
+    }
+
+    [[nodiscard]] const QMap<QString, QString>& propertiesFor(const QString& path)
+    {
+        auto it = m_cache.find(path);
+        if (it != m_cache.end())
+        {
+            return it.value();
+        }
+        QMap<QString, QString> props = win::shellFileProperties(path);
+        if (const auto version = win::fileVersion(path))
+        {
+            props.insert(QStringLiteral("version.company"), version->company);
+            props.insert(QStringLiteral("version.product"), version->product);
+            props.insert(QStringLiteral("version.description"), version->description);
+            props.insert(QStringLiteral("version.version"), version->version);
+            props.insert(QStringLiteral("version.original"), version->originalFilename);
+        }
+        const QFileInfo info(path);
+        props.insert(QStringLiteral("file.size"), QString::number(info.size()));
+        props.insert(QStringLiteral("file.ext"), info.suffix().toLower());
+        props.insert(QStringLiteral("file.name"), info.fileName());
+        return m_cache.insert(path, std::move(props)).value();
+    }
+
+    QList<MetadataPredicate> m_predicates;
+    QHash<QString, QMap<QString, QString>> m_cache;
+};
+
 // Shared directory traversal: onDirectory runs once per readable directory
 // before its entries, onFile once per file-like entry (regular files and
 // symlinks; reparse-point directories are never descended into). Returning
@@ -429,6 +681,8 @@ bool walkTree(const SearchQuery& query,
               const std::function<bool(const QString&, const DirectorySnapshot&)>& onDirectory,
               const std::function<bool(const QString&, QStringView, const Entry&)>& onFile)
 {
+    const CompiledExclusions exclusions = buildExclusions(query);
+
     QStringList pending;
     pending.append(query.rootPath);
 
@@ -465,7 +719,8 @@ bool walkTree(const SearchQuery& query,
             if (entry.kind == EntryKind::Directory)
             {
                 const bool isReparsePoint = (entry.attributes & kReparsePointAttribute) != 0;
-                if (query.includeSubdirectories && !isReparsePoint)
+                if (query.includeSubdirectories && !isReparsePoint
+                    && !isExcludedDirectory(exclusions, query.rootPath, path, name))
                 {
                     pending.append(path);
                 }
@@ -486,10 +741,26 @@ bool walkTree(const SearchQuery& query,
     return true;
 }
 
+void searchArchiveContents(const QString& archivePath,
+                           const QString& displayPath,
+                           int depth,
+                           const SearchQuery& query,
+                           const NameMatcher& nameMatcher,
+                           const CompiledExclusions& exclusions,
+                           const SignatureFilter& signature,
+                           const ExpectedHash& expectedHash,
+                           const QByteArray& contentHex,
+                           const std::atomic<bool>& cancelled,
+                           int& scannedFiles,
+                           const std::function<void(const QString&, qint64, qint64)>& emitMatch);
+
 void searchArchiveDirectory(ArchiveProvider& provider,
                             const QString& innerDirectory,
+                            const QString& displayPrefix,
+                            int depth,
                             const SearchQuery& query,
                             const NameMatcher& nameMatcher,
+                            const CompiledExclusions& exclusions,
                             const SignatureFilter& signature,
                             const ExpectedHash& expectedHash,
                             const QByteArray& contentHex,
@@ -507,8 +778,8 @@ void searchArchiveDirectory(ArchiveProvider& provider,
 
         if (entry.isDirectory)
         {
-            searchArchiveDirectory(provider, entry.path, query, nameMatcher, signature, expectedHash,
-                                   contentHex, cancelled, scannedFiles, emitMatch);
+            searchArchiveDirectory(provider, entry.path, displayPrefix, depth, query, nameMatcher, exclusions,
+                                   signature, expectedHash, contentHex, cancelled, scannedFiles, emitMatch);
             continue;
         }
 
@@ -517,6 +788,14 @@ void searchArchiveDirectory(ArchiveProvider& provider,
         const qsizetype slash = entry.path.lastIndexOf(u'/');
         const QString name = slash >= 0 ? entry.path.mid(slash + 1) : entry.path;
         if (!nameMatcher.matches(name))
+        {
+            continue;
+        }
+        if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name))
+        {
+            continue;
+        }
+        if (!dateMatches(entry.modifiedTicks, query))
         {
             continue;
         }
@@ -531,6 +810,37 @@ void searchArchiveDirectory(ArchiveProvider& provider,
         if (query.emptyFilesOnly && entry.size != 0)
         {
             continue;
+        }
+        // Archive entries carry no Windows attributes or shell metadata in
+        // this pass; required-attribute/metadata searches skip them.
+        if (query.attributeRequired != 0 || !query.metadataPredicates.isEmpty())
+        {
+            continue;
+        }
+
+        // Nested archives: materialize the inner archive to a temp file and
+        // search it recursively (depth-limited). The entry itself may still
+        // match below as a regular file.
+        if (depth > 1 && ArchiveProvider::isSupportedArchive(entry.path)
+            && entry.size <= static_cast<std::uint64_t>(256) * 1024 * 1024)
+        {
+            if (const auto data = provider.readFile(entry.path); data && !data->isEmpty())
+            {
+                QTemporaryFile tempFile;
+                if (tempFile.open())
+                {
+                    tempFile.write(*data);
+                    tempFile.flush();
+                    tempFile.close();
+                    searchArchiveContents(tempFile.fileName(), displayPrefix + u'/' + entry.path, depth - 1,
+                                          query, nameMatcher, exclusions, signature, expectedHash, contentHex,
+                                          cancelled, scannedFiles, emitMatch);
+                }
+            }
+            if (isCancelled(cancelled))
+            {
+                return;
+            }
         }
 
         const bool needsData = !query.contentText.isEmpty() || signature.active || expectedHash.active;
@@ -551,15 +861,17 @@ void searchArchiveDirectory(ArchiveProvider& provider,
             }
         }
 
-        const QString virtualPath =
-            QStringLiteral("archive://") + provider.archivePath() + u'/' + entry.path;
+        const QString virtualPath = displayPrefix + u'/' + entry.path;
         emitMatch(virtualPath, static_cast<qint64>(entry.size), entry.modifiedTicks);
     }
 }
 
 void searchArchiveContents(const QString& archivePath,
+                           const QString& displayPath,
+                           int depth,
                            const SearchQuery& query,
                            const NameMatcher& nameMatcher,
+                           const CompiledExclusions& exclusions,
                            const SignatureFilter& signature,
                            const ExpectedHash& expectedHash,
                            const QByteArray& contentHex,
@@ -572,8 +884,9 @@ void searchArchiveContents(const QString& archivePath,
     {
         return;
     }
-    searchArchiveDirectory(**provider, QString(), query, nameMatcher, signature, expectedHash, contentHex,
-                           cancelled, scannedFiles, emitMatch);
+    searchArchiveDirectory(**provider, QString(), QStringLiteral("archive://") + displayPath, depth, query,
+                           nameMatcher, exclusions, signature, expectedHash, contentHex, cancelled, scannedFiles,
+                           emitMatch);
 }
 
 struct MatchRecord
@@ -654,6 +967,9 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
 {
     const SearchQuery& query = state->query;
     const NameMatcher nameMatcher(query);
+    const CompiledExclusions exclusions = buildExclusions(query);
+    MetadataMatcher metadataMatcher(query);
+    const int archiveDepth = query.searchInsideArchives ? std::max(1, query.archiveDepth) : 0;
     const SignatureFilter signature = makeSignatureFilter(query.signatureHex);
     const ExpectedHash expectedHash = makeExpectedHash(query.expectedHash);
     const QByteArray contentHex = query.contentIsHex ? parseHexPattern(query.contentText) : QByteArray();
@@ -708,6 +1024,11 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                 {
                     return true;
                 }
+                if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
+                    || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
+                {
+                    return true;
+                }
                 if (entry.size < query.minSize)
                 {
                     return true;
@@ -743,6 +1064,11 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                     {
                         return true;
                     }
+                    if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
+                        || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
+                    {
+                        return true;
+                    }
                     if (entry.size < query.minSize)
                     {
                         return true;
@@ -757,6 +1083,10 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                     }
                     const auto count = sizeCounts.find(entry.size);
                     if (count == sizeCounts.end() || count->second < 2)
+                    {
+                        return true;
+                    }
+                    if (!metadataMatcher.matches(path))
                     {
                         return true;
                     }
@@ -793,7 +1123,7 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
     else
     {
         const bool filesWanted = !query.emptyDirectoriesOnly || query.emptyFilesOnly;
-        const bool searchArchives = query.searchInsideArchives && !query.emptyDirectoriesOnly;
+        const bool searchArchives = archiveDepth > 0 && !query.emptyDirectoriesOnly;
 
         const bool completed = walkTree(
             query,
@@ -812,8 +1142,8 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                 if (searchArchives && ArchiveProvider::isSupportedArchive(path)
                     && (entry.attributes & kReparsePointAttribute) == 0)
                 {
-                    searchArchiveContents(path, query, nameMatcher, signature, expectedHash, contentHex,
-                                          state->cancelled, scannedFiles, emitMatch);
+                    searchArchiveContents(path, path, archiveDepth, query, nameMatcher, exclusions, signature,
+                                          expectedHash, contentHex, state->cancelled, scannedFiles, emitMatch);
                     if (isCancelled(state->cancelled))
                     {
                         return false;
@@ -821,6 +1151,11 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                 }
 
                 if (!filesWanted || !nameMatcher.matches(name))
+                {
+                    return true;
+                }
+                if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
+                    || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
                 {
                     return true;
                 }
@@ -837,6 +1172,10 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
                     return true;
                 }
                 if (!signatureMatches(path, signature))
+                {
+                    return true;
+                }
+                if (!metadataMatcher.matches(path))
                 {
                     return true;
                 }
@@ -861,6 +1200,142 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
     postToGui(state, [this, scannedFiles, matches, cancelled] {
         emit finished(scannedFiles, matches, cancelled);
     });
+}
+
+QList<SearchMatchRecord> SearchEngine::runSearchSync(const SearchQuery& query, const std::atomic<bool>* cancelled)
+{
+    QList<SearchMatchRecord> results;
+    SearchEngine engine;
+    bool done = false;
+    connect(&engine, &SearchEngine::matchFound, &engine,
+            [&results](const QString& path, qint64 size, qint64 modifiedTicks) {
+                results.append({path, size, modifiedTicks});
+            });
+    connect(&engine, &SearchEngine::finished, &engine, [&done](int, int, bool) { done = true; });
+
+    QTimer cancelPoll;
+    cancelPoll.setInterval(100);
+    QObject::connect(&cancelPoll, &QTimer::timeout, &engine, [&engine, cancelled] {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+        {
+            engine.cancel();
+        }
+    });
+
+    engine.start(query);
+    cancelPoll.start();
+    QEventLoop loop;
+    QTimer safetyTimer;
+    safetyTimer.setSingleShot(true);
+    QObject::connect(&safetyTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&engine, &SearchEngine::finished, &loop, &QEventLoop::quit);
+    safetyTimer.start(30 * 60 * 1000); // pathological-hang guard; cancellation still applies
+    loop.exec();
+    cancelPoll.stop();
+    (void)done;
+    return results;
+}
+
+QJsonObject searchQueryToJson(const SearchQuery& query)
+{
+    QJsonArray predicates;
+    for (const MetadataPredicate& predicate : query.metadataPredicates)
+    {
+        predicates.append(QJsonObject{{QStringLiteral("key"), predicate.key},
+                                       {QStringLiteral("op"), predicate.op},
+                                       {QStringLiteral("value"), predicate.value}});
+    }
+    const auto dateText = [](const QDateTime& dateTime) {
+        return dateTime.isValid() ? dateTime.toString(Qt::ISODateWithMs) : QString{};
+    };
+    return {
+        {QStringLiteral("rootPath"), query.rootPath},
+        {QStringLiteral("nameMask"), query.nameMask},
+        {QStringLiteral("nameRegex"), query.nameRegex},
+        {QStringLiteral("minSize"), static_cast<qint64>(query.minSize)},
+        {QStringLiteral("maxSize"), static_cast<qint64>(query.maxSize)},
+        {QStringLiteral("contentText"), query.contentText},
+        {QStringLiteral("contentIsHex"), query.contentIsHex},
+        {QStringLiteral("caseSensitive"), query.caseSensitive},
+        {QStringLiteral("includeSubdirectories"), query.includeSubdirectories},
+        {QStringLiteral("findDuplicates"), query.findDuplicates},
+        {QStringLiteral("emptyFilesOnly"), query.emptyFilesOnly},
+        {QStringLiteral("emptyDirectoriesOnly"), query.emptyDirectoriesOnly},
+        {QStringLiteral("expectedHash"), query.expectedHash},
+        {QStringLiteral("signatureHex"), query.signatureHex},
+        {QStringLiteral("searchInsideArchives"), query.searchInsideArchives},
+        {QStringLiteral("archiveDepth"), query.archiveDepth},
+        {QStringLiteral("modifiedAfter"), dateText(query.modifiedAfter)},
+        {QStringLiteral("modifiedBefore"), dateText(query.modifiedBefore)},
+        {QStringLiteral("attributeRequired"), static_cast<qint64>(query.attributeRequired)},
+        {QStringLiteral("attributeForbidden"), static_cast<qint64>(query.attributeForbidden)},
+        {QStringLiteral("excludeDirectories"), QJsonArray::fromStringList(query.excludeDirectories)},
+        {QStringLiteral("excludeExtensions"), QJsonArray::fromStringList(query.excludeExtensions)},
+        {QStringLiteral("excludeNameMask"), query.excludeNameMask},
+        {QStringLiteral("metadataPredicates"), predicates},
+    };
+}
+
+SearchQuery searchQueryFromJson(const QJsonObject& object)
+{
+    const auto stringValue = [&object](const char* key) { return object.value(QLatin1String(key)).toString(); };
+    const auto boolValue = [&object](const char* key, bool fallback) {
+        return object.value(QLatin1String(key)).toBool(fallback);
+    };
+    const auto intValue = [&object](const char* key, int fallback) {
+        return object.value(QLatin1String(key)).toInt(fallback);
+    };
+    const auto longValue = [&object](const char* key, qint64 fallback) {
+        const QJsonValue value = object.value(QLatin1String(key));
+        return value.isUndefined() ? fallback : value.toVariant().toLongLong();
+    };
+    const auto dateValue = [&object](const char* key) {
+        const QString text = object.value(QLatin1String(key)).toString();
+        return text.isEmpty() ? QDateTime{} : QDateTime::fromString(text, Qt::ISODateWithMs);
+    };
+
+    SearchQuery query;
+    query.rootPath = stringValue("rootPath");
+    query.nameMask = stringValue("nameMask");
+    query.nameRegex = stringValue("nameRegex");
+    query.minSize = static_cast<std::uint64_t>(std::max<qint64>(0, longValue("minSize", 0)));
+    query.maxSize = static_cast<std::uint64_t>(std::max<qint64>(0, longValue("maxSize", 0)));
+    query.contentText = stringValue("contentText");
+    query.contentIsHex = boolValue("contentIsHex", false);
+    query.caseSensitive = boolValue("caseSensitive", false);
+    query.includeSubdirectories = boolValue("includeSubdirectories", true);
+    query.findDuplicates = boolValue("findDuplicates", false);
+    query.emptyFilesOnly = boolValue("emptyFilesOnly", false);
+    query.emptyDirectoriesOnly = boolValue("emptyDirectoriesOnly", false);
+    query.expectedHash = stringValue("expectedHash");
+    query.signatureHex = stringValue("signatureHex");
+    query.searchInsideArchives = boolValue("searchInsideArchives", false);
+    query.archiveDepth = std::clamp(intValue("archiveDepth", 1), 0, 8);
+    query.modifiedAfter = dateValue("modifiedAfter");
+    query.modifiedBefore = dateValue("modifiedBefore");
+    query.attributeRequired = static_cast<std::uint32_t>(longValue("attributeRequired", 0));
+    query.attributeForbidden = static_cast<std::uint32_t>(longValue("attributeForbidden", 0));
+    for (const QJsonValue& value : object.value(QStringLiteral("excludeDirectories")).toArray())
+    {
+        query.excludeDirectories.append(value.toString());
+    }
+    for (const QJsonValue& value : object.value(QStringLiteral("excludeExtensions")).toArray())
+    {
+        query.excludeExtensions.append(value.toString());
+    }
+    query.excludeNameMask = stringValue("excludeNameMask");
+    for (const QJsonValue& value : object.value(QStringLiteral("metadataPredicates")).toArray())
+    {
+        if (value.isObject())
+        {
+            const QJsonObject predicate = value.toObject();
+            query.metadataPredicates.append(
+                {predicate.value(QStringLiteral("key")).toString(),
+                 predicate.value(QStringLiteral("op")).toString(),
+                 predicate.value(QStringLiteral("value")).toString()});
+        }
+    }
+    return query;
 }
 
 } // namespace fc

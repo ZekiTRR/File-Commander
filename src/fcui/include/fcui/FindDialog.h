@@ -1,9 +1,15 @@
 #pragma once
 
+#include "fcsearch/SearchQuery.h"
+
 #include <QDialog>
+#include <QList>
+#include <QPair>
 #include <QString>
 
 class QCheckBox;
+class QComboBox;
+class QDateTimeEdit;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -13,7 +19,6 @@ class QTableView;
 namespace fc {
 
 class SearchEngine;
-struct SearchQuery;
 
 // Search form plus a live results table. The dialog owns its SearchEngine;
 // closing it cancels the running search and later results are ignored.
@@ -36,6 +41,10 @@ private:
     void updateRunningState(bool running);
     void updateFieldStates();
     [[nodiscard]] SearchQuery buildQuery() const;
+    void applyQueryToControls(const SearchQuery& query);
+    void loadSavedQueries();
+    void saveSavedQueries() const;
+    void refreshSavedCombo(const QString& selectName);
 
     SearchEngine* m_engine = nullptr;
     ResultsModel* m_model = nullptr;
@@ -54,6 +63,22 @@ private:
     QCheckBox* m_emptyFilesCheck = nullptr;
     QCheckBox* m_emptyDirsCheck = nullptr;
     QCheckBox* m_archivesCheck = nullptr;
+    QSpinBox* m_archiveDepthSpin = nullptr;
+    QDateTimeEdit* m_modifiedAfterEdit = nullptr;
+    QDateTimeEdit* m_modifiedBeforeEdit = nullptr;
+    QCheckBox* m_modifiedAfterCheck = nullptr;
+    QCheckBox* m_modifiedBeforeCheck = nullptr;
+    QCheckBox* m_attrArchiveCheck = nullptr;
+    QCheckBox* m_attrReadonlyCheck = nullptr;
+    QCheckBox* m_attrHiddenCheck = nullptr;
+    QCheckBox* m_attrSystemCheck = nullptr;
+    QLineEdit* m_excludeDirsEdit = nullptr;
+    QLineEdit* m_excludeExtEdit = nullptr;
+    QLineEdit* m_excludeNamesEdit = nullptr;
+    QLineEdit* m_metadataEdit = nullptr;
+    QComboBox* m_savedCombo = nullptr;
+    QList<QPair<QString, SearchQuery>> m_savedQueries;
+    bool m_loadingPreset = false;
     QPushButton* m_searchButton = nullptr;
     QPushButton* m_stopButton = nullptr;
     QLabel* m_progressLabel = nullptr;

@@ -1,10 +1,25 @@
 #pragma once
 
+#include <QDateTime>
+#include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 #include <cstdint>
 
 namespace fc {
+
+// One metadata comparison inside a search: `key op value`, where key is a
+// canonical file-property name such as "exif.make", "exif.width",
+// "audio.artist", "version.company" or "file.size". Supported operators:
+// "=", "!=", "contains", ">", "<", ">=", "<=", "exists".
+struct MetadataPredicate
+{
+    QString key;
+    QString op;
+    QString value;
+    bool operator==(const MetadataPredicate&) const = default;
+};
 
 // Parameters for one file search.
 //
@@ -20,8 +35,18 @@ namespace fc {
 // - expectedHash is a hex digest, optionally prefixed with "md5:", "sha1:",
 //   "sha256:" or "sha512:" (the default algorithm is SHA-256).
 // - signatureHex is a hex byte pattern compared against the file start.
-// - searchInsideArchives descends into .zip/.tar files found during the walk;
-//   their entries are reported as "archive://<archive path>/<entry path>".
+// - searchInsideArchives descends into supported archive files found during
+//   the walk up to archiveDepth nested levels; their entries are reported as
+//   "archive://<archive path>/<entry path>" (nested archives append further
+//   "/<inner archive>/<entry>" segments).
+// - modifiedAfter/modifiedBefore (invalid = unlimited) bound the file
+//   modification time; attributeRequired/attributeForbidden are
+//   FILE_ATTRIBUTE_* masks an entry must / must not carry.
+// - excludeDirectories holds wildcard masks matched against directory names
+//   and root-relative paths; matching subtrees are pruned from the walk.
+//   excludeExtensions lists lowercase extensions without dot, excludeNameMask
+//   is a semicolon-separated wildcard list like nameMask.
+// - metadataPredicates are evaluated against shell/version file properties.
 struct SearchQuery
 {
     QString rootPath;
@@ -39,6 +64,21 @@ struct SearchQuery
     QString expectedHash;
     QString signatureHex;
     bool searchInsideArchives = false;
+    int archiveDepth = 1;
+
+    QDateTime modifiedAfter; // invalid = no lower bound
+    QDateTime modifiedBefore; // invalid = no upper bound
+    std::uint32_t attributeRequired = 0;
+    std::uint32_t attributeForbidden = 0;
+
+    QStringList excludeDirectories; // wildcard masks, ';'-split already applied by caller
+    QStringList excludeExtensions; // lowercase, without dot
+    QString excludeNameMask; // semicolon-separated wildcards like nameMask
+    QList<MetadataPredicate> metadataPredicates;
 };
+
+// JSON (de)serialization for persisted saved searches / smart folders.
+[[nodiscard]] QJsonObject searchQueryToJson(const SearchQuery& query);
+[[nodiscard]] SearchQuery searchQueryFromJson(const QJsonObject& object);
 
 } // namespace fc
