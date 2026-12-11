@@ -4,13 +4,16 @@
 #include "fccore/Settings.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/Hash.h"
+#include "fcwin/VfsProvider.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QSet>
 #include <QStorageInfo>
 
@@ -58,6 +61,15 @@ std::uint64_t treeSize(const QString& path)
 QString statusToTarget(const OperationRequest& request)
 {
     return request.targetDirectory;
+}
+
+// Whole-file VFS transfers cap a single file in memory at the same bound
+// the providers enforce for their own reads.
+constexpr std::uint64_t vfsTransferCapBytes = 512ull * 1024ull * 1024ull;
+
+std::int64_t fileTimeTicksFromDateTime(const QDateTime& time)
+{
+    return (time.toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
 }
 
 QString partPath(const QString& base, int index)
@@ -863,6 +875,541 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
     }
 }
 
+bool Operation::involvesVfs() const
+{
+    if (win::isVfsPath(m_request.targetDirectory))
+    {
+        return true;
+    }
+    for (const QString& source : m_request.sources)
+    {
+        if (win::isVfsPath(source))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Operation::runVfsCopyOrMove()
+{
+    const bool move = m_request.type == OperationType::Move;
+
+    QHash<QString, std::shared_ptr<win::VfsProvider>> providers;
+    const std::function<std::shared_ptr<win::VfsProvider>(const QString&)> providerFor =
+        [this, &providers](const QString& path) -> std::shared_ptr<win::VfsProvider> {
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(remainder);
+        if (const auto it = providers.constFind(authority); it != providers.constEnd())
+        {
+            return it.value();
+        }
+        // Stored/session credentials are resolved inside openVfsProvider;
+        // no interactive prompt happens on this worker thread.
+        auto opened = win::openVfsProvider(
+            path, [](const QString&) { return std::optional<win::VfsCredentials>{}; });
+        if (!opened)
+        {
+            addStructuredError(OperationErrorInfo{path, opened.error(), 0, 1});
+            return nullptr;
+        }
+        std::shared_ptr<win::VfsProvider> provider = std::move(*opened);
+        providers.insert(authority, provider);
+        return provider;
+    };
+
+    const auto leafName = [](const QString& path) -> QString {
+        return win::isVfsPath(path) ? path.section(u'/', -1) : QFileInfo(path).fileName();
+    };
+
+    const std::function<bool(const QString&)> existsAt = [&](const QString& path) -> bool {
+        if (!win::isVfsPath(path))
+        {
+            return QFileInfo::exists(path);
+        }
+        const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+        if (provider == nullptr)
+        {
+            return false;
+        }
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(authority);
+        const QString parent = remainder.left(remainder.lastIndexOf(u'/'));
+        auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
+        if (!listed)
+        {
+            return false;
+        }
+        const QString leaf = leafName(path);
+        for (const win::VfsEntryInfo& entry : *listed)
+        {
+            if (entry.name.compare(leaf, Qt::CaseInsensitive) == 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto modifiedTicksAt = [&](const QString& path) -> std::int64_t {
+        if (!win::isVfsPath(path))
+        {
+            return fileTimeTicksFromDateTime(QFileInfo(path).lastModified());
+        }
+        const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+        if (provider == nullptr)
+        {
+            return 0;
+        }
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(authority);
+        const QString parent = remainder.left(remainder.lastIndexOf(u'/'));
+        auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
+        if (!listed)
+        {
+            return 0;
+        }
+        const QString leaf = leafName(path);
+        for (const win::VfsEntryInfo& entry : *listed)
+        {
+            if (entry.name.compare(leaf, Qt::CaseInsensitive) == 0)
+            {
+                return entry.modifiedTicks;
+            }
+        }
+        return 0;
+    };
+
+    const auto readAll = [&](const QString& path) -> std::expected<QByteArray, QString> {
+        if (win::isVfsPath(path))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+            if (provider == nullptr)
+            {
+                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+            }
+            const auto [authority, remainder] = win::splitVfsPath(path);
+            Q_UNUSED(authority);
+            return provider->readFile(remainder, vfsTransferCapBytes);
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+        {
+            return std::unexpected(file.errorString());
+        }
+        if (static_cast<std::uint64_t>(file.size()) > vfsTransferCapBytes)
+        {
+            return std::unexpected(QStringLiteral("File too large for a whole-file transfer: %1").arg(path));
+        }
+        return file.readAll();
+    };
+
+    const auto writeAll = [&](const QString& path, const QByteArray& data) -> std::expected<void, QString> {
+        if (win::isVfsPath(path))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+            if (provider == nullptr)
+            {
+                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+            }
+            const auto [authority, remainder] = win::splitVfsPath(path);
+            Q_UNUSED(authority);
+            return provider->writeFile(remainder, data);
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            return std::unexpected(file.errorString());
+        }
+        if (file.write(data) != data.size())
+        {
+            return std::unexpected(file.errorString());
+        }
+        return {};
+    };
+
+    const auto makeDirAt = [&](const QString& path) -> std::expected<void, QString> {
+        if (win::isVfsPath(path))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+            if (provider == nullptr)
+            {
+                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+            }
+            const auto [authority, remainder] = win::splitVfsPath(path);
+            Q_UNUSED(authority);
+            return provider->makeDirectory(remainder);
+        }
+        if (QDir().mkpath(path))
+        {
+            return {};
+        }
+        return std::unexpected(QStringLiteral("Could not create folder: %1").arg(path));
+    };
+
+    const auto removeAt = [&](const QString& path) -> std::expected<void, QString> {
+        if (win::isVfsPath(path))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+            if (provider == nullptr)
+            {
+                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+            }
+            const auto [authority, remainder] = win::splitVfsPath(path);
+            Q_UNUSED(authority);
+            return provider->removePath(remainder, true);
+        }
+        const QFileInfo info(path);
+        const bool removed = info.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
+        return removed ? std::expected<void, QString>{}
+                       : std::unexpected(QStringLiteral("Could not delete: %1").arg(path));
+    };
+
+    const auto policyFor = [&](const QString& source) -> ConflictPolicy {
+        return m_request.perSourcePolicies.value(source, m_request.conflictPolicy);
+    };
+
+    // Resolves a destination candidate against the conflict policy.
+    // Empty result means "skip this entry".
+    const std::function<QString(const QString&, const QString&)> resolveDst =
+        [&](const QString& sourcePath, const QString& candidate) -> QString {
+        if (!existsAt(candidate))
+        {
+            return candidate;
+        }
+        switch (policyFor(sourcePath))
+        {
+        case ConflictPolicy::Overwrite:
+            return candidate;
+        case ConflictPolicy::Skip:
+            return {};
+        case ConflictPolicy::Newer:
+            return modifiedTicksAt(sourcePath) > modifiedTicksAt(candidate) ? candidate : QString{};
+        case ConflictPolicy::Older:
+            return modifiedTicksAt(sourcePath) < modifiedTicksAt(candidate) ? candidate : QString{};
+        case ConflictPolicy::AutoRename:
+        case ConflictPolicy::Ask:
+            break;
+        }
+        const QString leaf = leafName(candidate);
+        const QString directory = candidate.left(candidate.size() - leaf.size());
+        const QString base = QFileInfo(leaf).completeBaseName().isEmpty() ? leaf : QFileInfo(leaf).completeBaseName();
+        const QString suffix = QFileInfo(leaf).suffix();
+        const QString suffixPart = suffix.isEmpty() ? QString() : u'.' + suffix;
+        for (int counter = 2; counter < 10000; ++counter)
+        {
+            const QString renamed = joinPath(directory, QStringLiteral("%1 (%2)%3").arg(base).arg(counter).arg(suffixPart));
+            if (!existsAt(renamed))
+            {
+                return renamed;
+            }
+        }
+        return {};
+    };
+
+    const std::function<bool(const QString&, const QString&)> copyEntry =
+        [&](const QString& source, const QString& target) -> bool {
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        setCurrentFile(source);
+
+        bool isDirectory = false;
+        QStringList children;
+        if (win::isVfsPath(source))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(source);
+            if (provider == nullptr)
+            {
+                return false;
+            }
+            const auto [authority, remainder] = win::splitVfsPath(source);
+            Q_UNUSED(authority);
+            if (auto listed = provider->listDirectory(remainder))
+            {
+                isDirectory = true;
+                for (const win::VfsEntryInfo& entry : *listed)
+                {
+                    children.append(joinPath(source, entry.name));
+                }
+            }
+        }
+        else
+        {
+            const QFileInfo info(source);
+            if (!info.exists())
+            {
+                addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found"), 2, 1});
+                return false;
+            }
+            isDirectory = info.isDir() && !info.isSymLink();
+            if (isDirectory)
+            {
+                for (const QString& name :
+                     QDir(source).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+                {
+                    children.append(joinPath(source, name));
+                }
+            }
+        }
+
+        if (isDirectory)
+        {
+            if (!existsAt(target))
+            {
+                if (auto made = makeDirAt(target); !made)
+                {
+                    addStructuredError(OperationErrorInfo{target, made.error(), 0, 1});
+                    return false;
+                }
+                recordCreatedTarget(target);
+            }
+            bool ok = true;
+            for (const QString& child : children)
+            {
+                if (m_cancel.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
+                const QString childTarget = resolveDst(child, joinPath(target, leafName(child)));
+                if (childTarget.isEmpty())
+                {
+                    continue; // skipped by policy
+                }
+                if (!copyEntry(child, childTarget))
+                {
+                    ok = false;
+                }
+            }
+            return ok;
+        }
+
+        auto data = readAll(source);
+        if (!data)
+        {
+            addStructuredError(OperationErrorInfo{source, data.error(), 0, 1});
+            return false;
+        }
+        const bool existed = existsAt(target);
+        if (auto written = writeAll(target, *data); !written)
+        {
+            addStructuredError(OperationErrorInfo{target, written.error(), 0, 1});
+            return false;
+        }
+        if (!existed)
+        {
+            recordCreatedTarget(target);
+        }
+        const std::uint64_t size = static_cast<std::uint64_t>(data->size());
+        m_currentFileTotal.store(size, std::memory_order_relaxed);
+        m_currentFileDone.store(size, std::memory_order_relaxed);
+        report(m_processed.fetch_add(size, std::memory_order_relaxed) + size);
+        return true;
+    };
+
+    for (qsizetype index = 0; index < m_request.sources.size(); ++index)
+    {
+        const QString& source = m_request.sources.at(index);
+        m_currentFileIndex.store(static_cast<int>(index), std::memory_order_relaxed);
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        if (isCompletedSource(source))
+        {
+            continue;
+        }
+
+        const qsizetype errorsBefore = errorCount();
+        const QString candidate = joinPath(m_request.targetDirectory, leafName(source));
+        const QString target = resolveDst(source, candidate);
+        if (target.isEmpty())
+        {
+            recordCompletedSource(source); // skipped by policy
+            continue;
+        }
+        const bool copied = copyEntry(source, target);
+        if (copied && errorCount() == errorsBefore)
+        {
+            if (move)
+            {
+                if (auto removed = removeAt(source); !removed)
+                {
+                    if (!m_cancel.load(std::memory_order_relaxed))
+                    {
+                        addStructuredError(OperationErrorInfo{source, removed.error(), 0, 1});
+                    }
+                }
+                else
+                {
+                    recordMovedPair(source, target);
+                }
+            }
+            if (errorCount() == errorsBefore)
+            {
+                recordCompletedSource(source);
+            }
+        }
+    }
+}
+
+void Operation::runVfsDelete()
+{
+    // Remote locations have no Recycle Bin; Delete and Recycle both remove
+    // permanently there. Local sources keep the normal paths.
+    QHash<QString, std::shared_ptr<win::VfsProvider>> providers;
+    const auto providerFor = [&](const QString& path) -> std::shared_ptr<win::VfsProvider> {
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(remainder);
+        if (const auto it = providers.constFind(authority); it != providers.constEnd())
+        {
+            return it.value();
+        }
+        auto opened = win::openVfsProvider(
+            path, [](const QString&) { return std::optional<win::VfsCredentials>{}; });
+        if (!opened)
+        {
+            addStructuredError(OperationErrorInfo{path, opened.error(), 0, 1});
+            return nullptr;
+        }
+        std::shared_ptr<win::VfsProvider> provider = std::move(*opened);
+        providers.insert(authority, provider);
+        return provider;
+    };
+
+    for (qsizetype index = 0; index < m_request.sources.size(); ++index)
+    {
+        const QString& source = m_request.sources.at(index);
+        m_currentFileIndex.store(static_cast<int>(index), std::memory_order_relaxed);
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        if (isCompletedSource(source))
+        {
+            continue;
+        }
+        setCurrentFile(source);
+        if (win::isVfsPath(source))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(source);
+            if (provider == nullptr)
+            {
+                continue;
+            }
+            const auto [authority, remainder] = win::splitVfsPath(source);
+            Q_UNUSED(authority);
+            if (auto removed = provider->removePath(remainder, true); !removed)
+            {
+                if (!m_cancel.load(std::memory_order_relaxed))
+                {
+                    addStructuredError(OperationErrorInfo{source, removed.error(), 0, 1});
+                }
+                continue;
+            }
+            recordCompletedSource(source);
+        }
+        else
+        {
+            const auto progress = [this](std::uint64_t, std::uint64_t) {
+                waitPauseAware();
+                return !m_cancel.load(std::memory_order_relaxed);
+            };
+            if (auto result = win::deletePath(source, progress); !result)
+            {
+                if (!m_cancel.load(std::memory_order_relaxed))
+                {
+                    addStructuredError(
+                        OperationErrorInfo{source, result.error().message, result.error().code, 1});
+                }
+            }
+            else
+            {
+                recordCompletedSource(source);
+            }
+        }
+    }
+}
+
+void Operation::runVfsCreateDirectory()
+{
+    // Sources are the full paths to create. The parent must already exist
+    // (providers create a single level), which holds for panel-created
+    // folders inside the directory being browsed.
+    QHash<QString, std::shared_ptr<win::VfsProvider>> providers;
+    for (qsizetype index = 0; index < m_request.sources.size(); ++index)
+    {
+        const QString& source = m_request.sources.at(index);
+        m_currentFileIndex.store(static_cast<int>(index), std::memory_order_relaxed);
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        setCurrentFile(source);
+        if (!win::isVfsPath(source))
+        {
+            const bool existed = QFileInfo::exists(source);
+            if (!QDir().mkpath(source))
+            {
+                addStructuredError(
+                    OperationErrorInfo{source, source + QStringLiteral(": could not create folder"), 0, 1});
+                continue;
+            }
+            if (!existed)
+            {
+                recordCreatedDirectory(source);
+            }
+            continue;
+        }
+
+        const auto [authority, remainder] = win::splitVfsPath(source);
+        std::shared_ptr<win::VfsProvider> provider;
+        if (const auto it = providers.constFind(authority); it != providers.constEnd())
+        {
+            provider = it.value();
+        }
+        else
+        {
+            auto opened = win::openVfsProvider(
+                source, [](const QString&) { return std::optional<win::VfsCredentials>{}; });
+            if (!opened)
+            {
+                addStructuredError(OperationErrorInfo{source, opened.error(), 0, 1});
+                continue;
+            }
+            provider = std::shared_ptr<win::VfsProvider>(std::move(*opened));
+            providers.insert(authority, provider);
+        }
+        if (auto made = provider->makeDirectory(remainder); !made)
+        {
+            addStructuredError(OperationErrorInfo{source, made.error(), 0, 1});
+            continue;
+        }
+        recordCreatedDirectory(source);
+    }
+}
+
 void Operation::runCopyOrMove()
 {
     for (qsizetype index = 0; index < m_request.sources.size(); ++index)
@@ -1485,7 +2032,8 @@ void Operation::run()
         break;
     }
 
-    if (neededBytes > 0 && !neededDirectory.isEmpty() && !hasEnoughFreeSpace(neededBytes, neededDirectory))
+    if (!involvesVfs() && neededBytes > 0 && !neededDirectory.isEmpty()
+        && !hasEnoughFreeSpace(neededBytes, neededDirectory))
     {
         addStructuredError(OperationErrorInfo{neededDirectory,
                                               QStringLiteral("Not enough free space on target drive: %1 needs %2 bytes")
@@ -1499,20 +2047,57 @@ void Operation::run()
         return;
     }
 
+    if (involvesVfs() && m_request.type != OperationType::Copy && m_request.type != OperationType::Move
+        && m_request.type != OperationType::Delete && m_request.type != OperationType::Recycle
+        && m_request.type != OperationType::CreateDirectory)
+    {
+        addStructuredError(OperationErrorInfo{
+            m_request.sources.isEmpty() ? m_request.targetDirectory : m_request.sources.constFirst(),
+            QStringLiteral("This operation is not supported for remote files"), 0, 1});
+    }
+    else
     switch (m_request.type)
     {
     case OperationType::Copy:
     case OperationType::Move:
-        runCopyOrMove();
+        if (involvesVfs())
+        {
+            runVfsCopyOrMove();
+        }
+        else
+        {
+            runCopyOrMove();
+        }
         break;
     case OperationType::Delete:
-        runDelete(false);
+        if (involvesVfs())
+        {
+            runVfsDelete();
+        }
+        else
+        {
+            runDelete(false);
+        }
         break;
     case OperationType::Recycle:
-        runDelete(true);
+        if (involvesVfs())
+        {
+            runVfsDelete();
+        }
+        else
+        {
+            runDelete(true);
+        }
         break;
     case OperationType::CreateDirectory:
-        runCreateDirectory();
+        if (involvesVfs())
+        {
+            runVfsCreateDirectory();
+        }
+        else
+        {
+            runCreateDirectory();
+        }
         break;
     case OperationType::Wipe:
         runWipe();

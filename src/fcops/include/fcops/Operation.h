@@ -19,6 +19,10 @@ class QFileInfo;
 
 namespace fc {
 
+namespace win {
+class VfsProvider;
+} // namespace win
+
 enum class OperationType
 {
     Copy,
@@ -197,6 +201,13 @@ private:
     void runCopyOrMove();
     void runDelete(bool recycle);
     void runCreateDirectory();
+    // Whole-file transfers involving a VFS location (either side). The
+    // local-only paths above keep their streaming/progress machinery; VFS
+    // transfers read and write complete files through the provider.
+    [[nodiscard]] bool involvesVfs() const;
+    void runVfsCopyOrMove();
+    void runVfsDelete();
+    void runVfsCreateDirectory();
     void runWipe();
     void runSplit();
     void runCombine();

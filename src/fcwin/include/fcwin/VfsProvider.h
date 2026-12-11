@@ -68,6 +68,13 @@ protected:
     const QString& vfsPath,
     const std::function<std::optional<VfsCredentials>(const QString& authority)>& credentialsProvider);
 
+// In-memory (per-process) credential cache: consulted by openVfsProvider
+// between the persistent store and the interactive callback, so a login the
+// user typed for browsing also serves later background operations in the
+// same session without re-prompting. Not persisted.
+void cacheVfsCredentials(const QString& authority, const VfsCredentials& credentials);
+[[nodiscard]] std::optional<VfsCredentials> cachedVfsCredentials(const QString& authority);
+
 // Windows Credential Manager storage (per-user vault, DPAPI-backed by the OS):
 // targets are namespaced as "FileCommander/<authority>".
 void storeCredential(const QString& authority, const VfsCredentials& credentials);

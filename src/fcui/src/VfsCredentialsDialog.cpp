@@ -53,6 +53,10 @@ std::optional<win::VfsCredentials> promptVfsCredentials(const QString& authority
     {
         return stored;
     }
+    if (std::optional<win::VfsCredentials> cached = win::cachedVfsCredentials(authority))
+    {
+        return cached;
+    }
 
     VfsCredentialsDialog dialog(authority, parent);
     if (dialog.exec() != QDialog::Accepted)
@@ -61,6 +65,7 @@ std::optional<win::VfsCredentials> promptVfsCredentials(const QString& authority
     }
 
     win::VfsCredentials credentials = dialog.credentials();
+    win::cacheVfsCredentials(authority, credentials);
     if (dialog.remember())
     {
         win::storeCredential(authority, credentials);

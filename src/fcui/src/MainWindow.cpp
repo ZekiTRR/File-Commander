@@ -1,5 +1,6 @@
 #include "fcui/MainWindow.h"
 
+#include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
@@ -628,7 +629,9 @@ void MainWindow::createFolder()
     }
     OperationRequest request;
     request.type = OperationType::CreateDirectory;
-    request.sources = {QDir::cleanPath(m_activePanel->currentPath() + u'/' + name)};
+    const QString current = m_activePanel->currentPath();
+    request.sources = {win::isVfsPath(current) ? joinPath(current, name)
+                                               : QDir::cleanPath(current + u'/' + name)};
     m_queue->enqueue(std::move(request));
 }
 
@@ -652,6 +655,42 @@ void MainWindow::renameSelected()
     {
         return;
     }
+    if (win::isVfsPath(paths.first()))
+    {
+        const auto [authority, remainder] = win::splitVfsPath(paths.first());
+        Q_UNUSED(authority);
+        const QString parent = remainder.left(remainder.lastIndexOf(u'/'));
+        const QString targetRemainder = (parent.isEmpty() ? QStringLiteral("/") : parent + u'/') + newName;
+        std::shared_ptr<win::VfsProvider> provider = m_activePanel->currentVfsProvider();
+        const QString sourcePath = paths.first();
+        auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+            const std::expected<void, QString> result = watcher->result();
+            watcher->deleteLater();
+            if (!result)
+            {
+                QMessageBox::warning(this, tr("Rename"), result.error());
+                return;
+            }
+            refreshAllPanes();
+        });
+        watcher->setFuture(QtConcurrent::run(
+            [provider, sourcePath, remainder, targetRemainder]() -> std::expected<void, QString> {
+                std::shared_ptr<win::VfsProvider> active = provider;
+                if (active == nullptr)
+                {
+                    auto opened = win::openVfsProvider(
+                        sourcePath, [](const QString&) { return std::optional<win::VfsCredentials>{}; });
+                    if (!opened)
+                    {
+                        return std::unexpected(opened.error());
+                    }
+                    active = std::shared_ptr<win::VfsProvider>(std::move(*opened));
+                }
+                return active->renamePath(remainder, targetRemainder);
+            }));
+        return;
+    }
     const QString target = QDir(info.absolutePath()).filePath(newName);
     if (!QFile::rename(info.absoluteFilePath(), target))
     {
@@ -673,6 +712,40 @@ void MainWindow::createFile()
         this, tr("New File"), tr("Name:"), QLineEdit::Normal, QString(), &accepted);
     if (!accepted || name.isEmpty())
     {
+        return;
+    }
+    if (win::isVfsPath(m_activePanel->currentPath()))
+    {
+        const QString vfsPath = joinPath(m_activePanel->currentPath(), name);
+        const auto [authority, remainder] = win::splitVfsPath(vfsPath);
+        Q_UNUSED(authority);
+        std::shared_ptr<win::VfsProvider> provider = m_activePanel->currentVfsProvider();
+        auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+            const std::expected<void, QString> result = watcher->result();
+            watcher->deleteLater();
+            if (!result)
+            {
+                QMessageBox::warning(this, tr("New File"), result.error());
+                return;
+            }
+            refreshAllPanes();
+        });
+        watcher->setFuture(QtConcurrent::run(
+            [provider, vfsPath, remainder]() -> std::expected<void, QString> {
+                std::shared_ptr<win::VfsProvider> active = provider;
+                if (active == nullptr)
+                {
+                    auto opened = win::openVfsProvider(
+                        vfsPath, [](const QString&) { return std::optional<win::VfsCredentials>{}; });
+                    if (!opened)
+                    {
+                        return std::unexpected(opened.error());
+                    }
+                    active = std::shared_ptr<win::VfsProvider>(std::move(*opened));
+                }
+                return active->writeFile(remainder, QByteArray{});
+            }));
         return;
     }
     const QString path = QDir::cleanPath(m_activePanel->currentPath() + u'/' + name);

@@ -15,7 +15,11 @@
 #include <windows.h>
 #include <wincred.h>
 
+#include <QHash>
+#include <QMutex>
+
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -29,7 +33,32 @@ std::wstring credentialTarget(const QString& authority)
     return std::wstring(credentialPrefix) + authority.toStdWString();
 }
 
+QHash<QString, VfsCredentials>& credentialCache()
+{
+    static QHash<QString, VfsCredentials> cache;
+    return cache;
+}
+
+QMutex& credentialCacheMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
 } // namespace
+
+void cacheVfsCredentials(const QString& authority, const VfsCredentials& credentials)
+{
+    const QMutexLocker locker(&credentialCacheMutex());
+    credentialCache().insert(authority, credentials);
+}
+
+std::optional<VfsCredentials> cachedVfsCredentials(const QString& authority)
+{
+    const QMutexLocker locker(&credentialCacheMutex());
+    const auto it = credentialCache().constFind(authority);
+    return it == credentialCache().constEnd() ? std::nullopt : std::optional<VfsCredentials>(it.value());
+}
 
 bool isVfsPath(const QString& path)
 {
@@ -127,6 +156,10 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
         if (std::optional<VfsCredentials> stored = readCredential(authority))
         {
             return *stored;
+        }
+        if (std::optional<VfsCredentials> cached = cachedVfsCredentials(authority))
+        {
+            return *cached;
         }
         if (!credentialsProvider)
         {
