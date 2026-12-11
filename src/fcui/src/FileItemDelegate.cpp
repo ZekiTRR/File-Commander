@@ -75,7 +75,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     // Inset the text so adjacent columns do not visually merge: right-aligned
     // values (Size) would otherwise end flush at the border where the next
     // column's left-aligned text begins.
-    const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget).adjusted(6, 0, -6, 0);
+    const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget).adjusted(8, 0, -8, 0);
     if (textRect.isEmpty())
     {
         return;

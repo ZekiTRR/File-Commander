@@ -16,6 +16,7 @@
 
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QEvent>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
@@ -35,6 +36,8 @@
 #include <QListView>
 #include <QMenu>
 #include <QMimeData>
+#include <QPainter>
+#include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QShortcut>
@@ -260,6 +263,67 @@ private:
     DropHandler m_dropHandler;
 };
 
+// Flat file-manager style header (Double Commander / Salamander-like):
+// no raised button chrome, just text with padding, a subtle bottom rule
+// and a small sort arrow. The default QHeaderView style draws bevelled
+// sections that make the panel look like a data table.
+class FlatHeaderView final : public QHeaderView
+{
+public:
+    using QHeaderView::QHeaderView;
+
+protected:
+    void paintSection(QPainter* painter, const QRect& rect, int logicalIndex) const override
+    {
+        const QPalette pal = palette();
+        const QColor textColor = pal.color(QPalette::WindowText);
+
+        painter->save();
+        painter->fillRect(rect, pal.color(QPalette::Window));
+
+        QColor ruleColor = textColor;
+        ruleColor.setAlpha(70);
+        painter->setPen(ruleColor);
+        painter->drawLine(rect.bottomLeft(), rect.bottomRight());
+
+        QString text;
+        auto alignment = Qt::AlignLeft | Qt::AlignVCenter;
+        if (model() != nullptr)
+        {
+            text = model()->headerData(logicalIndex, Qt::Horizontal, Qt::DisplayRole).toString();
+            const QVariant alignValue = model()->headerData(logicalIndex, Qt::Horizontal, Qt::TextAlignmentRole);
+            if (alignValue.isValid())
+            {
+                alignment = alignment | static_cast<Qt::Alignment>(alignValue.toInt());
+            }
+        }
+
+        const bool isSortSection = logicalIndex == sortIndicatorSection();
+        const QRect textRect = rect.adjusted(8, 0, isSortSection ? -24 : -8, 0);
+        painter->setFont(font());
+        painter->setPen(textColor);
+        const QString elided = QFontMetrics(font()).elidedText(text, Qt::ElideRight, std::max(0, textRect.width()));
+        painter->drawText(textRect, static_cast<int>(alignment), elided);
+
+        if (isSortSection)
+        {
+            const QPointF center(rect.right() - 12, rect.center().y());
+            const bool descending = sortIndicatorOrder() == Qt::DescendingOrder;
+            const QPolygonF arrow({
+                center + QPointF(-5.0, descending ? -3.0 : 3.0),
+                center + QPointF(5.0, descending ? -3.0 : 3.0),
+                center + QPointF(0.0, descending ? 4.0 : -4.0),
+            });
+            QColor arrowColor = textColor;
+            arrowColor.setAlpha(180);
+            painter->setBrush(arrowColor);
+            painter->setPen(Qt::NoPen);
+            painter->drawPolygon(arrow);
+        }
+        painter->restore();
+    }
+};
+
 // Column width floors. The Name column must never collapse to icon width in
 // narrow (multi-pane) layouts, and no column may be dragged away entirely.
 constexpr int minimumNameColumnWidth = 140;
@@ -338,6 +402,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_model->setDirectorySizeService(m_directorySizes);
     auto* tableView = new FileTableView(this);
     m_view = tableView;
+    tableView->setHorizontalHeader(new FlatHeaderView(Qt::Horizontal, tableView));
+    m_view->viewport()->installEventFilter(this); // keeps Name fitted when scrollbars toggle
     m_view->setModel(m_model);
     m_view->setItemDelegate(new FileItemDelegate(icons, m_view));
     m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -363,7 +429,6 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         int column;
         int width;
     } fixedColumns[] = {
-        {FileTableModel::ExtensionColumn, 80},
         {FileTableModel::SizeColumn, 110},
         {FileTableModel::TypeColumn, 140},
         {FileTableModel::ModifiedColumn, 150},
@@ -376,7 +441,9 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     }
 
     const Settings& settings = Settings::instance();
-    const QByteArray columnState = settings.value(QStringLiteral("view/columns")).toByteArray();
+    // V2 key: the pre-Extension-removal header state cannot be mapped
+    // reliably (Qt state is opaque), so it is intentionally not restored.
+    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV2")).toByteArray();
     if (!columnState.isEmpty())
     {
         // Restores column order/visibility (and legacy widths/modes).
@@ -396,8 +463,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
             const int floor = logical == FileTableModel::NameColumn ? minimumNameColumnWidth : minimumColumnWidth;
             return std::clamp(width, floor, 4000);
         };
-        const QStringList savedWidths =
-            settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts);
+        const QStringList savedWidths = migratedColumnWidths(
+            settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts));
         if (static_cast<int>(savedWidths.size()) == FileTableModel::ColumnCount)
         {
             for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
@@ -414,17 +481,62 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
         fitNameColumn();
     }
-    // Track user drags as the new preferred widths. Resizes performed by
+    // Track user drags as the new preferred widths and compensate in the
+    // Name column (or in the next visible column when Name itself is
+    // dragged), so the columns always fill the pane width exactly instead
+    // of leaving dead space on the right. Resizes performed by
     // fitNameColumn() itself are flagged and ignored, so scaling columns
     // down in a narrow pane never overwrites the user's chosen widths.
     connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
-            [this](int logical, int /*oldSize*/, int newSize) {
-                if (!m_applyingColumnFit && logical >= 0 && logical < FileTableModel::ColumnCount)
+            [this](int logical, int oldSize, int newSize) {
+                if (m_applyingColumnFit || logical < 0 || logical >= FileTableModel::ColumnCount)
                 {
-                    m_preferredWidths[static_cast<std::size_t>(logical)] = newSize;
+                    return;
                 }
+                if (static_cast<int>(m_preferredWidths.size()) != FileTableModel::ColumnCount)
+                {
+                    m_preferredWidths.assign(static_cast<std::size_t>(FileTableModel::ColumnCount), 0);
+                    for (int col = 0; col < FileTableModel::ColumnCount; ++col)
+                    {
+                        m_preferredWidths[static_cast<std::size_t>(col)] =
+                            m_view->horizontalHeader()->sectionSize(col);
+                    }
+                }
+                const int delta = newSize - oldSize;
+                m_preferredWidths[static_cast<std::size_t>(logical)] = newSize;
+                auto* header = m_view->horizontalHeader();
+                if (logical == FileTableModel::NameColumn)
+                {
+                    // Give/take the delta from the next visible column.
+                    const int nameVisual = header->visualIndex(FileTableModel::NameColumn);
+                    for (int visual = nameVisual + 1; visual < header->count(); ++visual)
+                    {
+                        const int candidate = header->logicalIndex(visual);
+                        if (!header->isSectionHidden(candidate))
+                        {
+                            int& width = m_preferredWidths[static_cast<std::size_t>(candidate)];
+                            width = std::max(minimumColumnWidth, width - delta);
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    int& nameWidth = m_preferredWidths[static_cast<std::size_t>(FileTableModel::NameColumn)];
+                    nameWidth = std::max(minimumNameColumnWidth, nameWidth - delta);
+                }
+                fitNameColumn();
             });
-    const int sortColumn = settings.value(QStringLiteral("view/sortColumn"), FileTableModel::NameColumn).toInt();
+    // Right-click on the header toggles column visibility (Salamander-style).
+    m_view->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_view->horizontalHeader(), &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& position) { showColumnVisibilityMenu(position); });
+    const QVariant savedSortColumn = settings.value(QStringLiteral("view/sortColumnV2"));
+    const int sortColumn = savedSortColumn.isValid()
+                               ? savedSortColumn.toInt()
+                               : migratedSortColumn(
+                                     settings.value(QStringLiteral("view/sortColumn"), FileTableModel::NameColumn)
+                                         .toInt());
     const auto sortOrder = static_cast<Qt::SortOrder>(
         settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
     m_view->sortByColumn(sortColumn, sortOrder);
@@ -634,8 +746,9 @@ void PanelWidget::fitNameColumn()
 
     // Preferred widths are the source of truth (initialized from the header
     // on first use); display widths are derived from them here.
-    if (m_preferredWidths[0] <= 0)
+    if (static_cast<int>(m_preferredWidths.size()) != FileTableModel::ColumnCount)
     {
+        m_preferredWidths.assign(static_cast<std::size_t>(FileTableModel::ColumnCount), 0);
         for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
         {
             m_preferredWidths[static_cast<std::size_t>(logical)] = header->sectionSize(logical);
@@ -737,10 +850,44 @@ void PanelWidget::resizeEvent(QResizeEvent* event)
     fitNameColumn();
 }
 
+bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    // The viewport resizes when scrollbars appear/disappear even though the
+    // panel itself does not; refitting here keeps the columns flush right.
+    if (m_view != nullptr && watched == m_view->viewport() && event->type() == QEvent::Resize)
+    {
+        fitNameColumn();
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
+{
+    auto* header = m_view->horizontalHeader();
+    QMenu menu(this);
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        if (logical == FileTableModel::NameColumn)
+        {
+            continue; // Name is always visible
+        }
+        auto* action = menu.addAction(
+            model()->headerData(logical, Qt::Horizontal, Qt::DisplayRole).toString());
+        action->setCheckable(true);
+        action->setChecked(!header->isSectionHidden(logical));
+        action->setData(logical);
+        connect(action, &QAction::triggered, this, [this, header, logical](bool checked) {
+            header->setSectionHidden(logical, !checked);
+            fitNameColumn();
+        });
+    }
+    menu.exec(header->mapToGlobal(headerPosition));
+}
+
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
-    settings.setValue(QStringLiteral("view/columns"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/columnsV2"), m_view->horizontalHeader()->saveState());
     // Explicit per-column widths (logical order). The header state above also
     // carries sizes, but its legacy values may be squeezed by a narrow pane;
     // the loader clamps these and prefers this key when present.
@@ -748,12 +895,13 @@ void PanelWidget::saveViewState() const
     for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
     {
         const std::size_t index = static_cast<std::size_t>(logical);
-        const int preferred = m_preferredWidths[index] > 0 ? m_preferredWidths[index]
-                                                           : m_view->horizontalHeader()->sectionSize(logical);
+        const int preferred = index < m_preferredWidths.size() && m_preferredWidths[index] > 0
+                                  ? m_preferredWidths[index]
+                                  : m_view->horizontalHeader()->sectionSize(logical);
         widths.append(QString::number(preferred));
     }
     settings.setValue(QStringLiteral("view/columnWidths"), widths.join(u','));
-    settings.setValue(QStringLiteral("view/sortColumn"), m_view->horizontalHeader()->sortIndicatorSection());
+    settings.setValue(QStringLiteral("view/sortColumnV2"), m_view->horizontalHeader()->sortIndicatorSection());
     settings.setValue(QStringLiteral("view/sortOrder"),
                       static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
 }
@@ -1124,6 +1272,7 @@ void PanelWidget::setViewMode(int mode)
     if (mode == 0)
     {
         m_viewStack->setCurrentWidget(m_view);
+        fitNameColumn(); // viewport may have a stale width while hidden in the stack
     }
     else
     {

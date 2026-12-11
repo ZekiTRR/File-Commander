@@ -60,6 +60,8 @@ private slots:
     void hidesHiddenEntries();
     void sortsDirectoriesFirst();
     void sortsBySize();
+    void columnLayout();
+    void migratesLegacyColumnSettings();
 };
 
 void FileTableModelTest::filtersByName()
@@ -121,6 +123,47 @@ void FileTableModelTest::sortsBySize()
     QCOMPARE(nameAt(model, 3), QStringLiteral("alpha10.txt"));
     QCOMPARE(nameAt(model, 4), QStringLiteral("gamma.log"));
     QCOMPARE(nameAt(model, 5), QStringLiteral("beta.txt"));
+}
+
+void FileTableModelTest::columnLayout()
+{
+    // The Extension column was removed: Name shows the full name including
+    // the extension, and ColumnCount reflects the remaining six columns.
+    QCOMPARE(fc::FileTableModel::ColumnCount, 6);
+    QCOMPARE(fc::FileTableModel::NameColumn, 0);
+    QCOMPARE(fc::FileTableModel::SizeColumn, 1);
+    QCOMPARE(fc::FileTableModel::TypeColumn, 2);
+
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+    QCOMPARE(nameAt(model, 1), QStringLiteral("alpha.txt")); // extension included
+    QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("10 B"));
+}
+
+void FileTableModelTest::migratesLegacyColumnSettings()
+{
+    // Old indices: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
+    QCOMPARE(fc::migratedSortColumn(0), fc::FileTableModel::NameColumn);
+    QCOMPARE(fc::migratedSortColumn(1), fc::FileTableModel::TypeColumn); // Extension -> Type
+    QCOMPARE(fc::migratedSortColumn(2), fc::FileTableModel::SizeColumn);
+    QCOMPARE(fc::migratedSortColumn(3), fc::FileTableModel::TypeColumn);
+    QCOMPARE(fc::migratedSortColumn(4), fc::FileTableModel::ModifiedColumn);
+    QCOMPARE(fc::migratedSortColumn(5), fc::FileTableModel::AttributesColumn);
+    QCOMPARE(fc::migratedSortColumn(6), fc::FileTableModel::FolderSizeColumn);
+    QCOMPARE(fc::migratedSortColumn(-3), fc::FileTableModel::NameColumn);
+    QCOMPARE(fc::migratedSortColumn(99), fc::FileTableModel::FolderSizeColumn);
+
+    const QStringList oldWidths = {QStringLiteral("260"), QStringLiteral("80"), QStringLiteral("110"),
+                                   QStringLiteral("140"), QStringLiteral("150"), QStringLiteral("110"),
+                                   QStringLiteral("100")};
+    QCOMPARE(fc::migratedColumnWidths(oldWidths),
+             QStringList({QStringLiteral("260"), QStringLiteral("110"), QStringLiteral("140"),
+                          QStringLiteral("150"), QStringLiteral("110"), QStringLiteral("100")}));
+    const QStringList newWidths = {QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
+                                   QStringLiteral("145"), QStringLiteral("95"), QStringLiteral("85")};
+    QCOMPARE(fc::migratedColumnWidths(newWidths), newWidths); // already new: passes through
+    QVERIFY(fc::migratedColumnWidths({QStringLiteral("1"), QStringLiteral("2")}).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(FileTableModelTest)

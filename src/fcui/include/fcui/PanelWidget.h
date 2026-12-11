@@ -4,9 +4,10 @@
 #include <QStringList>
 #include <QWidget>
 
-#include <array>
 #include <memory>
+#include <vector>
 
+class QEvent;
 class QResizeEvent;
 class QAbstractItemView;
 class QFileSystemWatcher;
@@ -70,9 +71,11 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void fitNameColumn();
+    void showColumnVisibilityMenu(const QPoint& headerPosition);
     void navigate(const QString& path, bool recordHistory);
     void loadDirectory(const QString& path);
     void loadArchiveDirectory(const QString& path, quint64 generation);
@@ -99,7 +102,7 @@ private:
     // scaled down by fitNameColumn() in narrow panes; only these preferred
     // widths are persisted, so a 4-pane session cannot shrink the columns
     // permanently for a later 2-pane session.
-    std::array<int, 7> m_preferredWidths{};
+    std::vector<int> m_preferredWidths; // sized to FileTableModel::ColumnCount
     bool m_applyingColumnFit = false;
 
     QLineEdit* m_pathEdit = nullptr;

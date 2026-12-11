@@ -355,8 +355,6 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             // Zero-copy: wraps the arena pointer in a QString without allocating.
             // The returned string is valid while this model keeps the snapshot alive.
             return QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
-        case ExtensionColumn:
-            return extensionOf(name).toString();
         case SizeColumn:
             return entry.isDirectory() ? QStringLiteral("<DIR>") : formatSize(entry.size);
         case TypeColumn:
@@ -401,7 +399,16 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
 
 QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, int role) const
 {
-    if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+    if (orientation != Qt::Horizontal)
+    {
+        return QAbstractTableModel::headerData(section, orientation, role);
+    }
+    if (role == Qt::TextAlignmentRole)
+    {
+        // Headers align like their data: Size is right-aligned, the rest left.
+        return static_cast<int>((section == SizeColumn ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+    }
+    if (role != Qt::DisplayRole)
     {
         return QAbstractTableModel::headerData(section, orientation, role);
     }
@@ -409,8 +416,6 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     {
     case NameColumn:
         return tr("Name");
-    case ExtensionColumn:
-        return tr("Extension");
     case SizeColumn:
         return tr("Size");
     case TypeColumn:
@@ -477,7 +482,6 @@ int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsInde
     {
     case NameColumn:
         return compareNaturalKeys(nameKey(lhsIndex), nameKey(rhsIndex));
-    case ExtensionColumn:
     case TypeColumn:
         return naturalCompare(extensionOf(lhsName), extensionOf(rhsName));
     case SizeColumn:
@@ -538,6 +542,40 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     changePersistentIndexList(persistent, updated);
 
     emit layoutChanged();
+}
+
+int migratedSortColumn(int oldSortColumn)
+{
+    // Old: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
+    // New: Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5.
+    if (oldSortColumn == 1)
+    {
+        return FileTableModel::TypeColumn; // was Extension; Type sorts by extension too
+    }
+    const int mapped = oldSortColumn > 1 ? oldSortColumn - 1 : oldSortColumn;
+    return std::clamp(mapped, 0, FileTableModel::ColumnCount - 1);
+}
+
+QStringList migratedColumnWidths(const QStringList& oldWidths)
+{
+    if (static_cast<int>(oldWidths.size()) == FileTableModel::ColumnCount)
+    {
+        return oldWidths; // already in the new numbering
+    }
+    if (oldWidths.size() != FileTableModel::ColumnCount + 1)
+    {
+        return {}; // unknown shape: caller falls back to defaults
+    }
+    QStringList migrated;
+    migrated.reserve(oldWidths.size() - 1);
+    for (qsizetype index = 0; index < oldWidths.size(); ++index)
+    {
+        if (index != 1) // drop the Extension width
+        {
+            migrated.append(oldWidths.at(index));
+        }
+    }
+    return migrated;
 }
 
 } // namespace fc

@@ -4,6 +4,7 @@
 
 #include <QAbstractTableModel>
 #include <QString>
+#include <QStringList>
 #include <QStringView>
 
 #include <cstdint>
@@ -22,7 +23,6 @@ public:
     enum Column : int
     {
         NameColumn = 0,
-        ExtensionColumn,
         SizeColumn,
         TypeColumn,
         ModifiedColumn,
@@ -76,5 +76,18 @@ private:
     int m_sortColumn = NameColumn;
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
 };
+
+// Migrations for view settings written before the Extension column was
+// removed (the Name column already shows the full name including extension,
+// and sorting by Type sorts by extension). Old column indices were:
+// Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
+// Maps an old sort column to the new numbering; a sort by Extension becomes
+// a sort by Type, which preserves the user's intent.
+[[nodiscard]] int migratedSortColumn(int oldSortColumn);
+
+// Maps an old persisted width list (7 values, Extension at index 1) to the
+// new 6-value list. A list that already has the new length passes through;
+// anything else yields an empty list (caller falls back to defaults).
+[[nodiscard]] QStringList migratedColumnWidths(const QStringList& oldWidths);
 
 } // namespace fc
