@@ -1,13 +1,17 @@
 #pragma once
 
+#include <QHash>
 #include <QMainWindow>
 #include <QPointer>
+#include <QStringList>
 
 #include <array>
 
 class QAction;
+class QDockWidget;
 class QListWidget;
 class QSplitter;
+class QToolBar;
 
 namespace fc {
 
@@ -31,7 +35,13 @@ protected:
 
 private:
     void createActions();
+    void createViewMenu();
     void createOperationsDock();
+    void registerToolbarAction(const QString& key, QAction* action);
+    [[nodiscard]] QStringList toolbarActionKeys() const;
+    void rebuildToolbar();
+    void customizeToolbar();
+    void setCompactMode(bool compact);
     void connectPane(PanelTabs* pane);
     void connectPanel(PanelWidget* panel);
     void ensurePane(int index);
@@ -70,6 +80,10 @@ private:
     void openDeveloperTools();
     void compareFiles();
     void undoLastOperation();
+    void wipeSelected();
+    void splitSelected();
+    void combineSelected();
+    void showDataStreams();
     void showCommandPalette();
     void saveWorkspace();
     void loadWorkspace(const QString& name);
@@ -79,11 +93,9 @@ private:
     void updateStagingList();
     void copyCurrentPath();
     void copySelectedNames();
+    void copySelectedNamesWithoutExtension();
     void openTerminal();
-    void wipeSelected();
-    void splitSelected();
-    void combineSelected();
-    void showDataStreams();
+    void pastePathFromClipboard();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
@@ -95,6 +107,10 @@ private:
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
     QAction* m_fourPanesAction = nullptr;
+    QToolBar* m_mainToolBar = nullptr;
+    QDockWidget* m_operationsDock = nullptr;
+    QDockWidget* m_stagingDock = nullptr;
+    QHash<QString, QAction*> m_toolbarActions;
     QListWidget* m_stagingList = nullptr;
     QStringList m_stagingPaths;
     bool m_primary = true;

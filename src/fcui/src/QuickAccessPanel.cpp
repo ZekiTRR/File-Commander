@@ -1,0 +1,326 @@
+#include "fcui/QuickAccessPanel.h"
+
+#include "fccore/Settings.h"
+
+#include <QAction>
+#include <QClipboard>
+#include <QDir>
+#include <QFileInfo>
+#include <QFont>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLocale>
+#include <QMenu>
+#include <QShowEvent>
+#include <QStandardPaths>
+#include <QStorageInfo>
+#include <QStyle>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace fc {
+namespace {
+
+constexpr int pathRole = Qt::UserRole;
+constexpr int kindRole = Qt::UserRole + 1;
+
+enum class ItemKind
+{
+    Group,
+    Bookmark,
+    Drive,
+    Recent,
+    System
+};
+
+QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title)
+{
+    auto* group = new QTreeWidgetItem(tree);
+    group->setText(0, title);
+    group->setData(0, kindRole, static_cast<int>(ItemKind::Group));
+    QFont font = group->font(0);
+    font.setBold(true);
+    group->setFont(0, font);
+    group->setFlags(Qt::ItemIsEnabled);
+    group->setExpanded(true);
+    return group;
+}
+
+QTreeWidgetItem* addPathItem(QTreeWidgetItem* group, const QString& path, const QString& label,
+                             const QIcon& icon, ItemKind kind)
+{
+    auto* item = new QTreeWidgetItem(group);
+    item->setText(0, label);
+    item->setIcon(0, icon);
+    item->setData(0, pathRole, path);
+    item->setData(0, kindRole, static_cast<int>(kind));
+    item->setToolTip(0, QDir::toNativeSeparators(path));
+    item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    return item;
+}
+
+QString labelForPath(const QString& path)
+{
+    const QString name = QFileInfo(path).fileName();
+    return name.isEmpty() ? QDir::toNativeSeparators(path) : name;
+}
+
+QStringList uniquePaths(const QStringList& paths)
+{
+    QStringList result;
+    result.reserve(paths.size());
+    for (const QString& path : paths)
+    {
+        if (!path.isEmpty() && !result.contains(path))
+        {
+            result.append(path);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+QuickAccessPanel::QuickAccessPanel(QWidget* parent)
+    : QWidget(parent)
+{
+    setMinimumWidth(200);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* header = new QHBoxLayout();
+    header->setContentsMargins(6, 2, 2, 2);
+    header->setSpacing(2);
+
+    auto* title = new QLabel(tr("Places"), this);
+    QFont titleFont = title->font();
+    titleFont.setBold(true);
+    title->setFont(titleFont);
+    header->addWidget(title);
+    header->addStretch(1);
+
+    auto* refreshButton = new QToolButton(this);
+    refreshButton->setObjectName(QStringLiteral("quickAccessRefreshButton"));
+    refreshButton->setAutoRaise(true);
+    refreshButton->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
+    refreshButton->setToolTip(tr("Refresh"));
+    refreshButton->setAccessibleName(tr("Refresh"));
+    header->addWidget(refreshButton);
+
+    layout->addLayout(header);
+
+    m_tree = new QTreeWidget(this);
+    m_tree->setObjectName(QStringLiteral("quickAccessTree"));
+    m_tree->setAccessibleName(tr("Quick Access"));
+    m_tree->setHeaderHidden(true);
+    m_tree->setRootIsDecorated(true);
+    m_tree->setUniformRowHeights(true);
+    m_tree->setIndentation(12);
+    m_tree->setIconSize(QSize(16, 16));
+    m_tree->setFrameShape(QFrame::NoFrame);
+    m_tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_tree->setTextElideMode(Qt::ElideMiddle);
+    m_tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+
+    QFont compactFont = m_tree->font();
+    if (compactFont.pointSizeF() > 1.0)
+    {
+        compactFont.setPointSizeF(compactFont.pointSizeF() - 1.0);
+    }
+    else if (compactFont.pixelSize() > 1)
+    {
+        compactFont.setPixelSize(compactFont.pixelSize() - 1);
+    }
+    m_tree->setFont(compactFont);
+
+    layout->addWidget(m_tree, 1);
+
+    connect(refreshButton, &QToolButton::clicked, this, &QuickAccessPanel::refresh);
+    connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        activateItem(item);
+    });
+    connect(m_tree, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem* item, int) {
+        activateItem(item);
+    });
+    connect(m_tree, &QTreeWidget::customContextMenuRequested, this,
+            &QuickAccessPanel::showContextMenu);
+
+    refresh();
+}
+
+void QuickAccessPanel::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    refresh();
+}
+
+void QuickAccessPanel::refresh()
+{
+    m_tree->clear();
+    populateQuickAccess();
+    populateDrives();
+    populateRecent();
+    populateSystem();
+    m_tree->expandAll();
+}
+
+void QuickAccessPanel::populateQuickAccess()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Quick Access"));
+    const QStringList bookmarks = Settings::instance()
+                                      .value(QLatin1String(settingsKey::navigationBookmarks))
+                                      .toStringList();
+    const QIcon icon = style()->standardIcon(QStyle::SP_DirIcon);
+    for (const QString& path : uniquePaths(bookmarks))
+    {
+        addPathItem(group, path, labelForPath(path), icon, ItemKind::Bookmark);
+    }
+}
+
+void QuickAccessPanel::populateDrives()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Drives"));
+    const QIcon icon = style()->standardIcon(QStyle::SP_DriveHDIcon);
+
+    QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
+    std::sort(volumes.begin(), volumes.end(),
+              [](const QStorageInfo& left, const QStorageInfo& right) {
+                  return left.rootPath().compare(right.rootPath(), Qt::CaseInsensitive) < 0;
+              });
+
+    for (const QStorageInfo& storage : volumes)
+    {
+        if (!storage.isValid() || !storage.isReady())
+        {
+            continue;
+        }
+        const QString root = QDir::fromNativeSeparators(storage.rootPath());
+        QString name = storage.displayName();
+        name = name.isEmpty() ? root : tr("%1 (%2)").arg(name, root);
+        QTreeWidgetItem* item = addPathItem(group, root, name, icon, ItemKind::Drive);
+        item->setToolTip(0,
+                         tr("%1\n%2 free of %3")
+                             .arg(QDir::toNativeSeparators(root),
+                                  QLocale().formattedDataSize(storage.bytesAvailable()),
+                                  QLocale().formattedDataSize(storage.bytesTotal())));
+    }
+}
+
+void QuickAccessPanel::populateRecent()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Recent"));
+    const QStringList recent = Settings::instance()
+                                   .value(QLatin1String(settingsKey::navigationRecent))
+                                   .toStringList();
+    const QIcon icon = style()->standardIcon(QStyle::SP_FileDialogListView);
+    int shown = 0;
+    for (const QString& path : uniquePaths(recent))
+    {
+        if (shown >= 10)
+        {
+            break;
+        }
+        addPathItem(group, path, labelForPath(path), icon, ItemKind::Recent);
+        ++shown;
+    }
+}
+
+void QuickAccessPanel::populateSystem()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("System"));
+
+    struct Location
+    {
+        QStandardPaths::StandardLocation standardLocation;
+        QString label;
+        QStyle::StandardPixmap icon;
+    };
+    const Location locations[] = {
+        {QStandardPaths::HomeLocation, tr("Home"), QStyle::SP_DirHomeIcon},
+        {QStandardPaths::DesktopLocation, tr("Desktop"), QStyle::SP_DesktopIcon},
+        {QStandardPaths::DocumentsLocation, tr("Documents"), QStyle::SP_DirIcon},
+        {QStandardPaths::DownloadLocation, tr("Downloads"), QStyle::SP_DirIcon},
+        {QStandardPaths::PicturesLocation, tr("Pictures"), QStyle::SP_DirIcon},
+        {QStandardPaths::MusicLocation, tr("Music"), QStyle::SP_DirIcon},
+        {QStandardPaths::MoviesLocation, tr("Videos"), QStyle::SP_DirIcon},
+    };
+
+    for (const Location& location : locations)
+    {
+        const QString path = QStandardPaths::writableLocation(location.standardLocation);
+        if (path.isEmpty() || !QDir(path).exists())
+        {
+            continue;
+        }
+        addPathItem(group, path, location.label, style()->standardIcon(location.icon),
+                    ItemKind::System);
+    }
+}
+
+void QuickAccessPanel::activateItem(QTreeWidgetItem* item)
+{
+    if (item == nullptr)
+    {
+        return;
+    }
+    const QString path = item->data(0, pathRole).toString();
+    if (!path.isEmpty())
+    {
+        emit pathRequested(path);
+    }
+}
+
+void QuickAccessPanel::showContextMenu(const QPoint& position)
+{
+    QTreeWidgetItem* item = m_tree->itemAt(position);
+    if (item == nullptr)
+    {
+        return;
+    }
+    const QString path = item->data(0, pathRole).toString();
+    if (path.isEmpty())
+    {
+        return;
+    }
+
+    QMenu menu(this);
+    if (static_cast<ItemKind>(item->data(0, kindRole).toInt()) == ItemKind::Bookmark)
+    {
+        QAction* removeAction = menu.addAction(tr("Remove"));
+        connect(removeAction, &QAction::triggered, this, [this, path] { removeBookmark(path); });
+        menu.addSeparator();
+    }
+    QAction* copyAction = menu.addAction(tr("Copy Path"));
+    connect(copyAction, &QAction::triggered, this, [path] {
+        if (QClipboard* clipboard = QGuiApplication::clipboard())
+        {
+            clipboard->setText(path);
+        }
+    });
+    menu.exec(m_tree->viewport()->mapToGlobal(position));
+}
+
+void QuickAccessPanel::removeBookmark(const QString& path)
+{
+    Settings& settings = Settings::instance();
+    QStringList bookmarks =
+        settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    if (bookmarks.removeAll(path) == 0)
+    {
+        return;
+    }
+    settings.setValue(QLatin1String(settingsKey::navigationBookmarks), bookmarks);
+    refresh();
+}
+
+} // namespace fc

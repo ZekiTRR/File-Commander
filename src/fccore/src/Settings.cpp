@@ -2,24 +2,64 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
 
+#include <algorithm>
+#include <memory>
+
 namespace fc {
 namespace {
 
-std::unique_ptr<QSettings> createSettings()
+constexpr char defaultProfileName[] = "Default";
+constexpr char profileFilePrefix[] = "FileCommander-";
+constexpr char settingsFileBaseName[] = "FileCommander";
+constexpr char settingsFileName[] = "FileCommander.ini";
+constexpr char profileBootstrapFileName[] = "profile.txt";
+
+QString configDirectory()
 {
-    const QString portableFile =
-        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("FileCommander.ini"));
-    QString path = portableFile;
-    if (!QFileInfo::exists(portableFile))
+    return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+}
+
+QString portableSettingsPath()
+{
+    return QDir(QCoreApplication::applicationDirPath()).filePath(QLatin1String(settingsFileName));
+}
+
+// Reads the first line of profile.txt. Missing or empty bootstrap files select
+// the "Default" profile.
+QString readBootstrapProfile()
+{
+    QFile file(Settings::profileBootstrapPath());
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
     {
-        const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-        QDir().mkpath(directory);
-        path = QDir(directory).filePath(QStringLiteral("FileCommander.ini"));
+        return QString::fromLatin1(defaultProfileName);
     }
+    QString name = QString::fromUtf8(file.readLine()).trimmed();
+    if (name.startsWith(QChar(0xFEFF)))
+    {
+        // Strip a UTF-8 byte order mark written by external editors.
+        name.remove(0, 1);
+    }
+    return name.isEmpty() ? QString::fromLatin1(defaultProfileName) : Settings::sanitizeProfileName(name);
+}
+
+QString resolvedActiveProfile()
+{
+    if (Settings::isPortableMode())
+    {
+        return QString::fromLatin1(defaultProfileName);
+    }
+    return readBootstrapProfile();
+}
+
+std::unique_ptr<QSettings> createSettings(const QString& profile)
+{
+    const QString path = Settings::profileSettingsPath(profile);
+    QDir().mkpath(QFileInfo(path).absolutePath());
     return std::make_unique<QSettings>(path, QSettings::IniFormat);
 }
 
@@ -35,10 +75,12 @@ Settings::~Settings() = default;
 
 void Settings::initialize()
 {
-    if (!m_settings)
+    if (m_settings != nullptr)
     {
-        m_settings = createSettings();
+        return;
     }
+    m_activeProfile = resolvedActiveProfile();
+    m_settings = createSettings(m_activeProfile);
 }
 
 QVariant Settings::value(const QString& key, const QVariant& defaultValue) const
@@ -74,6 +116,116 @@ void Settings::sync()
     {
         m_settings->sync();
     }
+}
+
+QString Settings::activeProfile() const
+{
+    return m_activeProfile.isEmpty() ? resolvedActiveProfile() : m_activeProfile;
+}
+
+QStringList Settings::availableProfiles() const
+{
+    QStringList profiles{QString::fromLatin1(defaultProfileName)};
+    const QDir directory(configDirectory());
+    const QStringList files =
+        directory.entryList(QStringList{QStringLiteral("*.ini")}, QDir::Files, QDir::Name);
+    for (const QString& file : files)
+    {
+        const QString baseName = QFileInfo(file).completeBaseName();
+        if (baseName.compare(QLatin1String(settingsFileBaseName), Qt::CaseInsensitive) == 0)
+        {
+            // FileCommander.ini is the "Default" profile.
+            continue;
+        }
+        QString name = baseName;
+        if (baseName.startsWith(QLatin1String(profileFilePrefix)))
+        {
+            name = baseName.mid(QLatin1String(profileFilePrefix).size());
+        }
+        if (name.isEmpty() || profiles.contains(name, Qt::CaseInsensitive))
+        {
+            continue;
+        }
+        profiles.append(name);
+    }
+
+    if (profiles.size() > 1)
+    {
+        const QString first = profiles.first();
+        QStringList rest = profiles.mid(1);
+        std::sort(rest.begin(), rest.end(), [](const QString& left, const QString& right) {
+            return left.compare(right, Qt::CaseInsensitive) < 0;
+        });
+        profiles = QStringList{first} + rest;
+    }
+    return profiles;
+}
+
+void Settings::setActiveProfile(const QString& name)
+{
+    const QString profile = sanitizeProfileName(name);
+    const QString path = profileBootstrapPath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+    {
+        return;
+    }
+    file.write(profile.toUtf8() + '\n');
+
+    // In portable mode profile.txt has no effect: the Default profile next to
+    // the executable is always used. Otherwise remember the configured name so
+    // the UI can show it as active; the settings themselves are reloaded after
+    // the next restart.
+    if (!isPortableMode())
+    {
+        m_activeProfile = profile;
+    }
+}
+
+QString Settings::profileBootstrapPath()
+{
+    return QDir(configDirectory()).filePath(QLatin1String(profileBootstrapFileName));
+}
+
+QString Settings::sanitizeProfileName(const QString& name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return QString::fromLatin1(defaultProfileName);
+    }
+    QString result = trimmed;
+    for (qsizetype index = 0; index < result.size(); ++index)
+    {
+        const QChar character = result.at(index);
+        if (!character.isLetterOrNumber() && character != u' ' && character != u'-'
+            && character != u'_')
+        {
+            result[index] = u'_';
+        }
+    }
+    return result;
+}
+
+QString Settings::profileSettingsPath(const QString& name)
+{
+    const QString profile = sanitizeProfileName(name);
+    if (profile.compare(QLatin1String(defaultProfileName), Qt::CaseInsensitive) == 0)
+    {
+        if (isPortableMode())
+        {
+            return portableSettingsPath();
+        }
+        return QDir(configDirectory()).filePath(QLatin1String(settingsFileName));
+    }
+    return QDir(configDirectory())
+        .filePath(QLatin1String(profileFilePrefix) + profile + QStringLiteral(".ini"));
+}
+
+bool Settings::isPortableMode()
+{
+    return QFileInfo::exists(portableSettingsPath());
 }
 
 } // namespace fc

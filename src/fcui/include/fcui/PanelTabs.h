@@ -10,14 +10,15 @@ namespace fc {
 class IconService;
 class PanelWidget;
 
-// A stack of independent file panels shown as closable, movable tabs.
-// Each tab owns its own history, model and snapshot.
+// A stack of independent file panels shown as closable tabs. Tabs can be
+// dragged to another PanelTabs widget.
 class PanelTabs final : public QWidget
 {
     Q_OBJECT
 
 public:
     explicit PanelTabs(IconService* icons, QWidget* parent = nullptr);
+    ~PanelTabs() override;
 
     [[nodiscard]] PanelWidget* currentPanel() const;
     [[nodiscard]] QList<PanelWidget*> panels() const;
@@ -27,8 +28,14 @@ public:
     void resetTabs(const QStringList& paths, int activeIndex);
     [[nodiscard]] QStringList tabPaths() const;
     [[nodiscard]] int currentIndex() const;
+    [[nodiscard]] int tabCount() const;
     void navigateTo(const QString& path);
     void refreshAll();
+
+    // Cross-panel tab dragging support.
+    void adoptTab(const QString& path, int index);
+    void removeTabByPath(const QString& path);
+    [[nodiscard]] QString tabPathAt(int index) const;
 
 signals:
     void currentPanelChanged(PanelWidget* panel);
@@ -36,6 +43,7 @@ signals:
     void switchPanelRequested(PanelWidget* from);
 
 private:
+    PanelWidget* createTab(const QString& path, int index);
     void closeTab(int index);
     void updateTabTitle(PanelWidget* panel);
 

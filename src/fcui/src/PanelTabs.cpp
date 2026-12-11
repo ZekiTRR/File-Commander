@@ -2,9 +2,17 @@
 
 #include "fcui/PanelWidget.h"
 
+#include <QApplication>
 #include <QDir>
+#include <QDrag>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileInfo>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QSet>
 #include <QShortcut>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -12,14 +20,142 @@
 #include <functional>
 
 namespace fc {
+namespace {
+
+const char tabMimeType[] = "application/x-filecommander-tab";
+
+// Live tabs widgets, so a drop can validate the source pointer carried in the
+// drag payload (same process, pointer never crosses a process boundary).
+QSet<PanelTabs*>& livePanels()
+{
+    static QSet<PanelTabs*> panels;
+    return panels;
+}
+
+class TabHost final : public QTabWidget
+{
+public:
+    explicit TabHost(QWidget* parent = nullptr)
+        : QTabWidget(parent)
+    {
+    }
+    using QTabWidget::setTabBar; // protected in QTabWidget
+};
+
+class PanelTabBar final : public QTabBar
+{
+public:
+    PanelTabBar(PanelTabs* owner, QWidget* parent)
+        : QTabBar(parent)
+        , m_owner(owner)
+    {
+        setAcceptDrops(true);
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton)
+        {
+            m_pressIndex = tabAt(event->position().toPoint());
+            m_pressPosition = event->position().toPoint();
+        }
+        QTabBar::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if ((event->buttons() & Qt::LeftButton) == 0 || m_pressIndex < 0)
+        {
+            QTabBar::mouseMoveEvent(event);
+            return;
+        }
+        if ((event->position().toPoint() - m_pressPosition).manhattanLength() < QApplication::startDragDistance())
+        {
+            QTabBar::mouseMoveEvent(event);
+            return;
+        }
+        const QString path = m_owner->tabPathAt(m_pressIndex);
+        m_pressIndex = -1;
+        if (path.isEmpty())
+        {
+            return;
+        }
+        auto* mimeData = new QMimeData();
+        mimeData->setData(tabMimeType, QByteArray::number(reinterpret_cast<quintptr>(m_owner)) + ';' + path.toUtf8());
+        auto* drag = new QDrag(this);
+        drag->setMimeData(mimeData);
+        drag->exec(Qt::MoveAction);
+    }
+
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(tabMimeType))
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QTabBar::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(tabMimeType))
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QTabBar::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (!event->mimeData()->hasFormat(tabMimeType))
+        {
+            QTabBar::dropEvent(event);
+            return;
+        }
+        const QByteArray payload = event->mimeData()->data(tabMimeType);
+        const qsizetype separator = payload.indexOf(';');
+        if (separator <= 0)
+        {
+            return;
+        }
+        const auto sourcePointer = static_cast<quintptr>(payload.left(separator).toULongLong());
+        const QString path = QString::fromUtf8(payload.mid(separator + 1));
+        auto* source = reinterpret_cast<PanelTabs*>(sourcePointer);
+        if (source == m_owner)
+        {
+            return; // reordering inside one bar is not handled by this drag
+        }
+        const int targetIndex = tabAt(event->position().toPoint());
+        m_owner->adoptTab(path, targetIndex < 0 ? m_owner->tabCount() : targetIndex);
+        if (livePanels().contains(source))
+        {
+            source->removeTabByPath(path);
+        }
+        event->acceptProposedAction();
+    }
+
+private:
+    PanelTabs* m_owner = nullptr;
+    int m_pressIndex = -1;
+    QPoint m_pressPosition;
+};
+
+} // namespace
 
 PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     : QWidget(parent)
     , m_icons(icons)
 {
-    m_tabs = new QTabWidget(this);
+    livePanels().insert(this);
+
+    auto* tabHost = new TabHost(this);
+    tabHost->setTabBar(new PanelTabBar(this, tabHost));
+    m_tabs = tabHost;
     m_tabs->setTabsClosable(true);
-    m_tabs->setMovable(true);
+    m_tabs->setMovable(false);
     m_tabs->setDocumentMode(true);
 
     auto* newTabButton = new QToolButton(m_tabs);
@@ -62,6 +198,11 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     });
 }
 
+PanelTabs::~PanelTabs()
+{
+    livePanels().remove(this);
+}
+
 PanelWidget* PanelTabs::currentPanel() const
 {
     return qobject_cast<PanelWidget*>(m_tabs->currentWidget());
@@ -81,24 +222,48 @@ QList<PanelWidget*> PanelTabs::panels() const
     return result;
 }
 
-PanelWidget* PanelTabs::addTab(const QString& path)
+QString PanelTabs::tabPathAt(int index) const
+{
+    if (auto* panel = qobject_cast<PanelWidget*>(m_tabs->widget(index)))
+    {
+        return panel->currentPath();
+    }
+    return {};
+}
+
+PanelWidget* PanelTabs::createTab(const QString& path, int index)
 {
     auto* panel = new PanelWidget(m_icons, m_tabs);
-    const int index = m_tabs->addTab(panel, tr("New Tab"));
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int) { updateTabTitle(panel); });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { emit switchPanelRequested(panel); });
     emit panelAdded(panel);
-    m_tabs->setCurrentIndex(index);
+
+    const int inserted = m_tabs->insertTab(index, panel, tr("New Tab"));
+    m_tabs->setCurrentIndex(inserted);
     panel->navigateTo(path);
     updateTabTitle(panel);
     return panel;
 }
 
-void PanelTabs::navigateTo(const QString& path)
+PanelWidget* PanelTabs::addTab(const QString& path)
 {
-    if (PanelWidget* panel = currentPanel())
+    return createTab(path, m_tabs->count());
+}
+
+void PanelTabs::adoptTab(const QString& path, int index)
+{
+    createTab(path, index);
+}
+
+void PanelTabs::removeTabByPath(const QString& path)
+{
+    for (int index = 0; index < m_tabs->count(); ++index)
     {
-        panel->navigateTo(path);
+        if (tabPathAt(index) == path)
+        {
+            closeTab(index);
+            return;
+        }
     }
 }
 
@@ -138,6 +303,19 @@ QStringList PanelTabs::tabPaths() const
 int PanelTabs::currentIndex() const
 {
     return m_tabs->currentIndex();
+}
+
+int PanelTabs::tabCount() const
+{
+    return m_tabs->count();
+}
+
+void PanelTabs::navigateTo(const QString& path)
+{
+    if (PanelWidget* panel = currentPanel())
+    {
+        panel->navigateTo(path);
+    }
 }
 
 void PanelTabs::refreshAll()

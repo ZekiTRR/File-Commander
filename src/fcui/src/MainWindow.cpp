@@ -16,6 +16,8 @@
 #include "fcui/OperationsPanel.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/ProfileDialog.h"
+#include "fcui/QuickAccessPanel.h"
 #include "fcui/SettingsDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
@@ -28,6 +30,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
@@ -49,6 +52,7 @@
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QToolBar>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -65,7 +69,15 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
 {
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
+    setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
+                   QMainWindow::GroupedDragging);
     createOperationsDock();
+
+    m_mainToolBar = new QToolBar(tr("Main"), this);
+    m_mainToolBar->setObjectName(QStringLiteral("mainToolBar"));
+    m_mainToolBar->setMovable(true);
+    m_mainToolBar->setAllowedAreas(Qt::AllToolBarAreas);
+    addToolBar(Qt::TopToolBarArea, m_mainToolBar);
 
     m_outerSplitter = new QSplitter(Qt::Horizontal, this);
     m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
@@ -119,6 +131,7 @@ void MainWindow::createOperationsDock()
     connect(operationsPanel, &OperationsPanel::undoRequested, this, &MainWindow::undoLastOperation);
     dock->setWidget(operationsPanel);
     addDockWidget(Qt::BottomDockWidgetArea, dock);
+    m_operationsDock = dock;
 
     connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) { refreshAllPanes(); });
 
@@ -148,6 +161,19 @@ void MainWindow::createOperationsDock()
     stagingLayout->addLayout(stagingButtons);
     stagingDock->setWidget(stagingWidget);
     addDockWidget(Qt::RightDockWidgetArea, stagingDock);
+    m_stagingDock = stagingDock;
+
+    auto* quickAccessDock = new QDockWidget(tr("Quick Access"), this);
+    quickAccessDock->setObjectName(QStringLiteral("quickAccessDock"));
+    auto* quickAccess = new QuickAccessPanel(quickAccessDock);
+    connect(quickAccess, &QuickAccessPanel::pathRequested, this, [this](const QString& path) {
+        if (m_activePanel)
+        {
+            m_activePanel->navigateTo(path);
+        }
+    });
+    quickAccessDock->setWidget(quickAccess);
+    addDockWidget(Qt::LeftDockWidgetArea, quickAccessDock);
 }
 
 void MainWindow::connectPanel(PanelWidget* panel)
@@ -1106,6 +1132,190 @@ void MainWindow::showDataStreams()
     watcher->setFuture(QtConcurrent::run(&win::listAlternateStreams, path));
 }
 
+void MainWindow::createViewMenu()
+{
+    QMenu* viewMenu = menuBar()->addMenu(tr("&View"));
+
+    auto* fullScreenAction = new QAction(tr("Full Screen"), this);
+    fullScreenAction->setShortcut(QKeySequence(Qt::Key_F11));
+    fullScreenAction->setCheckable(true);
+    connect(fullScreenAction, &QAction::toggled, this, [this](bool checked) {
+        if (checked)
+        {
+            showFullScreen();
+        }
+        else
+        {
+            showNormal();
+        }
+    });
+
+    auto* compactAction = new QAction(tr("Compact Mode"), this);
+    compactAction->setCheckable(true);
+    connect(compactAction, &QAction::toggled, this, &MainWindow::setCompactMode);
+
+    auto* customizeToolbarAction = new QAction(tr("Customize Toolbar..."), this);
+    connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbar);
+
+    viewMenu->addAction(fullScreenAction);
+    viewMenu->addAction(compactAction);
+    viewMenu->addSeparator();
+    viewMenu->addAction(m_mainToolBar->toggleViewAction());
+    viewMenu->addAction(m_operationsDock->toggleViewAction());
+    viewMenu->addAction(m_stagingDock->toggleViewAction());
+    viewMenu->addSeparator();
+    viewMenu->addAction(customizeToolbarAction);
+}
+
+void MainWindow::setCompactMode(bool compact)
+{
+    menuBar()->setVisible(!compact);
+    statusBar()->setVisible(!compact);
+}
+
+void MainWindow::registerToolbarAction(const QString& key, QAction* action)
+{
+    m_toolbarActions.insert(key, action);
+}
+
+QStringList MainWindow::toolbarActionKeys() const
+{
+    const QString stored = Settings::instance().value(QStringLiteral("toolbar/actions")).toString();
+    if (!stored.isEmpty())
+    {
+        return stored.split(u'\n', Qt::SkipEmptyParts);
+    }
+    return {QStringLiteral("back"),     QStringLiteral("forward"), QStringLiteral("up"),
+            QStringLiteral("refresh"), QStringLiteral("copy"),    QStringLiteral("move"),
+            QStringLiteral("delete"),  QStringLiteral("view")};
+}
+
+void MainWindow::rebuildToolbar()
+{
+    if (m_mainToolBar == nullptr)
+    {
+        return;
+    }
+    m_mainToolBar->clear();
+    for (const QString& key : toolbarActionKeys())
+    {
+        if (QAction* action = m_toolbarActions.value(key))
+        {
+            m_mainToolBar->addAction(action);
+        }
+    }
+}
+
+void MainWindow::customizeToolbar()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Customize Toolbar"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QListWidget(&dialog);
+
+    const QStringList configured = toolbarActionKeys();
+    QStringList keys = configured;
+    for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
+    {
+        if (!keys.contains(it.key()))
+        {
+            keys.append(it.key());
+        }
+    }
+    for (const QString& key : keys)
+    {
+        QAction* action = m_toolbarActions.value(key);
+        if (action == nullptr)
+        {
+            continue;
+        }
+        auto* item = new QListWidgetItem(action->text().remove(u'&'), list);
+        item->setData(Qt::UserRole, key);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(configured.contains(key) ? Qt::Checked : Qt::Unchecked);
+    }
+
+    auto* upButton = new QPushButton(tr("Move Up"), &dialog);
+    auto* downButton = new QPushButton(tr("Move Down"), &dialog);
+    connect(upButton, &QPushButton::clicked, &dialog, [list] {
+        const int row = list->currentRow();
+        if (row <= 0)
+        {
+            return;
+        }
+        QListWidgetItem* item = list->takeItem(row);
+        list->insertItem(row - 1, item);
+        list->setCurrentRow(row - 1);
+    });
+    connect(downButton, &QPushButton::clicked, &dialog, [list] {
+        const int row = list->currentRow();
+        if (row < 0 || row + 1 >= list->count())
+        {
+            return;
+        }
+        QListWidgetItem* item = list->takeItem(row);
+        list->insertItem(row + 1, item);
+        list->setCurrentRow(row + 1);
+    });
+    auto* orderRow = new QHBoxLayout();
+    orderRow->addWidget(upButton);
+    orderRow->addWidget(downButton);
+    orderRow->addStretch(1);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, list, &dialog] {
+        QStringList selected;
+        for (int row = 0; row < list->count(); ++row)
+        {
+            QListWidgetItem* item = list->item(row);
+            if (item->checkState() == Qt::Checked)
+            {
+                selected.append(item->data(Qt::UserRole).toString());
+            }
+        }
+        Settings::instance().setValue(QStringLiteral("toolbar/actions"), selected.join(u'\n'));
+        rebuildToolbar();
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    layout->addWidget(list, 1);
+    layout->addLayout(orderRow);
+    layout->addWidget(buttons);
+    dialog.resize(420, 420);
+    dialog.exec();
+}
+
+void MainWindow::pastePathFromClipboard()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QString text = QApplication::clipboard()->text().trimmed();
+    if (!text.isEmpty())
+    {
+        m_activePanel->navigateTo(text);
+    }
+}
+
+void MainWindow::copySelectedNamesWithoutExtension()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    QStringList names;
+    for (const QString& path : m_activePanel->selectedPaths())
+    {
+        names.append(QFileInfo(path).completeBaseName());
+    }
+    if (!names.isEmpty())
+    {
+        QApplication::clipboard()->setText(names.join(u'\n'));
+    }
+}
+
 void MainWindow::createActions()
 {
     auto* backAction = new QAction(tr("Back"), this);
@@ -1287,6 +1497,12 @@ void MainWindow::createActions()
     copyNamesAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+N")));
     connect(copyNamesAction, &QAction::triggered, this, &MainWindow::copySelectedNames);
 
+    auto* copyBaseNamesAction = new QAction(tr("Copy Names Without Extension"), this);
+    connect(copyBaseNamesAction, &QAction::triggered, this, &MainWindow::copySelectedNamesWithoutExtension);
+
+    auto* pastePathAction = new QAction(tr("Paste Path from Clipboard"), this);
+    connect(pastePathAction, &QAction::triggered, this, &MainWindow::pastePathFromClipboard);
+
     auto* terminalAction = new QAction(tr("Open Terminal Here"), this);
     terminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+T")));
     connect(terminalAction, &QAction::triggered, this, &MainWindow::openTerminal);
@@ -1306,6 +1522,12 @@ void MainWindow::createActions()
     auto* settingsAction = new QAction(tr("Settings..."), this);
     settingsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
     connect(settingsAction, &QAction::triggered, this, &MainWindow::openSettings);
+
+    auto* profilesAction = new QAction(tr("Profiles..."), this);
+    connect(profilesAction, &QAction::triggered, this, [this] {
+        ProfileDialog dialog(this);
+        dialog.exec();
+    });
 
     auto* aboutAction = new QAction(tr("About FileCommander"), this);
     connect(aboutAction, &QAction::triggered, this, [this] {
@@ -1332,9 +1554,11 @@ void MainWindow::createActions()
     fileMenu->addSeparator();
     fileMenu->addAction(copyPathAction);
     fileMenu->addAction(copyNamesAction);
+    fileMenu->addAction(copyBaseNamesAction);
     fileMenu->addAction(terminalAction);
     fileMenu->addSeparator();
     fileMenu->addAction(settingsAction);
+    fileMenu->addAction(profilesAction);
     fileMenu->addAction(newWindowAction);
     fileMenu->addAction(quitAction);
 
@@ -1367,6 +1591,7 @@ void MainWindow::createActions()
     navigationMenu->addAction(refreshAction);
     navigationMenu->addSeparator();
     navigationMenu->addAction(addressAction);
+    navigationMenu->addAction(pastePathAction);
     navigationMenu->addAction(orientationAction);
     navigationMenu->addAction(m_fourPanesAction);
 
@@ -1393,6 +1618,18 @@ void MainWindow::createActions()
             connect(action, &QAction::triggered, this, [this, name] { loadWorkspace(name); });
         }
     });
+
+    registerToolbarAction(QStringLiteral("back"), backAction);
+    registerToolbarAction(QStringLiteral("forward"), forwardAction);
+    registerToolbarAction(QStringLiteral("up"), upAction);
+    registerToolbarAction(QStringLiteral("refresh"), refreshAction);
+    registerToolbarAction(QStringLiteral("copy"), copyAction);
+    registerToolbarAction(QStringLiteral("move"), moveAction);
+    registerToolbarAction(QStringLiteral("delete"), deleteAction);
+    registerToolbarAction(QStringLiteral("view"), viewAction);
+    registerToolbarAction(QStringLiteral("settings"), settingsAction);
+    rebuildToolbar();
+    createViewMenu();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
@@ -1405,6 +1642,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
+    settings.setValue(QStringLiteral("window/state"), saveState(1));
 
     for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
     {
@@ -1452,6 +1690,11 @@ void MainWindow::restoreSession()
     if (!splitterState.isEmpty())
     {
         m_outerSplitter->restoreState(splitterState);
+    }
+    const QByteArray windowState = settings.value(QStringLiteral("window/state")).toByteArray();
+    if (!windowState.isEmpty())
+    {
+        restoreState(windowState, 1); // docks and toolbars
     }
     const auto orientation = static_cast<Qt::Orientation>(
         settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
