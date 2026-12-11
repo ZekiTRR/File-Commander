@@ -2,6 +2,9 @@
 
 #include "fccore/Settings.h"
 #include "fcui/IconService.h"
+#include "fcui/NetworkConnectDialog.h"
+#include "fcwin/MtpProvider.h"
+#include "fcwin/VfsProvider.h"
 
 #include <QAction>
 #include <QClipboard>
@@ -37,14 +40,16 @@ enum class ItemKind
     Bookmark,
     Drive,
     Recent,
-    System
+    System,
+    Remote,
+    RemoteGroup
 };
 
-QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title)
+QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title, ItemKind kind = ItemKind::Group)
 {
     auto* group = new QTreeWidgetItem(tree);
     group->setText(0, title);
-    group->setData(0, kindRole, static_cast<int>(ItemKind::Group));
+    group->setData(0, kindRole, static_cast<int>(kind));
     QFont font = group->font(0);
     font.setBold(true);
     group->setFont(0, font);
@@ -61,13 +66,17 @@ QTreeWidgetItem* addPathItem(QTreeWidgetItem* group, const QString& path, const 
     item->setIcon(0, icon);
     item->setData(0, pathRole, path);
     item->setData(0, kindRole, static_cast<int>(kind));
-    item->setToolTip(0, QDir::toNativeSeparators(path));
+    item->setToolTip(0, win::isVfsPath(path) ? path : QDir::toNativeSeparators(path));
     item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
     return item;
 }
 
 QString labelForPath(const QString& path)
 {
+    if (win::isVfsPath(path))
+    {
+        return path;
+    }
     const QString name = QFileInfo(path).fileName();
     return name.isEmpty() ? QDir::toNativeSeparators(path) : name;
 }
@@ -215,9 +224,9 @@ void QuickAccessPanel::refreshIcons()
         {
             QTreeWidgetItem* item = group->child(i);
             const QString path = item->data(0, pathRole).toString();
-            if (path.isEmpty())
+            if (path.isEmpty() || win::isVfsPath(path))
             {
-                continue;
+                continue; // remote entries keep their standard style icon
             }
             const QFileInfo info(path);
             const QPixmap pixmap =
@@ -243,6 +252,7 @@ void QuickAccessPanel::refresh()
     populateDrives();
     populateRecent();
     populateSystem();
+    populateRemote();
     m_tree->expandAll();
     refreshIcons();
 }
@@ -340,6 +350,45 @@ void QuickAccessPanel::populateSystem()
     }
 }
 
+void QuickAccessPanel::populateRemote()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Remote"), ItemKind::RemoteGroup);
+    const QIcon networkIcon = style()->standardIcon(QStyle::SP_DriveNetIcon);
+    const QIcon registryIcon = style()->standardIcon(QStyle::SP_FileDialogListView);
+
+    const QStringList saved =
+        uniquePaths(Settings::instance().value(QStringLiteral("network/connections")).toStringList());
+    for (const QString& path : saved)
+    {
+        addPathItem(group, path, labelForPath(path), networkIcon, ItemKind::Remote);
+    }
+
+    const QStringList devices = win::mtpDeviceNames();
+    for (qsizetype index = 0; index < devices.size(); ++index)
+    {
+        addPathItem(group, QStringLiteral("mtp://%1/").arg(index), devices.at(index), networkIcon,
+                    ItemKind::Remote);
+    }
+
+    struct Hive
+    {
+        const char* authority;
+        const char* label;
+    };
+    const Hive hives[] = {
+        {"registry://HKLM", "Registry (HKLM)"},
+        {"registry://HKCU", "Registry (HKCU)"},
+        {"registry://HKCR", "Registry (HKCR)"},
+        {"registry://HKU", "Registry (HKU)"},
+        {"registry://HKCC", "Registry (HKCC)"},
+    };
+    for (const Hive& hive : hives)
+    {
+        addPathItem(group, QStringLiteral("%1/").arg(QLatin1String(hive.authority)),
+                    tr(hive.label), registryIcon, ItemKind::Remote);
+    }
+}
+
 void QuickAccessPanel::activateItem(QTreeWidgetItem* item)
 {
     if (item == nullptr)
@@ -363,14 +412,62 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
     const QString path = item->data(0, pathRole).toString();
     if (path.isEmpty())
     {
+        if (static_cast<ItemKind>(item->data(0, kindRole).toInt()) == ItemKind::RemoteGroup)
+        {
+            QMenu menu(this);
+            QAction* connectAction = menu.addAction(tr("Connect to Server..."));
+            connect(connectAction, &QAction::triggered, this, [this] {
+                NetworkConnectDialog dialog(this);
+                if (dialog.exec() != QDialog::Accepted)
+                {
+                    return;
+                }
+                const QString authority = dialog.authority();
+                const win::VfsCredentials credentials = dialog.credentials();
+                win::cacheVfsCredentials(authority, credentials);
+                Settings& settings = Settings::instance();
+                QStringList connections =
+                    settings.value(QStringLiteral("network/connections")).toStringList();
+                const QString url = dialog.url();
+                if (!connections.contains(url))
+                {
+                    connections.append(url);
+                    settings.setValue(QStringLiteral("network/connections"), connections);
+                }
+                if (dialog.remember())
+                {
+                    win::storeCredential(authority, credentials);
+                }
+                refresh();
+                emit pathRequested(url);
+            });
+            menu.exec(m_tree->viewport()->mapToGlobal(position));
+        }
         return;
     }
 
     QMenu menu(this);
-    if (static_cast<ItemKind>(item->data(0, kindRole).toInt()) == ItemKind::Bookmark)
+    const ItemKind kind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
+    if (kind == ItemKind::Bookmark)
     {
         QAction* removeAction = menu.addAction(tr("Remove"));
         connect(removeAction, &QAction::triggered, this, [this, path] { removeBookmark(path); });
+        menu.addSeparator();
+    }
+    else if (kind == ItemKind::Remote && win::vfsSchemeOf(path) != QStringLiteral("registry")
+             && win::vfsSchemeOf(path) != QStringLiteral("mtp"))
+    {
+        QAction* removeAction = menu.addAction(tr("Remove Connection"));
+        connect(removeAction, &QAction::triggered, this, [this, path] {
+            Settings& settings = Settings::instance();
+            QStringList connections =
+                settings.value(QStringLiteral("network/connections")).toStringList();
+            if (connections.removeAll(path) > 0)
+            {
+                settings.setValue(QStringLiteral("network/connections"), connections);
+                refresh();
+            }
+        });
         menu.addSeparator();
     }
     QAction* copyAction = menu.addAction(tr("Copy Path"));

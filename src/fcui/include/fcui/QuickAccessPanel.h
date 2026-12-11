@@ -41,6 +41,7 @@ private:
     void populateDrives();
     void populateRecent();
     void populateSystem();
+    void populateRemote();
     void activateItem(QTreeWidgetItem* item);
     void showContextMenu(const QPoint& position);
     void removeBookmark(const QString& path);
