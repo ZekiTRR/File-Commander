@@ -728,6 +728,16 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     resize(820, 640);
 }
 
+SearchQuery FindDialog::currentQuery() const
+{
+    return buildQuery();
+}
+
+void FindDialog::seedQuery(const SearchQuery& query)
+{
+    applyQueryToControls(query);
+}
+
 void FindDialog::browseDirectory()
 {
     const QString directory = QFileDialog::getExistingDirectory(this, tr("Select search directory"),

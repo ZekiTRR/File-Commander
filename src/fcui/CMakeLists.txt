@@ -38,6 +38,7 @@ add_library(fcui STATIC
     include/fcui/ThemeManager.h
     include/fcui/NetworkConnectDialog.h
     include/fcui/VfsCredentialsDialog.h
+    include/fcui/VirtualFolders.h
     include/fcui/ViewerWindow.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
@@ -77,6 +78,7 @@ add_library(fcui STATIC
     src/ThemeManager.cpp
     src/NetworkConnectDialog.cpp
     src/VfsCredentialsDialog.cpp
+    src/VirtualFolders.cpp
     src/ViewerWindow.cpp
     src/MainWindow.cpp
     resources.qrc)

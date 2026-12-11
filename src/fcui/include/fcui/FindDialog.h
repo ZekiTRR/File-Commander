@@ -32,6 +32,11 @@ class FindDialog final : public QDialog
 public:
     explicit FindDialog(const QString& initialDirectory, QWidget* parent = nullptr);
 
+    // The query currently described by the controls (for Smart Folder
+    // capture/edit flows that reuse this dialog as a query editor).
+    [[nodiscard]] SearchQuery currentQuery() const;
+    void seedQuery(const SearchQuery& query);
+
 signals:
     void navigateRequested(const QString& directory);
 

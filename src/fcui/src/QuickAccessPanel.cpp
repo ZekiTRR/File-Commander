@@ -1,8 +1,10 @@
 #include "fcui/QuickAccessPanel.h"
 
 #include "fccore/Settings.h"
+#include "fcui/FindDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/NetworkConnectDialog.h"
+#include "fcui/VirtualFolders.h"
 #include "fcwin/MtpProvider.h"
 #include "fcwin/VfsProvider.h"
 
@@ -14,7 +16,9 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
+#include <QMessageBox>
 #include <QLocale>
 #include <QMenu>
 #include <QShowEvent>
@@ -42,7 +46,11 @@ enum class ItemKind
     Recent,
     System,
     Remote,
-    RemoteGroup
+    RemoteGroup,
+    SmartGroup,
+    CollectionGroup,
+    SmartFolderItem,
+    CollectionItem
 };
 
 QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title, ItemKind kind = ItemKind::Group)
@@ -66,7 +74,9 @@ QTreeWidgetItem* addPathItem(QTreeWidgetItem* group, const QString& path, const 
     item->setIcon(0, icon);
     item->setData(0, pathRole, path);
     item->setData(0, kindRole, static_cast<int>(kind));
-    item->setToolTip(0, win::isVfsPath(path) ? path : QDir::toNativeSeparators(path));
+    item->setToolTip(0, (win::isVfsPath(path) || isVirtualFolderPath(path))
+                             ? path
+                             : QDir::toNativeSeparators(path));
     item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
     return item;
 }
@@ -76,6 +86,14 @@ QString labelForPath(const QString& path)
     if (win::isVfsPath(path))
     {
         return path;
+    }
+    {
+        VirtualFolderKind kind;
+        QString name;
+        if (parseVirtualFolderPath(path, kind, name))
+        {
+            return name;
+        }
     }
     const QString name = QFileInfo(path).fileName();
     return name.isEmpty() ? QDir::toNativeSeparators(path) : name;
@@ -170,7 +188,9 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
         connect(m_icons, &IconService::iconReady, this, [this] { refreshIcons(); });
     }
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
-        if (key == QLatin1String(settingsKey::navigationBookmarks))
+        if (key == QLatin1String(settingsKey::navigationBookmarks)
+            || key == QStringLiteral("virtual/smartFolders") || key == QStringLiteral("virtual/collections")
+            || key == QStringLiteral("network/connections"))
         {
             refresh();
         }
@@ -224,7 +244,7 @@ void QuickAccessPanel::refreshIcons()
         {
             QTreeWidgetItem* item = group->child(i);
             const QString path = item->data(0, pathRole).toString();
-            if (path.isEmpty() || win::isVfsPath(path))
+            if (path.isEmpty() || win::isVfsPath(path) || isVirtualFolderPath(path))
             {
                 continue; // remote entries keep their standard style icon
             }
@@ -253,6 +273,7 @@ void QuickAccessPanel::refresh()
     populateRecent();
     populateSystem();
     populateRemote();
+    populateVirtual();
     m_tree->expandAll();
     refreshIcons();
 }
@@ -389,6 +410,26 @@ void QuickAccessPanel::populateRemote()
     }
 }
 
+void QuickAccessPanel::populateVirtual()
+{
+    const QIcon folderIcon = style()->standardIcon(QStyle::SP_DirIcon);
+    const QIcon listIcon = style()->standardIcon(QStyle::SP_FileDialogListView);
+
+    QTreeWidgetItem* smartGroup = addGroup(m_tree, tr("Smart Folders"), ItemKind::SmartGroup);
+    for (const SmartFolderDef& definition : loadSmartFolders())
+    {
+        addPathItem(smartGroup, smartFolderPath(definition.name), definition.name, folderIcon,
+                    ItemKind::SmartFolderItem);
+    }
+
+    QTreeWidgetItem* collectionGroup = addGroup(m_tree, tr("Collections"), ItemKind::CollectionGroup);
+    for (const FileCollectionDef& definition : loadCollections())
+    {
+        addPathItem(collectionGroup, collectionPath(definition.name), definition.name, listIcon,
+                    ItemKind::CollectionItem);
+    }
+}
+
 void QuickAccessPanel::activateItem(QTreeWidgetItem* item)
 {
     if (item == nullptr)
@@ -412,7 +453,59 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
     const QString path = item->data(0, pathRole).toString();
     if (path.isEmpty())
     {
-        if (static_cast<ItemKind>(item->data(0, kindRole).toInt()) == ItemKind::RemoteGroup)
+        const ItemKind groupKind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
+        if (groupKind == ItemKind::SmartGroup)
+        {
+            QMenu menu(this);
+            QAction* newAction = menu.addAction(tr("New Smart Folder..."));
+            connect(newAction, &QAction::triggered, this, [this] {
+                bool accepted = false;
+                const QString name = QInputDialog::getText(
+                    this, tr("New Smart Folder"), tr("Name:"), QLineEdit::Normal, {}, &accepted).trimmed();
+                if (!accepted || name.isEmpty())
+                {
+                    return;
+                }
+                FindDialog dialog(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation), this);
+                dialog.exec(); // Close accepts the configured query as-is
+                SmartFolderDef definition;
+                definition.name = name;
+                definition.query = dialog.currentQuery();
+                if (definition.query.rootPath.isEmpty())
+                {
+                    QMessageBox::warning(this, tr("New Smart Folder"),
+                                         tr("Select a search directory in the search form first."));
+                    return;
+                }
+                upsertSmartFolder(definition);
+                refresh();
+                emit pathRequested(smartFolderPath(name));
+            });
+            menu.exec(m_tree->viewport()->mapToGlobal(position));
+            return;
+        }
+        if (groupKind == ItemKind::CollectionGroup)
+        {
+            QMenu menu(this);
+            QAction* newAction = menu.addAction(tr("New Collection..."));
+            connect(newAction, &QAction::triggered, this, [this] {
+                bool accepted = false;
+                const QString name = QInputDialog::getText(
+                    this, tr("New Collection"), tr("Name:"), QLineEdit::Normal, {}, &accepted).trimmed();
+                if (!accepted || name.isEmpty())
+                {
+                    return;
+                }
+                FileCollectionDef definition;
+                definition.name = name;
+                upsertCollection(definition);
+                refresh();
+                emit pathRequested(collectionPath(name));
+            });
+            menu.exec(m_tree->viewport()->mapToGlobal(position));
+            return;
+        }
+        if (groupKind == ItemKind::RemoteGroup)
         {
             QMenu menu(this);
             QAction* connectAction = menu.addAction(tr("Connect to Server..."));
@@ -467,6 +560,49 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
                 settings.setValue(QStringLiteral("network/connections"), connections);
                 refresh();
             }
+        });
+        menu.addSeparator();
+    }
+    if (kind == ItemKind::SmartFolderItem)
+    {
+        VirtualFolderKind virtualKind;
+        QString virtualName;
+        parseVirtualFolderPath(path, virtualKind, virtualName);
+        QAction* editAction = menu.addAction(tr("Edit Search..."));
+        connect(editAction, &QAction::triggered, this, [this, virtualName] {
+            const std::optional<SmartFolderDef> existing = findSmartFolder(virtualName);
+            if (!existing)
+            {
+                return;
+            }
+            FindDialog dialog(existing->query.rootPath, this);
+            dialog.seedQuery(existing->query);
+            dialog.exec();
+            SmartFolderDef definition = *existing;
+            definition.query = dialog.currentQuery();
+            if (definition.query.rootPath.isEmpty())
+            {
+                return;
+            }
+            upsertSmartFolder(definition);
+            refresh();
+        });
+        QAction* removeAction = menu.addAction(tr("Remove"));
+        connect(removeAction, &QAction::triggered, this, [this, virtualName] {
+            removeSmartFolder(virtualName);
+            refresh();
+        });
+        menu.addSeparator();
+    }
+    else if (kind == ItemKind::CollectionItem)
+    {
+        VirtualFolderKind virtualKind;
+        QString virtualName;
+        parseVirtualFolderPath(path, virtualKind, virtualName);
+        QAction* removeAction = menu.addAction(tr("Remove"));
+        connect(removeAction, &QAction::triggered, this, [this, virtualName] {
+            removeCollection(virtualName);
+            refresh();
         });
         menu.addSeparator();
     }

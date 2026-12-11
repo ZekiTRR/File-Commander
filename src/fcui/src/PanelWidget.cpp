@@ -3,6 +3,7 @@
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
+#include "fcsearch/SearchEngine.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
 #include "fcui/ArchiveDialog.h"
@@ -19,6 +20,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/VfsCredentialsDialog.h"
+#include "fcui/VirtualFolders.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/VfsProvider.h"
@@ -122,6 +124,12 @@ QString normalizeInput(const QString& raw)
         return makeArchivePath(QDir::cleanPath(location.archiveFile),
                                location.inner.isEmpty() ? QString() : QDir::cleanPath(location.inner));
     }
+    if (isVirtualFolderPath(path))
+    {
+        VirtualFolderKind kind;
+        QString name;
+        return parseVirtualFolderPath(path, kind, name) ? path : QString{};
+    }
     // Virtual-filesystem URLs keep their scheme/authority verbatim; only the
     // provider-relative remainder is cleaned (QDir::cleanPath on the whole
     // URL would collapse "ftp://host" to "ftp:/host").
@@ -160,6 +168,22 @@ struct VfsListing
 };
 
 using VfsResult = std::expected<VfsListing, QString>;
+
+// One flat record of a Smart Folder / File Collection listing. The entry
+// name in the model is the full local path (see loadVirtualDirectory).
+struct VirtualRecord
+{
+    QString path;
+    qint64 size = 0;
+    qint64 modifiedTicks = 0;
+    bool isDirectory = false;
+};
+
+struct VirtualListing
+{
+    QList<VirtualRecord> records;
+    int missingCount = 0;
+};
 
 // Table view that accepts files dragged from Explorer or another panel and
 // reports them to the panel, which turns them into queued operations.
@@ -1137,7 +1161,10 @@ QStringList PanelWidget::selectedPaths() const
             continue;
         }
         const QString joined = joinPath(m_currentPath, name.toString());
-        paths.append(win::isVfsPath(m_currentPath) || isArchivePath() ? joined : QDir::cleanPath(joined));
+        // Virtual-folder entries are named by their full local path.
+        paths.append(isVirtualFolderPath()
+                         ? name.toString()
+                         : (win::isVfsPath(m_currentPath) || isArchivePath() ? joined : QDir::cleanPath(joined)));
     }
     return paths;
 }
@@ -1759,7 +1786,7 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
         }
     }
     m_currentPath = path;
-    m_pathEdit->setText(win::isVfsPath(path) || path.startsWith(archiveScheme)
+    m_pathEdit->setText(win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme)
                               ? path
                               : QDir::toNativeSeparators(path));
     m_pathEdit->hide();
@@ -1812,6 +1839,10 @@ void PanelWidget::goUp()
 
 QString PanelWidget::parentOfCurrentPath() const
 {
+    if (isVirtualFolderPath())
+    {
+        return {}; // virtual folders have no parent page
+    }
     const ArchiveLocation location = parseArchivePath(m_currentPath);
     if (location.isArchive)
     {
@@ -1844,6 +1875,11 @@ bool PanelWidget::isArchivePath() const
 bool PanelWidget::isVfsPath() const
 {
     return win::isVfsPath(m_currentPath);
+}
+
+bool PanelWidget::isVirtualFolderPath() const
+{
+    return fc::isVirtualFolderPath(m_currentPath);
 }
 
 std::shared_ptr<win::VfsProvider> PanelWidget::currentVfsProvider() const
@@ -1934,6 +1970,19 @@ void PanelWidget::updateBreadcrumbs()
                          innerParts.at(index),
                          index == innerParts.size() - 1);
         }
+        m_breadcrumbLayout->addStretch(1);
+        return;
+    }
+
+    if (isVirtualFolderPath())
+    {
+        VirtualFolderKind kind;
+        QString name;
+        parseVirtualFolderPath(m_currentPath, kind, name);
+        const QString label = kind == VirtualFolderKind::SmartFolder
+                                  ? tr("Smart Folder: %1").arg(name)
+                                  : tr("Collection: %1").arg(name);
+        addComponent(m_currentPath, label, true);
         m_breadcrumbLayout->addStretch(1);
         return;
     }
@@ -2382,7 +2431,7 @@ void PanelWidget::syncTreeListRoot()
     {
         return;
     }
-    if (isArchivePath() || isVfsPath() || m_flatActive || m_currentPath.isEmpty())
+    if (isArchivePath() || isVfsPath() || isVirtualFolderPath() || m_flatActive || m_currentPath.isEmpty())
     {
         m_treeListModel->setRoot(m_currentPath, {});
         return;
@@ -2435,7 +2484,9 @@ void PanelWidget::updatePreviewForIndex(const QModelIndex& index)
         m_previewPane->clearPreview();
         return;
     }
-    m_previewPane->setFilePath(joinPath(m_currentPath, m_model->nameView(index).toString()));
+    m_previewPane->setFilePath(isVirtualFolderPath()
+                                   ? m_model->nameView(index).toString()
+                                   : joinPath(m_currentPath, m_model->nameView(index).toString()));
 }
 
 void PanelWidget::updateStatusSelection()
@@ -2690,7 +2741,7 @@ void PanelWidget::updateNavigationButtons()
         Q_UNUSED(authority);
         vfsHasParent = !remainder.split(u'/', Qt::SkipEmptyParts).isEmpty();
     }
-    m_upButton->setEnabled(!m_currentPath.isEmpty()
+    m_upButton->setEnabled(!m_currentPath.isEmpty() && !isVirtualFolderPath()
                            && (inArchive || vfsHasParent
                                || (!win::isVfsPath(m_currentPath) && !isRootPath(m_currentPath))));
 }
@@ -2713,6 +2764,12 @@ void PanelWidget::loadDirectory(const QString& path)
     if (win::isVfsPath(path))
     {
         loadVfsDirectory(path, generation);
+        return;
+    }
+
+    if (fc::isVirtualFolderPath(path))
+    {
+        loadVirtualDirectory(path, generation);
         return;
     }
 
@@ -2955,6 +3012,113 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
         }));
 }
 
+void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
+{
+    VirtualFolderKind kind;
+    QString name;
+    if (!parseVirtualFolderPath(path, kind, name))
+    {
+        return;
+    }
+
+    // Resolve the definition on the UI thread; the worker only carries
+    // plain data (query or path list) across.
+    std::optional<SearchQuery> query;
+    QStringList collectionPaths;
+    if (kind == VirtualFolderKind::SmartFolder)
+    {
+        const std::optional<SmartFolderDef> definition = findSmartFolder(name);
+        if (!definition)
+        {
+            m_statusLabel->setText(tr("Smart Folder not found: %1").arg(name));
+            return;
+        }
+        query = definition->query;
+    }
+    else
+    {
+        const std::optional<FileCollectionDef> definition = findCollection(name);
+        if (!definition)
+        {
+            m_statusLabel->setText(tr("Collection not found: %1").arg(name));
+            return;
+        }
+        collectionPaths = definition->paths;
+    }
+
+    auto* watcher = new QFutureWatcher<VirtualListing>(this);
+    m_watcher = watcher;
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, kind] {
+        if (generation != m_loadGeneration)
+        {
+            return;
+        }
+        const VirtualListing listing = watcher->result();
+
+        std::vector<Entry> entries;
+        std::vector<char16_t> names;
+        entries.reserve(listing.records.size());
+        for (const VirtualRecord& record : listing.records)
+        {
+            Entry entry;
+            entry.nameOffset = static_cast<std::uint32_t>(names.size());
+            entry.nameLength = static_cast<std::uint16_t>(record.path.size());
+            entry.size = record.isDirectory ? 0 : static_cast<std::uint64_t>(std::max<qint64>(record.size, 0));
+            entry.times.modified = record.modifiedTicks;
+            entry.kind = record.isDirectory ? EntryKind::Directory : EntryKind::File;
+            names.insert(names.end(), record.path.utf16(), record.path.utf16() + record.path.size());
+            entries.push_back(entry);
+        }
+
+        m_model->setDirectory(path);
+        m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+        m_firstSnapshotLoaded = true;
+        m_autoFitViewportWidth = -1;
+        scheduleAutoFitColumns(!m_autoFitApplied);
+        syncTreeListRoot();
+        updateStatusSelection();
+        emit pathChanged(path, m_model->rowCount());
+        if (listing.missingCount > 0)
+        {
+            m_statusLabel->setText(tr("%1 item(s) no longer exist").arg(listing.missingCount));
+        }
+        (void)kind;
+    });
+
+    watcher->setFuture(QtConcurrent::run([query, collectionPaths]() -> VirtualListing {
+        VirtualListing listing;
+        const auto ticksOf = [](const QFileInfo& info) -> qint64 {
+            return (info.lastModified().toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
+        };
+        if (query)
+        {
+            for (const SearchMatchRecord& match : SearchEngine::runSearchSync(*query))
+            {
+                const QFileInfo info(match.path);
+                listing.records.append(VirtualRecord{QDir::fromNativeSeparators(match.path), match.size,
+                                                     match.modifiedTicks, info.isDir()});
+            }
+        }
+        else
+        {
+            for (const QString& storedPath : collectionPaths)
+            {
+                const QFileInfo info(storedPath);
+                if (!info.exists())
+                {
+                    ++listing.missingCount;
+                    continue;
+                }
+                const bool isDir = info.isDir();
+                listing.records.append(VirtualRecord{
+                    QDir::fromNativeSeparators(QDir::cleanPath(storedPath)),
+                    isDir ? 0 : info.size(), ticksOf(info), isDir});
+            }
+        }
+        return listing;
+    }));
+}
+
 void PanelWidget::openVfsEntry(const QString& virtualPath)
 {
     const auto [authority, remainder] = win::splitVfsPath(virtualPath);
@@ -3061,7 +3225,8 @@ void PanelWidget::activateIndex(const QModelIndex& index)
         return;
     }
     const QString name = m_model->nameView(index).toString();
-    const QString path = joinPath(m_currentPath, name);
+    // Virtual-folder entries carry their full local path as the entry name.
+    const QString path = isVirtualFolderPath() ? name : joinPath(m_currentPath, name);
     if (entry->isDirectory())
     {
         navigateTo(path);

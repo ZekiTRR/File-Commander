@@ -58,6 +58,7 @@ public:
     [[nodiscard]] QStringList selectedPaths() const;
     [[nodiscard]] bool isArchivePath() const;
     [[nodiscard]] bool isVfsPath() const;
+    [[nodiscard]] bool isVirtualFolderPath() const;
     // Provider bound to the current directory when it is a VFS path.
     [[nodiscard]] std::shared_ptr<win::VfsProvider> currentVfsProvider() const;
     // View modes (persisted in view/modeV2; 0..3 keep the legacy meanings).
@@ -127,6 +128,7 @@ private:
     void loadDirectory(const QString& path);
     void loadArchiveDirectory(const QString& path, quint64 generation);
     void loadVfsDirectory(const QString& path, quint64 generation);
+    void loadVirtualDirectory(const QString& path, quint64 generation);
     void openVfsEntry(const QString& virtualPath);
     [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);

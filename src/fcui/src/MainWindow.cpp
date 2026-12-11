@@ -13,6 +13,7 @@
 #include "fcui/DeveloperToolsDialog.h"
 #include "fcui/FileCompareDialog.h"
 #include "fcui/ArchiveDialog.h"
+#include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/FileColorsDialog.h"
@@ -976,6 +977,11 @@ void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& ta
         statusBar()->showMessage(tr("Cannot copy or move files into an archive"), 2500);
         return;
     }
+    if (isVirtualFolderPath(targetDirectory))
+    {
+        statusBar()->showMessage(tr("Use \"Add to Collection\" to put files into a virtual folder"), 2500);
+        return;
+    }
     OperationRequest request;
     request.type = move ? OperationType::Move : OperationType::Copy;
     request.sources = sources;
@@ -1325,6 +1331,53 @@ void MainWindow::createArchiveFromSelected()
     });
     watcher->setFuture(QtConcurrent::run(
         [target, paths, options] { return ArchiveProvider::createArchive(target, paths, options); }));
+}
+
+void MainWindow::addSelectedToCollection()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+
+    QStringList choices;
+    for (const FileCollectionDef& definition : loadCollections())
+    {
+        choices.append(definition.name);
+    }
+    const QString newEntry = tr("<New collection...>");
+    choices.append(newEntry);
+
+    bool accepted = false;
+    const QString chosen = QInputDialog::getItem(this, tr("Add to Collection"),
+                                                 tr("Collection:"), choices, 0, false, &accepted);
+    if (!accepted || chosen.isEmpty())
+    {
+        return;
+    }
+
+    QString name = chosen;
+    if (chosen == newEntry)
+    {
+        name = QInputDialog::getText(this, tr("New Collection"), tr("Name:"), QLineEdit::Normal, {},
+                                      &accepted)
+                   .trimmed();
+        if (!accepted || name.isEmpty())
+        {
+            return;
+        }
+    }
+
+    if (addPathsToCollection(name, paths))
+    {
+        statusBar()->showMessage(tr("Added %1 item(s) to collection \"%2\"").arg(paths.size()).arg(name), 3000);
+    }
 }
 
 namespace {
@@ -2355,6 +2408,9 @@ void MainWindow::createActions()
     moveAction->setShortcut(QKeySequence(Qt::Key_F6));
     connect(moveAction, &QAction::triggered, this, &MainWindow::moveSelected);
 
+    auto* addToCollectionAction = new QAction(tr("Add Selected to Collection..."), this);
+    connect(addToCollectionAction, &QAction::triggered, this, &MainWindow::addSelectedToCollection);
+
     auto* viewAction = new QAction(tr("View"), this);
     viewAction->setShortcut(QKeySequence(Qt::Key_F3));
     connect(viewAction, &QAction::triggered, this, &MainWindow::viewSelected);
@@ -2557,6 +2613,7 @@ void MainWindow::createActions()
     fileMenu->addAction(viewAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(moveAction);
+    fileMenu->addAction(addToCollectionAction);
     fileMenu->addAction(duplicateAction);
     fileMenu->addSeparator();
     fileMenu->addAction(copyFilesAction);

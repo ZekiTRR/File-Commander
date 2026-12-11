@@ -92,6 +92,7 @@ private:
     void openFindDialog();
     void openMultiRename();
     void createArchiveFromSelected();
+    void addSelectedToCollection();
     void testSelectedArchive();
     void showArchiveProperties();
     void openHashDialog();
