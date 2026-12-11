@@ -3,6 +3,9 @@
 #include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
+#include "fcui/AttributesDialog.h"
+#include "fcui/ConflictDialog.h"
+#include "fcui/CreateShortcutDialog.h"
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/CompareDialog.h"
@@ -21,9 +24,11 @@
 #include "fcui/SettingsDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
+#include "fcwin/ClipboardFiles.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
+#include "fcwin/ShellShortcut.h"
 
 #include <QAction>
 #include <QApplication>
@@ -32,6 +37,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QDockWidget>
 #include <QFile>
 #include <QFileInfo>
@@ -47,6 +53,9 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QStorageInfo>
+#include <QUrl>
 #include <QProcess>
 #include <QPushButton>
 #include <QSplitter>
@@ -56,12 +65,89 @@
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
+#include <QFutureWatcher>
+
 #include <algorithm>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace fc {
+namespace {
+
+ConflictPolicy defaultConflictPolicyFromSettings()
+{
+    const QString value =
+        Settings::instance().value(QStringLiteral("operations/defaultConflictPolicy"), QStringLiteral("ask")).toString();
+    if (value == QLatin1String("overwrite"))
+    {
+        return ConflictPolicy::Overwrite;
+    }
+    if (value == QLatin1String("skip"))
+    {
+        return ConflictPolicy::Skip;
+    }
+    if (value == QLatin1String("rename"))
+    {
+        return ConflictPolicy::AutoRename;
+    }
+    if (value == QLatin1String("newer"))
+    {
+        return ConflictPolicy::Newer;
+    }
+    if (value == QLatin1String("older"))
+    {
+        return ConflictPolicy::Older;
+    }
+    return ConflictPolicy::Ask;
+}
+
+// Best-effort total size for the conflict dialog's free-space hint. The
+// engine re-checks authoritatively before starting; here we stop after a
+// bounded number of entries so a huge tree cannot freeze the UI.
+std::uint64_t estimateTransferBytes(const QStringList& sources)
+{
+    std::uint64_t total = 0;
+    qsizetype visited = 0;
+    constexpr qsizetype maxVisited = 200000;
+    for (const QString& source : sources)
+    {
+        const QFileInfo info(source);
+        if (info.isFile())
+        {
+            total += static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
+            continue;
+        }
+        if (!info.isDir())
+        {
+            continue;
+        }
+        QDirIterator iterator(source, QDirIterator::Subdirectories);
+        while (iterator.hasNext() && visited < maxVisited)
+        {
+            iterator.next();
+            ++visited;
+            const QFileInfo entry = iterator.fileInfo();
+            if (entry.isFile())
+            {
+                total += static_cast<std::uint64_t>(std::max<qint64>(entry.size(), 0));
+            }
+        }
+        if (visited >= maxVisited)
+        {
+            break;
+        }
+    }
+    return total;
+}
+
+QLineEdit* focusedLineEdit()
+{
+    return qobject_cast<QLineEdit*>(QApplication::focusWidget());
+}
+
+} // namespace
 
 MainWindow::MainWindow(bool primary, QWidget* parent)
     : QMainWindow(parent)
@@ -71,7 +157,22 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_queue = new OperationQueue(this);
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
                    QMainWindow::GroupedDragging);
+    if (!m_primary)
+    {
+        m_queue->setQueueSnapshotPath(QString()); // secondary windows do not own the snapshot
+    }
     createOperationsDock();
+    if (m_primary)
+    {
+        // After the operations dock exists, so restored operations appear in it.
+        const int restored = m_queue->restoreQueueSnapshot();
+        if (restored > 0)
+        {
+            statusBar()->showMessage(
+                tr("Restored %n unfinished operation(s) from the previous session (paused)", nullptr, restored),
+                6000);
+        }
+    }
 
     m_mainToolBar = new QToolBar(tr("Main"), this);
     m_mainToolBar->setObjectName(QStringLiteral("mainToolBar"));
@@ -374,7 +475,6 @@ void MainWindow::copySelected()
     {
         return;
     }
-    OperationRequest request;
     if (m_activePanel->isArchivePath())
     {
         if (target->isArchivePath())
@@ -382,18 +482,14 @@ void MainWindow::copySelected()
             statusBar()->showMessage(tr("Cannot extract from one archive into another"), 2500);
             return;
         }
+        OperationRequest request;
         request.type = OperationType::Extract;
         request.sources = sources;
         request.targetDirectory = target->currentPath();
+        m_queue->enqueue(std::move(request));
+        return;
     }
-    else
-    {
-        request.type = OperationType::Copy;
-        request.sources = sources;
-        request.targetDirectory = target->currentPath();
-        request.conflictPolicy = ConflictPolicy::AutoRename;
-    }
-    m_queue->enqueue(std::move(request));
+    enqueueCopyOrMove(sources, target->currentPath(), false);
 }
 
 void MainWindow::moveSelected()
@@ -413,12 +509,7 @@ void MainWindow::moveSelected()
     {
         return;
     }
-    OperationRequest request;
-    request.type = OperationType::Move;
-    request.sources = sources;
-    request.targetDirectory = target->currentPath();
-    request.conflictPolicy = ConflictPolicy::AutoRename;
-    m_queue->enqueue(std::move(request));
+    enqueueCopyOrMove(sources, target->currentPath(), true);
 }
 
 void MainWindow::viewSelected()
@@ -606,12 +697,275 @@ void MainWindow::invertSelection()
 
 void MainWindow::handleDrop(const QStringList& sources, const QString& targetDirectory, bool move)
 {
+    enqueueCopyOrMove(sources, targetDirectory, move);
+}
+
+void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move)
+{
+    if (sources.isEmpty())
+    {
+        return;
+    }
+    if (targetDirectory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("Cannot copy or move files into an archive"), 2500);
+        return;
+    }
     OperationRequest request;
     request.type = move ? OperationType::Move : OperationType::Copy;
     request.sources = sources;
     request.targetDirectory = targetDirectory;
-    request.conflictPolicy = ConflictPolicy::AutoRename;
+    if (!prepareCopyOrMoveConflicts(request))
+    {
+        return; // user cancelled in the conflict dialog
+    }
     m_queue->enqueue(std::move(request));
+}
+
+bool MainWindow::prepareCopyOrMoveConflicts(OperationRequest& request)
+{
+    const ConflictPolicy defaultPolicy = defaultConflictPolicyFromSettings();
+    QList<ConflictItem> conflicts;
+    for (const QString& source : request.sources)
+    {
+        const QString candidate =
+            QDir::cleanPath(request.targetDirectory + u'/' + QFileInfo(source).fileName());
+        if (QDir::cleanPath(source) == candidate)
+        {
+            continue; // same place: engine auto-renames in place
+        }
+        const QFileInfo targetInfo(candidate);
+        if (!targetInfo.exists())
+        {
+            continue;
+        }
+        const QFileInfo sourceInfo(source);
+        ConflictItem item;
+        item.source = source;
+        item.targetPath = candidate;
+        item.sourceSize = sourceInfo.isFile() ? static_cast<std::uint64_t>(std::max<qint64>(sourceInfo.size(), 0)) : 0;
+        item.targetSize = targetInfo.isFile() ? static_cast<std::uint64_t>(std::max<qint64>(targetInfo.size(), 0)) : 0;
+        item.sourceModified = sourceInfo.lastModified();
+        item.targetModified = targetInfo.lastModified();
+        conflicts.append(std::move(item));
+    }
+
+    if (conflicts.isEmpty())
+    {
+        request.conflictPolicy = defaultPolicy == ConflictPolicy::Ask ? ConflictPolicy::AutoRename : defaultPolicy;
+        return true;
+    }
+    if (defaultPolicy != ConflictPolicy::Ask)
+    {
+        request.conflictPolicy = defaultPolicy;
+        return true;
+    }
+
+    const std::uint64_t needed = estimateTransferBytes(request.sources);
+    const QStorageInfo storage(request.targetDirectory);
+    const qint64 freeBytes = storage.isValid() ? storage.bytesAvailable() : -1;
+    ConflictDialog dialog(conflicts, needed, freeBytes, this);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    request.perSourcePolicies = dialog.decisions();
+    request.conflictPolicy = dialog.innerPolicy();
+    return true;
+}
+
+void MainWindow::duplicateSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::Copy;
+    request.sources = sources;
+    request.targetDirectory = m_activePanel->currentPath();
+    request.conflictPolicy = ConflictPolicy::AutoRename; // duplication always renames
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::createShortcutSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to create a shortcut for"), 2500);
+        return;
+    }
+    CreateShortcutDialog dialog(paths.first(), this);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    const auto result = win::createShortcut(paths.first(), dialog.shortcutPath(), dialog.options());
+    if (!result)
+    {
+        QMessageBox::warning(this, tr("Create Shortcut"), result.error().message);
+        return;
+    }
+    refreshAllPanes();
+    statusBar()->showMessage(tr("Shortcut created"), 2500);
+}
+
+void MainWindow::changeAttributesSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    AttributesDialog dialog(paths, this);
+    if (dialog.exec() != QDialog::Accepted || !dialog.hasChanges())
+    {
+        return;
+    }
+    OperationRequest request;
+    request.type = OperationType::SetAttributes;
+    request.sources = paths;
+    request.attributeSetMask = dialog.setMask();
+    request.attributeClearMask = dialog.clearMask();
+    request.times = dialog.times();
+    m_queue->enqueue(std::move(request));
+}
+
+void MainWindow::runAsAdministratorSelected()
+{
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    const auto result = win::runAsAdministrator(reinterpret_cast<void*>(winId()), paths);
+    if (!result)
+    {
+        if (result.error().code == 1223) // ERROR_CANCELLED
+        {
+            statusBar()->showMessage(tr("Run as administrator cancelled"), 2500);
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Run as Administrator"), result.error().message);
+        }
+    }
+}
+
+void MainWindow::copyFilesToClipboard(bool move)
+{
+    if (QLineEdit* edit = focusedLineEdit())
+    {
+        edit->copy();
+        return;
+    }
+    if (!ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (!win::setFileClipboardData(sources, move))
+    {
+        auto* mimeData = new QMimeData();
+        QList<QUrl> urls;
+        for (const QString& source : sources)
+        {
+            urls.append(QUrl::fromLocalFile(QDir::cleanPath(source)));
+        }
+        mimeData->setUrls(urls);
+        QApplication::clipboard()->setMimeData(mimeData);
+    }
+    m_clipboardIsMove = move;
+    m_clipboardPaths = sources;
+    statusBar()->showMessage(
+        move ? tr("Cut %n item(s) to clipboard", nullptr, static_cast<int>(sources.size()))
+             : tr("Copied %n item(s) to clipboard", nullptr, static_cast<int>(sources.size())),
+        2500);
+}
+
+void MainWindow::pasteFilesFromClipboard()
+{
+    if (QLineEdit* edit = focusedLineEdit())
+    {
+        edit->paste();
+        return;
+    }
+    if (!m_activePanel || m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Cannot paste files into an archive"), 2500);
+        return;
+    }
+    const QMimeData* mimeData = QApplication::clipboard()->mimeData();
+    if (mimeData == nullptr || !mimeData->hasUrls())
+    {
+        statusBar()->showMessage(tr("Clipboard does not contain files"), 2500);
+        return;
+    }
+    QStringList sources;
+    for (const QUrl& url : mimeData->urls())
+    {
+        if (url.isLocalFile())
+        {
+            sources.append(QDir::cleanPath(QDir::fromNativeSeparators(url.toLocalFile())));
+        }
+    }
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Clipboard does not contain local files"), 2500);
+        return;
+    }
+
+    bool move = false;
+    if (m_clipboardIsMove)
+    {
+        QStringList ownPaths = m_clipboardPaths;
+        for (QString& path : ownPaths)
+        {
+            path = QDir::cleanPath(path);
+        }
+        if (sources == ownPaths)
+        {
+            move = true;
+        }
+    }
+    if (!move)
+    {
+        // Respect a Cut performed in Explorer when the shell told us so.
+        move = win::clipboardPreferredEffectIsMove();
+    }
+
+    enqueueCopyOrMove(sources, m_activePanel->currentPath(), move);
+    if (move)
+    {
+        m_clipboardIsMove = false;
+        m_clipboardPaths.clear();
+    }
 }
 
 void MainWindow::openFindDialog()
@@ -738,42 +1092,172 @@ void MainWindow::undoLastOperation()
         return;
     }
 
-    // Snapshot the journal before retiring the operation.
+    // Snapshot the whole journal before retiring the operation. Unlike the
+    // old implementation this does not discard the rest of the queue, so
+    // Ctrl+Z can unwind several operations in a row.
     const QStringList createdTargets = operation->undoCreatedTargets();
     const QList<QPair<QString, QString>> movedPairs = operation->undoMovedPairs();
     const QStringList createdDirectories = operation->undoCreatedDirectories();
-    m_queue->clearFinished();
+    const QList<UndoRecycleRecord> recycleRecords = operation->undoRecycleRecords();
+    const QList<UndoAttributeRecord> attributeRecords = operation->undoAttributeRecords();
+    operation->markUndoConsumed();
 
-    if (!createdTargets.isEmpty())
+    bool queuedInverse = false;
+
+    // Inverse of a recycle: restore the items from the Recycle Bin. Done on a
+    // worker thread, the shell calls can take a moment.
+    if (!recycleRecords.isEmpty())
     {
-        // Inverse of a copy: send the created targets to the Recycle Bin.
+        statusBar()->showMessage(tr("Restoring from Recycle Bin..."), 3000);
+        auto* watcher = new QFutureWatcher<QString>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+            const QString error = watcher->result();
+            watcher->deleteLater();
+            if (!error.isEmpty())
+            {
+                QMessageBox::warning(this, tr("Undo"), tr("Could not restore from the Recycle Bin:\n%1").arg(error));
+            }
+            else
+            {
+                statusBar()->showMessage(tr("Restored from Recycle Bin"), 3000);
+            }
+            refreshAllPanes();
+        });
+        watcher->setFuture(QtConcurrent::run([recycleRecords]() -> QString {
+            QStringList parsingNames;
+            QStringList originalPaths;
+            for (const UndoRecycleRecord& record : recycleRecords)
+            {
+                if (!record.parsingName.isEmpty())
+                {
+                    parsingNames.append(record.parsingName);
+                }
+                else if (!record.originalPath.isEmpty())
+                {
+                    originalPaths.append(record.originalPath);
+                }
+            }
+            if (!originalPaths.isEmpty())
+            {
+                const auto items = win::listRecycleBinItems();
+                if (items.has_value())
+                {
+                    // Match by original path, newest deletion first.
+                    QList<win::RecycledItem> sorted = items.value();
+                    std::sort(sorted.begin(), sorted.end(),
+                              [](const win::RecycledItem& a, const win::RecycledItem& b) {
+                                  return a.dateDeleted > b.dateDeleted;
+                              });
+                    for (const QString& original : originalPaths)
+                    {
+                        const auto found = std::find_if(sorted.cbegin(), sorted.cend(),
+                                                        [&original](const win::RecycledItem& item) {
+                                                            return QDir::cleanPath(item.originalPath) ==
+                                                                   QDir::cleanPath(original);
+                                                        });
+                        if (found != sorted.cend())
+                        {
+                            parsingNames.append(found->parsingName);
+                        }
+                    }
+                }
+            }
+            if (parsingNames.isEmpty())
+            {
+                return QStringLiteral("items not found in the Recycle Bin");
+            }
+            const auto result = win::restoreRecycledItems(parsingNames);
+            return result.has_value() ? QString() : result.error().message;
+        }));
+        queuedInverse = true;
+    }
+
+    // Inverse of moves: move everything back to its origin directory. Done
+    // first so cross-volume fallbacks do not recycle the moved-back targets.
+    QHash<QString, QStringList> targetsByOrigin;
+    QStringList movedTargetPaths;
+    for (const auto& [source, target] : movedPairs)
+    {
+        targetsByOrigin[QFileInfo(source).absolutePath()].append(target);
+        movedTargetPaths.append(QDir::cleanPath(target));
+    }
+    for (auto it = targetsByOrigin.cbegin(); it != targetsByOrigin.cend(); ++it)
+    {
+        OperationRequest request;
+        request.type = OperationType::Move;
+        request.sources = it.value();
+        request.targetDirectory = QDir::fromNativeSeparators(it.key());
+        request.conflictPolicy = ConflictPolicy::AutoRename;
+        request.isUndo = true;
+        m_queue->enqueue(std::move(request));
+        queuedInverse = true;
+    }
+
+    // Inverse of copies/splits/combines/extracts: recycle what was created,
+    // newest first.
+    QStringList recycleTargets;
+    for (auto it = createdTargets.rbegin(); it != createdTargets.rend(); ++it)
+    {
+        if (!movedTargetPaths.contains(QDir::cleanPath(*it)))
+        {
+            recycleTargets.append(*it);
+        }
+    }
+    if (!recycleTargets.isEmpty())
+    {
         OperationRequest request;
         request.type = OperationType::Recycle;
-        request.sources = createdTargets;
+        request.sources = recycleTargets;
+        request.isUndo = true;
         m_queue->enqueue(std::move(request));
-        return;
+        queuedInverse = true;
     }
-    if (!movedPairs.isEmpty())
+
+    // Inverse of attribute changes: restore the previous values, grouped by
+    // identical previous state (one SetAttributes request per group).
+    struct AttributeGroup
     {
-        QHash<QString, QStringList> targetsByOrigin;
-        for (const auto& [source, target] : movedPairs)
-        {
-            targetsByOrigin[QFileInfo(source).absolutePath()].append(target);
-        }
-        for (auto it = targetsByOrigin.cbegin(); it != targetsByOrigin.cend(); ++it)
-        {
-            OperationRequest request;
-            request.type = OperationType::Move;
-            request.sources = it.value();
-            request.targetDirectory = QDir::fromNativeSeparators(it.key());
-            request.conflictPolicy = ConflictPolicy::AutoRename;
-            m_queue->enqueue(std::move(request));
-        }
-        return;
+        QStringList paths;
+        std::uint32_t attributes = 0;
+        win::FileTimesSpec times;
+    };
+    QHash<QString, AttributeGroup> groups;
+    for (const UndoAttributeRecord& record : attributeRecords)
+    {
+        const auto millis = [](const std::optional<QDateTime>& value) {
+            return value.has_value() ? QString::number(value->toMSecsSinceEpoch()) : QStringLiteral("-");
+        };
+        const QString key = QStringLiteral("%1|%2|%3|%4").arg(record.attributes).arg(millis(record.times.created),
+                                                                                       millis(record.times.modified),
+                                                                                       millis(record.times.accessed));
+        AttributeGroup& group = groups[key];
+        group.paths.append(record.path);
+        group.attributes = record.attributes;
+        group.times = record.times;
     }
-    for (const QString& directory : createdDirectories)
+    for (auto it = groups.cbegin(); it != groups.cend(); ++it)
     {
-        QDir().rmdir(directory); // only removes it when empty
+        OperationRequest request;
+        request.type = OperationType::SetAttributes;
+        request.sources = it.value().paths;
+        request.attributeSetMask = it.value().attributes;
+        request.attributeClearMask = ~it.value().attributes;
+        request.times = it.value().times;
+        request.isUndo = true;
+        m_queue->enqueue(std::move(request));
+        queuedInverse = true;
+    }
+
+    // Directories created by the operation, newest first; rmdir only removes
+    // them when empty (recycling above is asynchronous, so a directory whose
+    // contents are still being recycled may survive this pass).
+    for (auto it = createdDirectories.rbegin(); it != createdDirectories.rend(); ++it)
+    {
+        QDir().rmdir(*it);
+    }
+    if (queuedInverse)
+    {
+        statusBar()->showMessage(tr("Undo queued"), 2500);
     }
     refreshAllPanes();
 }
@@ -974,12 +1458,7 @@ void MainWindow::copyStagedToOtherPanel(bool move)
     {
         return;
     }
-    OperationRequest request;
-    request.type = move ? OperationType::Move : OperationType::Copy;
-    request.sources = m_stagingPaths;
-    request.targetDirectory = target->currentPath();
-    request.conflictPolicy = ConflictPolicy::AutoRename;
-    m_queue->enqueue(std::move(request));
+    enqueueCopyOrMove(m_stagingPaths, target->currentPath(), move);
 }
 
 void MainWindow::copyCurrentPath()
@@ -1469,6 +1948,8 @@ void MainWindow::createActions()
     auto* historyAction = new QAction(tr("Operation History..."), this);
     connect(historyAction, &QAction::triggered, this, [this] {
         auto* dialog = new OperationHistoryDialog(this);
+        connect(dialog, &OperationHistoryDialog::retryRequested, this,
+                [this](OperationRequest request) { m_queue->enqueue(std::move(request)); });
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->show();
     });
@@ -1502,6 +1983,33 @@ void MainWindow::createActions()
 
     auto* pastePathAction = new QAction(tr("Paste Path from Clipboard"), this);
     connect(pastePathAction, &QAction::triggered, this, &MainWindow::pastePathFromClipboard);
+
+    auto* copyFilesAction = new QAction(tr("Copy"), this);
+    copyFilesAction->setShortcut(QKeySequence::Copy);
+    connect(copyFilesAction, &QAction::triggered, this, [this] { copyFilesToClipboard(false); });
+
+    auto* cutFilesAction = new QAction(tr("Cut"), this);
+    cutFilesAction->setShortcut(QKeySequence::Cut);
+    connect(cutFilesAction, &QAction::triggered, this, [this] { copyFilesToClipboard(true); });
+
+    auto* pasteFilesAction = new QAction(tr("Paste"), this);
+    pasteFilesAction->setShortcut(QKeySequence::Paste);
+    connect(pasteFilesAction, &QAction::triggered, this, &MainWindow::pasteFilesFromClipboard);
+
+    auto* duplicateAction = new QAction(tr("Duplicate"), this);
+    duplicateAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")));
+    connect(duplicateAction, &QAction::triggered, this, &MainWindow::duplicateSelected);
+
+    auto* shortcutAction = new QAction(tr("Create Shortcut..."), this);
+    connect(shortcutAction, &QAction::triggered, this, &MainWindow::createShortcutSelected);
+
+    auto* attributesAction = new QAction(tr("Change Attributes..."), this);
+    attributesAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+A")));
+    connect(attributesAction, &QAction::triggered, this, &MainWindow::changeAttributesSelected);
+
+    auto* runAsAdminAction = new QAction(tr("Run as Administrator"), this);
+    runAsAdminAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+Return")));
+    connect(runAsAdminAction, &QAction::triggered, this, &MainWindow::runAsAdministratorSelected);
 
     auto* terminalAction = new QAction(tr("Open Terminal Here"), this);
     terminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+T")));
@@ -1542,6 +2050,11 @@ void MainWindow::createActions()
     fileMenu->addAction(viewAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(moveAction);
+    fileMenu->addAction(duplicateAction);
+    fileMenu->addSeparator();
+    fileMenu->addAction(copyFilesAction);
+    fileMenu->addAction(cutFilesAction);
+    fileMenu->addAction(pasteFilesAction);
     fileMenu->addSeparator();
     fileMenu->addAction(newFolderAction);
     fileMenu->addAction(newFileAction);
@@ -1550,6 +2063,9 @@ void MainWindow::createActions()
     fileMenu->addAction(permanentDeleteAction);
     fileMenu->addSeparator();
     fileMenu->addAction(openWithAction);
+    fileMenu->addAction(runAsAdminAction);
+    fileMenu->addAction(shortcutAction);
+    fileMenu->addAction(attributesAction);
     fileMenu->addAction(propertiesAction);
     fileMenu->addSeparator();
     fileMenu->addAction(copyPathAction);
@@ -1628,6 +2144,13 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("delete"), deleteAction);
     registerToolbarAction(QStringLiteral("view"), viewAction);
     registerToolbarAction(QStringLiteral("settings"), settingsAction);
+    registerToolbarAction(QStringLiteral("duplicate"), duplicateAction);
+    registerToolbarAction(QStringLiteral("copyfiles"), copyFilesAction);
+    registerToolbarAction(QStringLiteral("cutfiles"), cutFilesAction);
+    registerToolbarAction(QStringLiteral("pastefiles"), pasteFilesAction);
+    registerToolbarAction(QStringLiteral("attributes"), attributesAction);
+    registerToolbarAction(QStringLiteral("runas"), runAsAdminAction);
+    registerToolbarAction(QStringLiteral("shortcut"), shortcutAction);
     rebuildToolbar();
     createViewMenu();
 }
@@ -1639,6 +2162,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         QMainWindow::closeEvent(event);
         return;
     }
+    m_queue->saveQueueSnapshot();
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
@@ -1750,6 +2274,8 @@ void MainWindow::openSettings()
 
 void MainWindow::applySettings()
 {
+    m_queue->setMaxParallelOperations(
+        Settings::instance().value(QStringLiteral("operations/maxParallel"), 2).toInt());
     const bool showHidden =
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
     for (PanelTabs* pane : m_panes)

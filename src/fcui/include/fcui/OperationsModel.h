@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fcops/Operation.h"
+
 #include <QAbstractTableModel>
 #include <QHash>
 #include <QList>
@@ -27,6 +29,9 @@ public:
         ProgressColumn,
         StatusColumn,
         SpeedColumn,
+        PriorityColumn,
+        FileColumn,
+        EtaColumn,
         ColumnCount
     };
 
@@ -48,6 +53,7 @@ private:
         std::uint64_t bytes = 0;
         std::chrono::steady_clock::time_point time;
         double speed = 0.0;
+        OperationStatus lastStatus = OperationStatus::Queued;
     };
 
     void onOperationAdded(Operation* operation);

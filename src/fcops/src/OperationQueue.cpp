@@ -1,15 +1,23 @@
 #include "fcops/OperationQueue.h"
 
+#include "fccore/Settings.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimeZone>
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
+#include <optional>
 
 namespace fc {
 namespace {
@@ -36,8 +44,69 @@ QString operationTypeName(OperationType type)
         return QStringLiteral("Split");
     case OperationType::Combine:
         return QStringLiteral("Combine");
+    case OperationType::Extract:
+        return QStringLiteral("Extract");
+    case OperationType::SetAttributes:
+        return QStringLiteral("SetAttributes");
     }
     return {};
+}
+
+std::optional<OperationType> operationTypeFromName(const QString& name)
+{
+    const std::pair<const char*, OperationType> entries[] = {
+        {"Copy", OperationType::Copy},       {"Move", OperationType::Move},
+        {"Delete", OperationType::Delete},   {"Recycle", OperationType::Recycle},
+        {"CreateDirectory", OperationType::CreateDirectory}, {"Wipe", OperationType::Wipe},
+        {"Split", OperationType::Split},     {"Combine", OperationType::Combine},
+        {"Extract", OperationType::Extract}, {"SetAttributes", OperationType::SetAttributes},
+    };
+    for (const auto& [key, candidate] : entries)
+    {
+        if (name.compare(QLatin1String(key), Qt::CaseInsensitive) == 0)
+        {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+QString conflictPolicyName(ConflictPolicy policy)
+{
+    switch (policy)
+    {
+    case ConflictPolicy::Overwrite:
+        return QStringLiteral("Overwrite");
+    case ConflictPolicy::Skip:
+        return QStringLiteral("Skip");
+    case ConflictPolicy::AutoRename:
+        return QStringLiteral("AutoRename");
+    case ConflictPolicy::Ask:
+        return QStringLiteral("Ask");
+    case ConflictPolicy::Newer:
+        return QStringLiteral("Newer");
+    case ConflictPolicy::Older:
+        return QStringLiteral("Older");
+    }
+    return QStringLiteral("AutoRename");
+}
+
+std::optional<ConflictPolicy> conflictPolicyFromName(const QString& name)
+{
+    const std::pair<const char*, ConflictPolicy> entries[] = {
+        {"Overwrite", ConflictPolicy::Overwrite}, {"Skip", ConflictPolicy::Skip},
+        {"AutoRename", ConflictPolicy::AutoRename}, {"Rename", ConflictPolicy::AutoRename},
+        {"Ask", ConflictPolicy::Ask},               {"Newer", ConflictPolicy::Newer},
+        {"Older", ConflictPolicy::Older},
+    };
+    for (const auto& [key, candidate] : entries)
+    {
+        if (name.compare(QLatin1String(key), Qt::CaseInsensitive) == 0)
+        {
+            return candidate;
+        }
+    }
+    return std::nullopt;
 }
 
 QString operationStatusName(OperationStatus status)
@@ -60,6 +129,350 @@ QString operationStatusName(OperationStatus status)
     return {};
 }
 
+bool isFinishedStatus(OperationStatus status) noexcept
+{
+    return status == OperationStatus::Succeeded || status == OperationStatus::Failed ||
+           status == OperationStatus::Cancelled;
+}
+
+QJsonObject timesToJson(const win::FileTimesSpec& times)
+{
+    const auto millis = [](const std::optional<QDateTime>& value) -> qint64 {
+        return value.has_value() ? value->toMSecsSinceEpoch() : -1;
+    };
+    QJsonObject object;
+    object.insert(QStringLiteral("createdMs"), millis(times.created));
+    object.insert(QStringLiteral("modifiedMs"), millis(times.modified));
+    object.insert(QStringLiteral("accessedMs"), millis(times.accessed));
+    return object;
+}
+
+win::FileTimesSpec timesFromJson(const QJsonValue& value)
+{
+    win::FileTimesSpec times;
+    if (!value.isObject())
+    {
+        return times;
+    }
+    const QJsonObject object = value.toObject();
+    const auto fromMillis = [&object](const char* key) -> std::optional<QDateTime> {
+        const auto it = object.find(QLatin1String(key));
+        if (it == object.end())
+        {
+            return std::nullopt;
+        }
+        const qint64 millis = it.value().toVariant().toLongLong();
+        if (millis == -1)
+        {
+            return std::nullopt;
+        }
+        const QDateTime dateTime = QDateTime::fromMSecsSinceEpoch(millis, QTimeZone::utc());
+        if (!dateTime.isValid())
+        {
+            return std::nullopt;
+        }
+        return dateTime;
+    };
+    times.created = fromMillis("createdMs");
+    times.modified = fromMillis("modifiedMs");
+    times.accessed = fromMillis("accessedMs");
+    return times;
+}
+
+QJsonArray jsonStringArray(const QStringList& values)
+{
+    QJsonArray array;
+    for (const QString& value : values)
+    {
+        array.append(value);
+    }
+    return array;
+}
+
+QStringList stringListFromJson(const QJsonValue& value)
+{
+    QStringList result;
+    if (value.isArray())
+    {
+        for (const QJsonValue& item : value.toArray())
+        {
+            if (item.isString())
+            {
+                result.append(item.toString());
+            }
+        }
+    }
+    else if (value.isString())
+    {
+        result.append(value.toString());
+    }
+    return result;
+}
+
+std::uint64_t jsonUInt64(const QJsonValue& value)
+{
+    if (value.isString())
+    {
+        return value.toString().toULongLong();
+    }
+    bool ok = false;
+    const unsigned long long result = value.toVariant().toULongLong(&ok);
+    return ok ? static_cast<std::uint64_t>(result) : 0;
+}
+
+QJsonObject requestToJson(const OperationRequest& request)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("type"), operationTypeName(request.type));
+    object.insert(QStringLiteral("sources"), jsonStringArray(request.sources));
+    object.insert(QStringLiteral("targetDirectory"), request.targetDirectory);
+    object.insert(QStringLiteral("conflictPolicy"), conflictPolicyName(request.conflictPolicy));
+
+    QJsonObject perSource;
+    for (auto it = request.perSourcePolicies.constBegin(); it != request.perSourcePolicies.constEnd(); ++it)
+    {
+        perSource.insert(it.key(), conflictPolicyName(it.value()));
+    }
+    object.insert(QStringLiteral("perSourcePolicies"), perSource);
+
+    object.insert(QStringLiteral("priority"), request.priority);
+    object.insert(QStringLiteral("maxRetries"), request.maxRetries);
+    object.insert(QStringLiteral("isUndo"), request.isUndo);
+    if (request.option <= static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()))
+    {
+        object.insert(QStringLiteral("option"), static_cast<qint64>(request.option));
+    }
+    else
+    {
+        object.insert(QStringLiteral("option"), QString::number(request.option));
+    }
+    object.insert(QStringLiteral("attributeSetMask"), static_cast<qint64>(request.attributeSetMask));
+    object.insert(QStringLiteral("attributeClearMask"), static_cast<qint64>(request.attributeClearMask));
+    object.insert(QStringLiteral("times"), timesToJson(request.times));
+    return object;
+}
+
+bool requestFromJson(const QJsonObject& object, OperationRequest& request)
+{
+    if (object.isEmpty())
+    {
+        return false;
+    }
+
+    const QJsonValue typeValue = object.value(QStringLiteral("type"));
+    if (typeValue.isDouble())
+    {
+        const int numeric = typeValue.toInt();
+        if (numeric < static_cast<int>(OperationType::Copy) || numeric > static_cast<int>(OperationType::SetAttributes))
+        {
+            return false;
+        }
+        request.type = static_cast<OperationType>(numeric);
+    }
+    else
+    {
+        const auto type = operationTypeFromName(typeValue.toString());
+        if (!type)
+        {
+            return false;
+        }
+        request.type = *type;
+    }
+
+    request.sources = stringListFromJson(object.value(QStringLiteral("sources")));
+    request.targetDirectory = object.value(QStringLiteral("targetDirectory")).toString();
+    if (const auto policy = conflictPolicyFromName(object.value(QStringLiteral("conflictPolicy")).toString()))
+    {
+        request.conflictPolicy = *policy;
+    }
+
+    request.perSourcePolicies.clear();
+    const QJsonObject perSource = object.value(QStringLiteral("perSourcePolicies")).toObject();
+    for (auto it = perSource.constBegin(); it != perSource.constEnd(); ++it)
+    {
+        if (const auto policy = conflictPolicyFromName(it.value().toString()))
+        {
+            request.perSourcePolicies.insert(it.key(), *policy);
+        }
+    }
+
+    request.priority = object.value(QStringLiteral("priority")).toInt();
+    request.maxRetries =
+        object.contains(QStringLiteral("maxRetries")) ? object.value(QStringLiteral("maxRetries")).toInt() : -1;
+    request.isUndo = object.value(QStringLiteral("isUndo")).toBool();
+    request.option = object.contains(QStringLiteral("option")) ? jsonUInt64(object.value(QStringLiteral("option"))) : 0;
+    request.attributeSetMask =
+        static_cast<std::uint32_t>(object.value(QStringLiteral("attributeSetMask")).toVariant().toUInt());
+    request.attributeClearMask =
+        static_cast<std::uint32_t>(object.value(QStringLiteral("attributeClearMask")).toVariant().toUInt());
+    request.times = timesFromJson(object.value(QStringLiteral("times")));
+    return true;
+}
+
+QJsonArray errorsToJson(const QList<OperationErrorInfo>& errors)
+{
+    QJsonArray array;
+    for (const OperationErrorInfo& error : errors)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("source"), error.source);
+        object.insert(QStringLiteral("message"), error.message);
+        object.insert(QStringLiteral("code"), static_cast<qint64>(error.code));
+        object.insert(QStringLiteral("attempts"), error.attempts);
+        array.append(object);
+    }
+    return array;
+}
+
+QList<OperationErrorInfo> errorsFromJson(const QJsonValue& value)
+{
+    QList<OperationErrorInfo> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (item.isString())
+        {
+            result.append(OperationErrorInfo{{}, item.toString(), 0, 1});
+        }
+        else if (item.isObject())
+        {
+            const QJsonObject object = item.toObject();
+            OperationErrorInfo error;
+            error.source = object.value(QStringLiteral("source")).toString();
+            error.message = object.value(QStringLiteral("message")).toString();
+            error.code = static_cast<unsigned long>(object.value(QStringLiteral("code")).toVariant().toLongLong());
+            error.attempts = object.value(QStringLiteral("attempts")).toInt();
+            result.append(error);
+        }
+    }
+    return result;
+}
+
+QJsonObject journalToJson(const Operation* operation)
+{
+    QJsonObject journal;
+    journal.insert(QStringLiteral("createdTargets"), jsonStringArray(operation->undoCreatedTargets()));
+
+    QJsonArray movedPairs;
+    for (const auto& [source, target] : operation->undoMovedPairs())
+    {
+        QJsonObject pair;
+        pair.insert(QStringLiteral("source"), source);
+        pair.insert(QStringLiteral("target"), target);
+        movedPairs.append(pair);
+    }
+    journal.insert(QStringLiteral("movedPairs"), movedPairs);
+    journal.insert(QStringLiteral("createdDirectories"), jsonStringArray(operation->undoCreatedDirectories()));
+
+    QJsonArray recycleRecords;
+    for (const UndoRecycleRecord& record : operation->undoRecycleRecords())
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("originalPath"), record.originalPath);
+        object.insert(QStringLiteral("parsingName"), record.parsingName);
+        recycleRecords.append(object);
+    }
+    journal.insert(QStringLiteral("recycleRecords"), recycleRecords);
+
+    QJsonArray attributeRecords;
+    for (const UndoAttributeRecord& record : operation->undoAttributeRecords())
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("path"), record.path);
+        object.insert(QStringLiteral("attributes"), static_cast<qint64>(record.attributes));
+        object.insert(QStringLiteral("times"), timesToJson(record.times));
+        attributeRecords.append(object);
+    }
+    journal.insert(QStringLiteral("attributeRecords"), attributeRecords);
+    return journal;
+}
+
+QList<QPair<QString, QString>> movedPairsFromJson(const QJsonValue& value)
+{
+    QList<QPair<QString, QString>> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (item.isObject())
+        {
+            const QJsonObject object = item.toObject();
+            result.append(qMakePair(object.value(QStringLiteral("source")).toString(),
+                                    object.value(QStringLiteral("target")).toString()));
+        }
+        else if (item.isArray() && item.toArray().size() == 2)
+        {
+            result.append(qMakePair(item.toArray().at(0).toString(), item.toArray().at(1).toString()));
+        }
+    }
+    return result;
+}
+
+QList<UndoRecycleRecord> recycleRecordsFromJson(const QJsonValue& value)
+{
+    QList<UndoRecycleRecord> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (item.isObject())
+        {
+            const QJsonObject object = item.toObject();
+            result.append(UndoRecycleRecord{object.value(QStringLiteral("originalPath")).toString(),
+                                            object.value(QStringLiteral("parsingName")).toString()});
+        }
+        else if (item.isString())
+        {
+            result.append(UndoRecycleRecord{item.toString(), QString()});
+        }
+    }
+    return result;
+}
+
+QList<UndoAttributeRecord> attributeRecordsFromJson(const QJsonValue& value)
+{
+    QList<UndoAttributeRecord> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (!item.isObject())
+        {
+            continue;
+        }
+        const QJsonObject object = item.toObject();
+        UndoAttributeRecord record;
+        record.path = object.value(QStringLiteral("path")).toString();
+        if (record.path.isEmpty())
+        {
+            record.path = object.value(QStringLiteral("source")).toString();
+        }
+        record.attributes = static_cast<std::uint32_t>(object.value(QStringLiteral("attributes")).toVariant().toUInt());
+        record.times = timesFromJson(object.value(QStringLiteral("times")));
+        result.append(record);
+    }
+    return result;
+}
+
+// RAII reset for the snapshot reentrancy flag (see saveQueueSnapshot).
+struct SnapshotGuard
+{
+    std::atomic<bool>& flag;
+    explicit SnapshotGuard(std::atomic<bool>& value) : flag(value) {}
+    ~SnapshotGuard() { flag.store(false, std::memory_order_release); }
+    SnapshotGuard(const SnapshotGuard&) = delete;
+    SnapshotGuard& operator=(const SnapshotGuard&) = delete;
+};
+
 // Serializes history writes: operations can finish on several worker threads.
 std::mutex& historyMutex()
 {
@@ -72,6 +485,12 @@ qsizetype& historyLineCount()
 {
     static qsizetype count = -1;
     return count;
+}
+
+QString& historyTrackedPath()
+{
+    static QString path;
+    return path;
 }
 
 qsizetype countHistoryLines(const QString& path)
@@ -117,18 +536,39 @@ void trimHistoryFile(const QString& path)
 
 // Runs on the worker thread that finished the operation, so the UI thread
 // never touches the log file.
-void appendHistoryRecord(const Operation* operation)
+void appendHistoryRecord(const Operation* operation, const QString& path)
 {
+    if (path.isEmpty())
+    {
+        return;
+    }
+    const OperationRequest& request = operation->request();
+
     QJsonObject record;
     record.insert(QStringLiteral("timestamp"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
-    record.insert(QStringLiteral("type"), operationTypeName(operation->request().type));
+    record.insert(QStringLiteral("type"), operationTypeName(request.type));
     record.insert(QStringLiteral("title"), operation->title());
     record.insert(QStringLiteral("status"), operationStatusName(operation->status()));
-    record.insert(QStringLiteral("errors"), static_cast<int>(operation->errors().size()));
-    record.insert(QStringLiteral("sources"), static_cast<int>(operation->request().sources.size()));
+
+    const QStringList errorTexts = operation->errors();
+    record.insert(QStringLiteral("errors"), static_cast<int>(errorTexts.size()));
+    record.insert(QStringLiteral("errorTexts"), jsonStringArray(errorTexts));
+
+    QStringList sources = request.sources;
+    if (sources.size() > 100)
+    {
+        sources = sources.mid(0, 100);
+    }
+    record.insert(QStringLiteral("sources"), jsonStringArray(sources));
+    record.insert(QStringLiteral("targetDirectory"), request.targetDirectory);
+    record.insert(QStringLiteral("request"), requestToJson(request));
 
     const std::lock_guard lock(historyMutex());
-    const QString path = OperationQueue::historyFilePath();
+    if (historyLineCount() < 0 || historyTrackedPath() != path)
+    {
+        historyLineCount() = countHistoryLines(path);
+        historyTrackedPath() = path;
+    }
     QDir().mkpath(QFileInfo(path).absolutePath());
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append))
@@ -140,10 +580,6 @@ void appendHistoryRecord(const Operation* operation)
     file.write(line);
     file.close();
 
-    if (historyLineCount() < 0)
-    {
-        historyLineCount() = countHistoryLines(path);
-    }
     ++historyLineCount();
     if (historyLineCount() > maxHistoryLines)
     {
@@ -151,18 +587,14 @@ void appendHistoryRecord(const Operation* operation)
     }
 }
 
-bool isFinishedStatus(OperationStatus status) noexcept
-{
-    return status == OperationStatus::Succeeded || status == OperationStatus::Failed ||
-           status == OperationStatus::Cancelled;
-}
-
 } // namespace
 
 OperationQueue::OperationQueue(QObject* parent)
     : QObject(parent)
 {
-    m_pool.setMaxThreadCount(2);
+    const int maxParallel = maxParallelFromSettings();
+    m_maxParallel.store(maxParallel, std::memory_order_relaxed);
+    m_pool.setMaxThreadCount(maxParallel);
 }
 
 OperationQueue::~OperationQueue()
@@ -177,21 +609,49 @@ OperationQueue::~OperationQueue()
 
 Operation* OperationQueue::enqueue(OperationRequest request)
 {
+    return enqueueInternal(std::move(request));
+}
+
+Operation* OperationQueue::enqueueInternal(OperationRequest request,
+                                           const std::function<void(Operation*)>& configure,
+                                           bool pausedBeforeStart)
+{
     auto* operation = new Operation(std::move(request), this);
+    operation->setSequenceNumber(m_nextSequence.fetch_add(1, std::memory_order_relaxed));
 
     // Direct connection: the history record is written on the worker thread
     // before the UI thread handles the finished signal.
-    connect(operation, &Operation::finished, operation, [operation] { appendHistoryRecord(operation); },
+    connect(operation, &Operation::finished, operation,
+            [this, operation] { appendHistoryRecord(operation, effectiveHistoryFilePath()); },
             Qt::DirectConnection);
     connect(operation, &Operation::progressChanged, this, [this, operation] { emit operationUpdated(operation); });
+    // Queued: statusChanged is emitted from worker threads, but the snapshot
+    // must be written from the queue's own thread so m_operations is stable.
+    connect(operation, &Operation::statusChanged, this,
+            [this, operation] {
+                emit operationUpdated(operation);
+                saveQueueSnapshot();
+            },
+            Qt::QueuedConnection);
     connect(operation, &Operation::finished, this, [this, operation] {
+        m_dispatched.remove(operation);
         emit operationFinished(operation);
         pruneFinished();
+        saveQueueSnapshot();
         startQueued();
     });
 
     m_operations.append(operation);
+    if (configure)
+    {
+        configure(operation);
+    }
+    if (pausedBeforeStart)
+    {
+        operation->setPaused(true);
+    }
     emit operationAdded(operation);
+    saveQueueSnapshot();
     startQueued();
     return operation;
 }
@@ -220,6 +680,7 @@ void OperationQueue::clearFinished()
     {
         if (isFinishedStatus(m_operations.at(index)->status()))
         {
+            m_dispatched.remove(m_operations.at(index));
             m_operations.at(index)->deleteLater();
             m_operations.removeAt(index);
         }
@@ -227,10 +688,223 @@ void OperationQueue::clearFinished()
     emit operationsCleared();
 }
 
+int OperationQueue::maxParallelFromSettings()
+{
+    const int value = Settings::instance().value(QStringLiteral("operations/maxParallel"), 2).toInt();
+    return std::clamp(value, 1, 16);
+}
+
+void OperationQueue::setMaxParallelOperations(int maxParallel)
+{
+    const int clamped = std::clamp(maxParallel, 1, 16);
+    m_maxParallel.store(clamped, std::memory_order_relaxed);
+    m_pool.setMaxThreadCount(clamped);
+    startQueued();
+}
+
+int OperationQueue::maxParallelOperations() const
+{
+    return m_maxParallel.load(std::memory_order_relaxed);
+}
+
+void OperationQueue::setOperationPriority(Operation* operation, int priority)
+{
+    if (operation == nullptr)
+    {
+        return;
+    }
+    operation->setPriority(priority);
+    emit operationReordered(operation);
+    emit operationUpdated(operation);
+    saveQueueSnapshot();
+    startQueued();
+}
+
+Operation* OperationQueue::retryOperation(Operation* operation)
+{
+    if (operation == nullptr || operation->status() != OperationStatus::Failed)
+    {
+        return nullptr;
+    }
+
+    OperationRequest request = operation->request();
+    QStringList retrySources;
+    QSet<QString> seen;
+    for (const OperationErrorInfo& error : operation->structuredErrors())
+    {
+        if (!error.source.isEmpty() && !seen.contains(error.source) && QFileInfo::exists(error.source))
+        {
+            seen.insert(error.source);
+            retrySources.append(error.source);
+        }
+    }
+    if (!retrySources.isEmpty())
+    {
+        request.sources = retrySources;
+    }
+    request.isUndo = false;
+    return enqueue(std::move(request));
+}
+
 QString OperationQueue::historyFilePath()
 {
     const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     return QDir(directory).filePath(QStringLiteral("operations-history.jsonl"));
+}
+
+void OperationQueue::setHistoryFilePath(QString path)
+{
+    const std::lock_guard lock(m_overrideMutex);
+    m_historyFilePathOverride = std::move(path);
+}
+
+QString OperationQueue::effectiveHistoryFilePath() const
+{
+    {
+        const std::lock_guard lock(m_overrideMutex);
+        if (!m_historyFilePathOverride.isEmpty())
+        {
+            return m_historyFilePathOverride;
+        }
+    }
+    return historyFilePath();
+}
+
+QString OperationQueue::queueSnapshotPath()
+{
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    return QDir(directory).filePath(QStringLiteral("operations-queue.json"));
+}
+
+void OperationQueue::setQueueSnapshotPath(QString path)
+{
+    const std::lock_guard lock(m_overrideMutex);
+    m_snapshotPathOverride = std::move(path);
+    m_snapshotPathOverrideSet = true;
+}
+
+QString OperationQueue::effectiveSnapshotPath() const
+{
+    {
+        const std::lock_guard lock(m_overrideMutex);
+        if (m_snapshotPathOverrideSet)
+        {
+            return m_snapshotPathOverride;
+        }
+    }
+    return queueSnapshotPath();
+}
+
+void OperationQueue::saveQueueSnapshot() const
+{
+    if (m_savingSnapshot.exchange(true, std::memory_order_acq_rel))
+    {
+        return; // a snapshot write is already in progress on another stack
+    }
+    const SnapshotGuard guard(m_savingSnapshot);
+    const std::lock_guard lock(m_snapshotMutex);
+
+    const QString path = effectiveSnapshotPath();
+    if (path.isEmpty())
+    {
+        return; // persistence disabled for this queue instance
+    }
+
+    QJsonArray array;
+    for (const Operation* operation : m_operations)
+    {
+        const OperationStatus status = operation->status();
+        if (isFinishedStatus(status))
+        {
+            continue;
+        }
+        QJsonObject entry;
+        entry.insert(QStringLiteral("request"), requestToJson(operation->request()));
+        entry.insert(QStringLiteral("status"), operationStatusName(status));
+        entry.insert(QStringLiteral("completedSources"), jsonStringArray(operation->completedSources()));
+        entry.insert(QStringLiteral("journal"), journalToJson(operation));
+        entry.insert(QStringLiteral("errors"), errorsToJson(operation->structuredErrors()));
+        array.append(entry);
+    }
+
+    const QString directory = QFileInfo(path).absolutePath();
+    if (!directory.isEmpty())
+    {
+        QDir().mkpath(directory);
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+    {
+        return;
+    }
+    file.write(QJsonDocument(array).toJson(QJsonDocument::Compact));
+    file.commit();
+}
+
+int OperationQueue::restoreQueueSnapshot()
+{
+    const QString path = effectiveSnapshotPath();
+    if (path.isEmpty())
+    {
+        return 0;
+    }
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return 0;
+    }
+    const QByteArray data = file.readAll();
+    file.close();
+    if (data.isEmpty())
+    {
+        return 0;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isArray())
+    {
+        return 0;
+    }
+
+    int restored = 0;
+    for (const QJsonValue& value : document.array())
+    {
+        if (!value.isObject())
+        {
+            continue;
+        }
+        const QJsonObject entry = value.toObject();
+        OperationRequest request;
+        if (!requestFromJson(entry.value(QStringLiteral("request")).toObject(), request))
+        {
+            continue;
+        }
+
+        const QStringList completedSources = stringListFromJson(entry.value(QStringLiteral("completedSources")));
+        const QJsonObject journal = entry.value(QStringLiteral("journal")).toObject();
+        const QStringList createdTargets = stringListFromJson(journal.value(QStringLiteral("createdTargets")));
+        const auto movedPairs = movedPairsFromJson(journal.value(QStringLiteral("movedPairs")));
+        const QStringList createdDirectories = stringListFromJson(journal.value(QStringLiteral("createdDirectories")));
+        const auto recycleRecords = recycleRecordsFromJson(journal.value(QStringLiteral("recycleRecords")));
+        const auto attributeRecords = attributeRecordsFromJson(journal.value(QStringLiteral("attributeRecords")));
+        const auto errors = errorsFromJson(entry.value(QStringLiteral("errors")));
+
+        // Restored operations are loaded paused: their completed sources and
+        // undo journal are applied before the worker is allowed to start.
+        enqueueInternal(request,
+                        [&completedSources, &createdTargets, &movedPairs, &createdDirectories, &recycleRecords,
+                         &attributeRecords, &errors](Operation* operation) {
+                            operation->setCompletedSources(completedSources);
+                            operation->restoreUndoJournal(createdTargets, movedPairs, createdDirectories,
+                                                          recycleRecords, attributeRecords);
+                            operation->restoreErrors(errors);
+                        },
+                        true);
+        ++restored;
+    }
+    return restored;
 }
 
 void OperationQueue::pruneFinished()
@@ -253,6 +927,7 @@ void OperationQueue::pruneFinished()
     {
         if (isFinishedStatus(m_operations.at(index)->status()))
         {
+            m_dispatched.remove(m_operations.at(index));
             m_operations.at(index)->deleteLater();
             m_operations.removeAt(index);
             --finished;
@@ -271,26 +946,64 @@ void OperationQueue::pruneFinished()
 
 void OperationQueue::startQueued()
 {
-    int running = 0;
-    for (const Operation* operation : m_operations)
+    // Drop dispatched entries whose operations finished before their finished
+    // handler had a chance to remove them.
+    for (auto it = m_dispatched.begin(); it != m_dispatched.end();)
     {
-        if (operation->status() == OperationStatus::Running)
+        Operation* operation = *it;
+        if (!m_operations.contains(operation) || isFinishedStatus(operation->status()))
         {
-            ++running;
+            it = m_dispatched.erase(it);
+        }
+        else
+        {
+            ++it;
         }
     }
 
+    int occupied = m_dispatched.size();
     for (Operation* operation : m_operations)
     {
-        if (running >= m_pool.maxThreadCount())
+        const OperationStatus status = operation->status();
+        if ((status == OperationStatus::Running || status == OperationStatus::Paused) && !m_dispatched.contains(operation))
+        {
+            ++occupied;
+        }
+    }
+
+    const int limit = std::max(1, m_maxParallel.load(std::memory_order_relaxed));
+    if (occupied >= limit)
+    {
+        return;
+    }
+
+    QList<Operation*> candidates;
+    for (Operation* operation : m_operations)
+    {
+        if (operation->status() == OperationStatus::Queued && !m_dispatched.contains(operation))
+        {
+            candidates.append(operation);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Operation* left, const Operation* right) {
+        const int leftPriority = left->request().priority;
+        const int rightPriority = right->request().priority;
+        if (leftPriority != rightPriority)
+        {
+            return leftPriority > rightPriority;
+        }
+        return left->sequenceNumber() < right->sequenceNumber();
+    });
+
+    for (Operation* operation : candidates)
+    {
+        if (occupied >= limit)
         {
             break;
         }
-        if (operation->status() == OperationStatus::Queued)
-        {
-            ++running;
-            m_pool.start([operation] { operation->run(); });
-        }
+        m_dispatched.insert(operation);
+        ++occupied;
+        m_pool.start([operation] { operation->run(); });
     }
 }
 

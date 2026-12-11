@@ -98,13 +98,56 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
             operation->requestCancel();
         }
     });
+    auto* retryButton = new QPushButton(tr("Retry"), this);
+    connect(retryButton, &QPushButton::clicked, this, [selectedOperation, this] {
+        if (Operation* operation = selectedOperation())
+        {
+            m_queue->retryOperation(operation);
+        }
+    });
+    const auto bumpPriority = [selectedOperation, this](int delta) {
+        if (Operation* operation = selectedOperation())
+        {
+            m_queue->setOperationPriority(operation, operation->request().priority + delta);
+        }
+    };
+    auto* priorityUpButton = new QPushButton(tr("Priority +"), this);
+    connect(priorityUpButton, &QPushButton::clicked, this, [bumpPriority] { bumpPriority(1); });
+    auto* priorityDownButton = new QPushButton(tr("Priority −"), this);
+    connect(priorityDownButton, &QPushButton::clicked, this, [bumpPriority] { bumpPriority(-1); });
+    auto* pauseAllButton = new QPushButton(tr("Pause All"), this);
+    connect(pauseAllButton, &QPushButton::clicked, this, [this] {
+        for (Operation* operation : m_queue->operations())
+        {
+            const OperationStatus status = operation->status();
+            if (status == OperationStatus::Queued || status == OperationStatus::Running)
+            {
+                operation->setPaused(true);
+            }
+        }
+    });
+    auto* resumeAllButton = new QPushButton(tr("Resume All"), this);
+    connect(resumeAllButton, &QPushButton::clicked, this, [this] {
+        for (Operation* operation : m_queue->operations())
+        {
+            if (operation->status() == OperationStatus::Paused)
+            {
+                operation->setPaused(false);
+            }
+        }
+    });
 
     auto* toolbar = new QHBoxLayout();
     toolbar->setContentsMargins(0, 0, 0, 0);
     toolbar->addWidget(m_undoButton);
     toolbar->addWidget(pauseButton);
     toolbar->addWidget(resumeButton);
+    toolbar->addWidget(pauseAllButton);
+    toolbar->addWidget(resumeAllButton);
     toolbar->addWidget(cancelButton);
+    toolbar->addWidget(retryButton);
+    toolbar->addWidget(priorityUpButton);
+    toolbar->addWidget(priorityDownButton);
     toolbar->addWidget(clearButton);
     toolbar->addStretch(1);
 
@@ -122,6 +165,9 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     m_view->setColumnWidth(OperationsModel::ProgressColumn, 160);
     m_view->setColumnWidth(OperationsModel::StatusColumn, 110);
     m_view->setColumnWidth(OperationsModel::SpeedColumn, 110);
+    m_view->setColumnWidth(OperationsModel::PriorityColumn, 70);
+    m_view->setColumnWidth(OperationsModel::FileColumn, 260);
+    m_view->setColumnWidth(OperationsModel::EtaColumn, 90);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(4, 4, 4, 4);

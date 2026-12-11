@@ -30,6 +30,11 @@ private:
     QCheckBox* m_showHiddenCheck = nullptr;
     QCheckBox* m_confirmDeleteCheck = nullptr;
     QLineEdit* m_previewCommandEdit = nullptr;
+    QSpinBox* m_maxParallelSpin = nullptr;
+    QSpinBox* m_retryCountSpin = nullptr;
+    QSpinBox* m_retryDelaySpin = nullptr;
+    QComboBox* m_conflictPolicyCombo = nullptr;
+    QCheckBox* m_verifyAfterCopyCheck = nullptr;
 };
 
 } // namespace fc

@@ -114,7 +114,9 @@ using ArchiveResult = std::expected<ArchiveListing, QString>;
 class FileTableView final : public QTableView
 {
 public:
-    using DropHandler = std::function<void(const QMimeData*, Qt::DropAction)>;
+    // The row is the drop target row (-1 for empty space); the owner resolves
+    // a folder under the cursor into the target directory.
+    using DropHandler = std::function<void(const QMimeData*, Qt::DropAction, int)>;
 
     explicit FileTableView(QWidget* parent = nullptr)
         : QTableView(parent)
@@ -154,7 +156,8 @@ protected:
     {
         if (event->mimeData()->hasUrls() && m_dropHandler)
         {
-            m_dropHandler(event->mimeData(), event->proposedAction());
+            const int row = indexAt(event->position().toPoint()).row();
+            m_dropHandler(event->mimeData(), event->proposedAction(), row);
             event->acceptProposedAction();
             return;
         }
@@ -200,6 +203,60 @@ private:
     DropHandler m_dropHandler;
     QString m_typeAhead;
     QTimer m_typeAheadTimer;
+};
+
+// List/icon view with the same external-drop behaviour as FileTableView, so
+// drag-and-drop also works outside Details mode.
+class FileListView final : public QListView
+{
+public:
+    using DropHandler = FileTableView::DropHandler;
+
+    explicit FileListView(QWidget* parent = nullptr)
+        : QListView(parent)
+    {
+    }
+
+    void setDropHandler(DropHandler handler)
+    {
+        m_dropHandler = std::move(handler);
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasUrls())
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QListView::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasUrls())
+        {
+            event->acceptProposedAction();
+            return;
+        }
+        QListView::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (event->mimeData()->hasUrls() && m_dropHandler)
+        {
+            const int row = indexAt(event->position().toPoint()).row();
+            m_dropHandler(event->mimeData(), event->proposedAction(), row);
+            event->acceptProposedAction();
+            return;
+        }
+        QListView::dropEvent(event);
+    }
+
+private:
+    DropHandler m_dropHandler;
 };
 
 } // namespace
@@ -323,7 +380,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     tableView->setDropIndicatorShown(true);
     tableView->setDragDropMode(QAbstractItemView::DragDrop);
     tableView->setDefaultDropAction(Qt::MoveAction);
-    tableView->setDropHandler([this](const QMimeData* mimeData, Qt::DropAction action) {
+    const auto handleExternalDrop = [this](const QMimeData* mimeData, Qt::DropAction action, int row) {
         QStringList sources;
         for (const QUrl& url : mimeData->urls())
         {
@@ -332,16 +389,29 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 sources.append(QDir::fromNativeSeparators(url.toLocalFile()));
             }
         }
-        if (!sources.isEmpty())
+        if (sources.isEmpty())
         {
-            emit dropRequested(sources, m_currentPath, action == Qt::MoveAction);
+            return;
         }
-    });
+        // Dropping onto a folder targets that folder, not the panel directory.
+        QString targetDirectory = m_currentPath;
+        if (row >= 0)
+        {
+            const QModelIndex index = m_model->index(row, 0);
+            if (const Entry* entry = m_model->entryAt(index); entry != nullptr && entry->isDirectory())
+            {
+                targetDirectory = joinPath(m_currentPath, m_model->nameView(index).toString());
+            }
+        }
+        emit dropRequested(sources, targetDirectory, action == Qt::MoveAction);
+    };
+    tableView->setDropHandler(handleExternalDrop);
 
     m_tree = new DirectoryTree(this);
     m_tree->hide();
 
-    m_listView = new QListView(this);
+    auto* listView = new FileListView(this);
+    m_listView = listView;
     m_listView->setModel(m_model);
     m_listView->setSelectionModel(m_view->selectionModel());
     m_listView->setItemDelegate(m_view->itemDelegate());
@@ -349,6 +419,11 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_listView->setUniformItemSizes(true);
     m_listView->setWordWrap(false);
     m_listView->setContextMenuPolicy(Qt::CustomContextMenu);
+    listView->setDragEnabled(true);
+    listView->setAcceptDrops(true);
+    listView->setDragDropMode(QAbstractItemView::DragDrop);
+    listView->setDefaultDropAction(Qt::MoveAction);
+    listView->setDropHandler(handleExternalDrop);
 
     m_viewStack = new QStackedWidget(this);
     m_viewStack->addWidget(m_view);

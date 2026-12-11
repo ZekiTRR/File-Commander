@@ -4,7 +4,12 @@
 
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QThreadPool>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
 
 namespace fc {
 
@@ -30,26 +35,66 @@ public:
 
     void clearFinished();
 
+    // Parallelism for the pool, from operations/maxParallel (default 2, 1..16).
+    [[nodiscard]] static int maxParallelFromSettings();
+    void setMaxParallelOperations(int maxParallel);
+    [[nodiscard]] int maxParallelOperations() const;
+
+    // Re-prioritizes a queued operation and starts waiting work if a slot is free.
+    void setOperationPriority(Operation* operation, int priority);
+    // Enqueues a fresh copy of a failed operation (sources that still have a
+    // recorded error and still exist are retried). Nullptr unless Failed.
+    Operation* retryOperation(Operation* operation);
+
+    // Queue snapshot persisted across restarts (unfinished operations only).
+    [[nodiscard]] static QString queueSnapshotPath();
+    // Overrides the snapshot location for this queue. An empty path disables
+    // persistence for this instance (secondary windows must not own it).
+    void setQueueSnapshotPath(QString path);
+    void saveQueueSnapshot() const;
+    // Restores unfinished operations from the snapshot, paused, and returns
+    // how many were restored. A missing or corrupt file restores nothing.
+    int restoreQueueSnapshot();
+
     // JSONL log with one record per finished operation.
     [[nodiscard]] static QString historyFilePath();
+    // Overrides the history location for this queue (empty restores the default).
+    void setHistoryFilePath(QString path);
 
 signals:
     void operationAdded(Operation* operation);
     void operationUpdated(Operation* operation);
     void operationFinished(Operation* operation);
+    void operationReordered(Operation* operation);
 
     // Emitted when finished operations are removed from the queue (explicit
     // clear or automatic pruning); holders must drop their Operation pointers.
     void operationsCleared();
 
 private:
+    Operation* enqueueInternal(OperationRequest request,
+                               const std::function<void(Operation*)>& configure = {},
+                               bool pausedBeforeStart = false);
     void startQueued();
     void pruneFinished();
+    [[nodiscard]] QString effectiveSnapshotPath() const;
+    [[nodiscard]] QString effectiveHistoryFilePath() const;
 
     static constexpr qsizetype maxFinishedOperations = 50;
 
     QThreadPool m_pool;
     QList<Operation*> m_operations;
+    // Operations handed to the pool (already Running/Paused, or dispatched but
+    // not yet scheduled by a pool thread). Guards the concurrency limit.
+    QSet<Operation*> m_dispatched;
+    std::atomic<int> m_maxParallel{2};
+    std::atomic<qint64> m_nextSequence{1};
+    mutable std::mutex m_snapshotMutex;
+    mutable std::atomic<bool> m_savingSnapshot{false};
+    mutable std::mutex m_overrideMutex;
+    QString m_snapshotPathOverride;
+    bool m_snapshotPathOverrideSet = false;
+    QString m_historyFilePathOverride;
 };
 
 } // namespace fc

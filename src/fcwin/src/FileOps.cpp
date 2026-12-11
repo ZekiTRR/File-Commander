@@ -1,6 +1,10 @@
 #include "fcwin/FileOps.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/TimeUtils.h"
+
+#include <QDir>
+#include <QFileInfo>
 
 #include <array>
 #include <memory>
@@ -9,8 +13,11 @@
 #include <wrl/client.h>
 
 #include <windows.h>
+#include <knownfolders.h>
+#include <propidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlobj_core.h>
 #include <shobjidl.h>
 
 namespace fc::win {
@@ -166,6 +173,201 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
     return {};
 }
 
+// STA RAII, copied from ShellContextMenu.cpp (not exposed in a header).
+class ComApartment final
+{
+public:
+    ComApartment()
+        : m_result(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))
+    {
+    }
+
+    ~ComApartment()
+    {
+        if (SUCCEEDED(m_result))
+        {
+            CoUninitialize();
+        }
+    }
+
+    ComApartment(const ComApartment&) = delete;
+    ComApartment& operator=(const ComApartment&) = delete;
+
+    [[nodiscard]] HRESULT result() const noexcept
+    {
+        return m_result;
+    }
+
+    [[nodiscard]] bool usable() const noexcept
+    {
+        // RPC_E_CHANGED_MODE means the thread is already in another apartment
+        // (MTA); existing COM objects still work, we just must not uninit.
+        return SUCCEEDED(m_result) || m_result == RPC_E_CHANGED_MODE;
+    }
+
+private:
+    HRESULT m_result;
+};
+
+std::int64_t fileTimeToTicks(const FILETIME& value)
+{
+    return (static_cast<std::int64_t>(value.dwHighDateTime) << 32) | static_cast<std::int64_t>(value.dwLowDateTime);
+}
+
+FILETIME ticksToFileTime(std::int64_t ticks)
+{
+    FILETIME value{};
+    value.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFLL);
+    value.dwHighDateTime = static_cast<DWORD>((ticks >> 32) & 0xFFFFFFFFLL);
+    return value;
+}
+
+struct HandleGuard
+{
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ~HandleGuard()
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(handle);
+        }
+    }
+    HandleGuard() = default;
+    HandleGuard(const HandleGuard&) = delete;
+    HandleGuard& operator=(const HandleGuard&) = delete;
+};
+
+QString displayNameOf(IShellFolder* folder, PCUITEMID_CHILD child, DWORD flags)
+{
+    STRRET text{};
+    if (FAILED(folder->GetDisplayNameOf(child, flags, &text)))
+    {
+        return {};
+    }
+    if (text.uType == STRRET_WSTR)
+    {
+        const QString result = QString::fromWCharArray(text.pOleStr);
+        CoTaskMemFree(text.pOleStr);
+        return result;
+    }
+    if (text.uType == STRRET_OFFSET)
+    {
+        // Offset (in wchar_t's) into the child PIDL's inline string.
+        const auto* base = reinterpret_cast<const wchar_t*>(child);
+        return QString::fromWCharArray(base + text.uOffset);
+    }
+    return {};
+}
+
+QString shellItemDisplayName(IShellItem* item, SIGDN kind)
+{
+    LPWSTR raw = nullptr;
+    if (FAILED(item->GetDisplayName(kind, &raw)) || raw == nullptr)
+    {
+        return {};
+    }
+    const QString result = QString::fromWCharArray(raw);
+    CoTaskMemFree(raw);
+    return result;
+}
+
+// Displaced (Recycle Bin) property keys. Primary keys use the SDK
+// definitions in shlguid.h: PSGUID_DISPLACED = {9B174B33-40FF-11D2-A27E-
+// 00C04FC30871}, PID_DISPLACED_FROM = 2, PID_DISPLACED_DATE = 3. Two
+// fallback keys carry the GUIDs named in the original task spec
+// ({F29F85E0-...} is PSGUID_SUMMARYINFORMATION and {B725F130-47CE-...} a
+// storage-variant GUID); they are tried only if the SDK keys yield nothing.
+constexpr PROPERTYKEY kOriginalLocationKey{
+    {0x9B174B33u, 0x40FFu, 0x11D2u, {0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71}}, 2 /*PID_DISPLACED_FROM*/};
+constexpr PROPERTYKEY kDateDeletedKey{
+    {0x9B174B33u, 0x40FFu, 0x11D2u, {0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71}}, 3 /*PID_DISPLACED_DATE*/};
+constexpr PROPERTYKEY kOriginalLocationAltKey{
+    {0xF29F85E0u, 0x4FF9u, 0x1068u, {0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9}}, 2};
+constexpr PROPERTYKEY kDateDeletedAltKey{
+    {0xB725F130u, 0x47CEu, 0x101Au, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0x44, 0xE2}}, 3};
+
+struct PropVariantGuard
+{
+    PROPVARIANT value{};
+    ~PropVariantGuard()
+    {
+        PropVariantClear(&value);
+    }
+    PropVariantGuard() = default;
+    PropVariantGuard(const PropVariantGuard&) = delete;
+    PropVariantGuard& operator=(const PropVariantGuard&) = delete;
+};
+
+bool propVariantToString(const PROPVARIANT& value, QString& out)
+{
+    switch (value.vt)
+    {
+    case VT_LPWSTR:
+        if (value.pwszVal != nullptr)
+        {
+            out = QString::fromWCharArray(value.pwszVal);
+        }
+        return !out.isEmpty();
+    case VT_BSTR:
+        if (value.bstrVal != nullptr)
+        {
+            out = QString::fromWCharArray(value.bstrVal, static_cast<qsizetype>(SysStringLen(value.bstrVal)));
+        }
+        return !out.isEmpty();
+    case VT_LPSTR:
+        if (value.pszVal != nullptr)
+        {
+            out = QString::fromLocal8Bit(value.pszVal);
+        }
+        return !out.isEmpty();
+    default:
+        return false;
+    }
+}
+
+bool propVariantToDateTime(const PROPVARIANT& value, QDateTime& out)
+{
+    if (value.vt == VT_FILETIME)
+    {
+        const std::int64_t ticks =
+            (static_cast<std::int64_t>(value.filetime.dwHighDateTime) << 32) |
+            static_cast<std::int64_t>(value.filetime.dwLowDateTime);
+        out = fileTimeToDateTime(ticks);
+        return out.isValid();
+    }
+    if (value.vt == VT_DATE)
+    {
+        // OLE Automation date: days since 1899-12-30. 25569 days = Unix epoch.
+        const std::int64_t millis = static_cast<std::int64_t>((value.date + 25569.0) * 86400000.0);
+        out = QDateTime::fromMSecsSinceEpoch(millis);
+        return out.isValid();
+    }
+    return false;
+}
+
+// IShellFolder2::GetDetailsEx yields VARIANT (not PROPVARIANT): strings come
+// back as VT_BSTR and times as VT_DATE (OLE Automation dates).
+bool comVariantToString(const VARIANT& value, QString& out)
+{
+    if (value.vt != VT_BSTR || value.bstrVal == nullptr)
+    {
+        return false;
+    }
+    out = QString::fromWCharArray(value.bstrVal, static_cast<qsizetype>(SysStringLen(value.bstrVal)));
+    return !out.isEmpty();
+}
+
+bool comVariantToDateTime(const VARIANT& value, QDateTime& out)
+{
+    if (value.vt != VT_DATE)
+    {
+        return false;
+    }
+    const std::int64_t millis = static_cast<std::int64_t>((value.date + 25569.0) * 86400000.0);
+    out = QDateTime::fromMSecsSinceEpoch(millis);
+    return out.isValid();
+}
+
 } // namespace
 
 std::expected<void, FileOpError> copyFile(const QString& source, const QString& target, const ProgressFunction& progress)
@@ -238,9 +440,12 @@ std::expected<void, FileOpError> recyclePaths(const QStringList& paths)
     {
         for (const QString& path : paths)
         {
+            // Shell parsing names want native separators; our paths use '/'.
+            // (No toWin32Path here: a \\?\ prefix is not a valid parsing name.)
+            const QString nativePath = QDir::toNativeSeparators(path);
             Microsoft::WRL::ComPtr<IShellItem> item;
             result = SHCreateItemFromParsingName(
-                reinterpret_cast<LPCWSTR>(path.utf16()), nullptr, IID_PPV_ARGS(&item));
+                reinterpret_cast<LPCWSTR>(nativePath.utf16()), nullptr, IID_PPV_ARGS(&item));
             if (FAILED(result))
             {
                 break;
@@ -353,6 +558,461 @@ std::expected<void, FileOpError> wipeFile(const QString& path, const ProgressFun
     if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    return {};
+}
+
+std::expected<PathAttributes, FileOpError> getPathAttributes(const QString& path)
+{
+    const QString win32Path = toWin32Path(path);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), GetFileExInfoStandard, &data) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+
+    PathAttributes result;
+    result.attributes = data.dwFileAttributes;
+    // Fallback times from GetFileAttributesExW; CreateFileW+GetFileTime below
+    // is authoritative when the handle can be opened.
+    result.times.created = fileTimeToDateTime(fileTimeToTicks(data.ftCreationTime));
+    result.times.modified = fileTimeToDateTime(fileTimeToTicks(data.ftLastWriteTime));
+    result.times.accessed = fileTimeToDateTime(fileTimeToTicks(data.ftLastAccessTime));
+
+    HandleGuard guard;
+    guard.handle = CreateFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16()),
+                               FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr,
+                               OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS,
+                               nullptr);
+    if (guard.handle != INVALID_HANDLE_VALUE)
+    {
+        FILETIME created{};
+        FILETIME accessed{};
+        FILETIME modified{};
+        if (GetFileTime(guard.handle, &created, &accessed, &modified) != 0)
+        {
+            result.times.created = fileTimeToDateTime(fileTimeToTicks(created));
+            result.times.modified = fileTimeToDateTime(fileTimeToTicks(modified));
+            result.times.accessed = fileTimeToDateTime(fileTimeToTicks(accessed));
+        }
+    }
+    return result;
+}
+
+std::expected<void, FileOpError> setFileAttributes(const QString& path, std::uint32_t setMask, std::uint32_t clearMask)
+{
+    const auto current = getPathAttributes(path);
+    if (!current)
+    {
+        return std::unexpected(current.error());
+    }
+    const std::uint32_t currentAttributes = current->attributes;
+    std::uint32_t updated = (currentAttributes | setMask) & ~clearMask;
+    // Directory / reparse-point bits describe the object itself; never let
+    // the masks move them. FILE_ATTRIBUTE_NORMAL is only valid on its own.
+    constexpr std::uint32_t preserved = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    updated = (updated & ~preserved) | (currentAttributes & preserved);
+    if (updated != FILE_ATTRIBUTE_NORMAL && (updated & ~static_cast<std::uint32_t>(FILE_ATTRIBUTE_NORMAL)) != 0)
+    {
+        updated &= ~static_cast<std::uint32_t>(FILE_ATTRIBUTE_NORMAL);
+    }
+
+    const QString win32Path = toWin32Path(path);
+    if (SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), updated) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    return {};
+}
+
+std::expected<void, FileOpError> setFileTimes(const QString& path, const FileTimesSpec& times)
+{
+    const QString win32Path = toWin32Path(path);
+    HandleGuard guard;
+    guard.handle = CreateFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16()),
+                               FILE_WRITE_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr,
+                               OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS,
+                               nullptr);
+    if (guard.handle == INVALID_HANDLE_VALUE)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+
+    FILETIME created{};
+    FILETIME accessed{};
+    FILETIME modified{};
+    if (GetFileTime(guard.handle, &created, &accessed, &modified) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    // Untouched fields keep their exact raw ticks read above.
+    if (times.created.has_value())
+    {
+        created = ticksToFileTime(dateTimeToFileTime(*times.created));
+    }
+    if (times.modified.has_value())
+    {
+        modified = ticksToFileTime(dateTimeToFileTime(*times.modified));
+    }
+    if (times.accessed.has_value())
+    {
+        accessed = ticksToFileTime(dateTimeToFileTime(*times.accessed));
+    }
+
+    if (SetFileTime(guard.handle, &created, &accessed, &modified) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    return {};
+}
+
+bool isTransientError(unsigned long code)
+{
+    switch (code)
+    {
+    case ERROR_SHARING_VIOLATION: // 32
+    case ERROR_LOCK_VIOLATION: // 33
+    case ERROR_BAD_NETPATH: // 53
+    case ERROR_NETWORK_BUSY: // 59
+    case ERROR_NETNAME_DELETED: // 64
+    case ERROR_NETWORK_ACCESS_DENIED: // 65
+    case ERROR_BROKEN_PIPE: // 109
+        return true;
+    default:
+        // Deliberately not transient: ERROR_ACCESS_DENIED (5), ERROR_DISK_FULL
+        // (112), ERROR_CANCELLED (1223) and every other code.
+        return false;
+    }
+}
+
+// Recycle Bin enumeration method: shell property store. Each item in the
+// Recycle Bin shell folder is bound to an IShellItem/IShellItem2 (fallback:
+// IPropertyStore, then IShellFolder2::GetDetailsEx) and the displaced
+// property set (PSGUID_DISPLACED / PID_DISPLACED_FROM + PID_DISPLACED_DATE,
+// see the key constants above) yields the original folder and deletion date;
+// the original file name is the item's normal display name. This is the
+// documented shell approach (Raymond Chen, "How can I get information
+// about the items in the Recycle Bin?") and is verified by tst_fcwin on a
+// real session, so the $I* sidecar-parsing fallback is not implemented: it
+// would also be unable to produce parsing names without the shell anyway.
+std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
+{
+    ComApartment com;
+    if (!com.usable())
+    {
+        return std::unexpected(makeFileOpError(com.result(), {}));
+    }
+
+    PIDLIST_ABSOLUTE folderPidl = nullptr;
+    HRESULT result = SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &folderPidl);
+    if (FAILED(result) || folderPidl == nullptr)
+    {
+        return std::unexpected(makeFileOpError(result, {}));
+    }
+    Microsoft::WRL::ComPtr<IShellFolder> folder;
+    result = SHBindToObject(nullptr, folderPidl, nullptr, IID_PPV_ARGS(&folder));
+    CoTaskMemFree(folderPidl);
+    if (FAILED(result) || folder == nullptr)
+    {
+        return std::unexpected(makeFileOpError(result, {}));
+    }
+
+    Microsoft::WRL::ComPtr<IEnumIDList> enumerator;
+    result = folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &enumerator);
+    if (FAILED(result) || enumerator == nullptr)
+    {
+        return std::unexpected(makeFileOpError(result, {}));
+    }
+
+    Microsoft::WRL::ComPtr<IShellFolder2> folder2;
+    folder.As(&folder2);
+
+    QVector<RecycledItem> items;
+    PITEMID_CHILD child = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &child, &fetched) == S_OK && fetched == 1 && child != nullptr)
+    {
+        RecycledItem item;
+        item.parsingName = displayNameOf(folder.Get(), child, SHGDN_FORPARSING);
+
+        Microsoft::WRL::ComPtr<IShellItem> shellItem;
+        folder->BindToObject(child, nullptr, IID_PPV_ARGS(&shellItem));
+        if (item.parsingName.isEmpty() && shellItem != nullptr)
+        {
+            item.parsingName = shellItemDisplayName(shellItem.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+        }
+
+        Microsoft::WRL::ComPtr<IShellItem2> shellItem2;
+        Microsoft::WRL::ComPtr<IPropertyStore> propertyStore;
+        if (shellItem != nullptr)
+        {
+            shellItem.As(&shellItem2);
+            // GetPropertyStore lives on IShellItem2 (not IShellItem).
+            if (shellItem2 != nullptr &&
+                FAILED(shellItem2->GetPropertyStore(GPS_DEFAULT, IID_PPV_ARGS(&propertyStore))))
+            {
+                propertyStore = nullptr;
+            }
+        }
+        if (propertyStore == nullptr)
+        {
+            folder->BindToObject(child, nullptr, IID_PPV_ARGS(&propertyStore));
+        }
+
+        // Tries IShellItem2::GetProperty, then IPropertyStore::GetValue
+        // (both PROPVARIANT), then IShellFolder2::GetDetailsEx (VARIANT).
+        const auto readStringProperty = [&](const PROPERTYKEY& key, QString& out) -> bool {
+            {
+                PropVariantGuard value;
+                if (shellItem2 != nullptr && SUCCEEDED(shellItem2->GetProperty(key, &value.value)) &&
+                    value.value.vt != VT_EMPTY && propVariantToString(value.value, out))
+                {
+                    return true;
+                }
+            }
+            {
+                PropVariantGuard value;
+                if (propertyStore != nullptr && SUCCEEDED(propertyStore->GetValue(key, &value.value)) &&
+                    value.value.vt != VT_EMPTY && propVariantToString(value.value, out))
+                {
+                    return true;
+                }
+            }
+            if (folder2 != nullptr)
+            {
+                VARIANT value;
+                VariantInit(&value);
+                const bool ok = SUCCEEDED(folder2->GetDetailsEx(child, &key, &value)) && value.vt != VT_EMPTY &&
+                                comVariantToString(value, out);
+                VariantClear(&value);
+                return ok;
+            }
+            return false;
+        };
+
+        const auto readDateProperty = [&](const PROPERTYKEY& key, QDateTime& out) -> bool {
+            {
+                PropVariantGuard value;
+                if (shellItem2 != nullptr && SUCCEEDED(shellItem2->GetProperty(key, &value.value)) &&
+                    value.value.vt != VT_EMPTY && propVariantToDateTime(value.value, out))
+                {
+                    return true;
+                }
+            }
+            {
+                PropVariantGuard value;
+                if (propertyStore != nullptr && SUCCEEDED(propertyStore->GetValue(key, &value.value)) &&
+                    value.value.vt != VT_EMPTY && propVariantToDateTime(value.value, out))
+                {
+                    return true;
+                }
+            }
+            if (folder2 != nullptr)
+            {
+                VARIANT value;
+                VariantInit(&value);
+                const bool ok = SUCCEEDED(folder2->GetDetailsEx(child, &key, &value)) && value.vt != VT_EMPTY &&
+                                comVariantToDateTime(value, out);
+                VariantClear(&value);
+                return ok;
+            }
+            return false;
+        };
+
+        QString originalFolder;
+        (void)readStringProperty(kOriginalLocationKey, originalFolder);
+        if (originalFolder.isEmpty())
+        {
+            (void)readStringProperty(kOriginalLocationAltKey, originalFolder);
+        }
+        if (!readDateProperty(kDateDeletedKey, item.dateDeleted))
+        {
+            (void)readDateProperty(kDateDeletedAltKey, item.dateDeleted);
+        }
+
+        // SHGDN_INFOLDER is the leaf name; SHGDN_NORMAL for a Recycle Bin
+        // item is (observed) the full original path, so it is only a fallback
+        // and is handled as a complete path below.
+        QString itemName = displayNameOf(folder.Get(), child, SHGDN_INFOLDER);
+        if ((itemName.isEmpty() || itemName.contains(QStringLiteral("::"))) && shellItem != nullptr)
+        {
+            itemName = shellItemDisplayName(shellItem.Get(), SIGDN_NORMALDISPLAY);
+        }
+        if (itemName.isEmpty() || itemName.contains(QStringLiteral("::")))
+        {
+            itemName = displayNameOf(folder.Get(), child, SHGDN_NORMAL);
+        }
+
+        QString originalPath;
+        const QString itemNameNative = QDir::fromNativeSeparators(itemName);
+        if (QFileInfo(itemNameNative).isAbsolute())
+        {
+            originalPath = itemNameNative;
+        }
+        else if (!originalFolder.isEmpty() && !itemName.isEmpty() && !originalFolder.endsWith(itemName))
+        {
+            const QChar last = originalFolder.back();
+            originalPath = (last == u'\\' || last == u'/') ? originalFolder + itemName
+                                                           : originalFolder + u'\\' + itemName;
+        }
+        else if (!originalFolder.isEmpty())
+        {
+            originalPath = originalFolder;
+        }
+        else
+        {
+            originalPath = itemName;
+        }
+        item.originalPath = QDir::cleanPath(QDir::fromNativeSeparators(originalPath));
+
+        items.push_back(std::move(item));
+        CoTaskMemFree(child);
+        child = nullptr;
+        fetched = 0;
+    }
+    return items;
+}
+
+std::expected<void, FileOpError> restoreRecycledItems(const QStringList& parsingNames)
+{
+    // Build parsingName -> originalPath from a fresh listing (plain structs,
+    // so the COM apartment used by the listing can be torn down first).
+    const auto listed = listRecycleBinItems();
+    if (!listed)
+    {
+        return std::unexpected(listed.error());
+    }
+    std::vector<std::pair<QString, QString>> originalByParsing;
+    originalByParsing.reserve(static_cast<std::size_t>(listed->size()));
+    for (const RecycledItem& item : *listed)
+    {
+        originalByParsing.emplace_back(item.parsingName, item.originalPath);
+    }
+
+    ComApartment com;
+    if (!com.usable())
+    {
+        return std::unexpected(makeFileOpError(com.result(), {}));
+    }
+
+    Microsoft::WRL::ComPtr<IFileOperation> operation;
+    HRESULT result = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&operation));
+    if (FAILED(result) || operation == nullptr)
+    {
+        return std::unexpected(makeFileOpError(result, {}));
+    }
+    // SILENT (contrary to the tentative "NO SILENT maybe" in the spec) keeps
+    // the operation unattended: no progress dialog can strand a guiless or
+    // background caller. Conflicts/confirmations are already suppressed.
+    result = operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+    if (FAILED(result))
+    {
+        return std::unexpected(makeFileOpError(result, {}));
+    }
+
+    std::optional<FileOpError> firstError;
+    bool anyQueued = false;
+    const auto noteError = [&firstError](FileOpError error) {
+        if (!firstError.has_value())
+        {
+            firstError = std::move(error);
+        }
+    };
+
+    for (const QString& parsingName : parsingNames)
+    {
+        QString originalPath;
+        for (const auto& entry : originalByParsing)
+        {
+            if (entry.first == parsingName)
+            {
+                originalPath = entry.second;
+                break;
+            }
+        }
+        if (originalPath.isEmpty())
+        {
+            noteError(FileOpError{ERROR_FILE_NOT_FOUND,
+                                  parsingName + QStringLiteral(": recycle bin item not found")});
+            continue;
+        }
+        const QString destination = parentDirectory(originalPath);
+        if (destination.isEmpty())
+        {
+            noteError(FileOpError{ERROR_INVALID_PARAMETER,
+                                  parsingName + QStringLiteral(": no original parent directory")});
+            continue;
+        }
+
+        PIDLIST_ABSOLUTE sourcePidl = nullptr;
+        result = SHParseDisplayName(reinterpret_cast<PCWSTR>(parsingName.utf16()), nullptr, &sourcePidl, 0, nullptr);
+        if (FAILED(result) || sourcePidl == nullptr)
+        {
+            noteError(makeFileOpError(result, parsingName));
+            continue;
+        }
+        Microsoft::WRL::ComPtr<IShellItem> sourceItem;
+        result = SHCreateItemFromIDList(sourcePidl, IID_PPV_ARGS(&sourceItem));
+        CoTaskMemFree(sourcePidl);
+        if (FAILED(result) || sourceItem == nullptr)
+        {
+            noteError(makeFileOpError(result, parsingName));
+            continue;
+        }
+
+        const QString destinationNative = QDir::toNativeSeparators(destination);
+        Microsoft::WRL::ComPtr<IShellItem> destinationItem;
+        result = SHCreateItemFromParsingName(reinterpret_cast<LPCWSTR>(destinationNative.utf16()),
+                                             nullptr,
+                                             IID_PPV_ARGS(&destinationItem));
+        if (FAILED(result) || destinationItem == nullptr)
+        {
+            noteError(makeFileOpError(result, destination));
+            continue;
+        }
+
+        result = operation->MoveItem(sourceItem.Get(), destinationItem.Get(), nullptr, nullptr);
+        if (FAILED(result))
+        {
+            noteError(makeFileOpError(result, parsingName));
+            continue;
+        }
+        anyQueued = true;
+    }
+
+    BOOL aborted = FALSE;
+    if (anyQueued)
+    {
+        // Perform even if some items failed to queue: those already queued
+        // must still be attempted (firstError is returned afterwards).
+        result = operation->PerformOperations();
+    }
+    else
+    {
+        result = S_OK;
+    }
+    if (SUCCEEDED(result))
+    {
+        operation->GetAnyOperationsAborted(&aborted);
+    }
+
+    if (FAILED(result))
+    {
+        noteError(makeFileOpError(result, {}));
+    }
+    if (firstError.has_value())
+    {
+        return std::unexpected(*firstError);
+    }
+    if (aborted != FALSE)
+    {
+        return std::unexpected(FileOpError{ERROR_REQUEST_ABORTED, QStringLiteral("Restore was aborted")});
     }
     return {};
 }

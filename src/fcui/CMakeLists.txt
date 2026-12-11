@@ -15,6 +15,9 @@ add_library(fcui STATIC
     include/fcui/IconService.h
     include/fcui/MainWindow.h
     include/fcui/MultiRenameDialog.h
+    include/fcui/AttributesDialog.h
+    include/fcui/ConflictDialog.h
+    include/fcui/CreateShortcutDialog.h
     include/fcui/OperationsModel.h
     include/fcui/OperationsPanel.h
     include/fcui/OperationHistoryDialog.h
@@ -40,6 +43,9 @@ add_library(fcui STATIC
     src/HexView.cpp
     src/IconService.cpp
     src/MultiRenameDialog.cpp
+    src/AttributesDialog.cpp
+    src/ConflictDialog.cpp
+    src/CreateShortcutDialog.cpp
     src/OperationsModel.cpp
     src/OperationsPanel.cpp
     src/OperationHistoryDialog.cpp

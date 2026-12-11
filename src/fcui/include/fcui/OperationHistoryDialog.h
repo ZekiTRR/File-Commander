@@ -1,10 +1,14 @@
 #pragma once
 
+#include "fcops/Operation.h"
+
 #include <QAbstractTableModel>
 #include <QDateTime>
 #include <QDialog>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 namespace fc {
 
@@ -18,6 +22,10 @@ struct OperationHistoryEntry
     QString status;
     int sources = 0;
     int errors = 0;
+    QStringList sourcePaths;
+    QString targetDirectory;
+    QStringList errorTexts;
+    QJsonObject requestJson; // full request when recorded by newer builds
 };
 
 // Read-only table over the JSONL operations history log, newest entry first.
@@ -44,6 +52,7 @@ public:
     [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
 
     void setEntries(QList<OperationHistoryEntry> entries);
+    [[nodiscard]] const OperationHistoryEntry* entryAt(int row) const;
 
 private:
     QList<OperationHistoryEntry> m_entries;
@@ -56,6 +65,11 @@ class OperationHistoryDialog final : public QDialog
 
 public:
     explicit OperationHistoryDialog(QWidget* parent = nullptr);
+
+signals:
+    // Emitted when the user asks to re-run a history entry. The owner
+    // (MainWindow) enqueues it on the live queue.
+    void retryRequested(OperationRequest request);
 
 private:
     void reload();

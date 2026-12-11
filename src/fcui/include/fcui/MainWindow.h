@@ -17,6 +17,7 @@ namespace fc {
 
 class IconService;
 class OperationQueue;
+struct OperationRequest;
 class PanelTabs;
 class PanelWidget;
 
@@ -72,6 +73,14 @@ private:
     void selectByMask();
     void invertSelection();
     void handleDrop(const QStringList& sources, const QString& targetDirectory, bool move);
+    void enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move);
+    [[nodiscard]] bool prepareCopyOrMoveConflicts(OperationRequest& request);
+    void duplicateSelected();
+    void createShortcutSelected();
+    void changeAttributesSelected();
+    void runAsAdministratorSelected();
+    void copyFilesToClipboard(bool move);
+    void pasteFilesFromClipboard();
     void openFindDialog();
     void openMultiRename();
     void openHashDialog();
@@ -114,6 +123,8 @@ private:
     QListWidget* m_stagingList = nullptr;
     QStringList m_stagingPaths;
     bool m_primary = true;
+    bool m_clipboardIsMove = false; // last internal Ctrl+C (false) / Ctrl+X (true)
+    QStringList m_clipboardPaths;   // sources of the last internal file copy/cut
 };
 
 } // namespace fc

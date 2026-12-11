@@ -3,6 +3,10 @@
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
 
+#include <QFileInfo>
+
+#include <algorithm>
+
 namespace fc {
 namespace {
 
@@ -38,7 +42,29 @@ QString formatSpeed(double bytesPerSecond)
     {
         return QStringLiteral("%1 KB/s").arg(QString::number(bytesPerSecond / 1024.0, 'f', 1));
     }
-    return QStringLiteral("%1 MB/s").arg(QString::number(bytesPerSecond / (1024.0 * 1024.0), 'f', 1));
+    if (bytesPerSecond < 1024.0 * 1024.0 * 1024.0)
+    {
+        return QStringLiteral("%1 MB/s").arg(QString::number(bytesPerSecond / (1024.0 * 1024.0), 'f', 1));
+    }
+    return QStringLiteral("%1 GB/s").arg(QString::number(bytesPerSecond / (1024.0 * 1024.0 * 1024.0), 'f', 1));
+}
+
+QString formatEta(double seconds)
+{
+    const auto totalSeconds = static_cast<qint64>(std::max(0.0, seconds) + 0.5);
+    const qint64 hours = totalSeconds / 3600;
+    const qint64 minutes = (totalSeconds % 3600) / 60;
+    const qint64 secs = totalSeconds % 60;
+    if (hours > 0)
+    {
+        return QStringLiteral("%1:%2:%3").arg(hours).arg(minutes, 2, 10, QLatin1Char('0')).arg(
+            secs, 2, 10, QLatin1Char('0'));
+    }
+    if (minutes > 0)
+    {
+        return QStringLiteral("%1:%2").arg(minutes, 2, 10, QLatin1Char('0')).arg(secs, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1 s").arg(secs);
 }
 
 } // namespace
@@ -51,9 +77,18 @@ OperationsModel::OperationsModel(OperationQueue* queue, QObject* parent)
     m_flushTimer.setInterval(flushIntervalMs);
     connect(&m_flushTimer, &QTimer::timeout, this, &OperationsModel::flushUpdates);
 
+    // Seed with operations enqueued before this model was created (e.g.
+    // restored from the queue snapshot during startup).
+    m_operations = queue->operations();
+    for (Operation* operation : m_operations)
+    {
+        m_samples.insert(operation, Sample{operation->processedBytes(), std::chrono::steady_clock::now(), 0.0});
+    }
+
     connect(m_queue, &OperationQueue::operationAdded, this, &OperationsModel::onOperationAdded);
     connect(m_queue, &OperationQueue::operationUpdated, this, &OperationsModel::onOperationUpdated);
     connect(m_queue, &OperationQueue::operationFinished, this, &OperationsModel::onOperationUpdated);
+    connect(m_queue, &OperationQueue::operationReordered, this, &OperationsModel::onOperationUpdated);
     connect(m_queue, &OperationQueue::operationsCleared, this, [this] {
         beginResetModel();
         m_operations = m_queue->operations();
@@ -127,6 +162,39 @@ QVariant OperationsModel::data(const QModelIndex& index, int role) const
         }
         return formatSpeed(sample->speed);
     }
+    case PriorityColumn:
+        return operation->request().priority;
+    case FileColumn:
+    {
+        const QString current = operation->currentFile();
+        if (current.isEmpty())
+        {
+            return {};
+        }
+        QString text = QFileInfo(current).fileName();
+        if (operation->currentFileCount() > 0)
+        {
+            text.prepend(QStringLiteral("[%1/%2] ").arg(operation->currentFileIndex() + 1).arg(operation->currentFileCount()));
+        }
+        if (operation->currentFileTotal() > 0)
+        {
+            const auto percent = static_cast<int>(operation->currentFileDone() * 100 / operation->currentFileTotal());
+            text += QStringLiteral(" — %1%").arg(percent);
+        }
+        return text;
+    }
+    case EtaColumn:
+    {
+        const auto sample = m_samples.constFind(const_cast<Operation*>(operation));
+        const std::uint64_t total = operation->totalBytes();
+        const std::uint64_t processed = operation->processedBytes();
+        if (sample == m_samples.constEnd() || operation->status() != OperationStatus::Running || sample->speed <= 0.0 ||
+            total == 0 || processed >= total)
+        {
+            return {};
+        }
+        return formatEta(static_cast<double>(total - processed) / sample->speed);
+    }
     default:
         return {};
     }
@@ -148,6 +216,12 @@ QVariant OperationsModel::headerData(int section, Qt::Orientation orientation, i
         return tr("Status");
     case SpeedColumn:
         return tr("Speed");
+    case PriorityColumn:
+        return tr("Priority");
+    case FileColumn:
+        return tr("Current File");
+    case EtaColumn:
+        return tr("Remaining");
     default:
         return {};
     }
@@ -176,18 +250,24 @@ void OperationsModel::flushUpdates()
     const auto now = std::chrono::steady_clock::now();
     for (Operation* operation : m_dirty)
     {
-        if (operation->status() == OperationStatus::Running)
+        Sample& sample = m_samples[operation];
+        const OperationStatus status = operation->status();
+        const std::uint64_t bytes = operation->processedBytes();
+        if (status == OperationStatus::Running && sample.lastStatus == OperationStatus::Running)
         {
-            Sample& sample = m_samples[operation];
-            const std::uint64_t bytes = operation->processedBytes();
             const double seconds = std::chrono::duration<double>(now - sample.time).count();
             if (seconds > 0.0 && bytes >= sample.bytes)
             {
-                sample.speed = static_cast<double>(bytes - sample.bytes) / seconds;
+                const double instant = static_cast<double>(bytes - sample.bytes) / seconds;
+                // Exponential smoothing keeps speed/ETA readable on bursty I/O.
+                sample.speed = sample.speed <= 0.0 ? instant : 0.7 * sample.speed + 0.3 * instant;
             }
-            sample.bytes = bytes;
-            sample.time = now;
         }
+        // Re-baseline while not running (paused/queued) so the first sample
+        // after a resume is not skewed by the paused duration.
+        sample.bytes = bytes;
+        sample.time = now;
+        sample.lastStatus = status;
         const int row = rowOf(operation);
         if (row >= 0)
         {
