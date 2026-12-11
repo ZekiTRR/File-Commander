@@ -7,10 +7,15 @@
 #include "fpfs/ArchiveProvider.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
+#include "fcui/DirectoryTreeListModel.h"
+#include "fcui/EntryInfoService.h"
 #include "fcui/ExternalPreviewer.h"
+#include "fcui/FileColorsDialog.h"
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
+#include "fcui/FilterDialog.h"
 #include "fcui/IconService.h"
+#include "fcui/PreviewPane.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/DirectoryReader.h"
 
@@ -21,6 +26,7 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
@@ -34,8 +40,10 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QInputDialog>
 #include <QListView>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QMimeData>
 #include <QPainter>
 #include <QPolygonF>
@@ -52,11 +60,13 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QToolButton>
+#include <QTreeView>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <expected>
 #include <functional>
@@ -373,6 +383,141 @@ protected:
 // pair-trade math agree instead of fighting over a larger floor.
 constexpr int minimumColumnWidth = 10;
 
+// Human-readable size for the status bar (mirrors FileTableModel::formatSize).
+QString formatSizeForStatus(std::uint64_t bytes)
+{
+    constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
+    if (bytes < 1024)
+    {
+        return QString::number(bytes) + QStringLiteral(" B");
+    }
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit + 1 < static_cast<int>(unitNames.size()))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+    return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
+}
+
+// Named column layout profiles (visibility + widths per logical column).
+struct ColumnProfile
+{
+    QString name;
+    QList<int> hidden;
+    QList<int> widths; // logical order; empty = keep current widths
+    bool builtin = false;
+    bool operator==(const ColumnProfile&) const = default;
+};
+
+QList<ColumnProfile> builtinColumnProfiles()
+{
+    return {
+        {QStringLiteral("Default"), {5, 6, 7, 8, 9}, {}, true},
+        {QStringLiteral("Explorer"), {5, 8, 9}, {}, true},
+        {QStringLiteral("Developer"), {}, {}, true},
+    };
+}
+
+QList<ColumnProfile> loadColumnProfiles()
+{
+    QList<ColumnProfile> profiles = builtinColumnProfiles();
+    const QString stored = Settings::instance().value(QStringLiteral("view/columnProfilesV1")).toString();
+    if (stored.isEmpty())
+    {
+        return profiles;
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(stored.toUtf8());
+    if (!document.isArray())
+    {
+        return profiles;
+    }
+    for (const QJsonValue& value : document.array())
+    {
+        if (!value.isObject())
+        {
+            continue;
+        }
+        const QJsonObject object = value.toObject();
+        ColumnProfile profile;
+        profile.name = object.value(QStringLiteral("name")).toString();
+        if (profile.name.isEmpty())
+        {
+            continue;
+        }
+        for (const QJsonValue& hidden : object.value(QStringLiteral("hidden")).toArray())
+        {
+            profile.hidden.append(hidden.toInt());
+        }
+        for (const QJsonValue& width : object.value(QStringLiteral("widths")).toArray())
+        {
+            profile.widths.append(width.toInt());
+        }
+        profiles.append(std::move(profile));
+    }
+    return profiles;
+}
+
+void saveUserColumnProfiles(const QList<ColumnProfile>& profiles)
+{
+    QJsonArray array;
+    for (const ColumnProfile& profile : profiles)
+    {
+        if (profile.builtin)
+        {
+            continue;
+        }
+        QJsonArray hidden;
+        for (const int column : profile.hidden)
+        {
+            hidden.append(column);
+        }
+        QJsonArray widths;
+        for (const int width : profile.widths)
+        {
+            widths.append(width);
+        }
+        array.append(QJsonObject{{QStringLiteral("name"), profile.name},
+                                 {QStringLiteral("hidden"), hidden},
+                                 {QStringLiteral("widths"), widths}});
+    }
+    Settings::instance().setValue(QStringLiteral("view/columnProfilesV1"),
+                                  QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+}
+
+QString encodeSortKeys(const QList<FileTableModel::SortKey>& keys)
+{
+    QStringList parts;
+    for (const auto& key : keys)
+    {
+        parts.append(QStringLiteral("%1:%2").arg(key.column).arg(static_cast<int>(key.order)));
+    }
+    return parts.join(u',');
+}
+
+QList<FileTableModel::SortKey> decodeSortKeys(const QString& text)
+{
+    QList<FileTableModel::SortKey> keys;
+    for (const QString& part : text.split(u',', Qt::SkipEmptyParts))
+    {
+        const QStringList pieces = part.split(u':');
+        if (pieces.size() != 2)
+        {
+            continue;
+        }
+        bool columnOk = false;
+        bool orderOk = false;
+        const int column = pieces.at(0).toInt(&columnOk);
+        const int order = pieces.at(1).toInt(&orderOk);
+        if (columnOk && orderOk && column >= 0 && column < FileTableModel::ColumnCount)
+        {
+            keys.append({column, static_cast<Qt::SortOrder>(order)});
+        }
+    }
+    return keys;
+}
+
 // Sets a flag for the scope and restores the previous value afterwards, so
 // nested programmatic resizes (compensation inside a fit) stay guarded.
 struct ScopedFitGuard
@@ -439,10 +584,24 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     connect(m_bookmarksButton, &QToolButton::clicked, this, &PanelWidget::showBookmarksMenu);
 
     m_viewModeCombo = new QComboBox(this);
-    m_viewModeCombo->addItem(tr("Details"), 0);
-    m_viewModeCombo->addItem(tr("List"), 1);
-    m_viewModeCombo->addItem(tr("Icons"), 2);
-    m_viewModeCombo->addItem(tr("Thumbnails"), 3);
+    m_viewModeCombo->addItem(tr("Details"), DetailsMode);
+    m_viewModeCombo->addItem(tr("List"), ListMode);
+    m_viewModeCombo->addItem(tr("Icons"), IconsMode);
+    m_viewModeCombo->addItem(tr("Thumbnails"), ThumbnailsMode);
+    m_viewModeCombo->addItem(tr("Tiles"), TilesMode);
+    m_viewModeCombo->addItem(tr("Gallery"), GalleryMode);
+    m_viewModeCombo->addItem(tr("Compact"), CompactMode);
+    m_viewModeCombo->addItem(tr("Preview"), PreviewMode);
+    m_viewModeCombo->addItem(tr("Tree in list"), TreeListMode);
+    m_viewModeCombo->addItem(tr("Flat view"), FlatMode);
+    m_viewModeCombo->addItem(tr("Branch view"), BranchMode);
+
+    m_filterButton = new QToolButton(this);
+    m_filterButton->setText(tr("Filter"));
+    m_filterButton->setCheckable(true);
+    m_filterButton->setAutoRaise(true);
+    m_filterButton->setToolTip(tr("Filter by extension / attributes"));
+    connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
     m_filterEdit = new QLineEdit(this);
     m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
@@ -460,11 +619,14 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     toolbar->addWidget(m_breadcrumbBar, 1);
     toolbar->addWidget(m_pathEdit, 1);
     toolbar->addWidget(m_bookmarksButton);
+    toolbar->addWidget(m_filterButton);
     toolbar->addWidget(m_viewModeCombo);
 
     m_model = new FileTableModel(this);
     m_directorySizes = new DirectorySizeService(this);
     m_model->setDirectorySizeService(m_directorySizes);
+    m_entryInfos = new EntryInfoService(this);
+    m_model->setEntryInfoService(m_entryInfos);
     auto* tableView = new FileTableView(this);
     m_view = tableView;
     tableView->setHorizontalHeader(new FlatHeaderView(Qt::Horizontal, tableView));
@@ -503,6 +665,11 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {FileTableModel::TypeColumn, 140},
         {FileTableModel::ModifiedColumn, 150},
         {FileTableModel::AttributesColumn, 110},
+        {FileTableModel::OwnerColumn, 120},
+        {FileTableModel::VersionColumn, 110},
+        {FileTableModel::ManufacturerColumn, 140},
+        {FileTableModel::HashColumn, 110},
+        {FileTableModel::CountColumn, 90},
     };
     for (const auto& entry : fixedColumns)
     {
@@ -510,10 +677,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     }
 
     const Settings& settings = Settings::instance();
-    // V3 key: the pre-Folder-Size-removal (V2 and older) header state cannot
-    // be mapped reliably (Qt state is opaque), so it is intentionally not
+    // V4 key: header states saved before the metadata columns were appended
+    // cannot be mapped reliably (Qt state is opaque), so they are not
     // restored; explicit column widths below still migrate.
-    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV3")).toByteArray();
+    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV4")).toByteArray();
     if (!columnState.isEmpty())
     {
         // Restores column order/visibility (and legacy widths/modes).
@@ -550,6 +717,14 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
             }
         }
         fitNameColumn();
+        if (columnState.isEmpty())
+        {
+            // No saved header state for the extended column set: start from
+            // the active profile's visibility (Default hides the appended
+            // metadata columns, preserving the familiar five-column layout).
+            applyColumnProfile(
+                settings.value(QStringLiteral("view/activeColumnProfile"), QStringLiteral("Default")).toString());
+        }
     }
     // Column dragging: every column resizes normally (pull right = wider,
     // pull left = narrower). Name is the AutoFill column, so after dragging
@@ -625,19 +800,57 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_view->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_view->horizontalHeader(), &QWidget::customContextMenuRequested, this,
             [this](const QPoint& position) { showColumnVisibilityMenu(position); });
-    const QVariant savedSortColumn = settings.value(QStringLiteral("view/sortColumnV3"));
+    const QVariant savedSortColumnV4 = settings.value(QStringLiteral("view/sortColumnV4"));
+    const QVariant savedSortColumnV3 = settings.value(QStringLiteral("view/sortColumnV3"));
     const QVariant savedSortColumnV2 = settings.value(QStringLiteral("view/sortColumnV2"));
-    const int sortColumn = savedSortColumn.isValid()
-                               ? std::clamp(savedSortColumn.toInt(), 0, FileTableModel::ColumnCount - 1)
-                               : savedSortColumnV2.isValid()
-                                     ? migratedSortColumnV2(savedSortColumnV2.toInt())
-                                     : migratedSortColumn(
-                                           settings.value(QStringLiteral("view/sortColumn"),
-                                                          FileTableModel::NameColumn)
-                                               .toInt());
+    const int sortColumn = savedSortColumnV4.isValid()
+                               ? std::clamp(savedSortColumnV4.toInt(), 0, FileTableModel::ColumnCount - 1)
+                               : savedSortColumnV3.isValid()
+                                     ? std::clamp(savedSortColumnV3.toInt(),
+                                                  0,
+                                                  static_cast<int>(FileTableModel::AttributesColumn))
+                                     : savedSortColumnV2.isValid()
+                                           ? migratedSortColumnV2(savedSortColumnV2.toInt())
+                                           : migratedSortColumn(
+                                                 settings.value(QStringLiteral("view/sortColumn"),
+                                                                FileTableModel::NameColumn)
+                                                     .toInt());
     const auto sortOrder = static_cast<Qt::SortOrder>(
         settings.value(QStringLiteral("view/sortOrder"), static_cast<int>(Qt::AscendingOrder)).toInt());
     m_view->sortByColumn(sortColumn, sortOrder);
+    // Multi-key sort (Ctrl+click on headers) restores on top of the primary
+    // key set by sortByColumn above, which also sets the header indicator.
+    if (const QList<FileTableModel::SortKey> savedKeys =
+            decodeSortKeys(settings.value(QStringLiteral("view/sortKeysV1")).toString());
+        savedKeys.size() > 1)
+    {
+        m_model->setSortKeys(savedKeys);
+    }
+    // Grouping, extension/attribute filters and file-type colors.
+    m_model->setGroupingMode(static_cast<FileTableModel::GroupMode>(
+        settings.value(QStringLiteral("view/groupByV1"), static_cast<int>(FileTableModel::GroupMode::None)).toInt()));
+    {
+        const QString extText = settings.value(QStringLiteral("view/extFilter")).toString();
+        if (!extText.isEmpty())
+        {
+            m_model->setExtensionFilter(extText.split(u',', Qt::SkipEmptyParts));
+            m_filterButton->setChecked(true);
+        }
+        const auto attrRequired =
+            static_cast<std::uint32_t>(settings.value(QStringLiteral("view/attrFilterRequired"), 0).toInt());
+        if (attrRequired != 0)
+        {
+            m_model->setAttributeFilter(attrRequired, 0);
+            m_filterButton->setChecked(true);
+        }
+    }
+    m_model->setFileColorRules(FileColorsDialog::loadFromSettings());
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("view/fileColorsV1"))
+        {
+            m_model->setFileColorRules(FileColorsDialog::loadFromSettings());
+        }
+    });
 
     tableView->setDragEnabled(true);
     tableView->setAcceptDrops(true);
@@ -689,13 +902,34 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     listView->setDefaultDropAction(Qt::MoveAction);
     listView->setDropHandler(handleExternalDrop);
 
+    m_treeListModel = new DirectoryTreeListModel(this);
+    m_treeListView = new QTreeView(this);
+    m_treeListView->setModel(m_treeListModel);
+    m_treeListView->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_treeListView->setDragEnabled(true);
+    m_treeListView->setAcceptDrops(true);
+    m_treeListView->setDragDropMode(QAbstractItemView::DragDrop);
+    m_treeListView->setDefaultDropAction(Qt::MoveAction);
+    m_treeListView->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_treeListView->setHeaderHidden(true);
+    m_treeListView->setUniformRowHeights(true);
+
     m_viewStack = new QStackedWidget(this);
     m_viewStack->addWidget(m_view);
     m_viewStack->addWidget(m_listView);
+    m_viewStack->addWidget(m_treeListView);
+
+    m_previewPane = new PreviewPane(this);
+    m_previewPane->hide();
+    m_previewSplitter = new QSplitter(Qt::Horizontal, this);
+    m_previewSplitter->addWidget(m_viewStack);
+    m_previewSplitter->addWidget(m_previewPane);
+    m_previewSplitter->setChildrenCollapsible(false);
+    m_previewSplitter->setStretchFactor(0, 1);
 
     m_contentSplitter = new QSplitter(Qt::Horizontal, this);
     m_contentSplitter->addWidget(m_tree);
-    m_contentSplitter->addWidget(m_viewStack);
+    m_contentSplitter->addWidget(m_previewSplitter);
     m_contentSplitter->setStretchFactor(0, 0);
     m_contentSplitter->setStretchFactor(1, 1);
     m_contentSplitter->setChildrenCollapsible(false);
@@ -756,6 +990,26 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     };
     installViewShortcuts(m_view);
     installViewShortcuts(m_listView);
+    installViewShortcuts(m_treeListView);
+    connect(m_treeListView, &QAbstractItemView::activated, this, &PanelWidget::activateTreeIndex);
+    connect(m_treeListView, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
+        showContextMenu(m_treeListView, position);
+    });
+    // Status bar: total size of the selection (folders fill in asynchronously).
+    connect(m_view->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection&, const QItemSelection&) { updateStatusSelection(); });
+    connect(m_treeListView->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection&, const QItemSelection&) { updateStatusSelection(); });
+    connect(m_directorySizes, &DirectorySizeService::sizeReady, this,
+            [this](const QString&, quint64) { updateStatusSelection(); });
+    // Preview pane follows the current row in Preview mode.
+    connect(m_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
+            [this](const QModelIndex& current, const QModelIndex&) {
+                if (m_currentViewMode == PreviewMode)
+                {
+                    updatePreviewForIndex(current);
+                }
+            });
 
     auto* addressEscape = new QShortcut(QKeySequence(Qt::Key_Escape), m_pathEdit);
     addressEscape->setContext(Qt::WidgetShortcut);
@@ -793,7 +1047,14 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         m_reloadTimer->start();
     });
 
-    setViewMode(Settings::instance().value(QStringLiteral("view/mode"), 0).toInt());
+    m_iconSizeUserSet = Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
+    m_iconPixelSize =
+        std::clamp(Settings::instance().value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
+    {
+        const QVariant savedMode = Settings::instance().value(QStringLiteral("view/modeV2"));
+        setViewMode(savedMode.isValid() ? savedMode.toInt()
+                                        : Settings::instance().value(QStringLiteral("view/mode"), 0).toInt());
+    }
     updateNavigationButtons();
 }
 
@@ -810,6 +1071,18 @@ QString PanelWidget::currentPath() const
 QStringList PanelWidget::selectedPaths() const
 {
     QStringList paths;
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        for (const QModelIndex& index : m_treeListView->selectionModel()->selectedIndexes())
+        {
+            const QString path = m_treeListModel->pathForIndex(index);
+            if (!path.isEmpty())
+            {
+                paths.append(QDir::cleanPath(path));
+            }
+        }
+        return paths;
+    }
     if (m_view->selectionModel() == nullptr)
     {
         return paths;
@@ -818,7 +1091,12 @@ QStringList PanelWidget::selectedPaths() const
     paths.reserve(rows.size());
     for (const QModelIndex& index : rows)
     {
-        paths.append(QDir::cleanPath(joinPath(m_currentPath, m_model->nameView(index).toString())));
+        const QStringView name = m_model->nameView(index); // empty for group header rows
+        if (name.isEmpty())
+        {
+            continue;
+        }
+        paths.append(QDir::cleanPath(joinPath(m_currentPath, name.toString())));
     }
     return paths;
 }
@@ -1059,6 +1337,56 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
     else if (m_view != nullptr && watched == m_view->horizontalHeader()->viewport())
     {
         // Header mouse events are delivered to its viewport child.
+        if (event->type() == QEvent::MouseButtonPress)
+        {
+            // Ctrl+click on a header section toggles/adds a secondary sort
+            // key (Total Commander style multi-sort). Border grabs still
+            // resize columns, so only handle presses away from handles.
+            auto* header = m_view->horizontalHeader();
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            const int x = mouse->position().toPoint().x();
+            const int grip = header->style()->pixelMetric(QStyle::PM_HeaderGripMargin, nullptr, header);
+            const int clickedLogical = header->logicalIndexAt(x);
+            const bool nearBorder =
+                clickedLogical >= 0
+                && (x < header->sectionViewportPosition(clickedLogical) + grip
+                    || x > header->sectionViewportPosition(clickedLogical)
+                               + header->sectionSize(clickedLogical) - grip);
+            if ((mouse->modifiers() & Qt::ControlModifier) != 0 && mouse->button() == Qt::LeftButton
+                && !nearBorder)
+            {
+                const int logical = clickedLogical;
+                if (logical >= 0 && logical < FileTableModel::ColumnCount)
+                {
+                    QList<FileTableModel::SortKey> keys = m_model->sortKeys();
+                    bool found = false;
+                    for (auto& key : keys)
+                    {
+                        if (key.column == logical)
+                        {
+                            key.order = key.order == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        keys.append({logical, Qt::AscendingOrder});
+                    }
+                    m_model->setSortKeys(keys);
+                    if (!keys.isEmpty())
+                    {
+                        header->setSortIndicator(keys.first().column, keys.first().order);
+                        Settings::instance().setValue(QStringLiteral("view/sortColumnV4"), keys.first().column);
+                        Settings::instance().setValue(QStringLiteral("view/sortOrder"),
+                                                      static_cast<int>(keys.first().order));
+                    }
+                    Settings::instance().setValue(QStringLiteral("view/sortKeysV1"), encodeSortKeys(keys));
+                    m_nameDragActive = false;
+                    return true;
+                }
+            }
+        }
         if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
         {
             m_nameDragActive = false;
@@ -1077,10 +1405,143 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
     return QWidget::eventFilter(watched, event);
 }
 
+void PanelWidget::applyColumnProfile(const QString& profileName, bool applyWidths)
+{
+    const QList<ColumnProfile> profiles = loadColumnProfiles();
+    const ColumnProfile* found = nullptr;
+    for (const ColumnProfile& profile : profiles)
+    {
+        if (profile.name.compare(profileName, Qt::CaseInsensitive) == 0)
+        {
+            found = &profile;
+            break;
+        }
+    }
+    if (found == nullptr)
+    {
+        return;
+    }
+    auto* header = m_view->horizontalHeader();
+    const ScopedFitGuard guard(m_applyingColumnFit);
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+    {
+        const bool hide = logical != FileTableModel::NameColumn && found->hidden.contains(logical);
+        header->setSectionHidden(logical, hide);
+        if (applyWidths && found->widths.size() == FileTableModel::ColumnCount)
+        {
+            header->resizeSection(logical,
+                                  std::clamp(found->widths.at(logical), minimumColumnWidth, 4000));
+        }
+    }
+    m_activeColumnProfile = found->name;
+    Settings::instance().setValue(QStringLiteral("view/activeColumnProfile"), found->name);
+    fitNameColumn();
+}
+
 void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 {
     auto* header = m_view->horizontalHeader();
     QMenu menu(this);
+
+    // Column profiles submenu (built-in + user), plus save/delete for user ones.
+    auto* profilesMenu = menu.addMenu(tr("Column profiles"));
+    const QList<ColumnProfile> profiles = loadColumnProfiles();
+    for (const ColumnProfile& profile : profiles)
+    {
+        auto* action = profilesMenu->addAction(profile.name);
+        action->setCheckable(true);
+        action->setChecked(profile.name.compare(m_activeColumnProfile, Qt::CaseInsensitive) == 0);
+        connect(action, &QAction::triggered, this, [this, name = profile.name] {
+            applyColumnProfile(name, true);
+        });
+    }
+    profilesMenu->addSeparator();
+    connect(profilesMenu->addAction(tr("Save current as profile...")), &QAction::triggered, this, [this, header] {
+        bool ok = false;
+        const QString name =
+            QInputDialog::getText(this, tr("Save column profile"), tr("Profile name:"), QLineEdit::Normal,
+                                  m_activeColumnProfile, &ok).trimmed();
+        if (!ok || name.isEmpty())
+        {
+            return;
+        }
+        ColumnProfile profile;
+        profile.name = name;
+        for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+        {
+            if (logical != FileTableModel::NameColumn && header->isSectionHidden(logical))
+            {
+                profile.hidden.append(logical);
+            }
+            profile.widths.append(header->sectionSize(logical));
+        }
+        QList<ColumnProfile> all = loadColumnProfiles();
+        bool replaced = false;
+        for (ColumnProfile& existing : all)
+        {
+            if (!existing.builtin && existing.name.compare(name, Qt::CaseInsensitive) == 0)
+            {
+                existing = profile;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+        {
+            all.append(profile);
+        }
+        saveUserColumnProfiles(all);
+        m_activeColumnProfile = name;
+        Settings::instance().setValue(QStringLiteral("view/activeColumnProfile"), name);
+    });
+    auto* deleteMenu = profilesMenu->addMenu(tr("Delete profile"));
+    for (const ColumnProfile& profile : profiles)
+    {
+        if (profile.builtin)
+        {
+            continue;
+        }
+        connect(deleteMenu->addAction(profile.name), &QAction::triggered, this,
+                [this, name = profile.name] {
+                    QList<ColumnProfile> all = loadColumnProfiles();
+                    all.removeIf([&name](const ColumnProfile& entry) {
+                        return !entry.builtin && entry.name.compare(name, Qt::CaseInsensitive) == 0;
+                    });
+                    saveUserColumnProfiles(all);
+                    if (m_activeColumnProfile.compare(name, Qt::CaseInsensitive) == 0)
+                    {
+                        applyColumnProfile(QStringLiteral("Default"));
+                    }
+                });
+    }
+    if (deleteMenu->actions().isEmpty())
+    {
+        deleteMenu->setEnabled(false);
+    }
+
+    // Grouping submenu.
+    auto* groupMenu = menu.addMenu(tr("Group by"));
+    const QList<std::pair<FileTableModel::GroupMode, QString>> groupModes = {
+        {FileTableModel::GroupMode::None, tr("No grouping")},
+        {FileTableModel::GroupMode::Extension, tr("Extension")},
+        {FileTableModel::GroupMode::Type, tr("Type")},
+        {FileTableModel::GroupMode::Size, tr("Size")},
+        {FileTableModel::GroupMode::ModifiedDay, tr("Modified day")},
+        {FileTableModel::GroupMode::ModifiedMonth, tr("Modified month")},
+        {FileTableModel::GroupMode::Attributes, tr("Attributes")},
+    };
+    for (const auto& [mode, caption] : groupModes)
+    {
+        auto* action = groupMenu->addAction(caption);
+        action->setCheckable(true);
+        action->setChecked(m_model->groupingMode() == mode);
+        connect(action, &QAction::triggered, this, [this, mode] {
+            m_model->setGroupingMode(mode);
+            Settings::instance().setValue(QStringLiteral("view/groupByV1"), static_cast<int>(mode));
+        });
+    }
+    menu.addSeparator();
+
     for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
     {
         if (logical == FileTableModel::NameColumn)
@@ -1103,7 +1564,7 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
-    settings.setValue(QStringLiteral("view/columnsV3"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/columnsV4"), m_view->horizontalHeader()->saveState());
     // Explicit per-column widths (logical order). The header state above also
     // carries sizes, but its legacy values may be squeezed by a narrow pane;
     // the loader clamps these and prefers this key when present.
@@ -1113,9 +1574,13 @@ void PanelWidget::saveViewState() const
         widths.append(QString::number(m_view->horizontalHeader()->sectionSize(logical)));
     }
     settings.setValue(QStringLiteral("view/columnWidths"), widths.join(u','));
-    settings.setValue(QStringLiteral("view/sortColumnV3"), m_view->horizontalHeader()->sortIndicatorSection());
-    settings.setValue(QStringLiteral("view/sortOrder"),
-                      static_cast<int>(m_view->horizontalHeader()->sortIndicatorOrder()));
+    const QList<FileTableModel::SortKey> keys = m_model->sortKeys();
+    const FileTableModel::SortKey primary =
+        keys.isEmpty() ? FileTableModel::SortKey{FileTableModel::NameColumn, Qt::AscendingOrder} : keys.first();
+    settings.setValue(QStringLiteral("view/sortColumnV4"), primary.column);
+    settings.setValue(QStringLiteral("view/sortOrder"), static_cast<int>(primary.order));
+    settings.setValue(QStringLiteral("view/sortKeysV1"), encodeSortKeys(keys));
+    settings.setValue(QStringLiteral("view/groupByV1"), static_cast<int>(m_model->groupingMode()));
 }
 
 void PanelWidget::exportListing()
@@ -1211,6 +1676,29 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     if (path.isEmpty())
     {
         return;
+    }
+    if (m_flatActive)
+    {
+        if (m_flatRoot.isEmpty())
+        {
+            m_flatRoot = path; // first navigation after Flat was chosen at startup
+        }
+        else if (path.compare(m_flatRoot, Qt::CaseInsensitive) != 0)
+        {
+            // Leaving the flat root returns to a normal listing.
+            exitFlatListing();
+            if (m_currentViewMode == FlatMode || m_currentViewMode == BranchMode)
+            {
+                m_currentViewMode = DetailsMode;
+                const QSignalBlocker blocker(m_viewModeCombo);
+                const int comboIndex = m_viewModeCombo->findData(DetailsMode);
+                if (comboIndex >= 0)
+                {
+                    m_viewModeCombo->setCurrentIndex(comboIndex);
+                }
+                Settings::instance().setValue(QStringLiteral("view/modeV2"), DetailsMode);
+            }
+        }
     }
     m_currentPath = path;
     m_pathEdit->setText(QDir::toNativeSeparators(path));
@@ -1413,6 +1901,34 @@ void PanelWidget::selectByMask(const QString& mask)
     m_view->selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
 }
 
+void PanelWidget::selectByRegex(const QString& pattern)
+{
+    if (m_view->selectionModel() == nullptr || pattern.isEmpty())
+    {
+        return;
+    }
+    const QRegularExpression expression(pattern, QRegularExpression::CaseInsensitiveOption);
+    if (!expression.isValid())
+    {
+        return;
+    }
+    QItemSelection selection;
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        if (m_model->isGroupRow(row))
+        {
+            continue;
+        }
+        const QString name = m_model->nameView(m_model->index(row, FileTableModel::NameColumn)).toString();
+        if (expression.match(name).hasMatch())
+        {
+            selection.select(m_model->index(row, 0),
+                             m_model->index(row, FileTableModel::ColumnCount - 1));
+        }
+    }
+    m_view->selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+}
+
 void PanelWidget::invertSelection()
 {
     if (m_view->selectionModel() == nullptr)
@@ -1470,7 +1986,10 @@ void PanelWidget::setTreeVisible(bool visible)
 void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition)
 {
     const QModelIndex index = view->indexAt(viewportPosition);
-    if (index.isValid() && !view->selectionModel()->isRowSelected(index.row(), {}))
+    // The tree-in-list model uses parented indexes; the row-selection fixup
+    // below is only meaningful for the flat table/list models.
+    const bool isTreeModel = qobject_cast<DirectoryTreeListModel*>(view->model()) != nullptr;
+    if (!isTreeModel && index.isValid() && !view->selectionModel()->isRowSelected(index.row(), {}))
     {
         view->setCurrentIndex(index);
         view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
@@ -1478,45 +1997,341 @@ void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewpor
     emit contextMenuRequested(view->viewport()->mapToGlobal(viewportPosition));
 }
 
+void PanelWidget::applyListMetrics(int mode)
+{
+    // Until the user explicitly picks an icon size, thumbnail-style modes
+    // use their natural larger defaults instead of the generic 48px.
+    int px = m_iconPixelSize;
+    if (!m_iconSizeUserSet)
+    {
+        if (mode == GalleryMode)
+        {
+            px = 128;
+        }
+        else if (mode == ThumbnailsMode)
+        {
+            px = 96;
+        }
+    }
+    m_listView->setProperty("fcViewKind", mode);
+    m_listView->setProperty("thumbnailMode", mode == ThumbnailsMode || mode == GalleryMode);
+    m_listView->setFlow(mode == CompactMode ? QListView::TopToBottom : QListView::LeftToRight);
+    // Uniform item sizes make QListView derive cell rects from the delegate
+    // sizeHint instead of the grid size, which truncates Tiles text; the
+    // custom-painted modes need true grid cells.
+    m_listView->setUniformItemSizes(mode == IconsMode || mode == ThumbnailsMode);
+    switch (mode)
+    {
+    case ListMode:
+        m_listView->setViewMode(QListView::ListMode);
+        m_listView->setIconSize(QSize(16, 16));
+        m_listView->setGridSize(QSize());
+        break;
+    case IconsMode:
+        m_listView->setViewMode(QListView::IconMode);
+        m_listView->setIconSize(QSize(px, px));
+        m_listView->setGridSize(QSize(px + 72, px + 38));
+        break;
+    case ThumbnailsMode:
+        m_listView->setViewMode(QListView::IconMode);
+        m_listView->setIconSize(QSize(px, px));
+        m_listView->setGridSize(QSize(px + 36, px + 48));
+        break;
+    case TilesMode:
+        m_listView->setViewMode(QListView::IconMode);
+        m_listView->setIconSize(QSize(px, px));
+        m_listView->setGridSize(QSize(std::max(240, px + 130), px + 60));
+        break;
+    case GalleryMode:
+        m_listView->setViewMode(QListView::IconMode);
+        m_listView->setIconSize(QSize(px, px));
+        m_listView->setGridSize(QSize(px + 28, px + 48));
+        break;
+    case CompactMode:
+    {
+        const int compactPx = std::min(px, 32);
+        m_listView->setViewMode(QListView::IconMode);
+        m_listView->setIconSize(QSize(compactPx, compactPx));
+        m_listView->setGridSize(QSize(200, compactPx + 10));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void PanelWidget::setIconPixelSize(int pixels)
+{
+    m_iconPixelSize = std::clamp(pixels, 16, 256);
+    m_iconSizeUserSet = true;
+    Settings::instance().setValue(QStringLiteral("view/iconSizePx"), m_iconPixelSize);
+    if (m_viewStack->currentWidget() == m_listView)
+    {
+        applyListMetrics(m_currentViewMode);
+    }
+}
+
+int PanelWidget::iconPixelSize() const
+{
+    return m_iconPixelSize;
+}
+
 void PanelWidget::setViewMode(int mode)
 {
-    mode = std::clamp(mode, 0, 3);
-    if (mode == 0)
+    mode = std::clamp(mode, static_cast<int>(DetailsMode), static_cast<int>(BranchMode));
+    const int requested = mode;
+    m_currentViewMode = requested;
+
+    const bool enteringFlat = requested == FlatMode || requested == BranchMode;
+    if (!enteringFlat && m_flatActive)
+    {
+        m_flatActive = false;
+        m_flatRoot.clear();
+        if (!m_currentPath.isEmpty() && !isArchivePath())
+        {
+            loadDirectory(m_currentPath);
+        }
+    }
+    if (enteringFlat && !isArchivePath())
+    {
+        QString root = m_currentPath;
+        if (requested == BranchMode)
+        {
+            const QStringList selected = selectedPaths();
+            if (selected.size() == 1 && QFileInfo(selected.first()).isDir())
+            {
+                root = QDir::fromNativeSeparators(selected.first());
+            }
+        }
+        const bool rootChanged = m_flatRoot.compare(root, Qt::CaseInsensitive) != 0;
+        m_flatActive = true;
+        m_flatRoot = root;
+        if (!root.isEmpty() && rootChanged)
+        {
+            if (root == m_currentPath || m_currentPath.isEmpty())
+            {
+                loadDirectory(root);
+            }
+            else
+            {
+                navigateTo(root);
+            }
+        }
+        else if (!root.isEmpty())
+        {
+            loadDirectory(root);
+        }
+    }
+
+    const int renderMode = enteringFlat || requested == PreviewMode ? DetailsMode : requested;
+    if (renderMode == DetailsMode)
     {
         m_viewStack->setCurrentWidget(m_view);
         autoFitColumnsOnFirstLoad(); // no-op after the first successful fit
         fitNameColumn(); // viewport may have a stale width while hidden in the stack
     }
+    else if (renderMode == TreeListMode)
+    {
+        syncTreeListRoot();
+        m_viewStack->setCurrentWidget(m_treeListView);
+    }
     else
     {
         m_viewStack->setCurrentWidget(m_listView);
-        const bool icons = mode >= 2;
-        m_listView->setViewMode(icons ? QListView::IconMode : QListView::ListMode);
-        m_listView->setProperty("thumbnailMode", mode == 3);
-        if (mode == 3)
-        {
-            m_listView->setIconSize(QSize(96, 96));
-            m_listView->setGridSize(QSize(140, 132));
-        }
-        else if (mode == 2)
-        {
-            m_listView->setIconSize(QSize(48, 48));
-            m_listView->setGridSize(QSize(180, 72));
-        }
-        else
-        {
-            m_listView->setIconSize(QSize(16, 16));
-            m_listView->setGridSize(QSize());
-        }
+        applyListMetrics(renderMode);
     }
 
-    const int comboIndex = m_viewModeCombo->findData(mode);
+    const bool showPreview = requested == PreviewMode;
+    m_previewPane->setVisible(showPreview);
+    if (showPreview)
+    {
+        updatePreviewForIndex(m_view->currentIndex());
+    }
+
+    const int comboIndex = m_viewModeCombo->findData(requested);
     if (comboIndex >= 0 && m_viewModeCombo->currentIndex() != comboIndex)
     {
         const QSignalBlocker blocker(m_viewModeCombo);
         m_viewModeCombo->setCurrentIndex(comboIndex);
     }
-    Settings::instance().setValue(QStringLiteral("view/mode"), mode);
+    Settings::instance().setValue(QStringLiteral("view/modeV2"), requested);
+    Settings::instance().setValue(QStringLiteral("view/mode"), requested); // legacy key mirror
+}
+
+void PanelWidget::enterFlatListing(const QString& rootPath)
+{
+    m_flatActive = true;
+    m_flatRoot = rootPath;
+}
+
+void PanelWidget::exitFlatListing()
+{
+    m_flatActive = false;
+    m_flatRoot.clear();
+}
+
+void PanelWidget::syncTreeListRoot()
+{
+    if (m_treeListModel == nullptr)
+    {
+        return;
+    }
+    if (isArchivePath() || m_flatActive || m_currentPath.isEmpty())
+    {
+        m_treeListModel->setRoot(m_currentPath, {});
+        return;
+    }
+    QList<TreeListRootEntry> entries;
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+        const Entry* entry = m_model->entryAt(index);
+        if (entry == nullptr)
+        {
+            continue; // group header row
+        }
+        entries.append({m_model->nameView(index).toString(), entry->isDirectory()});
+    }
+    m_treeListModel->setRoot(m_currentPath, entries);
+}
+
+void PanelWidget::activateTreeIndex(const QModelIndex& index)
+{
+    const QString path = m_treeListModel->pathForIndex(index);
+    if (path.isEmpty())
+    {
+        return;
+    }
+    const QFileInfo info(path);
+    if (info.isDir())
+    {
+        navigateTo(path);
+        return;
+    }
+    if (ArchiveProvider::isSupportedArchive(path))
+    {
+        navigateTo(archiveScheme + path);
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(QDir::cleanPath(path))));
+}
+
+void PanelWidget::updatePreviewForIndex(const QModelIndex& index)
+{
+    if (!m_previewPane->isVisible() || !index.isValid())
+    {
+        m_previewPane->clearPreview();
+        return;
+    }
+    const Entry* entry = m_model->entryAt(index);
+    if (entry == nullptr)
+    {
+        m_previewPane->clearPreview();
+        return;
+    }
+    m_previewPane->setFilePath(joinPath(m_currentPath, m_model->nameView(index).toString()));
+}
+
+void PanelWidget::updateStatusSelection()
+{
+    if (m_statusLabel == nullptr || m_model == nullptr)
+    {
+        return;
+    }
+    const bool treeMode = m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView;
+    quint64 total = 0;
+    int selectedCount = 0;
+    int pendingFolders = 0;
+    if (treeMode)
+    {
+        const QStringList paths = selectedPaths();
+        selectedCount = static_cast<int>(paths.size());
+        for (const QString& path : paths)
+        {
+            const QFileInfo info(path);
+            if (info.isDir())
+            {
+                if (const auto size = m_directorySizes->cachedSize(path))
+                {
+                    total += *size;
+                }
+                else
+                {
+                    ++pendingFolders;
+                    m_directorySizes->request(path);
+                }
+            }
+            else
+            {
+                total += static_cast<quint64>(std::max<qint64>(info.size(), 0));
+            }
+        }
+    }
+    else
+    {
+        const QModelIndexList selected = m_view->selectionModel()->selectedRows();
+        selectedCount = static_cast<int>(selected.size());
+        for (const QModelIndex& index : selected)
+        {
+            const Entry* entry = m_model->entryAt(index);
+            if (entry == nullptr)
+            {
+                continue;
+            }
+            if (entry->isDirectory())
+            {
+                const QString path = joinPath(m_currentPath, m_model->nameView(index).toString());
+                if (const auto size = m_directorySizes->cachedSize(path))
+                {
+                    total += *size;
+                }
+                else
+                {
+                    ++pendingFolders;
+                    m_directorySizes->request(path);
+                }
+            }
+            else
+            {
+                total += entry->size;
+            }
+        }
+    }
+
+    if (selectedCount == 0)
+    {
+        m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
+        return;
+    }
+    const QString sizeText = formatSizeForStatus(total);
+    m_statusLabel->setText(pendingFolders > 0
+                               ? tr("%1 selected, total size at least %2 (computing folders...)")
+                                     .arg(selectedCount)
+                                     .arg(sizeText)
+                               : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText));
+}
+
+void PanelWidget::showFilterDialog()
+{
+    FilterDialog dialog(this);
+    const QStringList extensions = m_model->extensionFilter();
+    dialog.setExtensionText(extensions.join(QStringLiteral(", ")));
+    dialog.setAttributeRequired(m_model->attributeRequired());
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    QStringList parsed;
+    for (const QString& raw : dialog.extensionText().split(u',', Qt::SkipEmptyParts))
+    {
+        parsed.append(raw);
+    }
+    m_model->setExtensionFilter(parsed);
+    m_model->setAttributeFilter(dialog.attributeRequired(), 0);
+    Settings::instance().setValue(QStringLiteral("view/extFilter"), parsed.join(u','));
+    Settings::instance().setValue(QStringLiteral("view/attrFilterRequired"),
+                                  static_cast<int>(dialog.attributeRequired()));
+    m_filterButton->setChecked(!parsed.isEmpty() || dialog.attributeRequired() != 0);
 }
 
 void PanelWidget::previewCurrent()
@@ -1689,7 +2504,8 @@ void PanelWidget::loadDirectory(const QString& path)
             // Defer so startup layout (restored window geometry,
             // splitter/dock settlement) reaches its final width first.
             scheduleAutoFitColumns(!m_autoFitApplied);
-            m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
+            syncTreeListRoot();
+            updateStatusSelection();
             emit pathChanged(m_currentPath, m_model->rowCount());
 
             m_tree->setCurrentPath(m_currentPath);
@@ -1711,7 +2527,14 @@ void PanelWidget::loadDirectory(const QString& path)
         }
     });
 
-    watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
+    if (m_flatActive && path.compare(m_flatRoot, Qt::CaseInsensitive) == 0)
+    {
+        watcher->setFuture(QtConcurrent::run(&win::readDirectoryRecursive, path));
+    }
+    else
+    {
+        watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
+    }
 }
 
 void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
@@ -1762,7 +2585,8 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
-        m_statusLabel->setText(tr("%n item(s) in archive", nullptr, m_model->rowCount()));
+        syncTreeListRoot();
+        updateStatusSelection();
         emit pathChanged(path, m_model->rowCount());
     });
 

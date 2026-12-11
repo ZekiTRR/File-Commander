@@ -3,6 +3,10 @@
 #include "fccore/DirectorySnapshot.h"
 
 #include <QAbstractTableModel>
+#include <QBrush>
+#include <QColor>
+#include <QList>
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QStringView>
@@ -27,7 +31,43 @@ public:
         TypeColumn,
         ModifiedColumn,
         AttributesColumn,
+        // Appended after the original five so their indices (and any persisted
+        // sort columns / width lists referencing them) stay stable.
+        OwnerColumn,
+        VersionColumn,
+        ManufacturerColumn,
+        HashColumn,
+        CountColumn,
         ColumnCount
+    };
+
+    // One sort key of a (possibly multi-key) sort. The first key is primary.
+    struct SortKey
+    {
+        int column = NameColumn;
+        Qt::SortOrder order = Qt::AscendingOrder;
+        bool operator==(const SortKey&) const = default;
+    };
+
+    enum class GroupMode : int
+    {
+        None = 0,
+        Extension,
+        Type,
+        Size,
+        ModifiedDay,
+        ModifiedMonth,
+        Attributes
+    };
+
+    // One file-type highlight rule: wildcard pattern matched against the
+    // file name (a bare pattern without wildcards is treated as "*.pattern",
+    // i.e. an extension), drawn in the given color.
+    struct FileColorRule
+    {
+        QString pattern;
+        QColor color;
+        bool operator==(const FileColorRule&) const = default;
     };
 
     explicit FileTableModel(QObject* parent = nullptr);
@@ -37,6 +77,26 @@ public:
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
     void setDirectorySizeService(class DirectorySizeService* service);
+    void setEntryInfoService(class EntryInfoService* service);
+
+    // Multi-key sorting: keys are compared in order (directories always
+    // first); a final natural name comparison breaks remaining ties.
+    void setSortKeys(const QList<SortKey>& keys);
+    [[nodiscard]] QList<SortKey> sortKeys() const;
+    void setGroupingMode(GroupMode mode);
+    [[nodiscard]] GroupMode groupingMode() const;
+    [[nodiscard]] bool isGroupRow(int row) const;
+
+    // Additional filters, combined with the name substring filter: entries
+    // must carry one of the given extensions (lowercase, without dot; empty
+    // list disables) and satisfy the attribute required/forbidden masks.
+    void setExtensionFilter(const QStringList& extensions);
+    [[nodiscard]] QStringList extensionFilter() const;
+    void setAttributeFilter(std::uint32_t required, std::uint32_t forbidden);
+    [[nodiscard]] std::uint32_t attributeRequired() const;
+    [[nodiscard]] std::uint32_t attributeForbidden() const;
+
+    void setFileColorRules(const QList<FileColorRule>& rules);
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);
@@ -62,18 +122,41 @@ private:
     void buildNameKeys();
     void fillOrder();
     void sortOrder();
-    void rebuildUnsafe(); // fill + sort without emitting change signals (inside a reset)
+    void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
+    void buildDisplayRows();
+    [[nodiscard]] QString groupTitleFor(std::uint32_t entryIndex) const;
+    [[nodiscard]] int groupBucketFor(std::uint32_t entryIndex) const;
+    [[nodiscard]] int compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept;
+
+    // One display row: either a snapshot entry or a grouping header row.
+    struct DisplayRow
+    {
+        bool isGroup = false;
+        std::uint32_t entryIndex = 0;
+        QString groupTitle;
+    };
 
     DirectorySnapshotPtr m_snapshot;
     QString m_directory;
     QString m_filter;
     bool m_showHidden = false;
     DirectorySizeService* m_directorySizes = nullptr;
-    std::vector<std::uint32_t> m_order;
+    class EntryInfoService* m_entryInfos = nullptr;
+    std::vector<std::uint32_t> m_order; // filtered+sorted entry indices (no group rows)
+    QList<DisplayRow> m_displayRows; // m_order expanded with group header rows when grouping
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)
-    int m_sortColumn = NameColumn;
-    Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
+    QList<SortKey> m_sortKeys{{NameColumn, Qt::AscendingOrder}};
+    GroupMode m_groupMode = GroupMode::None;
+    QStringList m_extensionFilter;
+    std::uint32_t m_attributeRequired = 0;
+    std::uint32_t m_attributeForbidden = 0;
+    struct CompiledColorRule
+    {
+        QRegularExpression pattern;
+        QBrush brush;
+    };
+    QList<CompiledColorRule> m_compiledColorRules;
 };
 
 // Migrations for view settings written before the Extension and Folder Size
@@ -81,19 +164,22 @@ private:
 // exactly like file sizes. Column numbering by generation:
 //   original: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6
 //   after Extension removal (V2): Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5
-//   current: Name=0, Size=1, Type=2, Modified=3, Attributes=4
+//   five-column: Name=0, Size=1, Type=2, Modified=3, Attributes=4
+//   current: the five above plus Owner=5, Version=6, Manufacturer=7, Hash=8, Count=9
 // Maps an original-generation sort column to the current numbering; a sort by
 // Extension becomes a sort by Type and a sort by Folder Size becomes a sort
 // by Size, which preserves the user's intent.
 [[nodiscard]] int migratedSortColumn(int oldSortColumn);
 
-// Same for a V2-generation sort column (FolderSize=5 becomes Size).
+// Same for a V2-generation sort column (FolderSize=5 becomes Size). Values
+// are clamped into the original five-column range.
 [[nodiscard]] int migratedSortColumnV2(int oldSortColumn);
 
-// Maps old persisted width lists (7 values with Extension at index 1, or
-// 6 values with Folder Size last) to the current 5-value list. A list that
-// already has the current length passes through; anything else yields an
-// empty list (caller falls back to defaults).
+// Maps old persisted width lists (7 values with Extension at index 1, 6
+// values with Folder Size last, or the five-column list) to the current
+// ColumnCount-value list, padding with the default widths of the appended
+// columns. A list that already has the current length passes through;
+// anything else yields an empty list (caller falls back to defaults).
 [[nodiscard]] QStringList migratedColumnWidths(const QStringList& oldWidths);
 
 } // namespace fc

@@ -71,6 +71,7 @@ private:
     void showProperties();
     void renameSelected();
     void selectByMask();
+    void selectByRegex();
     void invertSelection();
     void handleDrop(const QStringList& sources, const QString& targetDirectory, bool move);
     void enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move);

@@ -1,17 +1,23 @@
+#include "fcui/DirectoryTreeListModel.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/PreviewPane.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QFontMetrics>
 #include <QHeaderView>
+#include <QLabel>
+#include <QListView>
 #include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextBrowser>
 
 #include <algorithm>
 
@@ -55,6 +61,10 @@ private slots:
     void nameColumnCanBeMadeVeryNarrow();
     void startupAutoFitsColumnsToContent();
     void startupAutoFitShrinksNameBeforeOthers();
+    void selectedSizeShownInStatus();
+    void iconPixelSizeAppliesToListView();
+    void treeListModelExpandsLazily();
+    void previewPaneShowsTextContent();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -206,7 +216,13 @@ void PanelWidgetTest::startupAutoFitsColumnsToContent()
     QVERIFY(table != nullptr);
     QHeaderView* header = table->horizontalHeader();
     QVERIFY(header != nullptr);
-    QCOMPARE(header->count(), 5); // no Folder Size column anymore
+    QCOMPARE(header->count(), fc::FileTableModel::ColumnCount);
+    int visibleColumns = 0;
+    for (int logical = 0; logical < header->count(); ++logical)
+    {
+        visibleColumns += header->isSectionHidden(logical) ? 0 : 1;
+    }
+    QCOMPARE(visibleColumns, 5); // Default profile: appended metadata columns hidden
 
     panel.navigateTo(tempDir.path());
     QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
@@ -316,6 +332,132 @@ void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
                             .arg(header->sectionSize(fc::FileTableModel::NameColumn))
                             .arg(contentMaxAdvance(fc::FileTableModel::NameColumn))));
     root.removeRecursively();
+}
+
+void PanelWidgetTest::selectedSizeShownInStatus()
+{
+    fc::IconService icons;
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const auto makeFile = [&tempDir](const QString& name, qsizetype bytes) {
+        QFile file(QDir(tempDir.path()).filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write(QByteArray(bytes, 'x')) == bytes;
+    };
+    QVERIFY(makeFile(QStringLiteral("a.txt"), 5));
+    QVERIFY(makeFile(QStringLiteral("b.bin"), 2048));
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(tempDir.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    const QModelIndex first = panel.model()->index(0, fc::FileTableModel::NameColumn);
+    table->selectionModel()->select(first, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+
+    const auto statusShowsSize = [&panel] {
+        for (const QLabel* label : panel.findChildren<QLabel*>())
+        {
+            if (label->text().contains(QStringLiteral("5 B")))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(statusShowsSize(), 5000);
+}
+
+void PanelWidgetTest::iconPixelSizeAppliesToListView()
+{
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    QComboBox* modeCombo = nullptr;
+    for (QComboBox* combo : panel.findChildren<QComboBox*>())
+    {
+        if (combo->count() == 11)
+        {
+            modeCombo = combo;
+            break;
+        }
+    }
+    QVERIFY(modeCombo != nullptr);
+    const int iconsIndex = modeCombo->findData(fc::PanelWidget::IconsMode);
+    QVERIFY(iconsIndex >= 0);
+    modeCombo->setCurrentIndex(iconsIndex);
+
+    panel.setIconPixelSize(128);
+    QCOMPARE(panel.iconPixelSize(), 128);
+
+    QListView* listView = nullptr;
+    for (QListView* candidate : panel.findChildren<QListView*>())
+    {
+        if (candidate->model() == panel.model())
+        {
+            listView = candidate;
+            break;
+        }
+    }
+    QVERIFY(listView != nullptr);
+    QCOMPARE(listView->iconSize(), QSize(128, 128));
+    QCOMPARE(listView->gridSize(), QSize(200, 166));
+}
+
+void PanelWidgetTest::treeListModelExpandsLazily()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QVERIFY(QDir(tempDir.path()).mkpath(QStringLiteral("sub")));
+    {
+        QFile inner(QDir(tempDir.path()).filePath(QStringLiteral("sub/inner.txt")));
+        QVERIFY(inner.open(QIODevice::WriteOnly));
+        QVERIFY(inner.write("data") == 4);
+    }
+
+    fc::DirectoryTreeListModel model;
+    model.setRoot(tempDir.path(),
+                  {{QStringLiteral("sub"), true}, {QStringLiteral("a.txt"), false}});
+    QCOMPARE(model.rowCount(), 2);
+
+    const QModelIndex subIndex = model.index(0, 0);
+    QVERIFY(model.isDirectoryIndex(subIndex));
+    QVERIFY(model.canFetchMore(subIndex));
+    model.fetchMore(subIndex);
+    QTRY_COMPARE_WITH_TIMEOUT(model.rowCount(subIndex), 1, 5000);
+
+    const QModelIndex child = model.index(0, 0, subIndex);
+    QVERIFY(child.isValid());
+    QCOMPARE(model.data(child, Qt::DisplayRole).toString(), QStringLiteral("inner.txt"));
+    QVERIFY(!model.isDirectoryIndex(child));
+    QVERIFY(model.pathForIndex(child).endsWith(QStringLiteral("sub/inner.txt")));
+}
+
+void PanelWidgetTest::previewPaneShowsTextContent()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString filePath = QDir(tempDir.path()).filePath(QStringLiteral("note.txt"));
+    {
+        QFile file(filePath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("hello preview world") == 19);
+    }
+
+    fc::PreviewPane pane;
+    pane.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&pane));
+    pane.setFilePath(filePath);
+
+    auto* browser = pane.findChild<QTextBrowser*>();
+    QVERIFY(browser != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(browser->toPlainText().contains(QStringLiteral("hello preview")), 5000);
 }
 
 QTEST_MAIN(PanelWidgetTest)

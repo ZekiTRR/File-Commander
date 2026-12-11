@@ -13,6 +13,7 @@
 #include "fcui/FileCompareDialog.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
+#include "fcui/FileColorsDialog.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/MultiRenameDialog.h"
 #include "fcui/OperationHistoryDialog.h"
@@ -31,7 +32,9 @@
 #include "fcwin/ShellShortcut.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
+#include <array>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDialog>
@@ -58,6 +61,7 @@
 #include <QUrl>
 #include <QProcess>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -709,6 +713,30 @@ void MainWindow::selectByMask()
     {
         m_activePanel->selectByMask(mask);
     }
+}
+
+void MainWindow::selectByRegex()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    bool accepted = false;
+    const QString pattern = QInputDialog::getText(
+        this, tr("Select by Regular Expression"), tr("Regular expression (matches file names):"), QLineEdit::Normal,
+        QStringLiteral(".*\\.txt$"), &accepted);
+    if (!accepted || pattern.isEmpty())
+    {
+        return;
+    }
+    const QRegularExpression expression(pattern);
+    if (!expression.isValid())
+    {
+        QMessageBox::warning(this, tr("Select by Regular Expression"),
+                             tr("Invalid regular expression: %1").arg(expression.errorString()));
+        return;
+    }
+    m_activePanel->selectByRegex(pattern);
 }
 
 void MainWindow::invertSelection()
@@ -1660,6 +1688,51 @@ void MainWindow::createViewMenu()
     auto* customizeToolbarAction = new QAction(tr("Customize Toolbar..."), this);
     connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbar);
 
+    // Icon size presets for the icon-based view modes.
+    auto* iconSizeMenu = viewMenu->addMenu(tr("Icon Size"));
+    auto* iconSizeGroup = new QActionGroup(this);
+    iconSizeGroup->setExclusive(true);
+    const std::array<std::pair<const char*, int>, 6> iconSizes = {
+        {{"Small (16)", 16}, {"Medium (32)", 32}, {"Large (48)", 48}, {"Extra Large (96)", 96}, {"Huge (128)", 128}, {"Maximum (256)", 256}}};
+    for (const auto& [caption, pixels] : iconSizes)
+    {
+        auto* action = new QAction(tr(caption), this);
+        action->setCheckable(true);
+        action->setData(pixels);
+        iconSizeGroup->addAction(action);
+        iconSizeMenu->addAction(action);
+        connect(action, &QAction::triggered, this, [this, pixels] {
+            for (PanelTabs* pane : m_panes)
+            {
+                if (pane != nullptr)
+                {
+                    if (PanelWidget* panel = pane->currentPanel())
+                    {
+                        panel->setIconPixelSize(pixels);
+                    }
+                }
+            }
+        });
+    }
+    connect(iconSizeMenu, &QMenu::aboutToShow, this, [this, iconSizeGroup] {
+        const int current = m_activePanel != nullptr ? m_activePanel->iconPixelSize() : 48;
+        for (QAction* action : iconSizeGroup->actions())
+        {
+            action->setChecked(action->data().toInt() == current);
+        }
+    });
+
+    auto* fileColorsAction = new QAction(tr("File Type Colors..."), this);
+    connect(fileColorsAction, &QAction::triggered, this, [this] {
+        FileColorsDialog dialog(this);
+        dialog.setRules(FileColorsDialog::loadFromSettings());
+        if (dialog.exec() == QDialog::Accepted)
+        {
+            // Panels reload the rules through the Settings::changed signal.
+            FileColorsDialog::saveToSettings(dialog.rules());
+        }
+    });
+
     viewMenu->addAction(fullScreenAction);
     viewMenu->addAction(compactAction);
     viewMenu->addSeparator();
@@ -1667,6 +1740,8 @@ void MainWindow::createViewMenu()
     viewMenu->addAction(m_operationsDock->toggleViewAction());
     viewMenu->addAction(m_stagingDock->toggleViewAction());
     viewMenu->addSeparator();
+    viewMenu->addAction(iconSizeMenu->menuAction());
+    viewMenu->addAction(fileColorsAction);
     viewMenu->addAction(customizeToolbarAction);
 }
 
@@ -1927,6 +2002,10 @@ void MainWindow::createActions()
     selectMaskAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+M")));
     connect(selectMaskAction, &QAction::triggered, this, &MainWindow::selectByMask);
 
+    auto* selectRegexAction = new QAction(tr("Select by Regular Expression..."), this);
+    selectRegexAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
+    connect(selectRegexAction, &QAction::triggered, this, &MainWindow::selectByRegex);
+
     auto* invertAction = new QAction(tr("Invert Selection"), this);
     invertAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
     connect(invertAction, &QAction::triggered, this, &MainWindow::invertSelection);
@@ -2105,6 +2184,7 @@ void MainWindow::createActions()
     QMenu* selectionMenu = menuBar()->addMenu(tr("&Selection"));
     selectionMenu->addAction(selectAllAction);
     selectionMenu->addAction(selectMaskAction);
+    selectionMenu->addAction(selectRegexAction);
     selectionMenu->addAction(invertAction);
 
     QMenu* toolsMenu = menuBar()->addMenu(tr("&Tools"));

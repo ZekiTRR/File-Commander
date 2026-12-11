@@ -1,0 +1,460 @@
+#include "fcui/PreviewPane.h"
+
+#include "fcwin/ShellProperties.h"
+
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
+#include <QFontMetrics>
+#include <QImage>
+#include <QImageReader>
+#include <QLabel>
+#include <QMap>
+#include <QPixmap>
+#include <QSize>
+#include <QSizePolicy>
+#include <QStringConverter>
+#include <QStringList>
+#include <QTextBrowser>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+
+namespace fc {
+namespace {
+
+constexpr qsizetype maxContentBytes = 64 * 1024;
+constexpr qsizetype maxHexDumpBytes = 2048;
+constexpr int maxPreviewDimension = 640;
+
+// Mirrors formatSize() in FileTableModel.cpp.
+QString formatSize(std::uint64_t bytes)
+{
+    constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
+    if (bytes < 1024)
+    {
+        return QString::number(bytes) + QStringLiteral(" B");
+    }
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit + 1 < static_cast<int>(unitNames.size()))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+    return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
+}
+
+QString formatDateTime(const QDateTime& dateTime)
+{
+    return dateTime.isValid() ? dateTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) : QString{};
+}
+
+bool isImageFile(const QFileInfo& info)
+{
+    static const QStringList extensions = {QStringLiteral("jpg"),  QStringLiteral("jpeg"),
+                                           QStringLiteral("png"),  QStringLiteral("gif"),
+                                           QStringLiteral("bmp"),  QStringLiteral("webp"),
+                                           QStringLiteral("ico"),  QStringLiteral("tif"),
+                                           QStringLiteral("tiff"), QStringLiteral("svg"),
+                                           QStringLiteral("apng")};
+    return extensions.contains(info.suffix().toLower());
+}
+
+// File name component of a virtual archive path such as
+// "archive:///C:/a.zip/inner.txt" (QFileInfo cannot be trusted there).
+QString archiveEntryName(const QString& path)
+{
+    QString trimmed = path;
+    while (trimmed.endsWith(u'/') || trimmed.endsWith(u'\\'))
+    {
+        trimmed.chop(1);
+    }
+    const qsizetype separator = std::max(trimmed.lastIndexOf(u'/'), trimmed.lastIndexOf(u'\\'));
+    return separator >= 0 ? trimmed.sliced(separator + 1) : trimmed;
+}
+
+QString decodeText(const QByteArray& data)
+{
+    if (data.startsWith("\xFF\xFE"))
+    {
+        const QByteArray body = data.sliced(2);
+        QStringDecoder decoder(QStringDecoder::Utf16LE);
+        const QString text = decoder.decode(body);
+        return text;
+    }
+    if (data.startsWith("\xFE\xFF"))
+    {
+        const QByteArray body = data.sliced(2);
+        QStringDecoder decoder(QStringDecoder::Utf16BE);
+        const QString text = decoder.decode(body);
+        return text;
+    }
+    if (data.startsWith("\xEF\xBB\xBF"))
+    {
+        return QString::fromUtf8(data.sliced(3));
+    }
+    QStringDecoder decoder(QStringDecoder::Utf8);
+    const QString text = decoder.decode(data);
+    // finalize() flushes a truncated/invalid trailing sequence as an error;
+    // decode() alone may only buffer it as incomplete.
+    const auto finalized = decoder.finalize();
+    return (decoder.hasError() || finalized.error != decltype(finalized)::Error::NoError)
+               ? QString::fromLocal8Bit(data)
+               : text;
+}
+
+QString hexDump(const QByteArray& data)
+{
+    constexpr qsizetype bytesPerRow = 16;
+    const qsizetype limit = std::min(data.size(), maxHexDumpBytes);
+    QStringList lines;
+    for (qsizetype offset = 0; offset < limit; offset += bytesPerRow)
+    {
+        const qsizetype rowBytes = std::min(bytesPerRow, limit - offset);
+        QString hex;
+        hex.reserve(51);
+        QString ascii;
+        ascii.reserve(static_cast<qsizetype>(bytesPerRow));
+        for (qsizetype i = 0; i < bytesPerRow; ++i)
+        {
+            if (i > 0 && i % 4 == 0)
+            {
+                hex += u' ';
+            }
+            if (i < rowBytes)
+            {
+                const auto byte = static_cast<unsigned char>(data.at(offset + i));
+                hex += QString::number(byte, 16).rightJustified(2, u'0').toUpper();
+                ascii += (byte >= 32 && byte < 127) ? QChar::fromLatin1(static_cast<char>(byte)) : u'.';
+            }
+            else
+            {
+                hex += u"  ";
+                ascii += u' ';
+            }
+            hex += u' ';
+        }
+        const QString offsetText = QString::number(offset, 16).rightJustified(8, u'0').toUpper();
+        lines.append(offsetText + u"  " + hex + u"  " + ascii);
+    }
+    return lines.join(u'\n');
+}
+
+QString formatDuration(qint64 totalSeconds)
+{
+    return QStringLiteral("%1:%2").arg(totalSeconds / 60).arg(totalSeconds % 60, 2, 10, u'0');
+}
+
+// Interesting shell properties as "Label: value" lines, when present.
+QStringList shellPropertyLines(const QMap<QString, QString>& properties)
+{
+    QStringList lines;
+    const auto appendTranslated = [&lines, &properties](const char* key, const QString& format) {
+        const QString value = properties.value(QString::fromLatin1(key));
+        if (!value.isEmpty())
+        {
+            lines.append(format.arg(value));
+        }
+    };
+
+    appendTranslated("exif.datetime", QCoreApplication::translate("PreviewPane", "Date taken: %1"));
+
+    QStringList cameraParts;
+    for (const char* key : {"exif.make", "exif.model"})
+    {
+        const QString part = properties.value(QString::fromLatin1(key));
+        if (!part.isEmpty())
+        {
+            cameraParts.append(part);
+        }
+    }
+    if (!cameraParts.isEmpty())
+    {
+        lines.append(QCoreApplication::translate("PreviewPane", "Camera: %1")
+                         .arg(cameraParts.join(u' ')));
+    }
+
+    const QString width = properties.value(QStringLiteral("exif.width"));
+    const QString height = properties.value(QStringLiteral("exif.height"));
+    if (!width.isEmpty() && !height.isEmpty())
+    {
+        lines.append(QCoreApplication::translate("PreviewPane", "Dimensions: %1 x %2").arg(width, height));
+    }
+
+    QString durationText = properties.value(QStringLiteral("media.duration"));
+    if (durationText.isEmpty())
+    {
+        durationText = properties.value(QStringLiteral("audio.duration"));
+    }
+    bool durationOk = false;
+    const qint64 durationSeconds = durationText.toLongLong(&durationOk);
+    if (durationOk && durationSeconds >= 0)
+    {
+        lines.append(QCoreApplication::translate("PreviewPane", "Duration: %1")
+                         .arg(formatDuration(durationSeconds)));
+    }
+
+    appendTranslated("audio.artist", QCoreApplication::translate("PreviewPane", "Artist: %1"));
+    appendTranslated("audio.title", QCoreApplication::translate("PreviewPane", "Title: %1"));
+    appendTranslated("audio.album", QCoreApplication::translate("PreviewPane", "Album: %1"));
+    return lines;
+}
+
+} // namespace
+
+PreviewPane::PreviewPane(QWidget* parent)
+    : QWidget(parent)
+    , m_titleLabel(new QLabel(this))
+    , m_imageLabel(new QLabel(this))
+    , m_infoLabel(new QLabel(this))
+    , m_textBrowser(new QTextBrowser(this))
+    , m_debounceTimer(new QTimer(this))
+{
+    QFont titleFont = m_titleLabel->font();
+    titleFont.setBold(true);
+    m_titleLabel->setFont(titleFont);
+    m_titleLabel->setTextFormat(Qt::PlainText);
+    m_titleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+    m_imageLabel->setAlignment(Qt::AlignCenter);
+    m_imageLabel->setMinimumHeight(160);
+    m_imageLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_imageLabel->hide();
+
+    m_infoLabel->setWordWrap(true);
+    m_infoLabel->setTextFormat(Qt::PlainText);
+    m_infoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_infoLabel->setText(tr("No file selected"));
+
+    m_textBrowser->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_textBrowser->setReadOnly(true);
+    m_textBrowser->setOpenLinks(false);
+    m_textBrowser->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_textBrowser->hide();
+
+    m_debounceTimer->setSingleShot(true);
+    m_debounceTimer->setInterval(100);
+    connect(m_debounceTimer, &QTimer::timeout, this, [this] { showPath(m_pendingPath); });
+
+    auto* layout = new QVBoxLayout(this);
+    layout->addWidget(m_titleLabel);
+    layout->addWidget(m_imageLabel);
+    layout->addWidget(m_infoLabel);
+    layout->addWidget(m_textBrowser, 1);
+}
+
+void PreviewPane::setFilePath(const QString& path)
+{
+    m_pendingPath = path;
+    m_debounceTimer->start(); // (re)starts the single-shot debounce interval
+}
+
+void PreviewPane::clearPreview()
+{
+    m_debounceTimer->stop();
+    m_pendingPath.clear();
+    m_titleLabel->clear();
+    m_titleLabel->setToolTip(QString());
+    m_imageLabel->clear();
+    m_imageLabel->hide();
+    m_infoLabel->clear();
+    m_textBrowser->clear();
+    m_textBrowser->hide();
+}
+
+void PreviewPane::showPath(const QString& path)
+{
+    // Clear previous content first.
+    m_titleLabel->clear();
+    m_titleLabel->setToolTip(QString());
+    m_imageLabel->clear();
+    m_imageLabel->hide();
+    m_infoLabel->clear();
+    m_textBrowser->clear();
+    m_textBrowser->hide();
+
+    const auto setTitle = [this](const QString& text) {
+        m_titleLabel->setToolTip(text);
+        const int available = m_titleLabel->width();
+        if (available > 0)
+        {
+            const QFontMetrics metrics(m_titleLabel->font());
+            m_titleLabel->setText(metrics.elidedText(text, Qt::ElideRight, available));
+        }
+        else
+        {
+            m_titleLabel->setText(text);
+        }
+    };
+
+    if (path.isEmpty())
+    {
+        m_infoLabel->setText(tr("No file selected"));
+        return;
+    }
+
+    if (path.contains(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        const QString name = archiveEntryName(path);
+        setTitle(name);
+        QStringList lines;
+        if (!name.isEmpty())
+        {
+            lines.append(name);
+        }
+        lines.append(tr("Archive entry"));
+        m_infoLabel->setText(lines.join(u'\n'));
+        return;
+    }
+
+    const QFileInfo info(path);
+    if (!info.exists())
+    {
+        m_infoLabel->setText(tr("No file selected"));
+        return;
+    }
+
+    if (info.isDir())
+    {
+        setTitle(info.fileName().isEmpty() ? QDir::toNativeSeparators(info.absoluteFilePath())
+                                            : info.fileName());
+        QStringList lines;
+        lines.append(tr("Path: %1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
+        lines.append(tr("Type: %1").arg(tr("Folder")));
+        if (info.lastModified().isValid())
+        {
+            lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
+        }
+        m_infoLabel->setText(lines.join(u'\n'));
+        return;
+    }
+
+    setTitle(info.fileName());
+
+    if (isImageFile(info))
+    {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
+        const QImage image = reader.read();
+        if (!image.isNull())
+        {
+            QSize scaledSize = image.size();
+            if (scaledSize.width() > maxPreviewDimension || scaledSize.height() > maxPreviewDimension)
+            {
+                scaledSize.scale(maxPreviewDimension, maxPreviewDimension, Qt::KeepAspectRatio);
+            }
+            const QImage scaled = (scaledSize == image.size())
+                                      ? image
+                                      : image.scaled(scaledSize, Qt::KeepAspectRatio,
+                                                     Qt::SmoothTransformation);
+            m_imageLabel->setPixmap(QPixmap::fromImage(scaled));
+            m_imageLabel->show();
+        }
+
+        const QSize dimensions = reader.size().isValid() ? reader.size() : image.size();
+        QStringList lines;
+        lines.append(tr("Name: %1").arg(info.fileName()));
+        lines.append(tr("Size: %1").arg(formatSize(static_cast<std::uint64_t>(
+            std::max<qint64>(info.size(), 0)))));
+        if (dimensions.isValid() && dimensions.width() > 0 && dimensions.height() > 0)
+        {
+            lines.append(tr("Dimensions: %1 x %2")
+                             .arg(dimensions.width())
+                             .arg(dimensions.height()));
+        }
+        if (info.lastModified().isValid())
+        {
+            lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
+        }
+        m_infoLabel->setText(lines.join(u'\n'));
+        return;
+    }
+
+    QStringList lines;
+    lines.append(tr("Name: %1").arg(info.fileName()));
+    lines.append(tr("Path: %1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
+    lines.append(tr("Size: %1").arg(formatSize(static_cast<std::uint64_t>(
+        std::max<qint64>(info.size(), 0)))));
+    const QString suffix = info.suffix();
+    lines.append(tr("Type: %1").arg(suffix.isEmpty() ? tr("File")
+                                                      : tr("%1 File").arg(suffix.toUpper())));
+    if (info.lastModified().isValid())
+    {
+        lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
+    }
+    if (info.birthTime().isValid())
+    {
+        lines.append(tr("Created: %1").arg(formatDateTime(info.birthTime())));
+    }
+    if (info.isSymLink())
+    {
+        lines.append(tr("Link target: %1").arg(QDir::toNativeSeparators(info.symLinkTarget())));
+    }
+
+    // Content-sniff the first bytes: text (incl. UTF-16 BOM) is shown decoded,
+    // a NUL in the first 4 KB marks the file binary and shows a hex dump.
+    // Binary/other files keep their shell metadata lines as well.
+    QByteArray content;
+    QFile file(path);
+    const bool opened = file.open(QIODevice::ReadOnly);
+    if (opened)
+    {
+        content = file.read(maxContentBytes);
+        file.close();
+    }
+
+    const bool hasUtf16Bom = content.startsWith("\xFF\xFE") || content.startsWith("\xFE\xFF");
+    bool binary = false;
+    if (!hasUtf16Bom)
+    {
+        const qsizetype probeBytes = std::min(content.size(), qsizetype{4096});
+        for (qsizetype i = 0; i < probeBytes; ++i)
+        {
+            if (content.at(i) == '\0')
+            {
+                binary = true;
+                break;
+            }
+        }
+    }
+
+    QString textContent;
+    bool hasTextContent = false;
+    if (opened && !content.isEmpty() && !binary)
+    {
+        textContent = decodeText(content);
+        hasTextContent = true;
+    }
+
+    if (hasTextContent)
+    {
+        if (!textContent.isEmpty())
+        {
+            m_textBrowser->setPlainText(textContent);
+            m_textBrowser->show();
+        }
+    }
+    else
+    {
+        lines << shellPropertyLines(win::shellFileProperties(path));
+        if (binary)
+        {
+            m_textBrowser->setPlainText(hexDump(content));
+            m_textBrowser->show();
+        }
+    }
+
+    m_infoLabel->setText(lines.join(u'\n'));
+}
+
+} // namespace fc

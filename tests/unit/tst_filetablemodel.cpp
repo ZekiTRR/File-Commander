@@ -67,6 +67,9 @@ private slots:
     void columnLayout();
     void migratesLegacyColumnSettings();
     void folderSizesShownInSizeColumn();
+    void multiSortsByMultipleKeys();
+    void groupsByExtension();
+    void filtersByExtensionAndAttributes();
     void headerClickSortsByColumn();
 };
 
@@ -134,9 +137,12 @@ void FileTableModelTest::sortsBySize()
 void FileTableModelTest::columnLayout()
 {
     // The Extension and Folder Size columns were removed: Name shows the
-    // full name including the extension, folder sizes live in Size, and
-    // ColumnCount reflects the remaining five columns.
-    QCOMPARE(fc::FileTableModel::ColumnCount, 5);
+    // full name including the extension, folder sizes live in Size. The
+    // original five columns keep their indices; Owner/Version/Manufacturer/
+    // Hash/Count were appended after them.
+    QCOMPARE(fc::FileTableModel::ColumnCount, 10);
+    QCOMPARE(fc::FileTableModel::OwnerColumn, 5);
+    QCOMPARE(fc::FileTableModel::CountColumn, 9);
     QCOMPARE(fc::FileTableModel::NameColumn, 0);
     QCOMPARE(fc::FileTableModel::SizeColumn, 1);
     QCOMPARE(fc::FileTableModel::TypeColumn, 2);
@@ -171,21 +177,90 @@ void FileTableModelTest::migratesLegacyColumnSettings()
     QCOMPARE(fc::migratedSortColumnV2(-3), fc::FileTableModel::NameColumn);
     QCOMPARE(fc::migratedSortColumnV2(99), fc::FileTableModel::AttributesColumn);
 
+    const QStringList appendedDefaults = {QStringLiteral("120"), QStringLiteral("110"), QStringLiteral("140"),
+                                          QStringLiteral("110"), QStringLiteral("90")};
     const QStringList originalWidths = {QStringLiteral("260"), QStringLiteral("80"), QStringLiteral("110"),
                                         QStringLiteral("140"), QStringLiteral("150"), QStringLiteral("110"),
                                         QStringLiteral("100")};
     QCOMPARE(fc::migratedColumnWidths(originalWidths),
              QStringList({QStringLiteral("260"), QStringLiteral("110"), QStringLiteral("140"),
-                          QStringLiteral("150"), QStringLiteral("110")}));
+                          QStringLiteral("150"), QStringLiteral("110")})
+                 + appendedDefaults);
     const QStringList v2Widths = {QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
                                   QStringLiteral("145"), QStringLiteral("95"), QStringLiteral("85")};
     QCOMPARE(fc::migratedColumnWidths(v2Widths),
              QStringList({QStringLiteral("300"), QStringLiteral("90"), QStringLiteral("120"),
-                          QStringLiteral("145"), QStringLiteral("95")}));
-    const QStringList newWidths = {QStringLiteral("310"), QStringLiteral("95"), QStringLiteral("125"),
-                                   QStringLiteral("150"), QStringLiteral("100")};
-    QCOMPARE(fc::migratedColumnWidths(newWidths), newWidths); // already current: passes through
+                          QStringLiteral("145"), QStringLiteral("95")})
+                 + appendedDefaults);
+    const QStringList fiveWidths = {QStringLiteral("310"), QStringLiteral("95"), QStringLiteral("125"),
+                                    QStringLiteral("150"), QStringLiteral("100")};
+    QCOMPARE(fc::migratedColumnWidths(fiveWidths), fiveWidths + appendedDefaults);
+    const QStringList currentWidths = fiveWidths + appendedDefaults;
+    QCOMPARE(fc::migratedColumnWidths(currentWidths), currentWidths); // already current: passes through
     QVERIFY(fc::migratedColumnWidths({QStringLiteral("1"), QStringLiteral("2")}).isEmpty());
+}
+
+void FileTableModelTest::multiSortsByMultipleKeys()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    // Primary: extension ascending (.log before .txt), secondary: size descending.
+    model.setSortKeys({{fc::FileTableModel::TypeColumn, Qt::AscendingOrder},
+                       {fc::FileTableModel::SizeColumn, Qt::DescendingOrder}});
+
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir")); // directories first
+    QCOMPARE(nameAt(model, 1), QStringLiteral("gamma.log"));
+    QCOMPARE(nameAt(model, 2), QStringLiteral("beta.txt")); // 40
+    QCOMPARE(nameAt(model, 3), QStringLiteral("alpha10.txt")); // 25
+    QCOMPARE(nameAt(model, 4), QStringLiteral("Alpha2.txt")); // 20
+    QCOMPARE(nameAt(model, 5), QStringLiteral("alpha.txt")); // 10
+    QCOMPARE(model.sortKeys().size(), 2);
+}
+
+void FileTableModelTest::groupsByExtension()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+    model.setGroupingMode(fc::FileTableModel::GroupMode::Extension);
+
+    // 6 entries + 3 group headers (No extension, .LOG, .TXT).
+    QCOMPARE(model.rowCount(), 9);
+    QVERIFY(model.isGroupRow(0));
+    QCOMPARE(model.index(0, fc::FileTableModel::NameColumn).data().toString(), QStringLiteral("No extension"));
+    QVERIFY(model.entryAt(model.index(0, fc::FileTableModel::NameColumn)) == nullptr);
+    QCOMPARE(nameAt(model, 1), QStringLiteral("subdir"));
+    QVERIFY(model.isGroupRow(2));
+    QCOMPARE(model.index(2, fc::FileTableModel::NameColumn).data().toString(), QStringLiteral(".LOG"));
+    QCOMPARE(nameAt(model, 3), QStringLiteral("gamma.log"));
+    QVERIFY(model.isGroupRow(4));
+    QCOMPARE(model.index(4, fc::FileTableModel::NameColumn).data().toString(), QStringLiteral(".TXT"));
+    QCOMPARE(nameAt(model, 5), QStringLiteral("alpha.txt"));
+
+    model.setGroupingMode(fc::FileTableModel::GroupMode::None);
+    QCOMPARE(model.rowCount(), 6);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+}
+
+void FileTableModelTest::filtersByExtensionAndAttributes()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+
+    model.setExtensionFilter({QStringLiteral("log")});
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("gamma.log"));
+
+    model.setExtensionFilter({});
+    QCOMPARE(model.rowCount(), 6);
+
+    model.setShowHidden(true);
+    model.setAttributeFilter(0x2, 0); // required: FILE_ATTRIBUTE_HIDDEN
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("hidden.dat"));
+
+    model.setAttributeFilter(0, 0x2); // forbidden: hidden
+    QCOMPARE(model.rowCount(), 6);
 }
 
 void FileTableModelTest::folderSizesShownInSizeColumn()

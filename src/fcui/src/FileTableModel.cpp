@@ -5,9 +5,11 @@
 #include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
 #include "fcui/DirectorySizeService.h"
+#include "fcui/EntryInfoService.h"
 
 #include <QApplication>
 #include <QDateTime>
+#include <QFont>
 #include <QDir>
 #include <QIcon>
 #include <QMimeData>
@@ -150,8 +152,12 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
         return;
     }
     connect(m_directorySizes, &DirectorySizeService::sizeReady, this, [this](const QString& path, quint64) {
-        for (int row = 0; row < static_cast<int>(m_order.size()); ++row)
+        for (int row = 0; row < static_cast<int>(m_displayRows.size()); ++row)
         {
+            if (m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
+            {
+                continue;
+            }
             const Entry& entry = entryForRow(row);
             if (entry.isDirectory() && joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
             {
@@ -161,6 +167,178 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
             }
         }
     });
+}
+
+void FileTableModel::setEntryInfoService(EntryInfoService* service)
+{
+    if (m_entryInfos == service)
+    {
+        return;
+    }
+    if (m_entryInfos != nullptr)
+    {
+        disconnect(m_entryInfos, nullptr, this, nullptr);
+    }
+    m_entryInfos = service;
+    if (m_entryInfos == nullptr)
+    {
+        return;
+    }
+    const auto findRow = [this](const QString& path) {
+        for (int row = 0; row < static_cast<int>(m_displayRows.size()); ++row)
+        {
+            if (m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
+            {
+                continue;
+            }
+            const Entry& entry = entryForRow(row);
+            if (joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
+            {
+                return row;
+            }
+        }
+        return -1;
+    };
+    connect(m_entryInfos, &EntryInfoService::infoReady, this, [this, findRow](const QString& path) {
+        const int row = findRow(path);
+        if (row >= 0)
+        {
+            emit dataChanged(index(row, OwnerColumn), index(row, CountColumn));
+        }
+    });
+    connect(m_entryInfos, &EntryInfoService::hashReady, this, [this, findRow](const QString& path) {
+        const int row = findRow(path);
+        if (row >= 0)
+        {
+            const QModelIndex changed = index(row, HashColumn);
+            emit dataChanged(changed, changed);
+        }
+    });
+}
+
+void FileTableModel::setSortKeys(const QList<SortKey>& keys)
+{
+    QList<SortKey> effective = keys.isEmpty() ? QList<SortKey>{{NameColumn, Qt::AscendingOrder}} : keys;
+    for (SortKey& key : effective)
+    {
+        key.column = std::clamp(key.column, 0, ColumnCount - 1);
+    }
+    if (effective == m_sortKeys)
+    {
+        return;
+    }
+    beginResetModel();
+    m_sortKeys = std::move(effective);
+    rebuildUnsafe();
+    endResetModel();
+}
+
+QList<FileTableModel::SortKey> FileTableModel::sortKeys() const
+{
+    return m_sortKeys;
+}
+
+void FileTableModel::setGroupingMode(GroupMode mode)
+{
+    if (mode == m_groupMode)
+    {
+        return;
+    }
+    beginResetModel();
+    m_groupMode = mode;
+    rebuildUnsafe();
+    endResetModel();
+}
+
+FileTableModel::GroupMode FileTableModel::groupingMode() const
+{
+    return m_groupMode;
+}
+
+bool FileTableModel::isGroupRow(int row) const
+{
+    return row >= 0 && row < static_cast<int>(m_displayRows.size())
+           && m_displayRows.at(static_cast<std::size_t>(row)).isGroup;
+}
+
+void FileTableModel::setExtensionFilter(const QStringList& extensions)
+{
+    QStringList normalized;
+    for (const QString& raw : extensions)
+    {
+        QString ext = raw.trimmed();
+        while (ext.startsWith(u'.'))
+        {
+            ext.removeFirst();
+        }
+        ext = ext.toLower();
+        if (!ext.isEmpty() && !normalized.contains(ext))
+        {
+            normalized.append(ext);
+        }
+    }
+    if (normalized == m_extensionFilter)
+    {
+        return;
+    }
+    beginResetModel();
+    m_extensionFilter = std::move(normalized);
+    rebuildUnsafe();
+    endResetModel();
+}
+
+QStringList FileTableModel::extensionFilter() const
+{
+    return m_extensionFilter;
+}
+
+void FileTableModel::setAttributeFilter(std::uint32_t required, std::uint32_t forbidden)
+{
+    if (required == m_attributeRequired && forbidden == m_attributeForbidden)
+    {
+        return;
+    }
+    beginResetModel();
+    m_attributeRequired = required;
+    m_attributeForbidden = forbidden;
+    rebuildUnsafe();
+    endResetModel();
+}
+
+std::uint32_t FileTableModel::attributeRequired() const
+{
+    return m_attributeRequired;
+}
+
+std::uint32_t FileTableModel::attributeForbidden() const
+{
+    return m_attributeForbidden;
+}
+
+void FileTableModel::setFileColorRules(const QList<FileColorRule>& rules)
+{
+    m_compiledColorRules.clear();
+    for (const FileColorRule& rule : rules)
+    {
+        const QString pattern = rule.pattern.trimmed();
+        if (pattern.isEmpty() || !rule.color.isValid())
+        {
+            continue;
+        }
+        QString wildcard = pattern;
+        if (!wildcard.contains(u'*') && !wildcard.contains(u'?'))
+        {
+            wildcard = QStringLiteral("*.") + wildcard;
+        }
+        m_compiledColorRules.append(
+            {QRegularExpression(QRegularExpression::wildcardToRegularExpression(wildcard),
+                                QRegularExpression::CaseInsensitiveOption),
+             QBrush(rule.color)});
+    }
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
+    }
 }
 
 void FileTableModel::setFilter(const QString& filter)
@@ -201,6 +379,23 @@ bool FileTableModel::matchesFilter(std::uint32_t entryIndex) const
 {
     const Entry& entry = m_snapshot->entries()[entryIndex];
     if (!m_showHidden && (entry.attributes & attributeHidden) != 0)
+    {
+        return false;
+    }
+    if (!m_extensionFilter.isEmpty())
+    {
+        // Flat listings store relative paths; the extension belongs to the
+        // leaf name after the last separator.
+        const QStringView fullName = m_snapshot->name(entry);
+        const qsizetype slash = fullName.lastIndexOf(u'/');
+        const QStringView leaf = slash >= 0 ? fullName.sliced(slash + 1) : fullName;
+        if (!m_extensionFilter.contains(extensionOf(leaf).toString().toLower()))
+        {
+            return false;
+        }
+    }
+    if ((entry.attributes & m_attributeRequired) != m_attributeRequired
+        || (entry.attributes & m_attributeForbidden) != 0)
     {
         return false;
     }
@@ -269,12 +464,25 @@ void FileTableModel::sortOrder()
         {
             return lhsEntry.isDirectory(); // directories stay on top in both orders
         }
-        int result = compareEntries(lhs, rhs, m_sortColumn);
-        if (result == 0)
+        if (m_groupMode != GroupMode::None)
         {
-            result = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
+            const int grouped = compareGroupKeys(lhs, rhs);
+            if (grouped != 0)
+            {
+                return grouped < 0;
+            }
         }
-        return m_sortOrder == Qt::AscendingOrder ? result < 0 : result > 0;
+        for (const SortKey& key : m_sortKeys)
+        {
+            const int result = compareEntries(lhs, rhs, key.column);
+            if (result != 0)
+            {
+                return key.order == Qt::AscendingOrder ? result < 0 : result > 0;
+            }
+        }
+        const int byName = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
+        const bool ascending = m_sortKeys.isEmpty() ? true : m_sortKeys.first().order == Qt::AscendingOrder;
+        return ascending ? byName < 0 : byName > 0;
     };
 
     // Parallel sort for big directories; the comparator only reads immutable
@@ -293,16 +501,120 @@ void FileTableModel::rebuildUnsafe()
 {
     fillOrder();
     sortOrder();
+    buildDisplayRows();
+}
+
+void FileTableModel::buildDisplayRows()
+{
+    m_displayRows.clear();
+    m_displayRows.reserve(static_cast<qsizetype>(m_order.size()) + 8);
+    QString lastTitle;
+    bool haveLast = false;
+    for (const std::uint32_t entryIndex : m_order)
+    {
+        if (m_groupMode != GroupMode::None)
+        {
+            QString title = groupTitleFor(entryIndex);
+            if (!haveLast || title != lastTitle)
+            {
+                m_displayRows.append(DisplayRow{true, 0, title});
+                lastTitle = std::move(title);
+                haveLast = true;
+            }
+        }
+        m_displayRows.append(DisplayRow{false, entryIndex, {}});
+    }
+}
+
+int FileTableModel::groupBucketFor(std::uint32_t entryIndex) const
+{
+    const Entry& entry = m_snapshot->entries()[entryIndex];
+    if (entry.isDirectory())
+    {
+        return 0;
+    }
+    if (entry.size < 1024ULL)
+    {
+        return 1;
+    }
+    if (entry.size < 1024ULL * 1024ULL)
+    {
+        return 2;
+    }
+    if (entry.size < 1024ULL * 1024ULL * 1024ULL)
+    {
+        return 3;
+    }
+    return 4;
+}
+
+QString FileTableModel::groupTitleFor(std::uint32_t entryIndex) const
+{
+    const Entry& entry = m_snapshot->entries()[entryIndex];
+    const QStringView name = m_snapshot->name(entry);
+    switch (m_groupMode)
+    {
+    case GroupMode::Extension:
+    {
+        const QStringView ext = extensionOf(name);
+        return ext.isEmpty() ? tr("No extension") : u'.' + ext.toString().toUpper();
+    }
+    case GroupMode::Type:
+        return typeText(entry, name);
+    case GroupMode::Size:
+        switch (groupBucketFor(entryIndex))
+        {
+        case 0:
+            return tr("Folders");
+        case 1:
+            return tr("Under 1 KB");
+        case 2:
+            return tr("1 KB to 1 MB");
+        case 3:
+            return tr("1 MB to 1 GB");
+        default:
+            return tr("Over 1 GB");
+        }
+    case GroupMode::ModifiedDay:
+    {
+        const QDateTime dateTime = fileTimeToDateTime(entry.times.modified);
+        return dateTime.isValid() ? dateTime.toString(QStringLiteral("yyyy-MM-dd")) : tr("No date");
+    }
+    case GroupMode::ModifiedMonth:
+    {
+        const QDateTime dateTime = fileTimeToDateTime(entry.times.modified);
+        return dateTime.isValid() ? dateTime.toString(QStringLiteral("yyyy-MM")) : tr("No date");
+    }
+    case GroupMode::Attributes:
+    {
+        const QString text = attributesText(entry.attributes);
+        return text.isEmpty() ? tr("None") : text;
+    }
+    case GroupMode::None:
+        return {};
+    }
+    return {};
+}
+
+int FileTableModel::compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept
+{
+    if (m_groupMode == GroupMode::Size)
+    {
+        const int lhsBucket = groupBucketFor(lhs);
+        const int rhsBucket = groupBucketFor(rhs);
+        return lhsBucket < rhsBucket ? -1 : (lhsBucket > rhsBucket ? 1 : 0);
+    }
+    return naturalCompare(groupTitleFor(lhs), groupTitleFor(rhs));
 }
 
 const Entry& FileTableModel::entryForRow(int row) const noexcept
 {
-    return m_snapshot->entries()[m_order[static_cast<std::size_t>(row)]];
+    return m_snapshot->entries()[m_displayRows.at(static_cast<std::size_t>(row)).entryIndex];
 }
 
 QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
 {
-    if (!index.isValid() || m_snapshot == nullptr)
+    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()))
     {
         return {};
     }
@@ -311,7 +623,7 @@ QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
 
 const Entry* FileTableModel::entryAt(const QModelIndex& index) const noexcept
 {
-    if (!index.isValid() || m_snapshot == nullptr)
+    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()))
     {
         return nullptr;
     }
@@ -324,7 +636,7 @@ int FileTableModel::rowCount(const QModelIndex& parent) const
     {
         return 0;
     }
-    return static_cast<int>(m_order.size());
+    return static_cast<int>(m_displayRows.size());
 }
 
 int FileTableModel::columnCount(const QModelIndex& parent) const
@@ -338,9 +650,32 @@ int FileTableModel::columnCount(const QModelIndex& parent) const
 
 QVariant FileTableModel::data(const QModelIndex& index, int role) const
 {
-    if (!index.isValid() || m_snapshot == nullptr || index.row() >= static_cast<int>(m_order.size()))
+    if (!index.isValid() || m_snapshot == nullptr || index.row() >= static_cast<int>(m_displayRows.size()))
     {
         return {};
+    }
+
+    if (isGroupRow(index.row()))
+    {
+        switch (role)
+        {
+        case Qt::DisplayRole:
+            return index.column() == NameColumn
+                       ? m_displayRows.at(static_cast<std::size_t>(index.row())).groupTitle
+                       : QVariant{};
+        case Qt::FontRole:
+        {
+            QFont font;
+            font.setBold(true);
+            return font;
+        }
+        case Qt::BackgroundRole:
+            return QBrush(QApplication::palette().color(QPalette::Active, QPalette::Midlight));
+        case Qt::TextAlignmentRole:
+            return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+        default:
+            return {};
+        }
     }
 
     const Entry& entry = entryForRow(index.row());
@@ -383,9 +718,64 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         case AttributesColumn:
             return attributesText(entry.attributes);
+        case OwnerColumn:
+        case VersionColumn:
+        case ManufacturerColumn:
+        case CountColumn:
+        {
+            if (m_entryInfos == nullptr)
+            {
+                return {};
+            }
+            const QString path = joinPath(m_directory, name.toString());
+            const auto info = m_entryInfos->cachedInfo(path);
+            if (!info)
+            {
+                m_entryInfos->request(path); // filled asynchronously, then dataChanged
+                return {};
+            }
+            switch (index.column())
+            {
+            case OwnerColumn:
+                return info->owner;
+            case VersionColumn:
+                return info->version;
+            case ManufacturerColumn:
+                return info->manufacturer;
+            default: // CountColumn
+                return entry.isDirectory() && info->hasChildCount ? QString::number(info->childCount)
+                                                                     : QString{};
+            }
+        }
+        case HashColumn:
+        {
+            if (entry.isDirectory() || m_entryInfos == nullptr)
+            {
+                return {};
+            }
+            const QString path = joinPath(m_directory, name.toString());
+            if (const auto hash = m_entryInfos->cachedHash(path))
+            {
+                return *hash;
+            }
+            m_entryInfos->requestHash(path); // filled asynchronously, then dataChanged
+            return {};
+        }
         default:
             return {};
         }
+    case Qt::ForegroundRole:
+    {
+        const QString nameText = name.toString();
+        for (const CompiledColorRule& rule : m_compiledColorRules)
+        {
+            if (rule.pattern.match(nameText).hasMatch())
+            {
+                return rule.brush;
+            }
+        }
+        return {};
+    }
     case Qt::DecorationRole:
         if (index.column() == NameColumn)
         {
@@ -393,7 +783,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         }
         return {};
     case Qt::TextAlignmentRole:
-        if (index.column() == SizeColumn)
+        if (index.column() == SizeColumn || index.column() == CountColumn)
         {
             return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
         }
@@ -411,8 +801,9 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     }
     if (role == Qt::TextAlignmentRole)
     {
-        // Headers align like their data: Size is right-aligned, the rest left.
-        return static_cast<int>((section == SizeColumn ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+        // Headers align like their data: Size/Count are right-aligned, the rest left.
+        const bool rightAligned = section == SizeColumn || section == CountColumn;
+        return static_cast<int>((rightAligned ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
     }
     if (role != Qt::DisplayRole)
     {
@@ -430,6 +821,16 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         return tr("Modified");
     case AttributesColumn:
         return tr("Attributes");
+    case OwnerColumn:
+        return tr("Owner");
+    case VersionColumn:
+        return tr("Version");
+    case ManufacturerColumn:
+        return tr("Manufacturer");
+    case HashColumn:
+        return tr("Hash (SHA-256)");
+    case CountColumn:
+        return tr("Items");
     default:
         return {};
     }
@@ -437,6 +838,10 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
 
 Qt::ItemFlags FileTableModel::flags(const QModelIndex& index) const
 {
+    if (index.isValid() && isGroupRow(index.row()))
+    {
+        return Qt::ItemIsEnabled; // visible header, but not selectable/draggable
+    }
     Qt::ItemFlags result = QAbstractTableModel::flags(index);
     if (index.isValid())
     {
@@ -512,6 +917,58 @@ int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsInde
         return lhs.times.modified < rhs.times.modified ? -1 : (lhs.times.modified > rhs.times.modified ? 1 : 0);
     case AttributesColumn:
         return lhs.attributes < rhs.attributes ? -1 : (lhs.attributes > rhs.attributes ? 1 : 0);
+    case OwnerColumn:
+    case VersionColumn:
+    case ManufacturerColumn:
+    {
+        if (m_entryInfos == nullptr)
+        {
+            return 0;
+        }
+        const auto textOf = [this, column](const Entry&, const QStringView entryName) {
+            const auto info = m_entryInfos->cachedInfo(joinPath(m_directory, entryName.toString()));
+            if (!info)
+            {
+                return QString{};
+            }
+            switch (column)
+            {
+            case OwnerColumn:
+                return info->owner;
+            case VersionColumn:
+                return info->version;
+            default:
+                return info->manufacturer;
+            }
+        };
+        return naturalCompare(textOf(lhs, lhsName), textOf(rhs, rhsName));
+    }
+    case HashColumn:
+    {
+        if (m_entryInfos == nullptr)
+        {
+            return 0;
+        }
+        const QString lhsHash =
+            m_entryInfos->cachedHash(joinPath(m_directory, lhsName.toString())).value_or(QString{});
+        const QString rhsHash =
+            m_entryInfos->cachedHash(joinPath(m_directory, rhsName.toString())).value_or(QString{});
+        return lhsHash.compare(rhsHash);
+    }
+    case CountColumn:
+    {
+        const auto countOf = [this](const Entry& entry, const QStringView entryName) -> quint64 {
+            if (!entry.isDirectory() || m_entryInfos == nullptr)
+            {
+                return 0;
+            }
+            const auto info = m_entryInfos->cachedInfo(joinPath(m_directory, entryName.toString()));
+            return info && info->hasChildCount ? info->childCount : 0;
+        };
+        const quint64 lhsCount = countOf(lhs, lhsName);
+        const quint64 rhsCount = countOf(rhs, rhsName);
+        return lhsCount < rhsCount ? -1 : (lhsCount > rhsCount ? 1 : 0);
+    }
     default:
         return 0;
     }
@@ -523,10 +980,20 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     {
         return;
     }
-    m_sortColumn = column;
-    m_sortOrder = order;
+    // The Qt view calls this for plain header clicks: a single sort key.
+    // (Multi-key sorting goes through setSortKeys.)
+    m_sortKeys = {{column, order}};
     if (m_snapshot == nullptr || m_order.size() < 2)
     {
+        return;
+    }
+    if (m_groupMode != GroupMode::None)
+    {
+        // With group header rows the display-row mapping changes wholesale;
+        // a model reset is simpler and safe enough for a re-sort.
+        beginResetModel();
+        rebuildUnsafe();
+        endResetModel();
         return;
     }
 
@@ -535,6 +1002,7 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     const std::vector<std::uint32_t> oldOrder = m_order;
 
     sortOrder();
+    buildDisplayRows();
 
     // All entries stay visible when only the order changes, so every
     // persistent index maps to a valid new row.
@@ -559,7 +1027,7 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
 int migratedSortColumn(int oldSortColumn)
 {
     // Original: Name=0, Extension=1, Size=2, Type=3, Modified=4, Attributes=5, FolderSize=6.
-    // Current:  Name=0, Size=1, Type=2, Modified=3, Attributes=4.
+    // Current:  Name=0, Size=1, Type=2, Modified=3, Attributes=4 (+ appended columns).
     if (oldSortColumn == 1)
     {
         return FileTableModel::TypeColumn; // was Extension; Type sorts by extension too
@@ -569,46 +1037,57 @@ int migratedSortColumn(int oldSortColumn)
         return FileTableModel::SizeColumn; // was Folder Size; sizes now live in Size
     }
     const int mapped = oldSortColumn > 1 ? oldSortColumn - 1 : oldSortColumn;
-    return std::clamp(mapped, 0, FileTableModel::ColumnCount - 1);
+    return std::clamp(mapped, 0, static_cast<int>(FileTableModel::AttributesColumn));
 }
 
 int migratedSortColumnV2(int oldSortColumn)
 {
     // V2: Name=0, Size=1, Type=2, Modified=3, Attributes=4, FolderSize=5.
-    // Current: Name=0, Size=1, Type=2, Modified=3, Attributes=4.
-    if (oldSortColumn == FileTableModel::ColumnCount) // was FolderSize (5)
+    if (oldSortColumn == 5) // was FolderSize in the V2 numbering
     {
         return FileTableModel::SizeColumn; // folder sizes now live in Size
     }
-    return std::clamp(oldSortColumn, 0, FileTableModel::ColumnCount - 1);
+    return std::clamp(oldSortColumn, 0, static_cast<int>(FileTableModel::AttributesColumn));
 }
 
 QStringList migratedColumnWidths(const QStringList& oldWidths)
 {
+    // Default widths of the appended columns (Owner, Version, Manufacturer,
+    // Hash, Count), matching PanelWidget's defaults.
+    static const QStringList appendedDefaults = {QStringLiteral("120"), QStringLiteral("110"),
+                                                 QStringLiteral("140"), QStringLiteral("110"),
+                                                 QStringLiteral("90")};
     if (static_cast<int>(oldWidths.size()) == FileTableModel::ColumnCount)
     {
         return oldWidths; // already in the current numbering
     }
-    if (oldWidths.size() == FileTableModel::ColumnCount + 1)
+
+    QStringList migrated;
+    if (oldWidths.size() == 5)
     {
-        // V2 list: drop the trailing Folder Size width.
-        return oldWidths.mid(0, FileTableModel::ColumnCount);
+        migrated = oldWidths; // five-column generation; just append defaults
     }
-    if (oldWidths.size() != FileTableModel::ColumnCount + 2)
+    else if (oldWidths.size() == 6)
+    {
+        migrated = oldWidths.mid(0, 5); // V2 list: drop the trailing Folder Size width
+    }
+    else if (oldWidths.size() == 7)
+    {
+        // Original list: drop the Extension width (index 1) and the trailing
+        // Folder Size width.
+        for (qsizetype index = 0; index < oldWidths.size() - 1; ++index)
+        {
+            if (index != 1)
+            {
+                migrated.append(oldWidths.at(index));
+            }
+        }
+    }
+    else
     {
         return {}; // unknown shape: caller falls back to defaults
     }
-    // Original list: drop the Extension width (index 1) and the trailing
-    // Folder Size width.
-    QStringList migrated;
-    migrated.reserve(FileTableModel::ColumnCount);
-    for (qsizetype index = 0; index < oldWidths.size() - 1; ++index)
-    {
-        if (index != 1)
-        {
-            migrated.append(oldWidths.at(index));
-        }
-    }
+    migrated.append(appendedDefaults);
     return migrated;
 }
 

@@ -2,6 +2,9 @@ add_library(fcui STATIC
     include/fcui/DirectoryTree.h
     include/fcui/DirectoryTreeModel.h
     include/fcui/DirectorySizeService.h
+    include/fcui/EntryInfoService.h
+    include/fcui/PreviewPane.h
+    include/fcui/DirectoryTreeListModel.h
     include/fcui/DiskAnalyzerDialog.h
     include/fcui/DeveloperToolsDialog.h
     include/fcui/ExternalPreviewer.h
@@ -9,6 +12,8 @@ add_library(fcui STATIC
     include/fcui/FileCompareDialog.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
+    include/fcui/FileColorsDialog.h
+    include/fcui/FilterDialog.h
     include/fcui/FindDialog.h
     include/fcui/HashDialog.h
     include/fcui/HexView.h
@@ -32,12 +37,17 @@ add_library(fcui STATIC
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
     src/DirectorySizeService.cpp
+    src/EntryInfoService.cpp
+    src/PreviewPane.cpp
+    src/DirectoryTreeListModel.cpp
     src/DiskAnalyzerDialog.cpp
     src/DeveloperToolsDialog.cpp
     src/ExternalPreviewer.cpp
     src/CompareDialog.cpp
     src/FileCompareDialog.cpp
     src/FileTableModel.cpp
+    src/FileColorsDialog.cpp
+    src/FilterDialog.cpp
     src/FileItemDelegate.cpp
     src/FindDialog.cpp
     src/HashDialog.cpp

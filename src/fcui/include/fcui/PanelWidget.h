@@ -25,14 +25,18 @@ class QTableView;
 class QTemporaryDir;
 class QTimer;
 class QToolButton;
+class QTreeView;
 
 namespace fc {
 
 class ArchiveProvider;
 class DirectorySizeService;
 class DirectoryTree;
+class DirectoryTreeListModel;
+class EntryInfoService;
 class FileTableModel;
 class IconService;
+class PreviewPane;
 
 // One file panel: navigation toolbar with breadcrumbs, quick filter, optional
 // directory tree, table view and status.
@@ -48,6 +52,23 @@ public:
     [[nodiscard]] FileTableModel* model() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
     [[nodiscard]] bool isArchivePath() const;
+    // View modes (persisted in view/modeV2; 0..3 keep the legacy meanings).
+    enum ViewMode : int
+    {
+        DetailsMode = 0,
+        ListMode = 1,
+        IconsMode = 2,
+        ThumbnailsMode = 3,
+        TilesMode = 4,
+        GalleryMode = 5,
+        CompactMode = 6,
+        PreviewMode = 7,
+        TreeListMode = 8,
+        FlatMode = 9,
+        BranchMode = 10
+    };
+    void setIconPixelSize(int pixels);
+    [[nodiscard]] int iconPixelSize() const;
     void focusView();
     void saveViewState() const;
     void exportListing();
@@ -61,6 +82,7 @@ public slots:
     void refresh();
     void focusAddressBar();
     void selectByMask(const QString& mask);
+    void selectByRegex(const QString& pattern);
     void invertSelection();
     void selectAll();
 
@@ -83,6 +105,12 @@ private:
     void autoFitColumnsOnFirstLoad(bool force = false);
     void scheduleAutoFitColumns(bool allowForcePass);
     void showColumnVisibilityMenu(const QPoint& headerPosition);
+    void applyColumnProfile(const QString& profileName, bool applyWidths = false);
+    void showFilterDialog();
+    void updateStatusSelection();
+    void enterFlatListing(const QString& rootPath);
+    void exitFlatListing();
+    void syncTreeListRoot();
     void navigate(const QString& path, bool recordHistory);
     void loadDirectory(const QString& path);
     void loadArchiveDirectory(const QString& path, quint64 generation);
@@ -97,8 +125,11 @@ private:
     void showQuickFilter();
     void hideQuickFilter();
     void showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition);
+    void activateTreeIndex(const QModelIndex& index);
+    void updatePreviewForIndex(const QModelIndex& index);
     void setTreeVisible(bool visible);
     void setViewMode(int mode);
+    void applyListMetrics(int mode);
     void previewCurrent();
     void populateDrives();
     void updateDriveSelection();
@@ -125,6 +156,10 @@ private:
     QHBoxLayout* m_breadcrumbLayout = nullptr;
     QTableView* m_view = nullptr;
     QListView* m_listView = nullptr;
+    QTreeView* m_treeListView = nullptr;
+    DirectoryTreeListModel* m_treeListModel = nullptr;
+    PreviewPane* m_previewPane = nullptr;
+    QSplitter* m_previewSplitter = nullptr;
     QStackedWidget* m_viewStack = nullptr;
     QComboBox* m_viewModeCombo = nullptr;
     DirectoryTree* m_tree = nullptr;
@@ -133,6 +168,14 @@ private:
     QLabel* m_statusLabel = nullptr;
     QComboBox* m_driveCombo = nullptr;
     DirectorySizeService* m_directorySizes = nullptr;
+    EntryInfoService* m_entryInfos = nullptr;
+    QToolButton* m_filterButton = nullptr;
+    bool m_flatActive = false;
+    QString m_flatRoot;
+    int m_iconPixelSize = 48;
+    bool m_iconSizeUserSet = false;
+    int m_currentViewMode = DetailsMode;
+    QString m_activeColumnProfile;
     QToolButton* m_backButton = nullptr;
     QToolButton* m_forwardButton = nullptr;
     QToolButton* m_upButton = nullptr;

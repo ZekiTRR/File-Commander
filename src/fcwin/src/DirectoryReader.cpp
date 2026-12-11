@@ -130,4 +130,62 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& direc
     return std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
 }
 
+std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory)
+{
+    // Safety bound so a pathological tree (or a junction loop through plain
+    // directories) cannot grow the snapshot without limit.
+    constexpr std::size_t maxTotalEntries = 250000;
+
+    std::vector<Entry> entries;
+    std::vector<char16_t> names;
+    std::vector<std::pair<QString, QString>> pending; // (absolute path, relative prefix)
+    pending.emplace_back(directory, QString{});
+
+    bool isRoot = true;
+    while (!pending.empty())
+    {
+        auto [currentPath, prefix] = std::move(pending.back());
+        pending.pop_back();
+
+        std::expected<DirectorySnapshotPtr, WinError> level = readDirectory(currentPath);
+        if (!level)
+        {
+            if (isRoot)
+            {
+                return level;
+            }
+            continue; // unreadable subdirectory: skip its subtree
+        }
+        isRoot = false;
+
+        const DirectorySnapshotPtr snapshot = *level;
+        for (const Entry& source : snapshot->entries())
+        {
+            if (entries.size() >= maxTotalEntries)
+            {
+                break;
+            }
+            const QString leaf = snapshot->name(source).toString();
+            const QString relativeName = prefix + leaf;
+
+            Entry entry = source;
+            entry.nameOffset = static_cast<std::uint32_t>(names.size());
+            entry.nameLength = static_cast<std::uint16_t>(relativeName.size());
+            names.insert(names.end(), relativeName.utf16(), relativeName.utf16() + relativeName.size());
+            entries.push_back(entry);
+
+            if (entry.kind == EntryKind::Directory)
+            {
+                pending.emplace_back(joinPath(currentPath, leaf), relativeName + u'/');
+            }
+        }
+        if (entries.size() >= maxTotalEntries)
+        {
+            break;
+        }
+    }
+
+    return std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
+}
+
 } // namespace fc::win
