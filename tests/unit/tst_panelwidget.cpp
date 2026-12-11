@@ -65,6 +65,7 @@ private slots:
     void iconPixelSizeAppliesToListView();
     void treeListModelExpandsLazily();
     void previewPaneShowsTextContent();
+    void iconsAvailableForDllAndShortcut();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -458,6 +459,36 @@ void PanelWidgetTest::previewPaneShowsTextContent()
     auto* browser = pane.findChild<QTextBrowser*>();
     QVERIFY(browser != nullptr);
     QTRY_VERIFY_WITH_TIMEOUT(browser->toPlainText().contains(QStringLiteral("hello preview")), 5000);
+}
+
+void PanelWidgetTest::iconsAvailableForDllAndShortcut()
+{
+    fc::IconService service;
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const auto makeEmpty = [&tempDir](const QString& name) {
+        QFile file(QDir(tempDir.path()).filePath(name));
+        return file.open(QIODevice::WriteOnly);
+    };
+    QVERIFY(makeEmpty(QStringLiteral("library.dll")));
+    QVERIFY(makeEmpty(QStringLiteral("broken.lnk")));
+
+    // Master-size cache: first call schedules the load, a later call returns
+    // the downscaled pixmap at exactly the requested size.
+    const auto iconBecomesAvailable = [&service, &tempDir](const QString& name, int size) {
+        return !service.iconFor(tempDir.path(), name, false, size, 1.0).isNull();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(iconBecomesAvailable(QStringLiteral("library.dll"), 48), 5000);
+    QCOMPARE(service.iconFor(tempDir.path(), QStringLiteral("library.dll"), false, 48, 1.0).width(), 48);
+    QTRY_VERIFY_WITH_TIMEOUT(iconBecomesAvailable(QStringLiteral("broken.lnk"), 48), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(iconBecomesAvailable(QStringLiteral("library.dll"), 256), 5000);
+    QCOMPARE(service.iconFor(tempDir.path(), QStringLiteral("library.dll"), false, 256, 1.0).width(), 256);
+
+    // Thumbnails fall back to the file icon when the shell has no preview.
+    const auto thumbnailBecomesAvailable = [&service, &tempDir] {
+        return !service.thumbnailFor(tempDir.path(), QStringLiteral("library.dll"), 128, 1.0).isNull();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(thumbnailBecomesAvailable(), 5000);
 }
 
 QTEST_MAIN(PanelWidgetTest)

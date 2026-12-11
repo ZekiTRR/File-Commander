@@ -1,5 +1,6 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/FileOps.h"
+#include "fcwin/ShellIcons.h"
 #include "fcwin/ShellShortcut.h"
 
 #include <QClipboard>
@@ -62,6 +63,8 @@ private slots:
     void fileTimesRoundtrip();
     void directoryBitPreserved();
     void shortcutRoundtrip();
+    void shellIconsHighResolution();
+    void shellIconForShortcutTarget();
     void transientErrors();
     void recycleBinList();
     void recycleRestore();
@@ -179,6 +182,47 @@ void FcwinTest::shortcutRoundtrip()
     }
     QVERIFY2(samePath(*resolveResult, target),
              qPrintable(QStringLiteral("resolved '%1' != target '%2'").arg(*resolveResult, target)));
+
+    forceRemove(link);
+    forceRemove(target);
+}
+
+void FcwinTest::shellIconsHighResolution()
+{
+    // Extension icons are extracted at master size (embedded PNG resources),
+    // not upscaled from the 32px SHGFI icon.
+    const QImage textIcon = fc::win::shellIconForExtension(QStringLiteral("txt"), false, 256);
+    QVERIFY(!textIcon.isNull());
+    QCOMPARE(textIcon.width(), 256);
+    QCOMPARE(textIcon.height(), 256);
+
+    const QImage folderIcon = fc::win::shellIconForExtension({}, true, 256);
+    QVERIFY(!folderIcon.isNull());
+    QCOMPARE(folderIcon.width(), 256);
+
+    // A real DLL yields its embedded application icon at master size.
+    const QString kernel32 =
+        QDir(qEnvironmentVariable("WINDIR", QStringLiteral("C:\\Windows"))).filePath(
+            QStringLiteral("System32/kernel32.dll"));
+    if (QFileInfo::exists(kernel32))
+    {
+        const QImage dllIcon = fc::win::shellIconForPath(kernel32, 256);
+        QVERIFY(!dllIcon.isNull());
+        QCOMPARE(dllIcon.width(), 256);
+    }
+}
+
+void FcwinTest::shellIconForShortcutTarget()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString target = createTempFile(temp.path(), QStringLiteral("target.txt"));
+    QVERIFY(!target.isEmpty());
+    const QString link = QDir(temp.path()).filePath(QStringLiteral("target.lnk"));
+    QVERIFY(fc::win::createShortcut(target, link).has_value());
+
+    const QImage icon = fc::win::shellIconForPath(link, 256);
+    QVERIFY(!icon.isNull());
 
     forceRemove(link);
     forceRemove(target);

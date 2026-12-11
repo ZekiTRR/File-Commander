@@ -973,6 +973,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     {
         // Icon loads finish on the GUI thread; repaint visible rows only.
         connect(icons, &IconService::iconReady, m_view->viewport(), qOverload<>(&QWidget::update));
+        connect(icons, &IconService::iconReady, m_listView->viewport(), qOverload<>(&QWidget::update));
     }
 
     const auto installViewShortcuts = [this](QAbstractItemView* view) {

@@ -110,8 +110,8 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
             {
                 return thumb;
             }
-            // Folders and non-image files have no thumbnail: fall back to the
-            // regular file icon so Gallery/Thumbnails still show an image.
+            // No cached thumbnail (yet): show the regular file icon now; the
+            // thumbnail replaces it once loaded (iconReady repaints).
         }
         return m_icons->iconFor(model->directory(), model->nameView(index), entry->isDirectory(), logicalSize,
                                 dpr);
