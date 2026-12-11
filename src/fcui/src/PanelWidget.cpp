@@ -466,6 +466,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     // told so, and without it header clicks never reach sortByColumn().
     tableView->horizontalHeader()->setSectionsClickable(true);
     m_view->viewport()->installEventFilter(this); // keeps Name fitted when scrollbars toggle
+    tableView->horizontalHeader()->installEventFilter(this); // Name drag start/end tracking
+    tableView->horizontalHeader()->viewport()->installEventFilter(this);
     m_view->setModel(m_model);
     m_view->setItemDelegate(new FileItemDelegate(icons, m_view));
     m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -544,23 +546,72 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
         fitNameColumn();
     }
-    // Double Commander AutoFill model: Name is the only variable-size
-    // column (SizePriority > 0), every other column keeps its user width.
-    // fitNameColumn() always recomputes Name from the fixed columns, so
-    // after any drag Name is derived, never set directly: dragging another
-    // column's right border left/right shrinks/grows that column and Name
-    // trades inversely (dragging the Size border left makes Name bigger),
-    // while dragging Name's own border has no lasting effect - exactly as
-    // in DC, where AutoFill overwrites a direct Name resize. Only Name
-    // behaves this way; all other columns resize normally. Programmatic
-    // resizes are flagged and ignored.
+    // Column dragging, Double Commander style: Name is the AutoFill
+    // column, so dragging any other column trades its delta against Name
+    // via fitNameColumn(). Name's own border is inverted - pulling it left
+    // makes Name wider, pulling right makes it narrower (only Name behaves
+    // this way) - trading the delta against the neighboring column. The
+    // trade is computed from drag-start snapshots taken on the first emit:
+    // QHeaderView reports sizes absolute from the grab point, so applying
+    // per-emit deltas against our own corrected sizes would accumulate
+    // error and make Name jump between extremes. Programmatic resizes are
+    // flagged and ignored.
     connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
-            [this](int logical, int /*oldSize*/, int /*newSize*/) {
+            [this](int logical, int oldSize, int newSize) {
                 if (m_applyingColumnFit || logical < 0 || logical >= FileTableModel::ColumnCount)
                 {
                     return;
                 }
-                fitNameColumn();
+                if (logical != FileTableModel::NameColumn)
+                {
+                    fitNameColumn();
+                    return;
+                }
+                auto* header = m_view->horizontalHeader();
+                if (!m_nameDragActive)
+                {
+                    m_nameDragActive = true;
+                    m_nameDragStartName = oldSize;
+                    m_nameDragNeighbor = -1;
+                    const int visual = header->visualIndex(logical);
+                    for (int v = visual + 1; v < header->count() && m_nameDragNeighbor < 0; ++v)
+                    {
+                        const int candidate = header->logicalIndex(v);
+                        if (!header->isSectionHidden(candidate))
+                        {
+                            m_nameDragNeighbor = candidate;
+                        }
+                    }
+                    for (int v = visual - 1; v >= 0 && m_nameDragNeighbor < 0; --v)
+                    {
+                        const int candidate = header->logicalIndex(v);
+                        if (!header->isSectionHidden(candidate))
+                        {
+                            m_nameDragNeighbor = candidate;
+                        }
+                    }
+                    m_nameDragNeighborStart =
+                        m_nameDragNeighbor >= 0 ? header->sectionSize(m_nameDragNeighbor) : 0;
+                }
+                const ScopedFitGuard guard(m_applyingColumnFit);
+                if (m_nameDragNeighbor < 0)
+                {
+                    header->resizeSection(FileTableModel::NameColumn, m_nameDragStartName);
+                    return;
+                }
+                const int cumulativeDelta = newSize - m_nameDragStartName;
+                int neighborNew =
+                    std::clamp(m_nameDragNeighborStart + cumulativeDelta, minimumColumnWidth, 4000);
+                int nameNew = m_nameDragStartName - (neighborNew - m_nameDragNeighborStart);
+                if (nameNew < minimumNameColumnWidth)
+                {
+                    nameNew = minimumNameColumnWidth;
+                    neighborNew = std::clamp(m_nameDragStartName + m_nameDragNeighborStart - nameNew,
+                                             minimumColumnWidth, 4000);
+                    nameNew = m_nameDragStartName + m_nameDragNeighborStart - neighborNew;
+                }
+                header->resizeSection(m_nameDragNeighbor, neighborNew);
+                header->resizeSection(FileTableModel::NameColumn, nameNew);
             });
     // Right-click on the header toggles column visibility (Salamander-style).
     m_view->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -819,10 +870,27 @@ void PanelWidget::resizeEvent(QResizeEvent* event)
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
 {
-    // The viewport resizes when scrollbars appear/disappear even though the
-    // panel itself does not; refitting here keeps the columns flush right.
-    if (m_view != nullptr && watched == m_view->viewport() && event->type() == QEvent::Resize)
+    if (m_view != nullptr && watched == m_view->horizontalHeader())
     {
+        // A new press/release ends any inverted Name drag; the next emit
+        // captures fresh drag-start snapshots.
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
+        {
+            m_nameDragActive = false;
+        }
+    }
+    else if (m_view != nullptr && watched == m_view->horizontalHeader()->viewport())
+    {
+        // Header mouse events are delivered to its viewport child.
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
+        {
+            m_nameDragActive = false;
+        }
+    }
+    else if (m_view != nullptr && watched == m_view->viewport() && event->type() == QEvent::Resize)
+    {
+        // The viewport resizes when scrollbars appear/disappear even though
+        // the panel itself does not; refitting keeps columns flush right.
         fitNameColumn();
     }
     return QWidget::eventFilter(watched, event);

@@ -100,6 +100,13 @@ private:
 
     // Guards against reacting to our own programmatic column resizes.
     bool m_applyingColumnFit = false;
+    // State of an in-progress inverted Name-column drag (see the
+    // sectionResized handler): sizes are traded against the neighboring
+    // column from these drag-start snapshots, never accumulated per emit.
+    bool m_nameDragActive = false;
+    int m_nameDragStartName = 0;
+    int m_nameDragNeighbor = -1;
+    int m_nameDragNeighborStart = 0;
 
     QLineEdit* m_pathEdit = nullptr;
     QLineEdit* m_filterEdit = nullptr;
