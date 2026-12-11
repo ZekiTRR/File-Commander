@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fcsearch/FileIndex.h"
 #include "fcsearch/SearchQuery.h"
 
 #include <QDialog>
@@ -15,6 +16,8 @@ class QLineEdit;
 class QPushButton;
 class QSpinBox;
 class QTableView;
+template <typename T>
+class QFutureWatcher;
 
 namespace fc {
 
@@ -38,6 +41,12 @@ private:
     void browseDirectory();
     void startSearch();
     void stopSearch();
+    // File-index helpers (the index is per search root; see FileIndex).
+    [[nodiscard]] QString indexRootPath() const;
+    bool ensureIndexOpen(const QString& rootPath);
+    void rebuildIndex();
+    void updateIndex();
+    bool startIndexedSearch(const SearchQuery& query);
     void updateRunningState(bool running);
     void updateFieldStates();
     [[nodiscard]] SearchQuery buildQuery() const;
@@ -77,6 +86,13 @@ private:
     QLineEdit* m_excludeNamesEdit = nullptr;
     QLineEdit* m_metadataEdit = nullptr;
     QComboBox* m_savedCombo = nullptr;
+    QCheckBox* m_useIndexCheck = nullptr;
+    QPushButton* m_buildIndexButton = nullptr;
+    QPushButton* m_updateIndexButton = nullptr;
+    QLabel* m_indexStatusLabel = nullptr;
+    FileIndex* m_index = nullptr;
+    QFutureWatcher<QList<IndexedMatch>>* m_indexWatcher = nullptr;
+    quint64 m_indexSearchToken = 0;
     QList<QPair<QString, SearchQuery>> m_savedQueries;
     bool m_loadingPreset = false;
     QPushButton* m_searchButton = nullptr;

@@ -12,7 +12,9 @@
 #include <QDateTimeEdit>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -28,6 +30,7 @@
 #include <QSpinBox>
 #include <QTableView>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
 
 #include <algorithm>
 #include <array>
@@ -53,6 +56,197 @@ QString formatSize(qint64 bytes)
         ++unit;
     }
     return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
+}
+
+qint64 ticksFromDateTime(const QDateTime& time)
+{
+    return (time.toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
+}
+
+bool hasWildcard(const QString& text)
+{
+    return text.contains(u'*') || text.contains(u'?') || text.contains(u'[');
+}
+
+// Maps the parts of a SearchQuery the light index can serve; anything else
+// (regex, content, hashes, special modes, archive search, complex masks)
+// reports whyNot and the caller falls back to a live search.
+bool tryMapToIndexQuery(const SearchQuery& query, FileIndexQuery& out, QString& whyNot)
+{
+    if (!query.nameRegex.isEmpty())
+    {
+        whyNot = QStringLiteral("regular expressions");
+        return false;
+    }
+    if (!query.contentText.isEmpty() || !query.expectedHash.isEmpty() || !query.signatureHex.isEmpty())
+    {
+        whyNot = QStringLiteral("content/hash/signature matching");
+        return false;
+    }
+    if (query.findDuplicates || query.emptyFilesOnly || query.emptyDirectoriesOnly)
+    {
+        whyNot = QStringLiteral("special search modes");
+        return false;
+    }
+    if (query.searchInsideArchives)
+    {
+        whyNot = QStringLiteral("searching inside archives");
+        return false;
+    }
+
+    for (const QString& rawPart : query.nameMask.split(u';', Qt::SkipEmptyParts))
+    {
+        const QString part = rawPart.trimmed();
+        if (part.isEmpty() || part == QStringLiteral("*"))
+        {
+            continue;
+        }
+        if (part.startsWith(u"*.") && !hasWildcard(part.mid(2)) && !part.mid(2).contains(u'.'))
+        {
+            out.extensions.append(part.mid(2).toLower());
+            continue;
+        }
+        QString substring;
+        if (part.startsWith(u'*') && part.endsWith(u'*') && part.size() > 2
+            && !hasWildcard(part.mid(1, part.size() - 2)))
+        {
+            substring = part.mid(1, part.size() - 2);
+        }
+        else if (!hasWildcard(part))
+        {
+            substring = part;
+        }
+        else
+        {
+            whyNot = QStringLiteral("the file mask \"%1\"").arg(part);
+            return false;
+        }
+        if (!out.nameContains.isEmpty() && out.nameContains.compare(substring, Qt::CaseInsensitive) != 0)
+        {
+            whyNot = QStringLiteral("a mask with several name parts");
+            return false;
+        }
+        out.nameContains = substring;
+    }
+
+    for (const MetadataPredicate& predicate : query.metadataPredicates)
+    {
+        const QString key = predicate.key.trimmed().toLower();
+        const bool containsLike = predicate.op == QStringLiteral("contains")
+                                  || predicate.op == QStringLiteral("=");
+        if (!containsLike || predicate.value.isEmpty())
+        {
+            whyNot = QStringLiteral("the metadata predicate \"%1\"").arg(predicate.key);
+            return false;
+        }
+        if (key == QStringLiteral("exif.make"))
+        {
+            out.exifMakeContains = predicate.value;
+        }
+        else if (key == QStringLiteral("audio.artist"))
+        {
+            out.audioArtistContains = predicate.value;
+        }
+        else if (key == QStringLiteral("version.company"))
+        {
+            out.versionCompanyContains = predicate.value;
+        }
+        else
+        {
+            whyNot = QStringLiteral("the metadata predicate \"%1\"").arg(predicate.key);
+            return false;
+        }
+    }
+
+    out.minSize = static_cast<qint64>(std::min<std::uint64_t>(query.minSize, 0x7fffffffffffffffULL));
+    out.maxSize = query.maxSize == 0
+                      ? 0
+                      : static_cast<qint64>(std::min<std::uint64_t>(query.maxSize, 0x7fffffffffffffffULL));
+    if (query.modifiedAfter.isValid())
+    {
+        out.modifiedAfterTicks = ticksFromDateTime(query.modifiedAfter);
+    }
+    if (query.modifiedBefore.isValid())
+    {
+        out.modifiedBeforeTicks = ticksFromDateTime(query.modifiedBefore);
+    }
+    out.attributeRequired = query.attributeRequired;
+    out.attributeForbidden = query.attributeForbidden;
+    return true;
+}
+
+// Post-filter for indexed results: exclusions and the non-recursive option
+// are not part of the FileIndexQuery.
+bool indexedMatchExcluded(const QString& path, const SearchQuery& query)
+{
+    const QString normalizedPath = QDir::fromNativeSeparators(path);
+    const QString root = QDir::fromNativeSeparators(query.rootPath);
+    QString relative = normalizedPath;
+    if (normalizedPath.size() > root.size() && normalizedPath.startsWith(root + u'/'))
+    {
+        relative = normalizedPath.mid(root.size() + 1);
+    }
+    else if (normalizedPath.compare(root, Qt::CaseInsensitive) == 0)
+    {
+        return true;
+    }
+    const QStringList segments = relative.split(u'/', Qt::SkipEmptyParts);
+    if (!query.includeSubdirectories && segments.size() > 1)
+    {
+        return true;
+    }
+    const QString leaf = segments.isEmpty() ? QString{} : segments.last();
+    const QString suffix = QFileInfo(leaf).suffix().toLower();
+    for (const QString& rawExtension : query.excludeExtensions)
+    {
+        QString extension = rawExtension.trimmed().toLower();
+        if (extension.startsWith(u'.'))
+        {
+            extension = extension.mid(1);
+        }
+        if (!extension.isEmpty() && extension == suffix)
+        {
+            return true;
+        }
+    }
+    const auto wildcardOptions = query.caseSensitive ? QRegularExpression::NoPatternOption
+                                                     : QRegularExpression::CaseInsensitiveOption;
+    for (const QString& rawMask : query.excludeNameMask.split(u';', Qt::SkipEmptyParts))
+    {
+        const QString mask = rawMask.trimmed();
+        if (!mask.isEmpty()
+            && QRegularExpression(QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
+                                  wildcardOptions)
+                   .match(leaf)
+                   .hasMatch())
+        {
+            return true;
+        }
+    }
+    const QString relativeDirectory = segments.size() > 1 ? segments.first(segments.size() - 1).join(u'/') : QString{};
+    for (const QString& rawMask : query.excludeDirectories)
+    {
+        const QString mask = rawMask.trimmed();
+        if (mask.isEmpty())
+        {
+            continue;
+        }
+        const QRegularExpression expression(
+            QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
+            QRegularExpression::CaseInsensitiveOption);
+        if (expression.match(relativeDirectory).hasMatch())
+        {
+            return true;
+        }
+        for (qsizetype index = 0; index + 1 < segments.size(); ++index)
+        {
+            if (expression.match(segments.at(index)).hasMatch())
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -370,6 +564,25 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     optionsRow->addWidget(m_subdirectoriesCheck);
     optionsRow->addStretch(1);
 
+    // Light file index (per search root): build/update plus indexed search.
+    m_useIndexCheck = new QCheckBox(tr("Use file index"), this);
+    m_useIndexCheck->setChecked(Settings::instance().value(QStringLiteral("search/useIndex"), false).toBool());
+    connect(m_useIndexCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        Settings::instance().setValue(QStringLiteral("search/useIndex"), checked);
+    });
+    m_buildIndexButton = new QPushButton(tr("Build index"), this);
+    m_updateIndexButton = new QPushButton(tr("Update index"), this);
+    m_indexStatusLabel = new QLabel(this);
+    m_indexStatusLabel->setTextFormat(Qt::PlainText);
+    connect(m_buildIndexButton, &QPushButton::clicked, this, [this] { rebuildIndex(); });
+    connect(m_updateIndexButton, &QPushButton::clicked, this, [this] { updateIndex(); });
+    auto* indexRow = new QHBoxLayout();
+    indexRow->setContentsMargins(0, 0, 0, 0);
+    indexRow->addWidget(m_useIndexCheck);
+    indexRow->addWidget(m_buildIndexButton);
+    indexRow->addWidget(m_updateIndexButton);
+    indexRow->addWidget(m_indexStatusLabel, 1);
+
     auto* form = new QFormLayout();
     form->addRow(tr("Saved search:"), savedRow);
     form->addRow(tr("Directory:"), directoryRow);
@@ -387,6 +600,7 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     form->addRow(tr("Signature:"), m_signatureEdit);
     form->addRow(tr("Mode:"), modeRow);
     form->addRow(optionsRow);
+    form->addRow(tr("Index:"), indexRow);
 
     m_searchButton = new QPushButton(tr("Search"), this);
     m_searchButton->setDefault(true);
@@ -426,6 +640,19 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     layout->addWidget(m_resultsView, 1);
 
     m_engine = new SearchEngine(this);
+    m_index = new FileIndex(this);
+    connect(m_index, &FileIndex::rebuildFinished, this, [this](int entryCount, bool success) {
+        m_buildIndexButton->setEnabled(true);
+        m_updateIndexButton->setEnabled(true);
+        m_indexStatusLabel->setText(success ? tr("Index built: %1 files").arg(entryCount)
+                                            : tr("Index build failed"));
+    });
+    connect(m_index, &FileIndex::updateFinished, this, [this](int changedCount, bool success) {
+        m_buildIndexButton->setEnabled(true);
+        m_updateIndexButton->setEnabled(true);
+        m_indexStatusLabel->setText(success ? tr("Index updated: %1 changes").arg(changedCount)
+                                            : tr("Index update failed"));
+    });
     connect(m_engine, &SearchEngine::matchFound, this,
             [this](const QString& path, qint64 size, qint64 modifiedTicks) {
                 if (m_closing)
@@ -466,6 +693,11 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
 
     connect(this, &QDialog::finished, this, [this] {
         m_closing = true;
+        ++m_indexSearchToken;
+        if (m_indexWatcher != nullptr)
+        {
+            m_indexWatcher->cancel();
+        }
         m_engine->cancel();
     });
     connect(browseButton, &QPushButton::clicked, this, &FindDialog::browseDirectory);
@@ -525,6 +757,11 @@ void FindDialog::startSearch()
         }
     }
 
+    if (m_useIndexCheck->isChecked() && startIndexedSearch(query))
+    {
+        return;
+    }
+
     m_model->clear();
     m_progressLabel->setText(tr("Searching..."));
     updateRunningState(true);
@@ -533,9 +770,131 @@ void FindDialog::startSearch()
 
 void FindDialog::stopSearch()
 {
+    if (m_indexWatcher != nullptr && m_indexWatcher->isRunning())
+    {
+        ++m_indexSearchToken;
+        m_indexWatcher->cancel();
+        updateRunningState(false);
+        m_progressLabel->setText(tr("Search stopped (index)"));
+        return;
+    }
     m_stopButton->setEnabled(false);
     m_progressLabel->setText(tr("Stopping..."));
     m_engine->cancel();
+}
+
+QString FindDialog::indexRootPath() const
+{
+    const QString text = m_directoryEdit->text().trimmed();
+    return text.isEmpty() ? QString{} : QDir::cleanPath(QDir::fromNativeSeparators(text));
+}
+
+bool FindDialog::ensureIndexOpen(const QString& rootPath)
+{
+    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(rootPath));
+    if (m_index->rootPath().compare(cleaned, Qt::CaseInsensitive) == 0)
+    {
+        return true;
+    }
+    return m_index->open(cleaned);
+}
+
+void FindDialog::rebuildIndex()
+{
+    const QString root = indexRootPath();
+    if (root.isEmpty() || !ensureIndexOpen(root))
+    {
+        m_indexStatusLabel->setText(tr("Select a directory to index first"));
+        return;
+    }
+    if (m_index->isBusy())
+    {
+        m_indexStatusLabel->setText(tr("Index is busy..."));
+        return;
+    }
+    m_buildIndexButton->setEnabled(false);
+    m_updateIndexButton->setEnabled(false);
+    m_indexStatusLabel->setText(tr("Building index..."));
+    m_index->rebuildAsync();
+}
+
+void FindDialog::updateIndex()
+{
+    const QString root = indexRootPath();
+    if (root.isEmpty() || !ensureIndexOpen(root))
+    {
+        m_indexStatusLabel->setText(tr("Select a directory to index first"));
+        return;
+    }
+    if (m_index->isBusy())
+    {
+        m_indexStatusLabel->setText(tr("Index is busy..."));
+        return;
+    }
+    m_buildIndexButton->setEnabled(false);
+    m_updateIndexButton->setEnabled(false);
+    m_indexStatusLabel->setText(tr("Updating index..."));
+    m_index->updateAsync();
+}
+
+bool FindDialog::startIndexedSearch(const SearchQuery& query)
+{
+    FileIndexQuery indexQuery;
+    QString whyNot;
+    if (!tryMapToIndexQuery(query, indexQuery, whyNot))
+    {
+        m_indexStatusLabel->setText(tr("Index cannot serve %1 - live search").arg(whyNot));
+        return false;
+    }
+    if (!QFileInfo::exists(FileIndex::databasePathForRoot(query.rootPath)))
+    {
+        m_indexStatusLabel->setText(tr("No index for this folder yet - live search"));
+        return false;
+    }
+    if (!ensureIndexOpen(query.rootPath) || m_index->isBusy())
+    {
+        m_indexStatusLabel->setText(tr("Index unavailable or busy - live search"));
+        return false;
+    }
+
+    ++m_indexSearchToken;
+    if (m_indexWatcher != nullptr)
+    {
+        m_indexWatcher->deleteLater();
+        m_indexWatcher = nullptr;
+    }
+    m_model->clear();
+    updateRunningState(true);
+    m_progressLabel->setText(tr("Searching index..."));
+
+    auto* watcher = new QFutureWatcher<QList<IndexedMatch>>(this);
+    m_indexWatcher = watcher;
+    const quint64 token = m_indexSearchToken;
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, token] {
+        if (m_closing || token != m_indexSearchToken)
+        {
+            return;
+        }
+        const QList<IndexedMatch> matches = watcher->result();
+        for (const IndexedMatch& match : matches)
+        {
+            m_model->addMatch(QDir::fromNativeSeparators(match.path), match.size, match.modifiedTicks);
+        }
+        updateRunningState(false);
+        m_progressLabel->setText(tr("Finished (index, files only): %1 matches").arg(matches.size()));
+    });
+    watcher->setFuture(QtConcurrent::run([index = m_index, indexQuery, query] {
+        QList<IndexedMatch> kept;
+        for (const IndexedMatch& match : index->query(indexQuery))
+        {
+            if (!indexedMatchExcluded(match.path, query))
+            {
+                kept.append(match);
+            }
+        }
+        return kept;
+    }));
+    return true;
 }
 
 void FindDialog::updateRunningState(bool running)
