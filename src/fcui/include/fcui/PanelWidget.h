@@ -30,6 +30,10 @@ class QTreeView;
 
 namespace fc {
 
+namespace win {
+class VfsProvider;
+} // namespace win
+
 class ArchiveProvider;
 class DirectorySizeService;
 class DirectoryTree;
@@ -53,6 +57,9 @@ public:
     [[nodiscard]] FileTableModel* model() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
     [[nodiscard]] bool isArchivePath() const;
+    [[nodiscard]] bool isVfsPath() const;
+    // Provider bound to the current directory when it is a VFS path.
+    [[nodiscard]] std::shared_ptr<win::VfsProvider> currentVfsProvider() const;
     // View modes (persisted in view/modeV2; 0..3 keep the legacy meanings).
     enum ViewMode : int
     {
@@ -119,6 +126,8 @@ private:
     void navigate(const QString& path, bool recordHistory);
     void loadDirectory(const QString& path);
     void loadArchiveDirectory(const QString& path, quint64 generation);
+    void loadVfsDirectory(const QString& path, quint64 generation);
+    void openVfsEntry(const QString& virtualPath);
     [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);
     void recordHistoryEntry(const QString& path);
@@ -202,6 +211,10 @@ private:
     QString m_archiveFile;
     std::unique_ptr<QTemporaryDir> m_archiveTempDir;
     int m_archiveTempCounter = 0;
+    std::shared_ptr<win::VfsProvider> m_vfsProvider;
+    QString m_vfsAuthority;
+    std::unique_ptr<QTemporaryDir> m_vfsTempDir;
+    int m_vfsTempCounter = 0;
 };
 
 } // namespace fc

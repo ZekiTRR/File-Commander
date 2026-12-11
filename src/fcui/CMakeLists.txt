@@ -36,6 +36,7 @@ add_library(fcui STATIC
     include/fcui/QuickAccessPanel.h
     include/fcui/SettingsDialog.h
     include/fcui/ThemeManager.h
+    include/fcui/VfsCredentialsDialog.h
     include/fcui/ViewerWindow.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
@@ -73,6 +74,7 @@ add_library(fcui STATIC
     src/QuickAccessPanel.cpp
     src/SettingsDialog.cpp
     src/ThemeManager.cpp
+    src/VfsCredentialsDialog.cpp
     src/ViewerWindow.cpp
     src/MainWindow.cpp
     resources.qrc)

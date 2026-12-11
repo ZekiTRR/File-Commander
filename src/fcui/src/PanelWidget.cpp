@@ -18,8 +18,10 @@
 #include "fcui/FilterDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/PreviewPane.h"
+#include "fcui/VfsCredentialsDialog.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/DirectoryReader.h"
+#include "fcwin/VfsProvider.h"
 
 #include <QComboBox>
 #include <QDesktopServices>
@@ -120,6 +122,26 @@ QString normalizeInput(const QString& raw)
         return makeArchivePath(QDir::cleanPath(location.archiveFile),
                                location.inner.isEmpty() ? QString() : QDir::cleanPath(location.inner));
     }
+    // Virtual-filesystem URLs keep their scheme/authority verbatim; only the
+    // provider-relative remainder is cleaned (QDir::cleanPath on the whole
+    // URL would collapse "ftp://host" to "ftp:/host").
+    {
+        QString candidate = path;
+        if (!win::isVfsPath(candidate))
+        {
+            candidate.replace(u'\\', u'/');
+        }
+        if (win::isVfsPath(candidate))
+        {
+            const auto [authority, remainder] = win::splitVfsPath(candidate);
+            QString cleanRemainder = QDir::cleanPath(QUrl::fromPercentEncoding(remainder.toUtf8()));
+            if (cleanRemainder == QStringLiteral(".") || cleanRemainder.isEmpty())
+            {
+                cleanRemainder = QStringLiteral("/");
+            }
+            return authority + cleanRemainder;
+        }
+    }
     return normalizePath(path);
 }
 
@@ -130,6 +152,14 @@ struct ArchiveListing
 };
 
 using ArchiveResult = std::expected<ArchiveListing, QString>;
+
+struct VfsListing
+{
+    std::shared_ptr<win::VfsProvider> provider;
+    std::vector<win::VfsEntryInfo> entries;
+};
+
+using VfsResult = std::expected<VfsListing, QString>;
 
 // Table view that accepts files dragged from Explorer or another panel and
 // reports them to the panel, which turns them into queued operations.
@@ -1106,7 +1136,8 @@ QStringList PanelWidget::selectedPaths() const
         {
             continue;
         }
-        paths.append(QDir::cleanPath(joinPath(m_currentPath, name.toString())));
+        const QString joined = joinPath(m_currentPath, name.toString());
+        paths.append(win::isVfsPath(m_currentPath) || isArchivePath() ? joined : QDir::cleanPath(joined));
     }
     return paths;
 }
@@ -1728,7 +1759,9 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
         }
     }
     m_currentPath = path;
-    m_pathEdit->setText(QDir::toNativeSeparators(path));
+    m_pathEdit->setText(win::isVfsPath(path) || path.startsWith(archiveScheme)
+                              ? path
+                              : QDir::toNativeSeparators(path));
     m_pathEdit->hide();
     m_breadcrumbBar->show();
     updateBreadcrumbs();
@@ -1789,12 +1822,33 @@ QString PanelWidget::parentOfCurrentPath() const
         const qsizetype slash = location.inner.lastIndexOf(u'/');
         return makeArchivePath(location.archiveFile, slash < 0 ? QString() : location.inner.left(slash));
     }
+    if (win::isVfsPath(m_currentPath))
+    {
+        const auto [authority, remainder] = win::splitVfsPath(m_currentPath);
+        QStringList parts = remainder.split(u'/', Qt::SkipEmptyParts);
+        if (parts.isEmpty())
+        {
+            return {}; // provider root has no parent page
+        }
+        parts.removeLast();
+        return authority + (parts.isEmpty() ? QStringLiteral("/") : u'/' + parts.join(u'/'));
+    }
     return parentDirectory(m_currentPath);
 }
 
 bool PanelWidget::isArchivePath() const
 {
     return parseArchivePath(m_currentPath).isArchive;
+}
+
+bool PanelWidget::isVfsPath() const
+{
+    return win::isVfsPath(m_currentPath);
+}
+
+std::shared_ptr<win::VfsProvider> PanelWidget::currentVfsProvider() const
+{
+    return isVfsPath() ? m_vfsProvider : nullptr;
 }
 
 void PanelWidget::refresh()
@@ -1879,6 +1933,21 @@ void PanelWidget::updateBreadcrumbs()
             addComponent(makeArchivePath(archive.archiveFile, accumulatedInner),
                          innerParts.at(index),
                          index == innerParts.size() - 1);
+        }
+        m_breadcrumbLayout->addStretch(1);
+        return;
+    }
+
+    if (win::isVfsPath(m_currentPath))
+    {
+        const auto [authority, remainder] = win::splitVfsPath(m_currentPath);
+        const QStringList parts = remainder.split(u'/', Qt::SkipEmptyParts);
+        addComponent(authority + u'/', authority, parts.isEmpty());
+        QString accumulated = authority;
+        for (qsizetype index = 0; index < parts.size(); ++index)
+        {
+            accumulated += u'/' + parts.at(index);
+            addComponent(accumulated, parts.at(index), index == parts.size() - 1);
         }
         m_breadcrumbLayout->addStretch(1);
         return;
@@ -2313,7 +2382,7 @@ void PanelWidget::syncTreeListRoot()
     {
         return;
     }
-    if (isArchivePath() || m_flatActive || m_currentPath.isEmpty())
+    if (isArchivePath() || isVfsPath() || m_flatActive || m_currentPath.isEmpty())
     {
         m_treeListModel->setRoot(m_currentPath, {});
         return;
@@ -2614,7 +2683,16 @@ void PanelWidget::updateNavigationButtons()
     m_backButton->setEnabled(m_historyPos > 0);
     m_forwardButton->setEnabled(m_historyPos >= 0 && m_historyPos + 1 < m_history.size());
     const bool inArchive = parseArchivePath(m_currentPath).isArchive;
-    m_upButton->setEnabled(!m_currentPath.isEmpty() && (inArchive || !isRootPath(m_currentPath)));
+    bool vfsHasParent = false;
+    if (win::isVfsPath(m_currentPath))
+    {
+        const auto [authority, remainder] = win::splitVfsPath(m_currentPath);
+        Q_UNUSED(authority);
+        vfsHasParent = !remainder.split(u'/', Qt::SkipEmptyParts).isEmpty();
+    }
+    m_upButton->setEnabled(!m_currentPath.isEmpty()
+                           && (inArchive || vfsHasParent
+                               || (!win::isVfsPath(m_currentPath) && !isRootPath(m_currentPath))));
 }
 
 void PanelWidget::loadDirectory(const QString& path)
@@ -2629,6 +2707,12 @@ void PanelWidget::loadDirectory(const QString& path)
     if (path.startsWith(archiveScheme))
     {
         loadArchiveDirectory(path, generation);
+        return;
+    }
+
+    if (win::isVfsPath(path))
+    {
+        loadVfsDirectory(path, generation);
         return;
     }
 
@@ -2779,6 +2863,150 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
     }));
 }
 
+void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
+{
+    const auto [authority, remainder] = win::splitVfsPath(path);
+    const QString scheme = win::vfsSchemeOf(path);
+    const bool needsCredentials =
+        scheme == QStringLiteral("ftp") || scheme == QStringLiteral("sftp")
+        || scheme == QStringLiteral("webdav") || scheme == QStringLiteral("webdavs");
+
+    const std::shared_ptr<win::VfsProvider> cached =
+        m_vfsAuthority == authority ? m_vfsProvider : nullptr;
+
+    // Credentials are resolved on the UI thread (dialog), never inside the
+    // worker that opens the provider.
+    std::optional<win::VfsCredentials> credentials;
+    if (needsCredentials && cached == nullptr)
+    {
+        credentials = promptVfsCredentials(authority, this);
+        if (!credentials)
+        {
+            m_statusLabel->setText(tr("Login cancelled"));
+            return;
+        }
+    }
+
+    auto* watcher = new QFutureWatcher<VfsResult>(this);
+    m_watcher = watcher;
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, generation, path, authority] {
+                if (generation != m_loadGeneration)
+                {
+                    return;
+                }
+                const VfsResult result = watcher->result();
+                if (!result)
+                {
+                    m_statusLabel->setText(result.error());
+                    return;
+                }
+                m_vfsProvider = result->provider;
+                m_vfsAuthority = authority;
+
+                std::vector<Entry> entries;
+                std::vector<char16_t> names;
+                entries.reserve(result->entries.size());
+                for (const win::VfsEntryInfo& child : result->entries)
+                {
+                    Entry entry;
+                    entry.nameOffset = static_cast<std::uint32_t>(names.size());
+                    entry.nameLength = static_cast<std::uint16_t>(child.name.size());
+                    entry.size = child.isDirectory ? 0 : child.size;
+                    entry.times.modified = child.modifiedTicks;
+                    entry.attributes = child.attributes;
+                    entry.kind = child.isDirectory ? EntryKind::Directory : EntryKind::File;
+                    names.insert(names.end(), child.name.utf16(),
+                                 child.name.utf16() + child.name.size());
+                    entries.push_back(entry);
+                }
+
+                m_model->setDirectory(path);
+                m_model->setSnapshot(
+                    std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+                m_firstSnapshotLoaded = true;
+                m_autoFitViewportWidth = -1;
+                scheduleAutoFitColumns(!m_autoFitApplied);
+                syncTreeListRoot();
+                updateStatusSelection();
+                emit pathChanged(path, m_model->rowCount());
+            });
+
+    watcher->setFuture(QtConcurrent::run(
+        [path, remainder, credentials, cached, authority]() -> VfsResult {
+            std::shared_ptr<win::VfsProvider> provider = cached;
+            if (provider == nullptr)
+            {
+                auto opened = win::openVfsProvider(
+                    path, [credentials](const QString&) { return credentials; });
+                if (!opened)
+                {
+                    return std::unexpected(opened.error());
+                }
+                provider = std::shared_ptr<win::VfsProvider>(std::move(*opened));
+            }
+            Q_UNUSED(authority);
+            auto listed = provider->listDirectory(remainder);
+            if (!listed)
+            {
+                return std::unexpected(listed.error());
+            }
+            return VfsListing{provider, std::move(*listed)};
+        }));
+}
+
+void PanelWidget::openVfsEntry(const QString& virtualPath)
+{
+    const auto [authority, remainder] = win::splitVfsPath(virtualPath);
+    std::shared_ptr<win::VfsProvider> provider =
+        m_vfsAuthority == authority ? m_vfsProvider : nullptr;
+    if (provider == nullptr)
+    {
+        m_statusLabel->setText(tr("Not connected to %1").arg(authority));
+        return;
+    }
+
+    auto* watcher = new QFutureWatcher<std::expected<QByteArray, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, remainder] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (!result)
+        {
+            m_statusLabel->setText(result.error());
+            return;
+        }
+        if (!m_vfsTempDir || !m_vfsTempDir->isValid())
+        {
+            m_vfsTempDir = std::make_unique<QTemporaryDir>();
+        }
+        if (!m_vfsTempDir->isValid())
+        {
+            return;
+        }
+        QString fileName = remainder.section(u'/', -1);
+        fileName.replace(u'/', u'_').replace(u'\\', u'_').replace(u':', u'_');
+        if (fileName.isEmpty())
+        {
+            fileName = QStringLiteral("file");
+        }
+        const QString tempPath = joinPath(m_vfsTempDir->path(),
+                                          QStringLiteral("%1_%2").arg(++m_vfsTempCounter).arg(fileName));
+        QFile file(tempPath);
+        if (!file.open(QIODevice::WriteOnly))
+        {
+            return;
+        }
+        file.write(*result);
+        file.close();
+
+        auto* viewer = new ViewerWindow(tempPath, window());
+        viewer->show();
+    });
+    watcher->setFuture(QtConcurrent::run([provider, remainder]() -> std::expected<QByteArray, QString> {
+        return provider->readFile(remainder);
+    }));
+}
+
 void PanelWidget::openArchiveEntry(const QString& virtualPath)
 {
     const ArchiveLocation location = parseArchivePath(virtualPath);
@@ -2837,6 +3065,11 @@ void PanelWidget::activateIndex(const QModelIndex& index)
     if (entry->isDirectory())
     {
         navigateTo(path);
+        return;
+    }
+    if (isVfsPath())
+    {
+        openVfsEntry(path);
         return;
     }
     if (ArchiveProvider::isSupportedArchive(path))
