@@ -44,6 +44,9 @@ public slots:
 signals:
     void modifiedChanged(bool modified);
     void cursorOffsetChanged(qint64 offset);
+    // Emitted instead of saving directly (Ctrl+S): the owner decides when a
+    // write is safe (confirmation + backup), then calls save().
+    void saveRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;

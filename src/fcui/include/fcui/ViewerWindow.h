@@ -5,14 +5,16 @@
 #include <QMainWindow>
 #include <QString>
 
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QPlainTextEdit;
+class QPushButton;
 class QStackedWidget;
 
 namespace fc {
 
-class HexView;
+class HexEditorView;
 
 // Internal viewer for text, hex and images. Files are read asynchronously on
 // a worker; nothing blocks the UI thread.
@@ -22,6 +24,9 @@ class ViewerWindow final : public QMainWindow
 
 public:
     explicit ViewerWindow(const QString& path, QWidget* parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     enum class Mode
@@ -34,13 +39,17 @@ private:
     void load();
     void applyContent(const QByteArray& content);
     void setMode(Mode mode);
+    // Warns, creates a .bak backup, then asks the editor to save.
+    // Returns true when the buffer matches the file afterwards.
+    bool saveWithConfirmation();
 
     QString m_path;
     QStackedWidget* m_stack = nullptr;
     QPlainTextEdit* m_text = nullptr;
-    HexView* m_hex = nullptr;
+    HexEditorView* m_hexEditor = nullptr;
     QWidget* m_imagePage = nullptr;
     QComboBox* m_modeCombo = nullptr;
+    QPushButton* m_saveButton = nullptr;
     QImage m_imageData;
 };
 

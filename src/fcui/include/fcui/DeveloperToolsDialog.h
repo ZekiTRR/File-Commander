@@ -59,6 +59,9 @@ private:
     QPlainTextEdit* m_overviewView = nullptr;       // NOLINT: Qt-parented widget
     QLabel* m_peStatusLabel = nullptr;              // NOLINT: Qt-parented widget
     QPlainTextEdit* m_peHeaderView = nullptr;       // NOLINT: Qt-parented widget
+    QPlainTextEdit* m_peDetailsView = nullptr;      // NOLINT: Qt-parented widget
+    QPlainTextEdit* m_securityView = nullptr;       // NOLINT: Qt-parented widget
+    QPlainTextEdit* m_signatureInfoView = nullptr;  // NOLINT: Qt-parented widget
     QTableView* m_peSectionsView = nullptr;         // NOLINT: Qt-parented widget
     QStandardItemModel* m_peSectionsModel = nullptr; // NOLINT: Qt-parented object
     QPlainTextEdit* m_peImportsView = nullptr;      // NOLINT: Qt-parented widget

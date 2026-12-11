@@ -683,7 +683,7 @@ void HexEditorView::keyPressEvent(QKeyEvent* event)
         }
         if (key == Qt::Key_S)
         {
-            save();
+            emit saveRequested();
             event->accept();
             return;
         }

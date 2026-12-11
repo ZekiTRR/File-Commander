@@ -1,5 +1,9 @@
 #include "fcui/DeveloperToolsDialog.h"
 
+#include "fcwin/FileSecurityInfo.h"
+#include "fcwin/PeInspector.h"
+#include "fcwin/SignatureVerifier.h"
+
 #include <QAbstractTableModel>
 #include <QDateTime>
 #include <QDialogButtonBox>
@@ -959,6 +963,214 @@ QString peImportsText(const PeInfo& pe)
     return lines.join(u'\n');
 }
 
+// Richer PE details from the structured PeInspector result: exports, TLS,
+// relocations, debug directory, resources and the embedded certificate.
+QString peDetailsText(const win::PeFileInfo& pe)
+{
+    if (!pe.isPe)
+    {
+        return DeveloperToolsDialog::tr("Not a PE file.");
+    }
+    QStringList lines;
+    lines << DeveloperToolsDialog::tr("Managed (.NET) assembly: %1")
+                 .arg(pe.isDotNet ? DeveloperToolsDialog::tr("yes") : DeveloperToolsDialog::tr("no"));
+
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("Exports (%1)").arg(pe.exports.size());
+    int shown = 0;
+    for (const win::PeExportFunction& fn : pe.exports)
+    {
+        if (shown++ >= 500)
+        {
+            lines << DeveloperToolsDialog::tr("... (%1 more)").arg(pe.exports.size() - shown + 1);
+            break;
+        }
+        QString line = QStringLiteral("    %1").arg(fn.ordinal);
+        line += QStringLiteral(": ") + (fn.name.isEmpty() ? DeveloperToolsDialog::tr("(unnamed)") : fn.name);
+        if (!fn.forwarder.isEmpty())
+        {
+            line += QStringLiteral(" -> ") + fn.forwarder;
+        }
+        else
+        {
+            line += QStringLiteral(" @ ") + hex(fn.rva, 8);
+        }
+        lines << line;
+    }
+    if (pe.exports.isEmpty())
+    {
+        lines << DeveloperToolsDialog::tr("    (none)");
+    }
+
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("TLS callbacks: %1")
+                 .arg(pe.tls.present ? QString::number(pe.tls.callbackAddresses.size())
+                                     : DeveloperToolsDialog::tr("none"));
+    for (const quint64 callback : pe.tls.callbackAddresses)
+    {
+        lines << QStringLiteral("    ") + hex(callback, 16);
+    }
+
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("Relocations: %1 entries on %2 pages")
+                 .arg(QLocale().toString(static_cast<qlonglong>(pe.relocations.entryCount)))
+                 .arg(pe.relocations.pageRvas.size());
+
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("Debug entries (%1)").arg(pe.debugEntries.size());
+    for (const win::PeDebugEntry& entry : pe.debugEntries)
+    {
+        QString line = QStringLiteral("    %1: %2 bytes").arg(entry.type).arg(entry.sizeOfData);
+        if (!entry.codeViewPdbPath.isEmpty())
+        {
+            line += QStringLiteral("  PDB: ") + entry.codeViewPdbPath;
+            if (!entry.codeViewGuid.isEmpty())
+            {
+                line += QStringLiteral("  GUID: ") + entry.codeViewGuid;
+            }
+            line += QStringLiteral("  Age: %1").arg(entry.codeViewAge);
+        }
+        lines << line;
+    }
+
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("Resources (%1)").arg(pe.resources.size());
+    shown = 0;
+    for (const win::PeResourceEntry& resource : pe.resources)
+    {
+        if (shown++ >= 500)
+        {
+            lines << DeveloperToolsDialog::tr("... (%1 more)").arg(pe.resources.size() - shown + 1);
+            break;
+        }
+        lines << QStringLiteral("    %1/%2 lang=%3: %4 bytes @ %5")
+                     .arg(resource.type, resource.name, resource.language)
+                     .arg(QLocale().toString(static_cast<qlonglong>(resource.size)), hex(resource.rva, 8));
+    }
+
+    lines << QString();
+    if (pe.certificate.present)
+    {
+        lines << DeveloperToolsDialog::tr("Embedded certificate (%1 bytes)").arg(pe.certificate.tableSize);
+        if (!pe.certificate.signerSubject.isEmpty())
+        {
+            lines << DeveloperToolsDialog::tr("  Signer: %1").arg(pe.certificate.signerSubject);
+            lines << DeveloperToolsDialog::tr("  Issuer: %1").arg(pe.certificate.signerIssuer);
+        }
+    }
+    else
+    {
+        lines << DeveloperToolsDialog::tr("Embedded certificate: none");
+    }
+
+    if (!pe.notes.isEmpty())
+    {
+        lines << QString();
+        lines << DeveloperToolsDialog::tr("Notes");
+        for (const QString& note : pe.notes)
+        {
+            lines << QStringLiteral("- ") + note;
+        }
+    }
+    return lines.join(u'\n');
+}
+
+QString securityText(const win::FileSecurityInfo& security, bool available)
+{
+    if (!available)
+    {
+        return DeveloperToolsDialog::tr("Security information is unavailable for this file.");
+    }
+    QStringList lines;
+    lines << DeveloperToolsDialog::tr("Owner:  %1")
+                 .arg(security.owner.isEmpty() ? DeveloperToolsDialog::tr("(unknown)") : security.owner);
+    lines << DeveloperToolsDialog::tr("Group:  %1")
+                 .arg(security.group.isEmpty() ? DeveloperToolsDialog::tr("(unknown)") : security.group);
+    lines << DeveloperToolsDialog::tr("DACL:   %1%2")
+                 .arg(security.daclPresent ? DeveloperToolsDialog::tr("present") : DeveloperToolsDialog::tr("none"),
+                      security.daclProtected ? DeveloperToolsDialog::tr(" (protected, inheritance blocked)") : QString{});
+    lines << DeveloperToolsDialog::tr("Hard links: %1").arg(security.hardLinkCount);
+    if (!security.fileIdHex.isEmpty())
+    {
+        lines << DeveloperToolsDialog::tr("File ID:    %1").arg(security.fileIdHex);
+    }
+    if (!security.finalPath.isEmpty())
+    {
+        lines << DeveloperToolsDialog::tr("Final path: %1").arg(security.finalPath);
+    }
+    if (security.isReparsePoint)
+    {
+        lines << DeveloperToolsDialog::tr("Reparse point (tag %1)%2")
+                     .arg(hex(security.reparseTag, 8),
+                          security.linkTarget.isEmpty()
+                              ? QString{}
+                              : DeveloperToolsDialog::tr(" -> %1").arg(security.linkTarget));
+    }
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("Access control entries (%1)").arg(security.dacl.size());
+    for (const win::AceInfo& ace : security.dacl)
+    {
+        lines << QStringLiteral("    %1 %2: %3%4")
+                     .arg(ace.type, ace.principal, ace.rights,
+                          ace.inherited ? DeveloperToolsDialog::tr(" (inherited)") : QString{});
+    }
+    return lines.join(u'\n');
+}
+
+QString signatureVerificationText(const win::SignatureInfo& signature)
+{
+    QString status;
+    switch (signature.status)
+    {
+    case win::SignatureStatus::Valid:
+        status = DeveloperToolsDialog::tr("Valid");
+        break;
+    case win::SignatureStatus::InvalidSignature:
+        status = DeveloperToolsDialog::tr("Invalid signature");
+        break;
+    case win::SignatureStatus::UntrustedRoot:
+        status = DeveloperToolsDialog::tr("Untrusted root certificate");
+        break;
+    case win::SignatureStatus::Expired:
+        status = DeveloperToolsDialog::tr("Signing certificate expired");
+        break;
+    case win::SignatureStatus::Revoked:
+        status = DeveloperToolsDialog::tr("Certificate revoked");
+        break;
+    case win::SignatureStatus::NoSignature:
+        status = DeveloperToolsDialog::tr("No signature");
+        break;
+    case win::SignatureStatus::UnknownError:
+        status = DeveloperToolsDialog::tr("Verification failed");
+        break;
+    }
+    QStringList lines;
+    lines << DeveloperToolsDialog::tr("Authenticode status: %1").arg(status);
+    if (!signature.statusText.isEmpty())
+    {
+        lines << DeveloperToolsDialog::tr("Detail: %1").arg(signature.statusText);
+    }
+    if (signature.hasSignature)
+    {
+        if (!signature.signerSubject.isEmpty())
+        {
+            lines << DeveloperToolsDialog::tr("Signer:  %1").arg(signature.signerSubject);
+            lines << DeveloperToolsDialog::tr("Issuer:  %1").arg(signature.signerIssuer);
+        }
+        if (signature.notBefore.isValid())
+        {
+            lines << DeveloperToolsDialog::tr("Valid:   %1 .. %2")
+                         .arg(signature.notBefore.toString(Qt::ISODate), signature.notAfter.toString(Qt::ISODate));
+        }
+        if (!signature.thumbprintSha1.isEmpty())
+        {
+            lines << DeveloperToolsDialog::tr("SHA-1 thumbprint: %1")
+                         .arg(QString::fromLatin1(signature.thumbprintSha1.toHex(' ').toUpper()));
+        }
+    }
+    return lines.join(u'\n');
+}
+
 void fillSectionModel(QStandardItemModel& model, const std::vector<SectionInfo>& sections)
 {
     model.removeRows(0, model.rowCount());
@@ -1030,6 +1242,11 @@ struct DeveloperToolsDialog::LoadResult
     bool stringsTruncated = false;
     std::vector<SignatureMatch> signatures;
     PeInfo pe;
+    win::PeFileInfo peFull;
+    bool peFullOk = false;
+    win::SignatureInfo signature;
+    win::FileSecurityInfo security;
+    bool securityOk = false;
 };
 
 // Table of the extracted strings with an incremental substring filter. The
@@ -1222,6 +1439,21 @@ DeveloperToolsDialog::loadFile(const QString& path, const std::shared_ptr<std::a
 
     if (!cancelled->load(std::memory_order_relaxed))
     {
+        if (auto inspected = win::inspectPeFile(path))
+        {
+            result->peFull = *inspected;
+            result->peFullOk = true;
+        }
+        result->signature = win::verifyFileSignature(path);
+        if (auto security = win::fileSecurityInfo(path))
+        {
+            result->security = *security;
+            result->securityOk = true;
+        }
+    }
+
+    if (!cancelled->load(std::memory_order_relaxed))
+    {
         extractStrings(data, result->strings, result->stringsTruncated, *cancelled);
         std::sort(result->strings.begin(), result->strings.end(),
                   [](const StringEntry& left, const StringEntry& right) { return left.offset < right.offset; });
@@ -1258,11 +1490,13 @@ DeveloperToolsDialog::DeveloperToolsDialog(const QString& path, QWidget* parent)
     m_peSectionsView = new QTableView(peTab);
     setupTable(m_peSectionsView, m_peSectionsModel);
     m_peImportsView = makeTextView(peTab);
+    m_peDetailsView = makeTextView(peTab);
     auto* peLayout = new QVBoxLayout(peTab);
     peLayout->addWidget(m_peStatusLabel);
     peLayout->addWidget(m_peHeaderView, 3);
     peLayout->addWidget(m_peSectionsView, 2);
     peLayout->addWidget(m_peImportsView, 3);
+    peLayout->addWidget(m_peDetailsView, 2);
     m_tabs->addTab(peTab, tr("&PE"));
 
     auto* stringsTab = new QWidget(m_tabs);
@@ -1286,13 +1520,21 @@ DeveloperToolsDialog::DeveloperToolsDialog(const QString& path, QWidget* parent)
 
     m_signatureModel = new QStandardItemModel(this);
     m_signatureModel->setHorizontalHeaderLabels({tr("Format"), tr("Magic"), tr("Result"), tr("Offset")});
-    m_signatureView = new QTableView(m_tabs);
+    auto* signatureTab = new QWidget(m_tabs);
+    m_signatureView = new QTableView(signatureTab);
     setupTable(m_signatureView, m_signatureModel);
     m_signatureView->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     m_signatureView->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     m_signatureView->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     m_signatureView->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    m_tabs->addTab(m_signatureView, tr("Si&gnature"));
+    m_signatureInfoView = makeTextView(signatureTab);
+    auto* signatureLayout = new QVBoxLayout(signatureTab);
+    signatureLayout->addWidget(m_signatureView, 2);
+    signatureLayout->addWidget(m_signatureInfoView, 1);
+    m_tabs->addTab(signatureTab, tr("Si&gnature"));
+
+    m_securityView = makeTextView(m_tabs);
+    m_tabs->addTab(m_securityView, tr("Se&curity"));
 
     m_statusLabel = new QLabel(this);
     m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -1367,6 +1609,9 @@ void DeveloperToolsDialog::showLoadError(const QString& message)
     m_peHeaderView->clear();
     m_peSectionsModel->removeRows(0, m_peSectionsModel->rowCount());
     m_peImportsView->clear();
+    m_peDetailsView->clear();
+    m_securityView->clear();
+    m_signatureInfoView->clear();
     m_stringsModel->setEntries({});
     m_signatureModel->removeRows(0, m_signatureModel->rowCount());
 }
@@ -1409,6 +1654,12 @@ void DeveloperToolsDialog::applyResult(const std::shared_ptr<LoadResult>& result
     m_peHeaderView->setPlainText(peHeaderText(result->pe));
     fillSectionModel(*m_peSectionsModel, result->pe.sections);
     m_peImportsView->setPlainText(peImportsText(result->pe));
+    m_peDetailsView->setPlainText(result->peFullOk ? peDetailsText(result->peFull)
+                                                   : tr("Detailed PE analysis is unavailable."));
+
+    // Security (owner/ACL/links) and Authenticode signature.
+    m_securityView->setPlainText(securityText(result->security, result->securityOk));
+    m_signatureInfoView->setPlainText(signatureVerificationText(result->signature));
 
     // Strings.
     m_stringsModel->setEntries(result->strings);

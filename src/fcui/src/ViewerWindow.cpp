@@ -1,15 +1,18 @@
 #include "fcui/ViewerWindow.h"
 
-#include "fcui/HexView.h"
+#include "fcui/HexEditorView.h"
 
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QToolBar>
@@ -131,9 +134,14 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
 
+    m_saveButton = new QPushButton(tr("Save"), this);
+    m_saveButton->setEnabled(false);
+    connect(m_saveButton, &QPushButton::clicked, this, [this] { saveWithConfirmation(); });
+
     auto* toolbar = addToolBar(tr("View"));
     toolbar->setMovable(false);
     toolbar->addWidget(m_modeCombo);
+    toolbar->addWidget(m_saveButton);
 
     m_text = new QPlainTextEdit(this);
     m_text->setReadOnly(true);
@@ -142,12 +150,18 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     textFont.setPointSize(10);
     m_text->setFont(textFont);
 
-    m_hex = new HexView(this);
+    m_hexEditor = new HexEditorView(this);
+    connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool modified) {
+        m_saveButton->setEnabled(modified && !m_hexEditor->isReadOnly());
+        setWindowTitle(modified ? QStringLiteral("*") + QDir::toNativeSeparators(m_path)
+                                : QDir::toNativeSeparators(m_path));
+    });
+    connect(m_hexEditor, &HexEditorView::saveRequested, this, [this] { saveWithConfirmation(); });
     m_imagePage = new ImagePage(this);
 
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(m_text);
-    m_stack->addWidget(m_hex);
+    m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
     setCentralWidget(m_stack);
 
@@ -180,7 +194,12 @@ void ViewerWindow::load()
 
 void ViewerWindow::applyContent(const QByteArray& content)
 {
-    m_hex->setData(content);
+    m_hexEditor->setData(content, m_path);
+    // The buffer holds at most maxFileBytes; never allow saving a truncated
+    // view over the real file.
+    const bool truncated = QFileInfo(m_path).size() > content.size();
+    m_hexEditor->setReadOnly(truncated);
+    m_saveButton->setEnabled(false);
 
     if (looksLikeImage(m_path))
     {
@@ -223,6 +242,61 @@ void ViewerWindow::setMode(Mode mode)
         const QSignalBlocker blocker(m_modeCombo);
         m_modeCombo->setCurrentIndex(comboIndex);
     }
+}
+
+bool ViewerWindow::saveWithConfirmation()
+{
+    if (m_hexEditor == nullptr || !m_hexEditor->isModified())
+    {
+        return true;
+    }
+    const QString nativePath = QDir::toNativeSeparators(m_path);
+    if (QMessageBox::question(this, tr("Save changes"),
+                              tr("Save changes to %1?\n\nA backup copy (.bak) will be created next to the file "
+                                 "before writing.")
+                                  .arg(nativePath),
+                              QMessageBox::Save | QMessageBox::Cancel, QMessageBox::Save)
+        != QMessageBox::Save)
+    {
+        return false;
+    }
+    const QString backupPath = m_path + QStringLiteral(".bak");
+    QFile::remove(backupPath);
+    if (!QFile::copy(m_path, backupPath))
+    {
+        QMessageBox::warning(this, tr("Save changes"), tr("Could not create backup copy %1.").arg(QDir::toNativeSeparators(backupPath)));
+        return false;
+    }
+    if (!m_hexEditor->save())
+    {
+        QMessageBox::warning(this, tr("Save changes"),
+                             tr("Could not write %1: %2").arg(nativePath, m_hexEditor->lastError()));
+        return false;
+    }
+    return !m_hexEditor->isModified();
+}
+
+void ViewerWindow::closeEvent(QCloseEvent* event)
+{
+    if (m_hexEditor != nullptr && m_hexEditor->isModified())
+    {
+        const QMessageBox::StandardButton answer =
+            QMessageBox::question(this, tr("Unsaved changes"),
+                                  tr("The file has unsaved changes. Save them before closing?"),
+                                  QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+                                  QMessageBox::Save);
+        if (answer == QMessageBox::Cancel)
+        {
+            event->ignore();
+            return;
+        }
+        if (answer == QMessageBox::Save && !saveWithConfirmation())
+        {
+            event->ignore();
+            return;
+        }
+    }
+    QMainWindow::closeEvent(event);
 }
 
 } // namespace fc
