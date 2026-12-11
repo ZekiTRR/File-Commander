@@ -1,5 +1,7 @@
 #include "fcui/FileTableModel.h"
 
+#include <QHeaderView>
+#include <QTableView>
 #include <QTest>
 
 #include <vector>
@@ -62,6 +64,7 @@ private slots:
     void sortsBySize();
     void columnLayout();
     void migratesLegacyColumnSettings();
+    void headerClickSortsByColumn();
 };
 
 void FileTableModelTest::filtersByName()
@@ -166,5 +169,51 @@ void FileTableModelTest::migratesLegacyColumnSettings()
     QVERIFY(fc::migratedColumnWidths({QStringLiteral("1"), QStringLiteral("2")}).isEmpty());
 }
 
-QTEST_GUILESS_MAIN(FileTableModelTest)
+void FileTableModelTest::headerClickSortsByColumn()
+{
+    // Regression test: PanelWidget replaces the table's built-in header with
+    // a custom one. A replacement header is not clickable by default, so
+    // header clicks never reach QTableView::sortByColumn() and sorting gets
+    // stuck on whatever column was initial. setSectionsClickable(true) on
+    // the replacement header restores click sorting for every column.
+    QTableView view;
+    auto* model = new fc::FileTableModel(&view);
+    model->setSnapshot(makeSnapshot(sampleItems()));
+    view.setModel(model);
+
+    auto* header = new QHeaderView(Qt::Horizontal, &view);
+    view.setHorizontalHeader(header);
+    header->setSectionsClickable(true); // after replacement, as in PanelWidget
+    view.setSortingEnabled(true);
+
+    view.resize(900, 400);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+
+    const auto clickSection = [&view, header](int logical) {
+        const int x = header->sectionPosition(logical) + header->sectionSize(logical) / 2;
+        const QPoint point(x, header->height() / 2);
+        // Real mouse clicks land on the header's viewport child, whose
+        // viewportEvent() forwards to QHeaderView's mouse handling.
+        QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    };
+
+    clickSection(fc::FileTableModel::TypeColumn);
+    QCOMPARE(header->sortIndicatorSection(), fc::FileTableModel::TypeColumn);
+
+    clickSection(fc::FileTableModel::SizeColumn);
+    QCOMPARE(header->sortIndicatorSection(), fc::FileTableModel::SizeColumn);
+    QCOMPARE(nameAt(*model, 0), QStringLiteral("subdir")); // directories first
+    QCOMPARE(nameAt(*model, 1), QStringLiteral("alpha.txt")); // 10 bytes
+    QCOMPARE(nameAt(*model, 2), QStringLiteral("Alpha2.txt")); // 20 bytes
+    QCOMPARE(nameAt(*model, 5), QStringLiteral("beta.txt")); // 40 bytes
+
+    clickSection(fc::FileTableModel::ModifiedColumn);
+    QCOMPARE(header->sortIndicatorSection(), fc::FileTableModel::ModifiedColumn);
+
+    clickSection(fc::FileTableModel::NameColumn);
+    QCOMPARE(header->sortIndicatorSection(), fc::FileTableModel::NameColumn);
+}
+
+QTEST_MAIN(FileTableModelTest)
 #include "tst_filetablemodel.moc"

@@ -98,11 +98,7 @@ private:
     void showBookmarksMenu();
     void addBookmark();
 
-    // User-chosen column widths (logical order). Display widths may be
-    // scaled down by fitNameColumn() in narrow panes; only these preferred
-    // widths are persisted, so a 4-pane session cannot shrink the columns
-    // permanently for a later 2-pane session.
-    std::vector<int> m_preferredWidths; // sized to FileTableModel::ColumnCount
+    // Guards against reacting to our own programmatic column resizes.
     bool m_applyingColumnFit = false;
 
     QLineEdit* m_pathEdit = nullptr;
