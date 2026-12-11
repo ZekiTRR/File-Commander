@@ -78,7 +78,9 @@ std::expected<void, QString> collectSources(const QString& sourcePath, const QSt
     return {};
 }
 
-// Sink for tar bytes: plain file, or gzip-deflated stream via miniz.
+// Sink for tar bytes: plain file, or gzip-deflated stream. The vendored
+// miniz only supports raw/zlib streams (no gzip wrapper), so the gzip
+// header/trailer are framed manually around a raw deflate stream.
 class TarSink
 {
 public:
@@ -89,8 +91,19 @@ public:
         if (m_gzip)
         {
             const int level = compressionLevel < 0 ? -1 : std::clamp(compressionLevel, 0, 9);
-            mz_deflateInit2(&m_stream, level, MZ_DEFLATED, 15 + 16, 8, MZ_DEFAULT_STRATEGY);
+            if (mz_deflateInit2(&m_stream, level, MZ_DEFLATED, -15, 8, MZ_DEFAULT_STRATEGY) != MZ_OK)
+            {
+                m_initFailed = true;
+                return;
+            }
             m_deflating = true;
+            const std::array<unsigned char, 10> header{0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
+            if (m_file.write(reinterpret_cast<const char*>(header.data()),
+                             static_cast<qint64>(header.size()))
+                != static_cast<qint64>(header.size()))
+            {
+                m_initFailed = true;
+            }
         }
     }
     ~TarSink()
@@ -103,6 +116,10 @@ public:
 
     std::expected<void, QString> write(const QByteArray& data)
     {
+        if (m_initFailed)
+        {
+            return std::unexpected(QStringLiteral("Compression failed"));
+        }
         if (!m_deflating)
         {
             if (m_file.write(data) != data.size())
@@ -111,6 +128,9 @@ public:
             }
             return {};
         }
+        m_crc = mz_crc32(m_crc, reinterpret_cast<const unsigned char*>(data.constData()),
+                         static_cast<size_t>(data.size()));
+        m_totalIn += static_cast<std::uint64_t>(data.size());
         m_stream.next_in = reinterpret_cast<unsigned char*>(const_cast<char*>(data.constData()));
         m_stream.avail_in = static_cast<mz_uint>(data.size());
         std::array<unsigned char, 65536> out{};
@@ -158,6 +178,22 @@ public:
         } while (result != MZ_STREAM_END);
         m_deflating = false;
         mz_deflateEnd(&m_stream);
+        // Gzip trailer: CRC-32 of the uncompressed data + ISIZE (mod 2^32),
+        // both little-endian.
+        std::array<char, 8> trailer{};
+        const auto put32 = [&trailer](std::size_t offset, std::uint32_t value) {
+            trailer[offset] = static_cast<char>(value & 0xff);
+            trailer[offset + 1] = static_cast<char>((value >> 8) & 0xff);
+            trailer[offset + 2] = static_cast<char>((value >> 16) & 0xff);
+            trailer[offset + 3] = static_cast<char>((value >> 24) & 0xff);
+        };
+        put32(0, static_cast<std::uint32_t>(m_crc));
+        put32(4, static_cast<std::uint32_t>(m_totalIn & 0xffffffffu));
+        if (m_file.write(trailer.data(), static_cast<qint64>(trailer.size()))
+            != static_cast<qint64>(trailer.size()))
+        {
+            return std::unexpected(QStringLiteral("Cannot write archive: %1").arg(m_file.errorString()));
+        }
         return {};
     }
 
@@ -165,7 +201,10 @@ private:
     QFile& m_file;
     bool m_gzip = false;
     bool m_deflating = false;
+    bool m_initFailed = false;
     mz_stream m_stream{};
+    mz_ulong m_crc = 0;
+    std::uint64_t m_totalIn = 0;
 };
 
 void putOctal(char* field, std::size_t fieldSize, std::uint64_t value)

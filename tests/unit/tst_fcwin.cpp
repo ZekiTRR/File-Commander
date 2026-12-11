@@ -1,10 +1,15 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/FileOps.h"
+#include "fcwin/FileSecurityInfo.h"
+#include "fcwin/PeInspector.h"
+#include "fcwin/RegistryProvider.h"
 #include "fcwin/ShellIcons.h"
 #include "fcwin/ShellShortcut.h"
+#include "fcwin/SignatureVerifier.h"
 
 #include <QClipboard>
 #include <QDateTime>
+#include <QRandomGenerator>
 #include <QGuiApplication>
 #include <QMimeData>
 #include <QTimeZone>
@@ -14,6 +19,8 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTest>
+
+#include <windows.h>
 
 namespace {
 
@@ -69,6 +76,10 @@ private slots:
     void recycleBinList();
     void recycleRestore();
     void fileClipboardRoundtrip();
+    void peInspectorSystemDll();
+    void signatureVerificationSystemDll();
+    void fileSecurityInfoTempFile();
+    void registryProviderRoundtrip();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -346,6 +357,105 @@ void FcwinTest::fileClipboardRoundtrip()
     {
         clipboard->clear();
     }
+}
+
+namespace {
+
+QString systemDllPath(const QString& name)
+{
+    std::array<wchar_t, MAX_PATH> buffer{};
+    const UINT length = GetSystemDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
+    if (length == 0 || length >= buffer.size())
+    {
+        return {};
+    }
+    return QDir(QString::fromWCharArray(buffer.data(), static_cast<qsizetype>(length))).filePath(name);
+}
+
+} // namespace
+
+void FcwinTest::peInspectorSystemDll()
+{
+    const QString path = systemDllPath(QStringLiteral("kernel32.dll"));
+    QVERIFY(!path.isEmpty() && QFileInfo::exists(path));
+    const auto inspected = fc::win::inspectPeFile(path);
+    QVERIFY(inspected.has_value());
+    QVERIFY(inspected->isPe);
+    QVERIFY(!inspected->sections.isEmpty());
+    QVERIFY(!inspected->imports.isEmpty());
+}
+
+void FcwinTest::signatureVerificationSystemDll()
+{
+    const QString path = systemDllPath(QStringLiteral("kernel32.dll"));
+    QVERIFY(!path.isEmpty() && QFileInfo::exists(path));
+    const fc::win::SignatureInfo signature = fc::win::verifyFileSignature(path);
+    QVERIFY(signature.hasSignature);
+    // A Microsoft-signed system DLL must validate (or at worst chain to an
+    // untrusted root on a stripped-down test machine).
+    QVERIFY(signature.status == fc::win::SignatureStatus::Valid
+            || signature.status == fc::win::SignatureStatus::UntrustedRoot);
+}
+
+void FcwinTest::fileSecurityInfoTempFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = createTempFile(temp.path(), QStringLiteral("secured.txt"));
+    QVERIFY(!path.isEmpty());
+    const auto secured = fc::win::fileSecurityInfo(path);
+    QVERIFY(secured.has_value());
+    QVERIFY(!secured->owner.isEmpty());
+    QVERIFY(secured->hardLinkCount >= 1);
+}
+
+void FcwinTest::registryProviderRoundtrip()
+{
+    const QString unique = QStringLiteral("FcRegProvTest_%1").arg(QRandomGenerator::global()->generate());
+    const std::wstring subKey = L"Software\\" + unique.toStdWString() + L"\\Values";
+    HKEY key = nullptr;
+    QCOMPARE(RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                             KEY_SET_VALUE, nullptr, &key, nullptr),
+             ERROR_SUCCESS);
+    const wchar_t text[] = L"provider-value";
+    QCOMPARE(RegSetValueExW(key, L"TextValue", 0, REG_SZ, reinterpret_cast<const BYTE*>(text),
+                            static_cast<DWORD>(sizeof(text))),
+             ERROR_SUCCESS);
+    const DWORD number = 4242;
+    QCOMPARE(RegSetValueExW(key, L"NumValue", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&number),
+                            static_cast<DWORD>(sizeof(number))),
+             ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    const auto cleanup = [&unique] {
+        const std::wstring root = L"Software\\" + unique.toStdWString();
+        RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str());
+    };
+
+    auto provider = fc::win::createRegistryProvider(QStringLiteral("registry://HKCU"));
+    QVERIFY(provider != nullptr);
+    const QString keyPath = QStringLiteral("/Software/%1/Values").arg(unique);
+    const auto listed = provider->listDirectory(keyPath);
+    QVERIFY(listed.has_value());
+    bool sawText = false;
+    bool sawNumber = false;
+    for (const fc::win::VfsEntryInfo& entry : *listed)
+    {
+        sawText = sawText || entry.name == QStringLiteral("TextValue");
+        sawNumber = sawNumber || entry.name == QStringLiteral("NumValue");
+    }
+    QVERIFY(sawText && sawNumber);
+
+    const auto textData = provider->readFile(keyPath + QStringLiteral("/TextValue"));
+    QVERIFY(textData.has_value());
+    QCOMPARE(QString::fromUtf8(*textData), QStringLiteral("provider-value"));
+    const auto numberData = provider->readFile(keyPath + QStringLiteral("/NumValue"));
+    QVERIFY(numberData.has_value());
+    QCOMPARE(QString::fromUtf8(*numberData), QStringLiteral("4242"));
+
+    QVERIFY(!provider->writeFile(keyPath + QStringLiteral("/Other"), QByteArrayLiteral("x")).has_value());
+    QVERIFY(!provider->makeDirectory(keyPath + QStringLiteral("/Sub")).has_value());
+    cleanup();
 }
 
 QTEST_MAIN(FcwinTest)

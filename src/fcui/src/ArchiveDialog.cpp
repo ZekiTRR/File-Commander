@@ -29,8 +29,8 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     m_formatCombo->addItem(tr("7Z archive (.7z, stored)"), static_cast<int>(CreateArchiveOptions::Format::SevenZip));
     connect(m_formatCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         const auto format = static_cast<CreateArchiveOptions::Format>(m_formatCombo->currentData().toInt());
-        const bool passwordFormat =
-            format == CreateArchiveOptions::Format::Zip || format == CreateArchiveOptions::Format::SevenZip;
+        // Only ZIP supports password protection (the 7z writer would ignore it).
+        const bool passwordFormat = format == CreateArchiveOptions::Format::Zip;
         m_passwordEdit->setEnabled(passwordFormat);
         m_passwordConfirmEdit->setEnabled(passwordFormat);
     });
@@ -63,11 +63,9 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     m_passwordConfirmEdit->setEchoMode(QLineEdit::Password);
     m_passwordConfirmEdit->setEnabled(false);
     connect(m_passwordEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
-        m_passwordConfirmEdit->setEnabled(!text.isEmpty()
-                                          && (m_formatCombo->currentData().toInt()
-                                                  == static_cast<int>(CreateArchiveOptions::Format::Zip)
-                                              || m_formatCombo->currentData().toInt()
-                                                     == static_cast<int>(CreateArchiveOptions::Format::SevenZip)));
+        m_passwordConfirmEdit->setEnabled(
+            !text.isEmpty() && m_formatCombo->currentData().toInt()
+                                   == static_cast<int>(CreateArchiveOptions::Format::Zip));
     });
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -95,7 +93,7 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
 
     auto* layout = new QVBoxLayout(this);
     layout->addLayout(form);
-    layout->addWidget(new QLabel(tr("ZIP and 7Z archives can be password-protected (AES-256)."), this));
+    layout->addWidget(new QLabel(tr("ZIP archives can be password-protected (AES-256)."), this));
     layout->addWidget(buttons);
     resize(520, 260);
 }

@@ -1,0 +1,400 @@
+#include "fpfs/ArchiveProvider.h"
+
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <memory>
+
+namespace {
+
+using namespace fc;
+
+bool writeTextFile(const QString& path, const QByteArray& content)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(content) == content.size();
+}
+
+QByteArray readWholeFile(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return {};
+    }
+    return file.readAll();
+}
+
+// Creates <tmp>/src/root.txt and <tmp>/src/sub/nested.txt; returns src dir.
+QString makeSourceTree(const QString& root)
+{
+    const QString sourceDir = root + QStringLiteral("/src");
+    QDir().mkpath(sourceDir + QStringLiteral("/sub"));
+    writeTextFile(sourceDir + QStringLiteral("/root.txt"), QByteArrayLiteral("hello archive"));
+    writeTextFile(sourceDir + QStringLiteral("/sub/nested.txt"), QByteArrayLiteral("nested payload 123"));
+    return sourceDir;
+}
+
+const ArchiveEntry* findEntry(const ArchiveProvider& provider, const QString& leaf)
+{
+    for (const ArchiveEntry& entry : provider.entries())
+    {
+        if (entry.path.endsWith(leaf, Qt::CaseInsensitive) && !entry.isDirectory)
+        {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+QString find7z()
+{
+    QString exe = QStandardPaths::findExecutable(QStringLiteral("7z"));
+    if (!exe.isEmpty())
+    {
+        return exe;
+    }
+    const QStringList candidates = {
+        QStringLiteral("C:/Program Files/7-Zip/7z.exe"),
+        QStringLiteral("C:/Program Files (x86)/7-Zip/7z.exe"),
+        QDir::homePath() + QStringLiteral("/scoop/shims/7z.exe"),
+    };
+    for (const QString& candidate : candidates)
+    {
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+QString fixturePath(const QString& relative)
+{
+#ifdef FC_TEST_FIXTURES_DIR
+    const QString candidate = QStringLiteral(FC_TEST_FIXTURES_DIR) + u'/' + relative;
+    if (QFileInfo::exists(candidate))
+    {
+        return candidate;
+    }
+#endif
+    return QFINDTESTDATA(relative);
+}
+
+bool run7z(const QString& exe, const QStringList& arguments)
+{
+    QProcess process;
+    process.start(exe, arguments);
+    if (!process.waitForFinished(60000))
+    {
+        return false;
+    }
+    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+}
+
+} // namespace
+
+class FpfsTest final : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void zipTarRoundTrips();
+    void encryptedZipRoundTrip();
+    void damagedZipDetected();
+    void xzBzip2Streams();
+    void encryptedSevenZip();
+    void multiMemberGzip();
+    void isoRockRidge();
+    void spannedCabinet();
+};
+
+void FpfsTest::zipTarRoundTrips()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+
+    struct Case
+    {
+        CreateArchiveOptions::Format format;
+        const char* suffix;
+    };
+    const Case cases[] = {
+        {CreateArchiveOptions::Format::Zip, ".zip"},
+        {CreateArchiveOptions::Format::Tar, ".tar"},
+        {CreateArchiveOptions::Format::TarGz, ".tar.gz"},
+        {CreateArchiveOptions::Format::SevenZip, ".7z"},
+    };
+
+    for (const Case& testCase : cases)
+    {
+        const QString archivePath = temp.path() + QStringLiteral("/out") + QLatin1String(testCase.suffix);
+        CreateArchiveOptions options;
+        options.format = testCase.format;
+        options.compressionLevel = 6;
+        const auto created = ArchiveProvider::createArchive(archivePath, {sourceDir}, options);
+        QVERIFY2(created.has_value(),
+                 qPrintable(QString::fromLatin1(testCase.suffix) + QStringLiteral(": create: ")
+                            + (created ? QString{} : created.error())));
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY2(opened.has_value(),
+                 qPrintable(QString::fromLatin1(testCase.suffix) + QStringLiteral(": open: ")
+                            + (opened ? QString{} : opened.error())));
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+        const ArchiveEntry* root = findEntry(*provider, QStringLiteral("root.txt"));
+        QVERIFY(root != nullptr);
+        const auto rootData = provider->readFile(root->path);
+        QVERIFY(rootData.has_value());
+        QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
+
+        const ArchiveEntry* nested = findEntry(*provider, QStringLiteral("nested.txt"));
+        QVERIFY(nested != nullptr);
+        const auto nestedData = provider->readFile(nested->path);
+        QVERIFY(nestedData.has_value());
+        QCOMPARE(*nestedData, QByteArrayLiteral("nested payload 123"));
+
+        QVERIFY(provider->verify().has_value());
+        const ArchiveInfo info = provider->info();
+        QVERIFY(info.entryCount >= 2);
+        QVERIFY(info.totalUncompressed >= 31);
+    }
+}
+
+void FpfsTest::encryptedZipRoundTrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const QString archivePath = temp.path() + QStringLiteral("/secret.zip");
+
+    CreateArchiveOptions options;
+    options.compressionLevel = 6;
+    options.password = QStringLiteral("correct horse battery");
+    QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+    auto locked = ArchiveProvider::open(archivePath);
+    QVERIFY(locked.has_value());
+    QVERIFY((*locked)->info().anyEncrypted);
+    const ArchiveEntry* entry = findEntry(**locked, QStringLiteral("root.txt"));
+    QVERIFY(entry != nullptr);
+    QVERIFY2(!(*locked)->readFile(entry->path).has_value(),
+             "encrypted entry must not be readable without the password");
+
+    auto unlocked = ArchiveProvider::open(archivePath, QStringLiteral("correct horse battery"));
+    QVERIFY(unlocked.has_value());
+    const ArchiveEntry* unlockedEntry = findEntry(**unlocked, QStringLiteral("root.txt"));
+    QVERIFY(unlockedEntry != nullptr);
+    const auto data = (*unlocked)->readFile(unlockedEntry->path);
+    QVERIFY(data.has_value());
+    QCOMPARE(*data, QByteArrayLiteral("hello archive"));
+    QVERIFY((*unlocked)->verify().has_value());
+
+    auto wrong = ArchiveProvider::open(archivePath, QStringLiteral("wrong password"));
+    if (wrong.has_value())
+    {
+        const ArchiveEntry* wrongEntry = findEntry(**wrong, QStringLiteral("root.txt"));
+        QVERIFY(wrongEntry != nullptr);
+        QVERIFY(!(*wrong)->readFile(wrongEntry->path).has_value());
+    }
+}
+
+void FpfsTest::damagedZipDetected()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = temp.path() + QStringLiteral("/src");
+    QDir().mkpath(sourceDir);
+    writeTextFile(sourceDir + QStringLiteral("/payload.txt"), QByteArrayLiteral("UNIQUEPAYLOAD0123456789"));
+
+    const QString archivePath = temp.path() + QStringLiteral("/stored.zip");
+    CreateArchiveOptions options;
+    options.compressionLevel = 0; // stored: payload bytes appear verbatim
+    QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+    QByteArray bytes = readWholeFile(archivePath);
+    const qsizetype at = bytes.indexOf(QByteArrayLiteral("UNIQUEPAYLOAD"));
+    QVERIFY(at >= 0);
+    bytes[at + 3] = static_cast<char>(bytes[at + 3] ^ 0xFF);
+    QVERIFY(writeTextFile(archivePath, bytes));
+
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY(opened.has_value());
+    QVERIFY2(!(*opened)->verify().has_value(), "stored-byte damage must fail integrity verification");
+}
+
+void FpfsTest::xzBzip2Streams()
+{
+    const QString sevenZip = find7z();
+    if (sevenZip.isEmpty())
+    {
+        QSKIP("7z.exe not available to build xz/bzip2 fixtures");
+    }
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString textPath = temp.path() + QStringLiteral("/stream.txt");
+    QVERIFY(writeTextFile(textPath, QByteArrayLiteral("single stream payload")));
+
+    const struct
+    {
+        const char* createFlag;
+        const char* suffix;
+    } cases[] = {
+        {"-txz", ".xz"},
+        {"-tbzip2", ".bz2"},
+    };
+    for (const auto& testCase : cases)
+    {
+        const QString archivePath = temp.path() + QStringLiteral("/stream") + QLatin1String(testCase.suffix);
+        QVERIFY2(run7z(sevenZip, {QStringLiteral("a"), QLatin1String(testCase.createFlag), archivePath, textPath}),
+                 "7z fixture creation failed");
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY2(opened.has_value(),
+                 qPrintable(archivePath + QStringLiteral(": ")
+                            + (opened ? QString{} : opened.error())));
+        QVERIFY(!(*opened)->entries().empty());
+        const QString inner = (*opened)->entries().front().path;
+        const auto data = (*opened)->readFile(inner);
+        QVERIFY(data.has_value());
+        QCOMPARE(*data, QByteArrayLiteral("single stream payload"));
+        QVERIFY((*opened)->verify().has_value());
+    }
+}
+
+void FpfsTest::encryptedSevenZip()
+{
+    const QString sevenZip = find7z();
+    if (sevenZip.isEmpty())
+    {
+        QSKIP("7z.exe not available to build an encrypted 7z fixture");
+    }
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString textPath = temp.path() + QStringLiteral("/hidden.txt");
+    QVERIFY(writeTextFile(textPath, QByteArrayLiteral("classified")));
+
+    const QString archivePath = temp.path() + QStringLiteral("/hidden.7z");
+    // Note: header-encrypted 7z (-mhe=on) is not supported by libarchive;
+    // file-content encryption with a plain header is.
+    QVERIFY(run7z(sevenZip,
+                  {QStringLiteral("a"), QStringLiteral("-psecret42"), archivePath, textPath}));
+
+    auto locked = ArchiveProvider::open(archivePath);
+    const bool readableWithoutPassword =
+        locked.has_value() && !(*locked)->entries().empty()
+        && (*locked)->readFile((*locked)->entries().front().path).has_value();
+    QVERIFY2(!readableWithoutPassword, "encrypted 7z must not be readable without the password");
+
+    // Known libarchive limitation: its 7zip reader rejects AES-encrypted
+    // folders outright ("currently not supported"), even with the correct
+    // passphrase. Assert the content is NOT readable so a future backend
+    // upgrade that enables decryption fails this test loudly.
+    auto unlocked = ArchiveProvider::open(archivePath, QStringLiteral("secret42"));
+    if (unlocked.has_value())
+    {
+        QVERIFY(!(*unlocked)->entries().empty());
+        const auto data = (*unlocked)->readFile((*unlocked)->entries().front().path);
+        QVERIFY2(!data.has_value(),
+                 "libarchive cannot decrypt 7z content yet; update this test when it can");
+    }
+}
+
+void FpfsTest::multiMemberGzip()
+{
+    const QString sevenZip = find7z();
+    if (sevenZip.isEmpty())
+    {
+        QSKIP("7z.exe not available to build gzip fixtures");
+    }
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString onePath = temp.path() + QStringLiteral("/one.txt");
+    const QString twoPath = temp.path() + QStringLiteral("/two.txt");
+    QVERIFY(writeTextFile(onePath, QByteArrayLiteral("first member data")));
+    QVERIFY(writeTextFile(twoPath, QByteArrayLiteral("second member data")));
+
+    const QString oneGz = temp.path() + QStringLiteral("/one.gz");
+    const QString twoGz = temp.path() + QStringLiteral("/two.gz");
+    QVERIFY(run7z(sevenZip, {QStringLiteral("a"), QStringLiteral("-tgzip"), oneGz, onePath}));
+    QVERIFY(run7z(sevenZip, {QStringLiteral("a"), QStringLiteral("-tgzip"), twoGz, twoPath}));
+
+    const QString combinedPath = temp.path() + QStringLiteral("/combined.gz");
+    QVERIFY(writeTextFile(combinedPath, readWholeFile(oneGz) + readWholeFile(twoGz)));
+
+    auto opened = ArchiveProvider::open(combinedPath);
+    QVERIFY(opened.has_value());
+    // Concatenated gzip members decompress as one logical stream (the gzip
+    // standard), so the two members surface as a single entry whose content
+    // is the concatenation of both payloads.
+    QCOMPARE(static_cast<int>((*opened)->entries().size()), 1);
+    const auto combined = (*opened)->readFile((*opened)->entries().front().path);
+    QVERIFY(combined.has_value());
+    QCOMPARE(*combined, QByteArrayLiteral("first member datasecond member data"));
+    QVERIFY((*opened)->verify().has_value());
+
+    QByteArray damaged = readWholeFile(combinedPath);
+    QVERIFY(damaged.size() > 16);
+    damaged[damaged.size() - 8] = static_cast<char>(damaged[damaged.size() - 8] ^ 0xFF); // last member CRC
+    const QString damagedPath = temp.path() + QStringLiteral("/damaged.gz");
+    QVERIFY(writeTextFile(damagedPath, damaged));
+    auto damagedOpened = ArchiveProvider::open(damagedPath);
+    // The backend may reject the damaged stream at open time or only fail
+    // the integrityread; either way the corruption must be reported.
+    QVERIFY2(!damagedOpened.has_value() || !(*damagedOpened)->verify().has_value(),
+             "corrupt member CRC must be detected");
+}
+
+void FpfsTest::isoRockRidge()
+{
+    const QString isoPath = fixturePath(QStringLiteral("rockridge.iso"));
+    if (isoPath.isEmpty())
+    {
+        QSKIP("rockridge.iso fixture not found");
+    }
+    auto opened = ArchiveProvider::open(isoPath);
+    QVERIFY(opened.has_value());
+
+    bool sawDirectory = false;
+    bool sawShort = false;
+    for (const ArchiveEntry& entry : (*opened)->list({}))
+    {
+        if (entry.path == QStringLiteral("Long Rock Ridge Directory") && entry.isDirectory)
+        {
+            sawDirectory = true;
+        }
+        if (entry.path.compare(QStringLiteral("SHORT.TXT"), Qt::CaseInsensitive) == 0)
+        {
+            sawShort = true;
+        }
+    }
+    QVERIFY(sawDirectory);
+    QVERIFY(sawShort);
+
+    const auto data = (*opened)->readFile(QStringLiteral("Long Rock Ridge Directory/a Long Rock Ridge File Name.txt"));
+    QVERIFY(data.has_value());
+    QCOMPARE(*data, QByteArrayLiteral("hello iso"));
+}
+
+void FpfsTest::spannedCabinet()
+{
+    const QString cabPath = fixturePath(QStringLiteral("cabspan/span1.cab"));
+    if (cabPath.isEmpty())
+    {
+        QSKIP("spanned cabinet fixture not found");
+    }
+    auto opened = ArchiveProvider::open(cabPath);
+    QVERIFY(opened.has_value());
+    const auto data = (*opened)->readFile(QStringLiteral("bigfile.bin"));
+    QVERIFY2(data.has_value(), qPrintable(data ? QString{} : data.error()));
+    QCOMPARE(data->size(), 6000);
+    QVERIFY((*opened)->verify().has_value());
+}
+
+QTEST_GUILESS_MAIN(FpfsTest)
+#include "tst_fpfs.moc"

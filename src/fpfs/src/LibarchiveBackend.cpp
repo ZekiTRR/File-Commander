@@ -53,23 +53,27 @@ QString archiveError(archive* handle)
     return message != nullptr ? QString::fromUtf8(message) : QStringLiteral("libarchive error");
 }
 
-ArchivePtr openReadArchive(const QString& path, const QString& password)
+std::expected<ArchivePtr, QString> openReadArchive(const QString& path, const QString& password)
 {
     ArchivePtr archive(archive_read_new());
     if (archive == nullptr)
     {
-        return nullptr;
+        return std::unexpected(QStringLiteral("libarchive unavailable"));
     }
     archive_read_support_filter_all(archive.get());
     archive_read_support_format_all(archive.get());
+    // format_all does not include the raw format; single-stream xz/bzip2/
+    // lzma files need it explicitly.
+    archive_read_support_format_raw(archive.get());
     if (!password.isEmpty())
     {
         archive_read_add_passphrase(archive.get(), password.toUtf8().constData());
     }
     const std::wstring widePath = toWin32Path(path).toStdWString();
-    if (archive_read_open_filename_w(archive.get(), widePath.c_str(), 10240) != ARCHIVE_OK)
+    const int result = archive_read_open_filename_w(archive.get(), widePath.c_str(), 10240);
+    if (result != ARCHIVE_OK)
     {
-        return nullptr;
+        return std::unexpected(archiveError(archive.get()));
     }
     return archive;
 }
@@ -92,11 +96,12 @@ public:
 
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
-        ArchivePtr archive = openReadArchive(m_archivePath, m_password);
-        if (archive == nullptr)
+        auto openedArchive = openReadArchive(m_archivePath, m_password);
+        if (!openedArchive)
         {
-            return std::unexpected(QStringLiteral("Cannot open archive: %1").arg(m_archivePath));
+            return std::unexpected(openedArchive.error());
         }
+        ArchivePtr archive = std::move(*openedArchive);
         archive_entry* entry = nullptr;
         std::uint32_t index = 0;
         while (true)
@@ -203,11 +208,12 @@ std::expected<void, QString> collectSources(const QString& sourcePath, const QSt
 
 std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archivePath, const QString& password)
 {
-    ArchivePtr archive = openReadArchive(archivePath, password);
-    if (archive == nullptr)
+    auto openedArchive = openReadArchive(archivePath, password);
+    if (!openedArchive)
     {
-        return std::unexpected(QStringLiteral("Cannot open archive: %1").arg(archivePath));
+        return std::unexpected(openedArchive.error());
     }
+    ArchivePtr archive = std::move(*openedArchive);
 
     OpenedArchive opened;
     archive_entry* entry = nullptr;
@@ -272,6 +278,14 @@ std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archi
 std::expected<void, QString> createLibarchiveArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                      const CreateArchiveOptions& options)
 {
+    // libarchive's 7zip writer silently ignores passphrases; refuse instead
+    // of producing an unencrypted archive the user believes is protected.
+    // (Its 7zip reader likewise cannot decrypt: "currently not supported".)
+    if (options.format == CreateArchiveOptions::Format::SevenZip && !options.password.isEmpty())
+    {
+        return std::unexpected(
+            QStringLiteral("Password protection is not available for 7z archives; use ZIP instead"));
+    }
     std::vector<SourceFile> files;
     for (const QString& source : sourcePaths)
     {
