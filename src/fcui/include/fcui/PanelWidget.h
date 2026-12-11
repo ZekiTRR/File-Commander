@@ -86,6 +86,7 @@ public:
     void saveViewState() const;
     void exportListing();
     void openArchiveEntry(const QString& virtualPath);
+    void openVfsEntry(const QString& virtualPath);
 
 public slots:
     void navigateTo(const QString& path);
@@ -94,6 +95,7 @@ public slots:
     void goUp();
     void refresh();
     void focusAddressBar();
+    void showDriveMenu();
     void selectByMask(const QString& mask);
     void selectByRegex(const QString& pattern);
     void invertSelection();
@@ -129,7 +131,6 @@ private:
     void loadArchiveDirectory(const QString& path, quint64 generation);
     void loadVfsDirectory(const QString& path, quint64 generation);
     void loadVirtualDirectory(const QString& path, quint64 generation);
-    void openVfsEntry(const QString& virtualPath);
     [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);
     void recordHistoryEntry(const QString& path);

@@ -21,6 +21,7 @@ struct OperationRequest;
 class PanelTabs;
 class PanelWidget;
 class QuickAccessPanel;
+class ViewerWindow;
 
 class MainWindow final : public QMainWindow
 {
@@ -71,6 +72,7 @@ private:
     void copySelected();
     void moveSelected();
     void viewSelected();
+    void toggleViewer();
     void deleteSelected(bool permanent);
     void createFolder();
     void createFile();
@@ -127,6 +129,7 @@ private:
     int m_paneCount = 2;
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
+    QPointer<ViewerWindow> m_quickView; // Ctrl+Q toggle target
     QAction* m_fourPanesAction = nullptr;
     QToolBar* m_mainToolBar = nullptr;
     QDockWidget* m_operationsDock = nullptr;

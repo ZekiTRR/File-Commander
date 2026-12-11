@@ -3,6 +3,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/PreviewPane.h"
+#include "fpfs/ArchiveProvider.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -18,6 +19,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScrollBar>
+#include <QSplitter>
 #include <QTextBrowser>
 #include <QWheelEvent>
 
@@ -70,6 +72,7 @@ private slots:
     void iconsAvailableForDllAndShortcut();
     void wheelScrollsByRowsInIconMode();
     void fontZoomScalesPanelFont();
+    void panelSizesStableOnNavigate();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -574,6 +577,64 @@ void PanelWidgetTest::fontZoomScalesPanelFont()
 
     panel.setFontZoomPercent(100);
     QVERIFY(table->font().pointSizeF() < baseSize * 1.1);
+}
+
+void PanelWidgetTest::panelSizesStableOnNavigate()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString longName =
+        QStringLiteral("a very long file name used to exercise column fitting in a narrow pane.txt");
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+    {
+        QFile file(dirA + u'/' + longName);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("payload") == 7);
+    }
+    {
+        QFile file(dirB + QStringLiteral("/small.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("x") == 1);
+    }
+    const QString zipPath = temp.path() + QStringLiteral("/bundle.zip");
+    QVERIFY(fc::ArchiveProvider::createArchive(zipPath, {dirA}).has_value());
+
+    fc::IconService icons;
+    QSplitter splitter(Qt::Horizontal);
+    auto* left = new fc::PanelWidget(&icons, &splitter);
+    auto* right = new fc::PanelWidget(&icons, &splitter);
+    splitter.addWidget(left);
+    splitter.addWidget(right);
+    splitter.resize(900, 500);
+    splitter.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&splitter));
+
+    left->navigateTo(dirB);
+    right->navigateTo(dirB);
+    QVERIFY(QTest::qWaitFor([&left] { return left->model()->rowCount() > 0; }, 5000));
+    QTest::qWait(600); // let column auto-fit timers settle
+
+    const QList<int> before = splitter.sizes();
+    QVERIFY(before.size() == 2 && before.at(0) > 0 && before.at(1) > 0);
+
+    // Navigating into a folder with very long names must not resize panes.
+    left->navigateTo(dirA);
+    QVERIFY(QTest::qWaitFor([&left, &longName] {
+        return left->model()->rowCount() > 0
+               && left->model()->nameView(left->model()->index(0, 0)).toString().contains(longName.left(4));
+    }, 5000));
+    QTest::qWait(600);
+    QCOMPARE(splitter.sizes(), before);
+
+    // Nor must entering an archive.
+    left->navigateTo(QStringLiteral("archive://") + zipPath);
+    QVERIFY(QTest::qWaitFor([&left] { return left->model()->rowCount() > 0; }, 5000));
+    QTest::qWait(600);
+    QCOMPARE(splitter.sizes(), before);
+    QVERIFY(left->isArchivePath());
 }
 
 QTEST_MAIN(PanelWidgetTest)

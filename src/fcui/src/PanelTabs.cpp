@@ -149,6 +149,9 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     : QWidget(parent)
     , m_icons(icons)
 {
+    // The enclosing column splitter owns this pane's size; content
+    // minimums must not resize it during navigation.
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     livePanels().insert(this);
 
     auto* tabHost = new TabHost(this);

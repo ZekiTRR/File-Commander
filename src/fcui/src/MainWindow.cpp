@@ -579,6 +579,43 @@ void MainWindow::viewSelected()
     viewer->show();
 }
 
+void MainWindow::toggleViewer()
+{
+    if (m_quickView != nullptr)
+    {
+        m_quickView->close();
+        return;
+    }
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to view"), 2000);
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        m_activePanel->openArchiveEntry(paths.first());
+        return;
+    }
+    if (win::isVfsPath(paths.first()))
+    {
+        m_activePanel->openVfsEntry(paths.first());
+        return;
+    }
+    if (QFileInfo(paths.first()).isDir())
+    {
+        statusBar()->showMessage(tr("Select a file to view"), 2000);
+        return;
+    }
+    m_quickView = new ViewerWindow(paths.first(), this);
+    m_quickView->setAttribute(Qt::WA_DeleteOnClose);
+    m_quickView->show();
+}
+
 void MainWindow::deleteSelected(bool permanent)
 {
     if (!ensureLocalPanel())
@@ -2415,6 +2452,37 @@ void MainWindow::createActions()
     viewAction->setShortcut(QKeySequence(Qt::Key_F3));
     connect(viewAction, &QAction::triggered, this, &MainWindow::viewSelected);
 
+    auto* toggleViewerAction = new QAction(tr("Toggle Viewer"), this);
+    toggleViewerAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
+    connect(toggleViewerAction, &QAction::triggered, this, &MainWindow::toggleViewer);
+
+    auto* driveLeftAction = new QAction(tr("Select Drive (Left Panel)"), this);
+    driveLeftAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_F1));
+    connect(driveLeftAction, &QAction::triggered, this, [this] {
+        if (PanelTabs* tabs = m_panes[0]; tabs != nullptr && tabs->currentPanel() != nullptr)
+        {
+            tabs->currentPanel()->showDriveMenu();
+        }
+    });
+
+    auto* driveRightAction = new QAction(tr("Select Drive (Right Panel)"), this);
+    driveRightAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_F2));
+    connect(driveRightAction, &QAction::triggered, this, [this] {
+        PanelWidget* panel = nullptr;
+        if (m_panes[1] != nullptr)
+        {
+            panel = m_panes[1]->currentPanel();
+        }
+        if (panel == nullptr)
+        {
+            panel = m_activePanel;
+        }
+        if (panel != nullptr)
+        {
+            panel->showDriveMenu();
+        }
+    });
+
     auto* newFolderAction = new QAction(tr("New Folder"), this);
     newFolderAction->setShortcut(QKeySequence(Qt::Key_F7));
     connect(newFolderAction, &QAction::triggered, this, &MainWindow::createFolder);
@@ -2578,8 +2646,8 @@ void MainWindow::createActions()
     terminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+T")));
     connect(terminalAction, &QAction::triggered, this, &MainWindow::openTerminal);
 
+    // No Ctrl+Q shortcut: it toggles the viewer (see toggleViewerAction).
     auto* quitAction = new QAction(tr("Quit"), this);
-    quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quitAction, &QAction::triggered, this, &QWidget::close);
 
     auto* newWindowAction = new QAction(tr("New Window"), this);
@@ -2611,6 +2679,7 @@ void MainWindow::createActions()
     fileMenu->addAction(undoAction);
     fileMenu->addSeparator();
     fileMenu->addAction(viewAction);
+    fileMenu->addAction(toggleViewerAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(moveAction);
     fileMenu->addAction(addToCollectionAction);
@@ -2675,6 +2744,8 @@ void MainWindow::createActions()
     navigationMenu->addAction(refreshAction);
     navigationMenu->addSeparator();
     navigationMenu->addAction(addressAction);
+    navigationMenu->addAction(driveLeftAction);
+    navigationMenu->addAction(driveRightAction);
     navigationMenu->addAction(pastePathAction);
     navigationMenu->addAction(orientationAction);
     navigationMenu->addAction(m_fourPanesAction);

@@ -603,6 +603,11 @@ struct ScopedFitGuard
 PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     : QWidget(parent)
 {
+    // Pane sizes are owned by the splitters, never by content: ignoring
+    // the horizontal size hint keeps navigation (folder/archive loads,
+    // column auto-fitting) from resizing panels, only columns adapt.
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
     const auto makeButton = [this](QStyle::StandardPixmap icon, const QString& tooltip) {
         auto* button = new QToolButton(this);
         button->setIcon(style()->standardIcon(icon));
@@ -944,6 +949,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     tableView->setDropHandler(handleExternalDrop);
 
     m_tree = new DirectoryTree(this);
+    m_tree->viewport()->installEventFilter(this); // side-button navigation
     m_tree->hide();
 
     auto* listView = new FileListView(this);
@@ -976,11 +982,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeListView->viewport()->installEventFilter(this); // fast wheel scrolling
 
     m_viewStack = new QStackedWidget(this);
+    m_viewStack->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_viewStack->addWidget(m_view);
     m_viewStack->addWidget(m_listView);
     m_viewStack->addWidget(m_treeListView);
 
     m_previewPane = new PreviewPane(this);
+    m_previewPane->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_previewPane->hide();
     m_previewSplitter = new QSplitter(Qt::Horizontal, this);
     m_previewSplitter->addWidget(m_viewStack);
@@ -1393,6 +1401,25 @@ void PanelWidget::showEvent(QShowEvent* event)
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    // Mouse side buttons (XButton1/XButton2): back/forward navigation,
+    // like the toolbar buttons and Alt+Left/Right.
+    if (event->type() == QEvent::MouseButtonPress)
+    {
+        const auto* mouseEvent = static_cast<const QMouseEvent*>(event);
+        if (mouseEvent->button() == Qt::XButton1)
+        {
+            goBack();
+            event->accept();
+            return true;
+        }
+        if (mouseEvent->button() == Qt::XButton2)
+        {
+            goForward();
+            event->accept();
+            return true;
+        }
+    }
+
     if (m_view != nullptr && watched == m_view->horizontalHeader())
     {
         // A new press/release ends any inverted Name drag; the next emit
@@ -2628,6 +2655,27 @@ void PanelWidget::populateDrives()
             label = root;
         }
         m_driveCombo->addItem(driveIcon, QStringLiteral("%1 (%2)").arg(label, root), root);
+    }
+}
+
+void PanelWidget::showDriveMenu()
+{
+    populateDrives();
+
+    QMenu menu(this);
+    const QString currentRoot = m_currentPath.isEmpty() ? QString{} : rootPathOf(m_currentPath);
+    for (int index = 0; index < m_driveCombo->count(); ++index)
+    {
+        const QString root = m_driveCombo->itemData(index).toString();
+        QAction* action =
+            menu.addAction(m_driveCombo->itemIcon(index), m_driveCombo->itemText(index));
+        action->setCheckable(true);
+        action->setChecked(root.compare(currentRoot, Qt::CaseInsensitive) == 0);
+        connect(action, &QAction::triggered, this, [this, root] { navigateTo(root); });
+    }
+    if (!menu.actions().isEmpty())
+    {
+        menu.exec(m_driveCombo->mapToGlobal(QPoint(0, m_driveCombo->height())));
     }
 }
 
