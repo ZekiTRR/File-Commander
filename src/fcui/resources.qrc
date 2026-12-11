@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file>resources/sort-ascending.png</file>
+        <file>resources/sort-descending.png</file>
+    </qresource>
+</RCC>

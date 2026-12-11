@@ -263,6 +263,34 @@ private:
     DropHandler m_dropHandler;
 };
 
+// Sort direction arrows taken from Double Commander's theme
+// (view-sort-ascending / view-sort-descending, 32px with 2x pixel ratio).
+const QPixmap& sortAscendingPixmap()
+{
+    static const QPixmap pixmap = [] {
+        QPixmap result(QStringLiteral(":/sort-ascending.png"));
+        if (!result.isNull() && result.devicePixelRatio() == 1.0 && result.width() > 16)
+        {
+            result.setDevicePixelRatio(2.0);
+        }
+        return result;
+    }();
+    return pixmap;
+}
+
+const QPixmap& sortDescendingPixmap()
+{
+    static const QPixmap pixmap = [] {
+        QPixmap result(QStringLiteral(":/sort-descending.png"));
+        if (!result.isNull() && result.devicePixelRatio() == 1.0 && result.width() > 16)
+        {
+            result.setDevicePixelRatio(2.0);
+        }
+        return result;
+    }();
+    return pixmap;
+}
+
 // Flat file-manager style header (Double Commander / Salamander-like):
 // no raised button chrome, just text with padding, a subtle bottom rule
 // and a small sort arrow. The default QHeaderView style draws bevelled
@@ -299,14 +327,24 @@ protected:
         }
 
         const bool isSortSection = logicalIndex == sortIndicatorSection();
-        const QRect textRect = rect.adjusted(8, 0, isSortSection ? -24 : -8, 0);
+        const QPixmap& arrowPixmap =
+            sortIndicatorOrder() == Qt::DescendingOrder ? sortDescendingPixmap() : sortAscendingPixmap();
+        const QSizeF arrowSize = arrowPixmap.isNull() ? QSizeF(16, 16) : arrowPixmap.deviceIndependentSize();
+        const int rightInset = isSortSection ? -static_cast<int>(arrowSize.width()) - 14 : -8;
+        const QRect textRect = rect.adjusted(8, 0, rightInset, 0);
         painter->setFont(font());
         painter->setPen(textColor);
         const QString elided = QFontMetrics(font()).elidedText(text, Qt::ElideRight, std::max(0, textRect.width()));
         painter->drawText(textRect, static_cast<int>(alignment), elided);
 
-        if (isSortSection)
+        if (isSortSection && !arrowPixmap.isNull())
         {
+            const QPointF topLeft(rect.right() - 8 - arrowSize.width(), rect.center().y() - arrowSize.height() / 2.0);
+            painter->drawPixmap(QRectF(topLeft, arrowSize), arrowPixmap, QRectF(arrowPixmap.rect()));
+        }
+        else if (isSortSection)
+        {
+            // Fallback if the theme icons failed to load.
             const QPointF center(rect.right() - 12, rect.center().y());
             const bool descending = sortIndicatorOrder() == Qt::DescendingOrder;
             const QPolygonF arrow({
@@ -506,45 +544,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
         fitNameColumn();
     }
-    // Keep the total column width equal to the pane width after a user
-    // drag: dragging a non-Name column lets fitNameColumn() trade the delta
-    // against Name (the rubber column), while dragging Name itself trades
-    // against the neighboring visible column. Programmatic resizes made by
-    // fitNameColumn()/compensation are flagged and ignored.
+    // Double Commander AutoFill model: Name is the only variable-size
+    // column (SizePriority > 0), every other column keeps its user width.
+    // fitNameColumn() always recomputes Name from the fixed columns, so
+    // after any drag Name is derived, never set directly: dragging another
+    // column's right border left/right shrinks/grows that column and Name
+    // trades inversely (dragging the Size border left makes Name bigger),
+    // while dragging Name's own border has no lasting effect - exactly as
+    // in DC, where AutoFill overwrites a direct Name resize. Only Name
+    // behaves this way; all other columns resize normally. Programmatic
+    // resizes are flagged and ignored.
     connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
-            [this](int logical, int oldSize, int newSize) {
+            [this](int logical, int /*oldSize*/, int /*newSize*/) {
                 if (m_applyingColumnFit || logical < 0 || logical >= FileTableModel::ColumnCount)
                 {
                     return;
-                }
-                auto* header = m_view->horizontalHeader();
-                if (logical == FileTableModel::NameColumn)
-                {
-                    const int delta = newSize - oldSize;
-                    int neighbor = -1;
-                    const int visual = header->visualIndex(logical);
-                    for (int v = visual + 1; v < header->count() && neighbor < 0; ++v)
-                    {
-                        const int candidate = header->logicalIndex(v);
-                        if (!header->isSectionHidden(candidate))
-                        {
-                            neighbor = candidate;
-                        }
-                    }
-                    for (int v = visual - 1; v >= 0 && neighbor < 0; --v)
-                    {
-                        const int candidate = header->logicalIndex(v);
-                        if (!header->isSectionHidden(candidate))
-                        {
-                            neighbor = candidate;
-                        }
-                    }
-                    if (neighbor >= 0)
-                    {
-                        const ScopedFitGuard guard(m_applyingColumnFit);
-                        header->resizeSection(
-                            neighbor, std::max(minimumColumnWidth, header->sectionSize(neighbor) - delta));
-                    }
                 }
                 fitNameColumn();
             });
@@ -766,12 +780,13 @@ void PanelWidget::fitNameColumn()
     const ScopedFitGuard guard(m_applyingColumnFit);
     const int nameColumn = FileTableModel::NameColumn;
 
-    // Single source of truth: the current section sizes. Name is the rubber
-    // column - it absorbs leftover space when the pane is wide enough and
-    // gives space back (down to its floor) when the pane shrinks. Other
-    // columns keep exactly the widths the user chose; if they alone
-    // overflow a narrow pane, the horizontal scrollbar handles it instead
-    // of silently scaling user widths.
+    // Double Commander's AutoFillColumns algorithm: Name is the single
+    // variable-size (SizePriority) column and always receives the space the
+    // fixed columns leave (client width minus their sum). One deliberate
+    // deviation from LCL: Name is floored at minimumNameColumnWidth instead
+    // of collapsing to 0 in tiny panes. Other columns keep exactly the
+    // widths the user chose; if they alone overflow, the horizontal
+    // scrollbar handles it instead of silently scaling user widths.
     std::array<int, FileTableModel::ColumnCount> display{};
     int total = 0;
     for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
