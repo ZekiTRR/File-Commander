@@ -10,6 +10,7 @@
 class QEvent;
 class QResizeEvent;
 class QShowEvent;
+class QWheelEvent;
 class QAbstractItemView;
 class QFileSystemWatcher;
 class QComboBox;
@@ -69,6 +70,10 @@ public:
     };
     void setIconPixelSize(int pixels);
     [[nodiscard]] int iconPixelSize() const;
+    [[nodiscard]] int currentViewMode() const;
+    // Font zoom for Details/List/Tree renderings (50..250, persisted).
+    void setFontZoomPercent(int percent);
+    [[nodiscard]] int fontZoomPercent() const;
     void focusView();
     void saveViewState() const;
     void exportListing();
@@ -127,6 +132,8 @@ private:
     void showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition);
     void activateTreeIndex(const QModelIndex& index);
     void updatePreviewForIndex(const QModelIndex& index);
+    void applyFontZoom();
+    [[nodiscard]] bool handleWheelScroll(QWheelEvent* event, QAbstractItemView* view);
     void setTreeVisible(bool visible);
     void setViewMode(int mode);
     void applyListMetrics(int mode);
@@ -174,6 +181,7 @@ private:
     QString m_flatRoot;
     int m_iconPixelSize = 48;
     bool m_iconSizeUserSet = false;
+    int m_fontZoom = 100;
     int m_currentViewMode = DetailsMode;
     QString m_activeColumnProfile;
     QToolButton* m_backButton = nullptr;

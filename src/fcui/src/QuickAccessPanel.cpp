@@ -1,6 +1,7 @@
 #include "fcui/QuickAccessPanel.h"
 
 #include "fccore/Settings.h"
+#include "fcui/IconService.h"
 
 #include <QAction>
 #include <QClipboard>
@@ -87,8 +88,9 @@ QStringList uniquePaths(const QStringList& paths)
 
 } // namespace
 
-QuickAccessPanel::QuickAccessPanel(QWidget* parent)
+QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     : QWidget(parent)
+    , m_icons(icons)
 {
     setMinimumWidth(200);
 
@@ -100,11 +102,11 @@ QuickAccessPanel::QuickAccessPanel(QWidget* parent)
     header->setContentsMargins(6, 2, 2, 2);
     header->setSpacing(2);
 
-    auto* title = new QLabel(tr("Places"), this);
-    QFont titleFont = title->font();
+    m_titleLabel = new QLabel(tr("Places"), this);
+    QFont titleFont = m_titleLabel->font();
     titleFont.setBold(true);
-    title->setFont(titleFont);
-    header->addWidget(title);
+    m_titleLabel->setFont(titleFont);
+    header->addWidget(m_titleLabel);
     header->addStretch(1);
 
     auto* refreshButton = new QToolButton(this);
@@ -154,8 +156,78 @@ QuickAccessPanel::QuickAccessPanel(QWidget* parent)
     });
     connect(m_tree, &QTreeWidget::customContextMenuRequested, this,
             &QuickAccessPanel::showContextMenu);
+    if (m_icons != nullptr)
+    {
+        connect(m_icons, &IconService::iconReady, this, [this] { refreshIcons(); });
+    }
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QLatin1String(settingsKey::navigationBookmarks))
+        {
+            refresh();
+        }
+    });
 
     refresh();
+    setZoomPercent(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt());
+}
+
+int QuickAccessPanel::iconPixelSize() const
+{
+    return std::clamp(qRound(16 * m_zoomPercent / 100.0), 16, 64);
+}
+
+void QuickAccessPanel::setZoomPercent(int percent)
+{
+    m_zoomPercent = std::clamp(percent, 50, 250);
+
+    // Same compact base font as construction (app font minus 1pt), scaled.
+    QFont base = QGuiApplication::font();
+    if (base.pointSizeF() > 1.0)
+    {
+        base.setPointSizeF(base.pointSizeF() - 1.0);
+    }
+    QFont scaled = base;
+    scaled.setPointSizeF(std::max(6.0, base.pointSizeF() * m_zoomPercent / 100.0));
+    m_tree->setFont(scaled);
+    if (m_titleLabel != nullptr)
+    {
+        QFont titleFont = scaled;
+        titleFont.setBold(true);
+        m_titleLabel->setFont(titleFont);
+    }
+    const int px = iconPixelSize();
+    m_tree->setIconSize(QSize(px, px));
+    refreshIcons();
+}
+
+void QuickAccessPanel::refreshIcons()
+{
+    if (m_icons == nullptr || m_tree == nullptr)
+    {
+        return;
+    }
+    const int px = iconPixelSize();
+    const qreal dpr = m_tree->devicePixelRatioF();
+    for (int groupIndex = 0; groupIndex < m_tree->topLevelItemCount(); ++groupIndex)
+    {
+        QTreeWidgetItem* group = m_tree->topLevelItem(groupIndex);
+        for (int i = 0; i < group->childCount(); ++i)
+        {
+            QTreeWidgetItem* item = group->child(i);
+            const QString path = item->data(0, pathRole).toString();
+            if (path.isEmpty())
+            {
+                continue;
+            }
+            const QFileInfo info(path);
+            const QPixmap pixmap =
+                m_icons->iconFor(info.dir().path(), info.fileName(), info.isDir(), px, dpr);
+            if (!pixmap.isNull())
+            {
+                item->setIcon(0, QIcon(pixmap));
+            }
+        }
+    }
 }
 
 void QuickAccessPanel::showEvent(QShowEvent* event)
@@ -172,6 +244,7 @@ void QuickAccessPanel::refresh()
     populateRecent();
     populateSystem();
     m_tree->expandAll();
+    refreshIcons();
 }
 
 void QuickAccessPanel::populateQuickAccess()

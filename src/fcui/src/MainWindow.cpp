@@ -60,8 +60,10 @@
 #include <QStorageInfo>
 #include <QUrl>
 #include <QProcess>
+#include <QFont>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QWheelEvent>
 #include <QScreen>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -174,6 +176,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
 {
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
+    // Ctrl+wheel zoom over this window's panels/Places (separate dialog
+    // windows are excluded by the window() check in eventFilter).
+    qApp->installEventFilter(this);
+    m_fontZoom = std::clamp(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
+    if (m_fontZoom != 100)
+    {
+        QFont scaled = QGuiApplication::font();
+        scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
+        setFont(scaled);
+    }
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
                    QMainWindow::GroupedDragging);
     if (!m_primary)
@@ -294,7 +306,8 @@ void MainWindow::createOperationsDock()
 
     auto* quickAccessDock = new QDockWidget(tr("Quick Access"), this);
     quickAccessDock->setObjectName(QStringLiteral("quickAccessDock"));
-    auto* quickAccess = new QuickAccessPanel(quickAccessDock);
+    m_quickAccess = new QuickAccessPanel(m_icons, quickAccessDock);
+    auto* quickAccess = m_quickAccess;
     connect(quickAccess, &QuickAccessPanel::pathRequested, this, [this](const QString& path) {
         if (m_activePanel)
         {
@@ -745,6 +758,130 @@ void MainWindow::invertSelection()
     {
         m_activePanel->invertSelection();
     }
+}
+
+void MainWindow::setFontZoomAll(int percent)
+{
+    m_fontZoom = std::clamp(percent, 50, 250);
+    Settings::instance().setValue(QStringLiteral("view/fontZoom"), m_fontZoom);
+    QFont scaled = QGuiApplication::font();
+    scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
+    setFont(scaled); // cascades to menu bar, toolbars and undecorated widgets
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane != nullptr)
+        {
+            if (PanelWidget* panel = pane->currentPanel())
+            {
+                panel->setFontZoomPercent(m_fontZoom);
+            }
+        }
+    }
+    if (m_quickAccess != nullptr)
+    {
+        m_quickAccess->setZoomPercent(m_fontZoom);
+    }
+}
+
+void MainWindow::applyZoomStep(PanelWidget* target, int direction)
+{
+    if (target == nullptr)
+    {
+        setFontZoomAll(m_fontZoom + direction * 10);
+        return;
+    }
+    const int mode = target->currentViewMode();
+    const bool iconMode = mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode;
+    if (iconMode)
+    {
+        const int next =
+            std::clamp(qRound(target->iconPixelSize() * (direction > 0 ? 1.25 : 0.8)), 16, 256);
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                if (PanelWidget* panel = pane->currentPanel())
+                {
+                    panel->setIconPixelSize(next);
+                }
+            }
+        }
+        return;
+    }
+    setFontZoomAll(m_fontZoom + direction * 10);
+}
+
+void MainWindow::zoomIn()
+{
+    applyZoomStep(m_activePanel, 1);
+}
+
+void MainWindow::zoomOut()
+{
+    applyZoomStep(m_activePanel, -1);
+}
+
+void MainWindow::zoomReset()
+{
+    PanelWidget* target = m_activePanel;
+    if (target != nullptr)
+    {
+        const int mode = target->currentViewMode();
+        if (mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode)
+        {
+            for (PanelTabs* pane : m_panes)
+            {
+                if (pane != nullptr)
+                {
+                    if (PanelWidget* panel = pane->currentPanel())
+                    {
+                        panel->setIconPixelSize(48);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    setFontZoomAll(100);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::Wheel)
+    {
+        auto* wheel = static_cast<QWheelEvent*>(event);
+        if ((wheel->modifiers() & Qt::ControlModifier) != 0)
+        {
+            auto* widget = qobject_cast<QWidget*>(watched);
+            if (widget != nullptr && widget->window() == this)
+            {
+                m_wheelZoomAccum += wheel->angleDelta().y();
+                if (std::abs(m_wheelZoomAccum) >= 120)
+                {
+                    const int direction = m_wheelZoomAccum > 0 ? 1 : -1;
+                    m_wheelZoomAccum = 0;
+                    for (QWidget* ancestor = widget; ancestor != nullptr; ancestor = ancestor->parentWidget())
+                    {
+                        if (auto* panel = qobject_cast<PanelWidget*>(ancestor))
+                        {
+                            applyZoomStep(panel, direction);
+                            return true;
+                        }
+                        if (qobject_cast<QuickAccessPanel*>(ancestor) != nullptr)
+                        {
+                            setFontZoomAll(m_fontZoom + direction * 10);
+                            return true;
+                        }
+                    }
+                }
+                else
+                {
+                    return true; // swallow partial precise-wheel ticks
+                }
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 void MainWindow::handleDrop(const QStringList& sources, const QString& targetDirectory, bool move)
@@ -1742,6 +1879,22 @@ void MainWindow::createViewMenu()
     viewMenu->addSeparator();
     viewMenu->addAction(iconSizeMenu->menuAction());
     viewMenu->addAction(fileColorsAction);
+    viewMenu->addSeparator();
+
+    auto* zoomInAction = new QAction(tr("Zoom In"), this);
+    zoomInAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Plus), QKeySequence(Qt::CTRL | Qt::Key_Equal)});
+    connect(zoomInAction, &QAction::triggered, this, &MainWindow::zoomIn);
+    auto* zoomOutAction = new QAction(tr("Zoom Out"), this);
+    zoomOutAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Minus), QKeySequence(Qt::CTRL | Qt::Key_Underscore)});
+    connect(zoomOutAction, &QAction::triggered, this, &MainWindow::zoomOut);
+    auto* zoomResetAction = new QAction(tr("Reset Zoom"), this);
+    zoomResetAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    connect(zoomResetAction, &QAction::triggered, this, &MainWindow::zoomReset);
+    viewMenu->addAction(zoomInAction);
+    viewMenu->addAction(zoomOutAction);
+    viewMenu->addAction(zoomResetAction);
+    viewMenu->addSeparator();
+
     viewMenu->addAction(customizeToolbarAction);
 }
 

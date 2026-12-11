@@ -20,6 +20,7 @@ class OperationQueue;
 struct OperationRequest;
 class PanelTabs;
 class PanelWidget;
+class QuickAccessPanel;
 
 class MainWindow final : public QMainWindow
 {
@@ -32,6 +33,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
 private:
@@ -43,6 +45,11 @@ private:
     void rebuildToolbar();
     void customizeToolbar();
     void setCompactMode(bool compact);
+    void zoomIn();
+    void zoomOut();
+    void zoomReset();
+    void applyZoomStep(PanelWidget* target, int direction);
+    void setFontZoomAll(int percent);
     void connectPane(PanelTabs* pane);
     void connectPanel(PanelWidget* panel);
     void ensurePane(int index);
@@ -120,6 +127,9 @@ private:
     QToolBar* m_mainToolBar = nullptr;
     QDockWidget* m_operationsDock = nullptr;
     QDockWidget* m_stagingDock = nullptr;
+    QuickAccessPanel* m_quickAccess = nullptr;
+    int m_fontZoom = 100;
+    int m_wheelZoomAccum = 0;
     QHash<QString, QAction*> m_toolbarActions;
     QListWidget* m_stagingList = nullptr;
     QStringList m_stagingPaths;

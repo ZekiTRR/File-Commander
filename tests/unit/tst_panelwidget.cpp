@@ -17,7 +17,9 @@
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QScrollBar>
 #include <QTextBrowser>
+#include <QWheelEvent>
 
 #include <algorithm>
 
@@ -66,6 +68,8 @@ private slots:
     void treeListModelExpandsLazily();
     void previewPaneShowsTextContent();
     void iconsAvailableForDllAndShortcut();
+    void wheelScrollsByRowsInIconMode();
+    void fontZoomScalesPanelFont();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -489,6 +493,87 @@ void PanelWidgetTest::iconsAvailableForDllAndShortcut()
         return !service.thumbnailFor(tempDir.path(), QStringLiteral("library.dll"), 128, 1.0).isNull();
     };
     QTRY_VERIFY_WITH_TIMEOUT(thumbnailBecomesAvailable(), 5000);
+}
+
+void PanelWidgetTest::wheelScrollsByRowsInIconMode()
+{
+    fc::IconService icons;
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    for (int i = 0; i < 200; ++i)
+    {
+        QFile file(QDir(tempDir.path()).filePath(QStringLiteral("file%1.txt").arg(i, 3, 10, u'0')));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("x");
+    }
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    QComboBox* modeCombo = nullptr;
+    for (QComboBox* combo : panel.findChildren<QComboBox*>())
+    {
+        if (combo->count() == 11)
+        {
+            modeCombo = combo;
+            break;
+        }
+    }
+    QVERIFY(modeCombo != nullptr);
+    modeCombo->setCurrentIndex(modeCombo->findData(fc::PanelWidget::IconsMode));
+
+    panel.navigateTo(tempDir.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 200, 5000);
+
+    QListView* listView = nullptr;
+    for (QListView* candidate : panel.findChildren<QListView*>())
+    {
+        if (candidate->model() == panel.model())
+        {
+            listView = candidate;
+            break;
+        }
+    }
+    QVERIFY(listView != nullptr);
+    QScrollBar* bar = listView->verticalScrollBar();
+    QVERIFY(bar != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(bar->maximum() > 0, 5000);
+    bar->setValue(bar->maximum());
+    const int before = bar->value();
+    const int cellHeight = listView->gridSize().height();
+    QVERIFY(cellHeight > 0);
+
+    const QPoint pos = listView->viewport()->rect().center();
+    QWheelEvent wheel(QPointF(pos), listView->viewport()->mapToGlobal(pos), QPoint(), QPoint(0, 120),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(listView->viewport(), &wheel);
+
+    // One notch must jump by whole rows (at least two cells), not pixels.
+    QVERIFY2(before - bar->value() >= 2 * cellHeight,
+             qPrintable(QStringLiteral("wheel moved %1 px, cell height %2").arg(before - bar->value()).arg(cellHeight)));
+}
+
+void PanelWidgetTest::fontZoomScalesPanelFont()
+{
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    const qreal baseSize = table->font().pointSizeF();
+
+    panel.setFontZoomPercent(150);
+    QCOMPARE(panel.fontZoomPercent(), 150);
+    QVERIFY(table->font().pointSizeF() > baseSize * 1.4);
+    QVERIFY(table->verticalHeader()->defaultSectionSize() > 30);
+
+    panel.setFontZoomPercent(100);
+    QVERIFY(table->font().pointSizeF() < baseSize * 1.1);
 }
 
 QTEST_MAIN(PanelWidgetTest)

@@ -5,6 +5,7 @@
 #include "fccore/TimeUtils.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
+#include "fcui/BookmarksDialog.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/DirectoryTreeListModel.h"
@@ -21,6 +22,7 @@
 
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QGuiApplication>
 #include <QEvent>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -49,6 +51,7 @@
 #include <QPolygonF>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QScrollBar>
 #include <QShowEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -63,6 +66,7 @@
 #include <QTreeView>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QtConcurrentRun>
 
 #include <algorithm>
@@ -901,6 +905,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     listView->setDragDropMode(QAbstractItemView::DragDrop);
     listView->setDefaultDropAction(Qt::MoveAction);
     listView->setDropHandler(handleExternalDrop);
+    m_listView->viewport()->installEventFilter(this); // fast wheel scrolling
 
     m_treeListModel = new DirectoryTreeListModel(this);
     m_treeListView = new QTreeView(this);
@@ -913,6 +918,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeListView->setContextMenuPolicy(Qt::CustomContextMenu);
     m_treeListView->setHeaderHidden(true);
     m_treeListView->setUniformRowHeights(true);
+    m_treeListView->viewport()->installEventFilter(this); // fast wheel scrolling
 
     m_viewStack = new QStackedWidget(this);
     m_viewStack->addWidget(m_view);
@@ -1051,11 +1057,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_iconSizeUserSet = Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
     m_iconPixelSize =
         std::clamp(Settings::instance().value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
+    m_fontZoom = std::clamp(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
     {
         const QVariant savedMode = Settings::instance().value(QStringLiteral("view/modeV2"));
         setViewMode(savedMode.isValid() ? savedMode.toInt()
                                         : Settings::instance().value(QStringLiteral("view/mode"), 0).toInt());
     }
+    applyFontZoom();
     updateNavigationButtons();
 }
 
@@ -1401,6 +1409,23 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
         if (!m_nameDragActive)
         {
             fitNameColumn();
+        }
+    }
+    else if (event->type() == QEvent::Wheel && (m_listView != nullptr || m_treeListView != nullptr))
+    {
+        // Fast wheel scrolling for the icon/list/tree views (Ctrl+wheel is
+        // zoom and is handled by MainWindow's application-level filter).
+        auto* wheel = static_cast<QWheelEvent*>(event);
+        if ((wheel->modifiers() & Qt::ControlModifier) == 0)
+        {
+            if (watched == m_listView->viewport() && handleWheelScroll(wheel, m_listView))
+            {
+                return true;
+            }
+            if (watched == m_treeListView->viewport() && handleWheelScroll(wheel, m_treeListView))
+            {
+                return true;
+            }
         }
     }
     return QWidget::eventFilter(watched, event);
@@ -2024,10 +2049,13 @@ void PanelWidget::applyListMetrics(int mode)
     switch (mode)
     {
     case ListMode:
+    {
+        const int listIconPx = std::clamp(qRound(16 * m_fontZoom / 100.0), 16, 64);
         m_listView->setViewMode(QListView::ListMode);
-        m_listView->setIconSize(QSize(16, 16));
+        m_listView->setIconSize(QSize(listIconPx, listIconPx));
         m_listView->setGridSize(QSize());
         break;
+    }
     case IconsMode:
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(px, px));
@@ -2075,6 +2103,113 @@ void PanelWidget::setIconPixelSize(int pixels)
 int PanelWidget::iconPixelSize() const
 {
     return m_iconPixelSize;
+}
+
+int PanelWidget::currentViewMode() const
+{
+    return m_currentViewMode;
+}
+
+void PanelWidget::applyFontZoom()
+{
+    // Base font is always the application font (never the already-zoomed
+    // widget font), so repeated zoom changes cannot compound.
+    QFont scaled = QGuiApplication::font();
+    scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
+
+    const int sidebarIconPx = std::clamp(qRound(16 * m_fontZoom / 100.0), 16, 64);
+    if (m_view != nullptr)
+    {
+        m_view->setFont(scaled);
+        if (auto* header = m_view->horizontalHeader())
+        {
+            header->setFont(scaled);
+        }
+        m_view->verticalHeader()->setDefaultSectionSize(m_view->fontMetrics().height() + 10);
+    }
+    if (m_listView != nullptr)
+    {
+        m_listView->setFont(scaled);
+    }
+    if (m_treeListView != nullptr)
+    {
+        m_treeListView->setFont(scaled);
+        m_treeListView->setIconSize(QSize(sidebarIconPx, sidebarIconPx));
+    }
+    if (m_tree != nullptr)
+    {
+        m_tree->setFont(scaled);
+        m_tree->setIconSize(QSize(sidebarIconPx, sidebarIconPx));
+    }
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_listView)
+    {
+        applyListMetrics(m_currentViewMode); // List-mode icon size follows zoom
+    }
+}
+
+void PanelWidget::setFontZoomPercent(int percent)
+{
+    const int clamped = std::clamp(percent, 50, 250);
+    if (clamped == m_fontZoom)
+    {
+        return;
+    }
+    m_fontZoom = clamped;
+    Settings::instance().setValue(QStringLiteral("view/fontZoom"), m_fontZoom);
+    applyFontZoom();
+}
+
+int PanelWidget::fontZoomPercent() const
+{
+    return m_fontZoom;
+}
+
+bool PanelWidget::handleWheelScroll(QWheelEvent* event, QAbstractItemView* view)
+{
+    // Precise (trackpad) pixel deltas keep Qt's smooth default scrolling.
+    if (!event->pixelDelta().isNull() || event->angleDelta().y() == 0)
+    {
+        return false;
+    }
+    const double notches = event->angleDelta().y() / 120.0;
+
+    if (view == m_listView && m_currentViewMode == CompactMode)
+    {
+        // Compact fills columns top-to-bottom, so the wheel moves sideways.
+        QScrollBar* bar = m_listView->horizontalScrollBar();
+        if (bar == nullptr || bar->maximum() == 0)
+        {
+            return false;
+        }
+        const int cellWidth = std::max(1, m_listView->gridSize().width());
+        const int stepPx = std::max(2 * cellWidth, m_listView->viewport()->width() / 3);
+        bar->setValue(bar->value() - qRound(notches * stepPx));
+        return true;
+    }
+
+    QScrollBar* bar = view->verticalScrollBar();
+    if (bar == nullptr || bar->maximum() == 0)
+    {
+        return false;
+    }
+    int cellHeight = 0;
+    if (view == m_listView)
+    {
+        const QSize grid = m_listView->gridSize();
+        cellHeight = grid.isValid() && grid.height() > 0 ? grid.height()
+                                                          : m_listView->fontMetrics().height() + 8;
+    }
+    else
+    {
+        cellHeight = view->fontMetrics().height() + 6;
+    }
+    // Qt's default wheel step in icon modes moves only a few pixels per
+    // notch (scrollbar units are pixels there), which feels extremely slow
+    // with large icons. Scroll by whole rows instead: at least three rows
+    // or a third of the viewport per notch, like Explorer.
+    const int stepPx = std::max(3 * cellHeight, view->viewport()->height() / 3);
+    bar->setValue(bar->value() - qRound(notches * stepPx));
+    return true;
 }
 
 void PanelWidget::setViewMode(int mode)
@@ -2413,6 +2548,16 @@ void PanelWidget::showBookmarksMenu()
     }
     QAction* addAction = menu.addAction(tr("Add Current Folder"));
     connect(addAction, &QAction::triggered, this, &PanelWidget::addBookmark);
+    auto* manageAction = menu.addAction(tr("Manage Bookmarks..."));
+    connect(manageAction, &QAction::triggered, this, [this] {
+        BookmarksDialog dialog(
+            Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList(), m_currentPath,
+            this);
+        if (dialog.exec() == QDialog::Accepted)
+        {
+            Settings::instance().setValue(QLatin1String(settingsKey::navigationBookmarks), dialog.bookmarks());
+        }
+    });
     menu.exec(m_bookmarksButton->mapToGlobal(QPoint(0, m_bookmarksButton->height())));
 }
 

@@ -3,21 +3,29 @@
 #include <QPoint>
 #include <QWidget>
 
+class QLabel;
 class QShowEvent;
 class QTreeWidget;
 class QTreeWidgetItem;
 
 namespace fc {
 
+class IconService;
+
 // Compact sidebar listing pinned folders, mounted drives, recent locations
 // and the standard system folders. Emits pathRequested() when an entry is
-// clicked or activated from the keyboard.
+// clicked or activated from the keyboard. Item icons come from the shared
+// IconService (master-size shell icons, downscaled per zoom level) with
+// standard style icons as the initial/fallback artwork.
 class QuickAccessPanel final : public QWidget
 {
     Q_OBJECT
 
 public:
-    explicit QuickAccessPanel(QWidget* parent = nullptr);
+    explicit QuickAccessPanel(IconService* icons = nullptr, QWidget* parent = nullptr);
+
+    // Font/icon zoom shared with the file panels (50..250 percent).
+    void setZoomPercent(int percent);
 
 signals:
     void pathRequested(const QString& path);
@@ -27,6 +35,8 @@ protected:
 
 private:
     void refresh();
+    void refreshIcons();
+    [[nodiscard]] int iconPixelSize() const;
     void populateQuickAccess();
     void populateDrives();
     void populateRecent();
@@ -36,6 +46,9 @@ private:
     void removeBookmark(const QString& path);
 
     QTreeWidget* m_tree = nullptr;
+    QLabel* m_titleLabel = nullptr;
+    IconService* m_icons = nullptr;
+    int m_zoomPercent = 100;
 };
 
 } // namespace fc
