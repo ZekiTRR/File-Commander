@@ -699,6 +699,14 @@ QString Operation::resolveTargetForCandidate(const QString& source, const QFileI
 
     if (sameAbsolutePath(candidate, source))
     {
+        // Moving a file onto itself (cut+paste or drop in the same folder,
+        // or F6 into a panel showing the same folder) must be a no-op:
+        // auto-renaming here would move it to "<name> (2)" and delete the
+        // original. Explicit Copy keeps the duplicate-in-place behavior.
+        if (m_request.type == OperationType::Move)
+        {
+            return {};
+        }
         return autoRename();
     }
     if (!QFileInfo::exists(candidate))
@@ -1233,7 +1241,12 @@ void Operation::runVfsCopyOrMove()
 
         const qsizetype errorsBefore = errorCount();
         const QString candidate = joinPath(m_request.targetDirectory, leafName(source));
-        const QString target = resolveDst(source, candidate);
+        // Moving onto itself (same folder) is a no-op, mirroring the local
+        // path in resolveTargetForCandidate - never auto-rename + delete.
+        const QString target =
+            (move && QDir::cleanPath(candidate).compare(QDir::cleanPath(source), Qt::CaseInsensitive) == 0)
+                ? QString{}
+                : resolveDst(source, candidate);
         if (target.isEmpty())
         {
             recordCompletedSource(source); // skipped by policy

@@ -24,8 +24,10 @@ class QuickAccessPanel final : public QWidget
 public:
     explicit QuickAccessPanel(IconService* icons = nullptr, QWidget* parent = nullptr);
 
-    // Font/icon zoom shared with the file panels (50..250 percent).
+    // Font/icon zoom of the Places sidebar, independent of the panels
+    // (50..250 percent, persisted under view/placesFontZoom).
     void setZoomPercent(int percent);
+    [[nodiscard]] int zoomPercent() const { return m_zoomPercent; }
 
 public slots:
     void refreshPlaces();

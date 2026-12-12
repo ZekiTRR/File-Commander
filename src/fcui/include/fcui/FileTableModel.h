@@ -7,6 +7,7 @@
 #include <QColor>
 #include <QList>
 #include <QRegularExpression>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QStringView>
@@ -79,6 +80,9 @@ public:
     void setDirectorySizeService(class DirectorySizeService* service);
     void setEntryInfoService(class EntryInfoService* service);
 
+    // Paths currently cut to the clipboard (shown gray), cleaned absolute.
+    void setCutPaths(const QStringList& paths);
+
     // Multi-key sorting: keys are compared in order (directories always
     // first); a final natural name comparison breaks remaining ties.
     void setSortKeys(const QList<SortKey>& keys);
@@ -141,6 +145,7 @@ private:
     QString m_filter;
     bool m_showHidden = false;
     DirectorySizeService* m_directorySizes = nullptr;
+    QSet<QString> m_cutPaths; // lowercased cleaned absolute paths
     class EntryInfoService* m_entryInfos = nullptr;
     std::vector<std::uint32_t> m_order; // filtered+sorted entry indices (no group rows)
     QList<DisplayRow> m_displayRows; // m_order expanded with group header rows when grouping

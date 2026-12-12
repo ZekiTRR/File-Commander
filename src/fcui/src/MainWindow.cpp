@@ -234,7 +234,8 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_mainToolBar->setObjectName(QStringLiteral("mainToolBar"));
     m_mainToolBar->setMovable(true);
     m_mainToolBar->setAllowedAreas(Qt::AllToolBarAreas);
-    addToolBar(Qt::TopToolBarArea, m_mainToolBar);
+    // Not added to the window: the visible toolbars come from toolbars.xml
+    // via ToolbarHost (seeded on first run by rebuildToolbar()).
 
     m_outerSplitter = new QSplitter(Qt::Horizontal, this);
     m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
@@ -379,6 +380,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
 {
     panel->model()->setShowHidden(
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
+    panel->model()->setCutPaths(m_clipboardIsMove ? m_clipboardPaths : QStringList{});
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int count) {
         statusBar()->showMessage(tr("%n item(s)", nullptr, count));
         if (panel == m_activePanel)
@@ -943,10 +945,6 @@ void MainWindow::setFontZoomAll(int percent)
             }
         }
     }
-    if (m_quickAccess != nullptr)
-    {
-        m_quickAccess->setZoomPercent(m_fontZoom);
-    }
     if (m_toolbarHost != nullptr && m_activePanel != nullptr)
     {
         m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
@@ -965,21 +963,29 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
     const bool iconMode = mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode;
     if (iconMode)
     {
+        // Icon size is per-panel: only the zoomed panel changes.
         const int next =
             std::clamp(qRound(target->iconPixelSize() * (direction > 0 ? 1.25 : 0.8)), 16, 256);
-        for (PanelTabs* pane : m_panes)
+        target->setIconPixelSize(next);
+        if (m_toolbarHost != nullptr)
         {
-            if (pane != nullptr)
-            {
-                if (PanelWidget* panel = pane->currentPanel())
-                {
-                    panel->setIconPixelSize(next);
-                }
-            }
+            m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                                   std::clamp(target->iconPixelSize(), 16, 48));
         }
         return;
     }
-    setFontZoomAll(m_fontZoom + direction * 10);
+    // Font zoom is per-panel too (persisted per pane index); the global
+    // zoom remains the default for panels without an override.
+    const int nextZoom = std::clamp(target->fontZoomPercent() + direction * 10, 50, 250);
+    target->setFontZoomPercent(nextZoom);
+    if (PanelTabs* tabs = tabsForPanel(target))
+    {
+        const int paneIndex = paneIndexOf(tabs);
+        if (paneIndex >= 0)
+        {
+            Settings::instance().setValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex), nextZoom);
+        }
+    }
 }
 
 void MainWindow::zoomIn()
@@ -1000,18 +1006,19 @@ void MainWindow::zoomReset()
         const int mode = target->currentViewMode();
         if (mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode)
         {
-            for (PanelTabs* pane : m_panes)
-            {
-                if (pane != nullptr)
-                {
-                    if (PanelWidget* panel = pane->currentPanel())
-                    {
-                        panel->setIconPixelSize(48);
-                    }
-                }
-            }
+            target->setIconPixelSize(48);
             return;
         }
+        target->setFontZoomPercent(100);
+        if (PanelTabs* tabs = tabsForPanel(target))
+        {
+            const int paneIndex = paneIndexOf(tabs);
+            if (paneIndex >= 0)
+            {
+                Settings::instance().setValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex), 100);
+            }
+        }
+        return;
     }
     setFontZoomAll(100);
 }
@@ -1038,9 +1045,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                             applyZoomStep(panel, direction);
                             return true;
                         }
-                        if (qobject_cast<QuickAccessPanel*>(ancestor) != nullptr)
+                        if (auto* places = qobject_cast<QuickAccessPanel*>(ancestor); places != nullptr)
                         {
-                            setFontZoomAll(m_fontZoom + direction * 10);
+                            const int nextZoom = std::clamp(places->zoomPercent() + direction * 10, 50, 250);
+                            places->setZoomPercent(nextZoom);
+                            Settings::instance().setValue(QStringLiteral("view/placesFontZoom"), nextZoom);
                             return true;
                         }
                     }
@@ -1057,7 +1066,25 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 
 void MainWindow::handleDrop(const QStringList& sources, const QString& targetDirectory, bool move)
 {
-    enqueueCopyOrMove(sources, targetDirectory, move);
+    // Dropping items back onto their own folder does nothing (explicit
+    // duplication in place is what Copy/Paste is for).
+    QStringList effective;
+    for (const QString& source : sources)
+    {
+        const QString parent = parentDirectory(source);
+        if (!parent.isEmpty()
+            && QDir::cleanPath(parent).compare(QDir::cleanPath(targetDirectory), Qt::CaseInsensitive) == 0)
+        {
+            continue;
+        }
+        effective.append(source);
+    }
+    if (effective.isEmpty())
+    {
+        statusBar()->showMessage(tr("The items are already in this folder"), 2500);
+        return;
+    }
+    enqueueCopyOrMove(effective, targetDirectory, move);
 }
 
 void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move)
@@ -1268,6 +1295,7 @@ void MainWindow::copyFilesToClipboard(bool move)
     }
     m_clipboardIsMove = move;
     m_clipboardPaths = sources;
+    updateCutMarks();
     statusBar()->showMessage(
         move ? tr("Cut %n item(s) to clipboard", nullptr, static_cast<int>(sources.size()))
              : tr("Copied %n item(s) to clipboard", nullptr, static_cast<int>(sources.size())),
@@ -1330,6 +1358,22 @@ void MainWindow::pasteFilesFromClipboard()
     {
         m_clipboardIsMove = false;
         m_clipboardPaths.clear();
+        updateCutMarks();
+    }
+}
+
+void MainWindow::updateCutMarks()
+{
+    const QStringList cuts = m_clipboardIsMove ? m_clipboardPaths : QStringList{};
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane != nullptr)
+        {
+            if (PanelWidget* panel = pane->currentPanel())
+            {
+                panel->model()->setCutPaths(cuts);
+            }
+        }
     }
 }
 
@@ -2452,7 +2496,7 @@ void MainWindow::createViewMenu()
     connect(compactAction, &QAction::toggled, this, &MainWindow::setCompactMode);
 
     auto* customizeToolbarAction = new QAction(tr("Customize Toolbar..."), this);
-    connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbar);
+    connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
 
     auto* customizeToolbarsAction = new QAction(tr("Customize Toolbars..."), this);
     connect(customizeToolbarsAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
@@ -2505,7 +2549,39 @@ void MainWindow::createViewMenu()
     viewMenu->addAction(fullScreenAction);
     viewMenu->addAction(compactAction);
     viewMenu->addSeparator();
-    viewMenu->addAction(m_mainToolBar->toggleViewAction());
+    {
+        QMenu* toolbarsMenu = viewMenu->addMenu(tr("Toolbars"));
+        connect(toolbarsMenu, &QMenu::aboutToShow, this, [this, toolbarsMenu] {
+            toolbarsMenu->clear();
+            const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+            if (defs.isEmpty())
+            {
+                QAction* empty = toolbarsMenu->addAction(tr("(none)"));
+                empty->setEnabled(false);
+                return;
+            }
+            for (qsizetype index = 0; index < defs.size(); ++index)
+            {
+                QAction* toggle = toolbarsMenu->addAction(defs.at(static_cast<std::size_t>(index)).name);
+                toggle->setCheckable(true);
+                toggle->setChecked(defs.at(static_cast<std::size_t>(index)).visible);
+                connect(toggle, &QAction::toggled, this, [this, index](bool checked) {
+                    QList<ToolbarDef> current = ToolbarDefinitions::load();
+                    if (index < current.size())
+                    {
+                        current[static_cast<std::size_t>(index)].visible = checked;
+                        ToolbarDefinitions::save(current);
+                        if (m_toolbarHost != nullptr)
+                        {
+                            m_toolbarHost->rebuild(this, current,
+                                                   m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
+                                                                 : 24);
+                        }
+                    }
+                });
+            }
+        });
+    }
     viewMenu->addAction(m_operationsDock->toggleViewAction());
     viewMenu->addAction(m_stagingDock->toggleViewAction());
     viewMenu->addSeparator();
@@ -2556,6 +2632,16 @@ QStringList MainWindow::toolbarActionKeys() const
 
 void MainWindow::rebuildToolbar()
 {
+    if (m_toolbarHost != nullptr)
+    {
+        if (!QFileInfo::exists(ToolbarDefinitions::filePath()))
+        {
+            ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
+        }
+        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        return;
+    }
     if (m_mainToolBar == nullptr)
     {
         return;
@@ -3408,6 +3494,19 @@ void MainWindow::restoreSession()
     if (smartSnapshot)
     {
         setFontZoomAll(smartSnapshot->fontZoom);
+    }
+
+    // Per-pane font zoom overrides (independent panel scaling).
+    for (int index = 0; index < m_paneCount; ++index)
+    {
+        const QVariant stored = settings.value(QStringLiteral("view/fontZoomPane%1").arg(index));
+        if (stored.isValid() && m_panes[static_cast<std::size_t>(index)] != nullptr)
+        {
+            if (PanelWidget* panel = m_panes[static_cast<std::size_t>(index)]->currentPanel())
+            {
+                panel->setFontZoomPercent(stored.toInt());
+            }
+        }
     }
 
     const int activePane = std::clamp(smartSnapshot ? smartSnapshot->activePane

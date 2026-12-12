@@ -140,6 +140,7 @@ private:
     void openFolderIntelligence();
     void customizeToolbars();
     void saveSmartWorkspace();
+    void updateCutMarks();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;

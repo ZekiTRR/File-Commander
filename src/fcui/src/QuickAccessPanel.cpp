@@ -230,7 +230,10 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     });
 
     refresh();
-    setZoomPercent(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt());
+    setZoomPercent(Settings::instance()
+                       .value(QStringLiteral("view/placesFontZoom"),
+                              Settings::instance().value(QStringLiteral("view/fontZoom"), 100))
+                       .toInt());
 }
 
 int QuickAccessPanel::iconPixelSize() const

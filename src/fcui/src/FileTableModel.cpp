@@ -175,6 +175,24 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
     });
 }
 
+void FileTableModel::setCutPaths(const QStringList& paths)
+{
+    QSet<QString> next;
+    for (const QString& path : paths)
+    {
+        next.insert(QDir::cleanPath(path).toLower());
+    }
+    if (next == m_cutPaths)
+    {
+        return;
+    }
+    m_cutPaths = std::move(next);
+    if (rowCount() > 0)
+    {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, ColumnCount - 1));
+    }
+}
+
 void FileTableModel::setEntryInfoService(EntryInfoService* service)
 {
     if (m_entryInfos == service)
@@ -773,6 +791,10 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
     case Qt::ForegroundRole:
     {
         const QString nameText = name.toString();
+        if (m_cutPaths.contains(QDir::cleanPath(joinPath(m_directory, nameText)).toLower()))
+        {
+            return QBrush(QColor(128, 128, 128));
+        }
         for (const CompiledColorRule& rule : m_compiledColorRules)
         {
             if (rule.pattern.match(nameText).hasMatch())

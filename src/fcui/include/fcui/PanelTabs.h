@@ -32,6 +32,8 @@ public:
     void navigateTo(const QString& path);
     void refreshAll();
 
+    void closeTab(int index);
+
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);
     void removeTabByPath(const QString& path);
@@ -44,7 +46,6 @@ signals:
 
 private:
     PanelWidget* createTab(const QString& path, int index);
-    void closeTab(int index);
     void updateTabTitle(PanelWidget* panel);
 
     IconService* m_icons = nullptr;

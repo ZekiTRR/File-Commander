@@ -11,6 +11,9 @@
 #include <QFileInfo>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPen>
+#include <QPixmap>
 #include <QSet>
 #include <QShortcut>
 #include <QTabBar>
@@ -62,6 +65,22 @@ protected:
             m_pressPosition = event->position().toPoint();
         }
         QTabBar::mousePressEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        const int index = tabAt(event->position().toPoint());
+        if (index >= 0)
+        {
+            m_owner->closeTab(index);
+        }
+        else
+        {
+            const QString path = m_owner->currentPanel() != nullptr ? m_owner->currentPanel()->currentPath()
+                                                                    : QDir::homePath();
+            m_owner->addTab(path);
+        }
+        event->accept();
     }
 
     void mouseMoveEvent(QMouseEvent* event) override
@@ -163,8 +182,19 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     m_tabs->setDocumentMode(true);
 
     auto* newTabButton = new QToolButton(m_tabs);
-    newTabButton->setText(QStringLiteral("+"));
-    newTabButton->setAutoRaise(true);
+    {
+        QPixmap pixmap(16, 16);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QGuiApplication::palette().windowText().color(), 2));
+        painter.drawLine(8, 2, 8, 14);
+        painter.drawLine(2, 8, 14, 8);
+        newTabButton->setIcon(QIcon(pixmap));
+    }
+    newTabButton->setIconSize(QSize(16, 16));
+    newTabButton->setFixedSize(24, 24);
+    newTabButton->setAutoRaise(false);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
     m_tabs->setCornerWidget(newTabButton, Qt::TopRightCorner);
     connect(newTabButton, &QToolButton::clicked, this, [this] {
