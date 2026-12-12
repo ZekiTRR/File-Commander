@@ -22,6 +22,7 @@ add_library(fcui STATIC
     include/fcui/ToolbarDefinitions.h
     include/fcui/ToolbarEditorDialog.h
     include/fcui/ToolbarTcBar.h
+    include/fcui/ToolbarDcBar.h
     include/fcui/ToolbarHost.h
     include/fcui/TreeExportDialog.h
     include/fcui/ExternalPreviewer.h
@@ -81,6 +82,7 @@ add_library(fcui STATIC
     src/ToolbarDefinitions.cpp
     src/ToolbarEditorDialog.cpp
     src/ToolbarTcBar.cpp
+    src/ToolbarDcBar.cpp
     src/ToolbarHost.cpp
     src/TreeExportDialog.cpp
     src/ExternalPreviewer.cpp
@@ -120,7 +122,7 @@ add_library(fcui STATIC
     resources.qrc)
 
 target_include_directories(fcui PUBLIC include)
-target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent)
+target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent PRIVATE Qt6::Xml)
 
 # Vendored Lua 5.4 (static, project-default MSVC runtime to match Qt).
 add_subdirectory(../../third_party/lua ${CMAKE_CURRENT_BINARY_DIR}/lua-build EXCLUDE_FROM_ALL)

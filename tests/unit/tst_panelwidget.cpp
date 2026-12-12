@@ -15,6 +15,7 @@
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
 #include "fcui/ToolbarTcBar.h"
+#include "fcui/ToolbarDcBar.h"
 #include "fcui/ViewerWindow.h"
 #include "fpfs/ArchiveProvider.h"
 
@@ -109,6 +110,7 @@ private slots:
     void contextMenuCustomItemsMatchAndExpand();
     void actionIconOverridesRoundtrip();
     void tcBarImportExportRoundtrip();
+    void dcBarImportExportRoundtrip();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
 };
@@ -1257,6 +1259,74 @@ void PanelWidgetTest::tcBarImportExportRoundtrip()
     QCOMPARE(roundTripped.toolbars.first().buttons.size(), 4);
     QCOMPARE(roundTripped.toolbars.first().buttons.at(0).id, QStringLiteral("copy"));
     QCOMPARE(roundTripped.toolbars.first().buttons.at(3).id, QStringLiteral("delete"));
+}
+
+void PanelWidgetTest::dcBarImportExportRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString barPath = temp.path() + QStringLiteral("/test.toolbar");
+    {
+        QFile file(barPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                   "<configuration>\n"
+                   "  <Toolbars><MainToolbar><Row>\n"
+                   "    <Command><ID>{11111111-1111-1111-1111-111111111111}</ID>"
+                   "<Icon>C:/icons/copy.ico,2</Icon><Hint>Copy files</Hint>"
+                   "<Command>cm_Copy</Command><Param>%p</Param></Command>\n"
+                   "    <Program><Text>Tool</Text><Command>C:\\Tools\\mytool.exe</Command>"
+                   "<Params>--flag \"%P\"</Params><StartPath>C:\\Tools</StartPath></Program>\n"
+                   "    <Separator><Style>2</Style></Separator>\n"
+                   "    <Menu><Text>More</Text><MenuItems>\n"
+                   "      <Command><Command>cm_Delete</Command></Command>\n"
+                   "    </MenuItems></Menu>\n"
+                   "    <Command><Command>cm_NoSuchCommand</Command></Command>\n"
+                   "  </Row></MainToolbar></Toolbars>\n"
+                   "</configuration>\n");
+    }
+
+    const fc::DcBarImportResult imported = fc::importDcToolbarFile(barPath);
+    QCOMPARE(imported.toolbars.size(), 1);
+    const fc::ToolbarDef& bar = imported.toolbars.first();
+    QCOMPARE(bar.buttons.size(), 5);
+    QCOMPARE(bar.buttons.at(0).type, fc::ToolbarButtonType::Action);
+    QCOMPARE(bar.buttons.at(0).id, QStringLiteral("copy"));
+    QCOMPARE(bar.buttons.at(0).parameters, QStringList{QStringLiteral("%p")});
+    QCOMPARE(bar.buttons.at(0).iconPath, QStringLiteral("C:/icons/copy.ico"));
+    QCOMPARE(bar.buttons.at(0).iconIndex, 2);
+    QCOMPARE(bar.buttons.at(1).type, fc::ToolbarButtonType::Program);
+    QCOMPARE(bar.buttons.at(1).command, QStringLiteral("C:\\Tools\\mytool.exe"));
+    QCOMPARE(bar.buttons.at(1).arguments, QStringList({QStringLiteral("--flag"), QStringLiteral("%P")}));
+    QCOMPARE(bar.buttons.at(1).workingDirectory, QStringLiteral("C:\\Tools"));
+    QCOMPARE(bar.buttons.at(2).type, fc::ToolbarButtonType::Separator);
+    QCOMPARE(bar.buttons.at(2).separatorStyle, 2);
+    QCOMPARE(bar.buttons.at(3).type, fc::ToolbarButtonType::Submenu);
+    QCOMPARE(bar.buttons.at(3).children.size(), 1);
+    QCOMPARE(bar.buttons.at(3).children.first().id, QStringLiteral("delete"));
+    QCOMPARE(bar.buttons.at(4).command, QStringLiteral("???: cm_NoSuchCommand"));
+    QVERIFY(!imported.warnings.isEmpty());
+
+    const QString exportPath = temp.path() + QStringLiteral("/export.toolbar");
+    QString error;
+    QVERIFY2(fc::exportDcToolbarFile(imported.toolbars, exportPath, &error), qPrintable(error));
+
+    QString exportedXml;
+    {
+        QFile file(exportPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        exportedXml = QString::fromUtf8(file.readAll());
+    }
+    QVERIFY(exportedXml.contains(QStringLiteral("<MainToolbar>")));
+    QVERIFY(exportedXml.contains(QStringLiteral("<Command>cm_Copy</Command>")));
+    QVERIFY(exportedXml.contains(QStringLiteral("<Style>2</Style>")));
+
+    const fc::DcBarImportResult roundTripped = fc::importDcToolbarFile(exportPath);
+    QCOMPARE(roundTripped.toolbars.size(), 1);
+    QCOMPARE(roundTripped.toolbars.first().buttons.size(), 5);
+    QCOMPARE(roundTripped.toolbars.first().buttons.at(0).id, QStringLiteral("copy"));
+    QCOMPARE(roundTripped.toolbars.first().buttons.at(3).children.first().id, QStringLiteral("delete"));
+    QCOMPARE(roundTripped.toolbars.first().buttons.at(4).command, QStringLiteral("???: cm_NoSuchCommand"));
 }
 
 void PanelWidgetTest::placeholderExpanderCore()

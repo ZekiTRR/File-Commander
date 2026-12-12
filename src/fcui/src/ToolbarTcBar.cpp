@@ -1050,6 +1050,18 @@ bool writeBarFile(const QList<ToolbarButtonDef>& buttons, const QString& filePat
 
 }  // namespace
 
+QString fcActionIdForTcCommand(const QString& tcName)
+{
+    const TcCommandMapping* mapping = findMappingByTcName(tcName);
+    return mapping != nullptr ? QString::fromLatin1(mapping->fcId) : QString();
+}
+
+QString tcCommandForFcActionId(const QString& fcId)
+{
+    const TcCommandMapping* mapping = findMappingByFcId(fcId);
+    return mapping != nullptr ? QString::fromLatin1(mapping->tcName) : QString();
+}
+
 TcBarImportResult importTcBarFile(const QString& path)
 {
     TcBarImportResult result;

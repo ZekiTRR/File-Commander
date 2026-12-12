@@ -85,4 +85,10 @@ struct TcBarImportResult
 [[nodiscard]] bool exportTcBarFile(const QList<ToolbarDef>& toolbars, const QString& path,
                                    QString* errorMessage = nullptr);
 
+// Shared cm_* <-> FileCommander action-id equivalence (used by the DC
+// .toolbar converter too). Empty when there is no mapping. For export the
+// preferred (first table) TC name for an action id is returned.
+[[nodiscard]] QString fcActionIdForTcCommand(const QString& tcName);
+[[nodiscard]] QString tcCommandForFcActionId(const QString& fcId);
+
 }  // namespace fc

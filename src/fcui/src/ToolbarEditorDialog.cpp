@@ -2,6 +2,7 @@
 
 #include "fcui/IconPickerDialog.h"
 #include "fcui/ToolbarTcBar.h"
+#include "fcui/ToolbarDcBar.h"
 #include "fcwin/IconLibrary.h"
 
 #include <QAbstractItemModel>
@@ -206,9 +207,13 @@ void ToolbarEditorDialog::buildUi()
 
     auto* importTcButton = new QPushButton(tr("Import TC .BAR..."), this);
     auto* exportTcButton = new QPushButton(tr("Export first toolbar to TC .BAR..."), this);
+    auto* importDcButton = new QPushButton(tr("Import DC .toolbar..."), this);
+    auto* exportDcButton = new QPushButton(tr("Export first toolbar to DC .toolbar..."), this);
     auto* tcBarRow = new QHBoxLayout();
     tcBarRow->addWidget(importTcButton);
     tcBarRow->addWidget(exportTcButton);
+    tcBarRow->addWidget(importDcButton);
+    tcBarRow->addWidget(exportDcButton);
     tcBarRow->addStretch(1);
     outerLayout->addLayout(tcBarRow);
     connect(importTcButton, &QPushButton::clicked, this, [this] {
@@ -260,6 +265,63 @@ void ToolbarEditorDialog::buildUi()
         else
         {
             QMessageBox::warning(this, tr("Export .BAR"), error);
+        }
+    });
+
+    connect(importDcButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Import Double Commander Toolbar"), QString(),
+            tr("Double Commander toolbars (*.toolbar);;DC configuration (doublecmd.xml);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        const DcBarImportResult result = importDcToolbarFile(path);
+        if (result.toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Import .toolbar"),
+                                 tr("No toolbar could be imported from:\n%1\n\n%2")
+                                     .arg(path, result.warnings.join(u'\n')));
+            return;
+        }
+        commitSettings();
+        const int firstImported = m_toolbars.size();
+        for (ToolbarDef imported : result.toolbars)
+        {
+            imported.name = uniqueToolbarName(imported.name);
+            imported.breakBefore = true;
+            m_toolbars.append(imported);
+        }
+        if (!result.warnings.isEmpty())
+        {
+            QMessageBox::information(this, tr("Import .toolbar"),
+                                     tr("Imported with warnings:\n%1").arg(result.warnings.join(u'\n')));
+        }
+        m_currentIndex = firstImported;
+        refreshToolbarList();
+    });
+    connect(exportDcButton, &QPushButton::clicked, this, [this] {
+        commitSettings();
+        if (m_toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Export .toolbar"), tr("There is no toolbar to export."));
+            return;
+        }
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export Double Commander Toolbar"), QStringLiteral("exported.toolbar"),
+            tr("Double Commander toolbars (*.toolbar);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        QString error;
+        if (exportDcToolbarFile(m_toolbars, path, &error))
+        {
+            QMessageBox::information(this, tr("Export .toolbar"), tr("Exported to:\n%1").arg(path));
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Export .toolbar"), error);
         }
     });
 
