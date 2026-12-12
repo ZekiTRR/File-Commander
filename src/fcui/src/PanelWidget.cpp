@@ -700,6 +700,17 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                                               .value(QLatin1String(settingsKey::behaviorCountFolderSizes), true)
                                               .toBool());
         }
+        else if (key == QStringLiteral("behavior/thumbnails")
+                 && !Settings::instance().value(key, true).toBool()
+                 && (m_currentViewMode == ThumbnailsMode || m_currentViewMode == GalleryMode))
+        {
+            setViewMode(DetailsMode);
+        }
+        else if (key == QStringLiteral("behavior/previewPane")
+                 && !Settings::instance().value(key, true).toBool() && m_currentViewMode == PreviewMode)
+        {
+            setViewMode(DetailsMode);
+        }
     });
     m_entryInfos = new EntryInfoService(this);
     m_model->setEntryInfoService(m_entryInfos);
@@ -2373,6 +2384,16 @@ bool PanelWidget::handleWheelScroll(QWheelEvent* event, QAbstractItemView* view)
 void PanelWidget::setViewMode(int mode)
 {
     mode = std::clamp(mode, static_cast<int>(DetailsMode), static_cast<int>(BranchMode));
+    if ((mode == ThumbnailsMode || mode == GalleryMode)
+        && !Settings::instance().value(QStringLiteral("behavior/thumbnails"), true).toBool())
+    {
+        mode = DetailsMode;
+    }
+    if (mode == PreviewMode
+        && !Settings::instance().value(QStringLiteral("behavior/previewPane"), true).toBool())
+    {
+        mode = DetailsMode;
+    }
     const int requested = mode;
     m_currentViewMode = requested;
 
@@ -2668,6 +2689,12 @@ void PanelWidget::populateDrives()
         }
         m_driveCombo->addItem(driveIcon, QStringLiteral("%1 (%2)").arg(label, root), root);
     }
+}
+
+void PanelWidget::refreshDrives()
+{
+    populateDrives();
+    updateDriveSelection();
 }
 
 void PanelWidget::showDriveMenu()

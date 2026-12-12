@@ -1,5 +1,6 @@
 #include "fcui/QuickAccessPanel.h"
 
+#include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 #include "fcui/FindDialog.h"
 #include "fcui/IconService.h"
@@ -10,6 +11,7 @@
 
 #include <QAction>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
@@ -28,6 +30,7 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -38,10 +41,15 @@ namespace {
 constexpr int pathRole = Qt::UserRole;
 constexpr int kindRole = Qt::UserRole + 1;
 
+// Pinned files (absolute paths). Kept as a literal here: Settings.h is
+// owned elsewhere and has no constant for this key yet.
+constexpr const char* pinnedFilesKey = settingsKey::navigationPinned;
+
 enum class ItemKind
 {
     Group,
     Bookmark,
+    Pinned,
     Drive,
     Recent,
     System,
@@ -111,6 +119,30 @@ QStringList uniquePaths(const QStringList& paths)
         }
     }
     return result;
+}
+
+// Absolute, cleaned form used for pinned-file storage and comparisons
+// (Windows paths compare case-insensitively).
+QString normalizedFilePath(const QString& path)
+{
+    const QFileInfo info(path);
+    const QString absolute = info.isAbsolute() ? path : info.absoluteFilePath();
+    return QDir::cleanPath(absolute);
+}
+
+QStringList pinnedFiles()
+{
+    return Settings::instance()
+        .value(QLatin1String(pinnedFilesKey))
+        .toStringList();
+}
+
+bool pinnedContains(const QStringList& pinned, const QString& path)
+{
+    const QString wanted = normalizedFilePath(path);
+    return std::any_of(pinned.cbegin(), pinned.cend(), [&wanted](const QString& candidate) {
+        return normalizedFilePath(candidate).compare(wanted, Qt::CaseInsensitive) == 0;
+    });
 }
 
 } // namespace
@@ -189,6 +221,7 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     }
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QLatin1String(settingsKey::navigationBookmarks)
+            || key == QLatin1String(pinnedFilesKey)
             || key == QStringLiteral("virtual/smartFolders") || key == QStringLiteral("virtual/collections")
             || key == QStringLiteral("network/connections"))
         {
@@ -265,10 +298,16 @@ void QuickAccessPanel::showEvent(QShowEvent* event)
     refresh();
 }
 
+void QuickAccessPanel::refreshPlaces()
+{
+    refresh();
+}
+
 void QuickAccessPanel::refresh()
 {
     m_tree->clear();
     populateQuickAccess();
+    populatePinned();
     populateDrives();
     populateRecent();
     populateSystem();
@@ -288,6 +327,16 @@ void QuickAccessPanel::populateQuickAccess()
     for (const QString& path : uniquePaths(bookmarks))
     {
         addPathItem(group, path, labelForPath(path), icon, ItemKind::Bookmark);
+    }
+}
+
+void QuickAccessPanel::populatePinned()
+{
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Pinned"));
+    const QIcon icon = style()->standardIcon(QStyle::SP_FileIcon);
+    for (const QString& path : uniquePaths(pinnedFiles()))
+    {
+        addPathItem(group, path, labelForPath(path), icon, ItemKind::Pinned);
     }
 }
 
@@ -437,10 +486,27 @@ void QuickAccessPanel::activateItem(QTreeWidgetItem* item)
         return;
     }
     const QString path = item->data(0, pathRole).toString();
-    if (!path.isEmpty())
+    if (path.isEmpty())
     {
-        emit pathRequested(path);
+        return;
     }
+    const ItemKind kind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
+    if (kind == ItemKind::Pinned)
+    {
+        // pathRequested() carries directories; a pinned file activates
+        // its parent folder (use "Open File" to open the file itself).
+        QString directory = parentDirectory(path);
+        if (directory.isEmpty())
+        {
+            directory = QFileInfo(path).absolutePath();
+        }
+        if (!directory.isEmpty())
+        {
+            emit pathRequested(directory);
+        }
+        return;
+    }
+    emit pathRequested(path);
 }
 
 void QuickAccessPanel::showContextMenu(const QPoint& position)
@@ -606,6 +672,29 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
         });
         menu.addSeparator();
     }
+    const bool isLocalFile = !win::isVfsPath(path) && !isVirtualFolderPath(path)
+                             && QFileInfo(path).isFile();
+    if (isLocalFile)
+    {
+        if (pinnedContains(pinnedFiles(), path))
+        {
+            QAction* unpinAction = menu.addAction(tr("Unpin File"));
+            connect(unpinAction, &QAction::triggered, this, [this, path] { unpinFile(path); });
+        }
+        else
+        {
+            QAction* pinAction = menu.addAction(tr("Pin File"));
+            connect(pinAction, &QAction::triggered, this, [this, path] { pinFile(path); });
+        }
+        if (kind == ItemKind::Pinned)
+        {
+            QAction* openAction = menu.addAction(tr("Open File"));
+            connect(openAction, &QAction::triggered, this, [path] {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+            });
+        }
+        menu.addSeparator();
+    }
     QAction* copyAction = menu.addAction(tr("Copy Path"));
     connect(copyAction, &QAction::triggered, this, [path] {
         if (QClipboard* clipboard = QGuiApplication::clipboard())
@@ -626,6 +715,40 @@ void QuickAccessPanel::removeBookmark(const QString& path)
         return;
     }
     settings.setValue(QLatin1String(settingsKey::navigationBookmarks), bookmarks);
+    refresh();
+}
+
+void QuickAccessPanel::pinFile(const QString& path)
+{
+    const QString normalized = normalizedFilePath(path);
+    Settings& settings = Settings::instance();
+    QStringList pinned = pinnedFiles();
+    pinned.removeAll(normalized);
+    pinned.removeAll(path);
+    pinned.prepend(normalized);
+    settings.setValue(QLatin1String(pinnedFilesKey), pinned);
+    refresh();
+}
+
+void QuickAccessPanel::unpinFile(const QString& path)
+{
+    const QString wanted = normalizedFilePath(path);
+    Settings& settings = Settings::instance();
+    QStringList pinned = pinnedFiles();
+    QStringList kept;
+    kept.reserve(pinned.size());
+    for (const QString& candidate : pinned)
+    {
+        if (normalizedFilePath(candidate).compare(wanted, Qt::CaseInsensitive) != 0)
+        {
+            kept.append(candidate);
+        }
+    }
+    if (kept.size() == pinned.size())
+    {
+        return;
+    }
+    settings.setValue(QLatin1String(pinnedFilesKey), kept);
     refresh();
 }
 

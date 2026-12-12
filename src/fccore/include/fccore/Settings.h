@@ -21,6 +21,7 @@ inline constexpr char behaviorConfirmPermanentDelete[] = "behavior/confirmPerman
 inline constexpr char behaviorIndexFiles[] = "behavior/indexFiles";
 inline constexpr char behaviorCountFolderSizes[] = "behavior/countFolderSizes";
 inline constexpr char navigationBookmarks[] = "navigation/bookmarks";
+inline constexpr char navigationPinned[] = "navigation/pinned";
 inline constexpr char navigationRecent[] = "navigation/recent";
 inline constexpr char previewCommand[] = "preview/command";
 } // namespace settingsKey
@@ -71,8 +72,7 @@ public:
     [[nodiscard]] static QString profileBootstrapPath();
 
     // Directory holding mutable per-user data files (operation history and
-    // queue snapshots): the executable folder in portable mode, otherwise
-    // AppConfigLocation next to the profile INI files.
+    // queue snapshots): always the executable folder (portable layout).
     [[nodiscard]] static QString dataDirectory();
 
     // Profile names are used in file names. Letters, digits, spaces, '-' and

@@ -3,6 +3,7 @@
 #include "fccore/CancelToken.h"
 #include "fccore/PathUtils.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -10,12 +11,17 @@
 #include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLabel>
 #include <QList>
 #include <QPainter>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStringDecoder>
@@ -32,6 +38,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -450,6 +457,15 @@ struct LoadOutcome
     bool textCapped = false;
     qint64 differingBytes = 0;
     std::vector<int> differingRows;
+    // Image mode: each image is set only when its bytes decode as an
+    // image; diffImage marks differing pixels (native size) in red on
+    // the right image and is set only when pixelDiffAvailable is true.
+    bool bothImages = false;
+    bool pixelDiffAvailable = false;
+    QImage leftImage;
+    QImage rightImage;
+    QImage diffImage;
+    qint64 differingPixels = 0;
 };
 
 struct TextOutcome
@@ -577,6 +593,57 @@ LoadOutcome runCompare(const QString& leftPath, const QString& rightPath, const 
         outcome.hunks = diff.hunks;
         outcome.differingLines = diff.differingLines;
         outcome.textCapped = diff.capped;
+    }
+
+    // Image detection/decoding runs here so the UI thread only renders.
+    const auto decodeImage = [](const QByteArray& bytes) {
+        QImage image;
+        image.loadFromData(bytes);
+        return image;
+    };
+    outcome.leftImage = decodeImage(outcome.left->bytes);
+    if (!token.isCancelled())
+    {
+        outcome.rightImage = decodeImage(outcome.right->bytes);
+    }
+    outcome.bothImages = !outcome.leftImage.isNull() && !outcome.rightImage.isNull();
+    if (outcome.bothImages && outcome.leftImage.size() == outcome.rightImage.size()
+        && !token.isCancelled())
+    {
+        constexpr qint64 maxDiffPixels = 100LL * 1000 * 1000;
+        const qint64 pixelCount =
+            static_cast<qint64>(outcome.leftImage.width()) * outcome.leftImage.height();
+        if (pixelCount <= maxDiffPixels)
+        {
+            const QImage leftArgb = outcome.leftImage.convertToFormat(QImage::Format_ARGB32);
+            QImage overlay = outcome.rightImage.convertToFormat(QImage::Format_ARGB32);
+            qint64 differing = 0;
+            bool cancelled = false;
+            for (int y = 0; y < leftArgb.height(); ++y)
+            {
+                if ((y & 0xFF) == 0 && token.isCancelled())
+                {
+                    cancelled = true;
+                    break;
+                }
+                const QRgb* leftRow = reinterpret_cast<const QRgb*>(leftArgb.constScanLine(y));
+                QRgb* overlayRow = reinterpret_cast<QRgb*>(overlay.scanLine(y));
+                for (int x = 0; x < leftArgb.width(); ++x)
+                {
+                    if (leftRow[x] != overlayRow[x])
+                    {
+                        ++differing;
+                        overlayRow[x] = qRgba(255, 0, 0, 255);
+                    }
+                }
+            }
+            if (!cancelled)
+            {
+                outcome.diffImage = std::move(overlay);
+                outcome.differingPixels = differing;
+                outcome.pixelDiffAvailable = true;
+            }
+        }
     }
     outcome.cancelled = token.isCancelled();
     return outcome;
@@ -993,6 +1060,36 @@ private:
     int m_gap = 0;
 };
 
+// Scroll area for one image pane; reports resizes so fitted images can
+// be re-scaled to the new viewport size.
+class ImageScrollArea final : public QScrollArea
+{
+public:
+    explicit ImageScrollArea(QWidget* parent = nullptr)
+        : QScrollArea(parent)
+    {
+        setWidgetResizable(false);
+    }
+
+    void setResizeCallback(std::function<void()> callback)
+    {
+        m_resizeCallback = std::move(callback);
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QScrollArea::resizeEvent(event);
+        if (m_resizeCallback)
+        {
+            m_resizeCallback();
+        }
+    }
+
+private:
+    std::function<void()> m_resizeCallback;
+};
+
 } // namespace
 
 struct FileCompareDialog::Impl
@@ -1002,6 +1099,7 @@ struct FileCompareDialog::Impl
         Automatic,
         Text,
         Binary,
+        Images,
     };
 
     Impl(FileCompareDialog* dialog, const QString& left, const QString& right)
@@ -1030,6 +1128,7 @@ struct FileCompareDialog::Impl
         m_modeCombo->addItem(FileCompareDialog::tr("Automatic"), static_cast<int>(Mode::Automatic));
         m_modeCombo->addItem(FileCompareDialog::tr("Text"), static_cast<int>(Mode::Text));
         m_modeCombo->addItem(FileCompareDialog::tr("Binary"), static_cast<int>(Mode::Binary));
+        m_modeCombo->addItem(FileCompareDialog::tr("Images"), static_cast<int>(Mode::Images));
         m_modeCombo->setEnabled(false);
         auto* modeLabel = new QLabel(FileCompareDialog::tr("&Mode:"), q); // NOLINT: Qt-parented widget
         modeLabel->setBuddy(m_modeCombo);
@@ -1051,9 +1150,74 @@ struct FileCompareDialog::Impl
 
         m_binaryView = new BinaryDiffView(q); // NOLINT: Qt-parented widget
 
+        m_imageLeftLabel = new QLabel(q);  // NOLINT: Qt-parented widget
+        m_imageRightLabel = new QLabel(q); // NOLINT: Qt-parented widget
+        m_imageLeftLabel->setAlignment(Qt::AlignCenter);
+        m_imageRightLabel->setAlignment(Qt::AlignCenter);
+        m_imageLeftScroll = new ImageScrollArea(q);  // NOLINT: Qt-parented widget
+        m_imageRightScroll = new ImageScrollArea(q); // NOLINT: Qt-parented widget
+        m_imageLeftScroll->setWidget(m_imageLeftLabel);
+        m_imageRightScroll->setWidget(m_imageRightLabel);
+        m_imageLeftInfoLabel = new QLabel(q);  // NOLINT: Qt-parented widget
+        m_imageRightInfoLabel = new QLabel(q); // NOLINT: Qt-parented widget
+        m_imageLeftInfoLabel->setAlignment(Qt::AlignCenter);
+        m_imageRightInfoLabel->setAlignment(Qt::AlignCenter);
+        m_imageNoteLabel = new QLabel(q); // NOLINT: Qt-parented widget
+        m_imageNoteLabel->setWordWrap(true);
+        m_imageNoteLabel->setTextFormat(Qt::PlainText);
+
+        const auto makeImagePane = [this](ImageScrollArea* scroll, QLabel* info) {
+            auto* pane = new QWidget(q); // NOLINT: Qt-parented widget
+            auto* paneLayout = new QVBoxLayout(pane);
+            paneLayout->setContentsMargins(0, 0, 0, 0);
+            paneLayout->addWidget(scroll, 1);
+            paneLayout->addWidget(info);
+            return pane;
+        };
+        QWidget* imageLeftPane = makeImagePane(m_imageLeftScroll, m_imageLeftInfoLabel);
+        QWidget* imageRightPane = makeImagePane(m_imageRightScroll, m_imageRightInfoLabel);
+
+        m_imagePane = new QWidget(q); // NOLINT: Qt-parented widget
+        auto* imagePaneLayout = new QVBoxLayout(m_imagePane);
+        imagePaneLayout->setContentsMargins(0, 0, 0, 0);
+        auto* imageColumns = new QHBoxLayout;
+        imageColumns->addWidget(imageLeftPane, 1);
+        imageColumns->addWidget(imageRightPane, 1);
+        imagePaneLayout->addLayout(imageColumns, 1);
+        imagePaneLayout->addWidget(m_imageNoteLabel);
+
+        m_imageControls = new QWidget(q); // NOLINT: Qt-parented widget
+        auto* zoomLabel = new QLabel(FileCompareDialog::tr("&Zoom:"), q); // NOLINT: Qt-parented widget
+        m_zoomSlider = new QSlider(Qt::Horizontal, q);                    // NOLINT: Qt-parented widget
+        m_zoomSlider->setRange(50, 400);
+        m_zoomSlider->setSingleStep(5);
+        m_zoomSlider->setPageStep(25);
+        m_zoomSlider->setValue(100);
+        m_zoomSlider->setToolTip(FileCompareDialog::tr("Zoom both images together"));
+        zoomLabel->setBuddy(m_zoomSlider);
+        m_zoomValueLabel = new QLabel(q); // NOLINT: Qt-parented widget
+        m_zoomValueLabel->setMinimumWidth(48);
+        m_fitButton = new QPushButton(FileCompareDialog::tr("&Fit"), q); // NOLINT: Qt-parented widget
+        m_fitButton->setToolTip(FileCompareDialog::tr("Fit both images to the window"));
+        m_highlightCheck = new QCheckBox(FileCompareDialog::tr("&Highlight differences"), q); // NOLINT
+        m_highlightCheck->setToolTip(
+            FileCompareDialog::tr("Mark differing pixels in red on the right image "
+                                  "(available at 100% zoom only)"));
+
+        auto* imageControlsRow = new QHBoxLayout(m_imageControls);
+        imageControlsRow->setContentsMargins(0, 0, 0, 0);
+        imageControlsRow->addWidget(zoomLabel);
+        imageControlsRow->addWidget(m_zoomSlider, 1);
+        imageControlsRow->addWidget(m_zoomValueLabel);
+        imageControlsRow->addWidget(m_fitButton);
+        imageControlsRow->addSpacing(12);
+        imageControlsRow->addWidget(m_highlightCheck);
+        m_imageControls->setVisible(false);
+
         m_stack = new QStackedWidget(q); // NOLINT: Qt-parented widget
         m_stack->addWidget(m_textSplitter);
         m_stack->addWidget(m_binaryView);
+        m_stack->addWidget(m_imagePane);
 
         auto* closeButton = new QPushButton(FileCompareDialog::tr("Close"), q); // NOLINT: Qt-parented widget
         closeButton->setDefault(true);
@@ -1078,6 +1242,7 @@ struct FileCompareDialog::Impl
         mainLayout->addLayout(labelsRow);
         mainLayout->addWidget(m_summaryLabel);
         mainLayout->addLayout(controlsRow);
+        mainLayout->addWidget(m_imageControls);
         mainLayout->addWidget(m_stack, 1);
         mainLayout->addLayout(bottomRow);
 
@@ -1087,6 +1252,44 @@ struct FileCompareDialog::Impl
         });
         QObject::connect(m_previousButton, &QPushButton::clicked, q, [this] { navigate(-1); });
         QObject::connect(m_nextButton, &QPushButton::clicked, q, [this] { navigate(1); });
+        QObject::connect(m_zoomSlider, &QSlider::valueChanged, q, [this](int value) {
+            if (m_updatingImages)
+            {
+                return;
+            }
+            m_fitImages = false;
+            m_zoomPercent = value;
+            updateImageViews();
+        });
+        // Pressing the slider leaves Fit mode even when it already sits
+        // at 100 (no valueChanged would fire in that case).
+        QObject::connect(m_zoomSlider, &QSlider::sliderPressed, q, [this] {
+            if (m_updatingImages)
+            {
+                return;
+            }
+            m_fitImages = false;
+            m_zoomPercent = m_zoomSlider->value();
+            updateImageViews();
+        });
+        QObject::connect(m_fitButton, &QPushButton::clicked, q, [this] {
+            m_fitImages = true;
+            m_zoomPercent = 100;
+            const QSignalBlocker blocker(m_zoomSlider);
+            m_zoomSlider->setValue(100);
+            updateImageViews();
+        });
+        QObject::connect(m_highlightCheck, &QCheckBox::toggled, q,
+                         [this](bool) { updateImageViews(); });
+        const auto onImagePaneResized = [this] {
+            if (!m_updatingImages && m_fitImages && m_hasData
+                && effectiveMode() == Mode::Images)
+            {
+                updateImageViews();
+            }
+        };
+        m_imageLeftScroll->setResizeCallback(onImagePaneResized);
+        m_imageRightScroll->setResizeCallback(onImagePaneResized);
         QObject::connect(closeButton, &QPushButton::clicked, q, [this] { q->reject(); });
 
         QObject::connect(m_leftEdit->verticalScrollBar(), &QScrollBar::valueChanged, q, [this](int value) {
@@ -1185,8 +1388,23 @@ struct FileCompareDialog::Impl
             m_textCapped = outcome.textCapped;
             m_textReady = true;
         }
+        m_bothImages = outcome.bothImages;
+        m_pixelDiffAvailable = outcome.pixelDiffAvailable;
+        m_differingPixels = outcome.differingPixels;
+        m_leftImage = std::move(outcome.leftImage);
+        m_rightImage = std::move(outcome.rightImage);
+        m_diffImage = std::move(outcome.diffImage);
         m_hasData = true;
         m_modeCombo->setEnabled(true);
+        if (m_bothImages)
+        {
+            // Auto-select Images; the signal handler applies the mode.
+            const int imageIndex = m_modeCombo->findData(static_cast<int>(Mode::Images));
+            if (imageIndex >= 0)
+            {
+                m_modeCombo->setCurrentIndex(imageIndex);
+            }
+        }
         applyMode();
     }
 
@@ -1256,9 +1474,13 @@ struct FileCompareDialog::Impl
 
     [[nodiscard]] Mode effectiveMode() const
     {
-        if (m_mode == Mode::Text || m_mode == Mode::Binary)
+        if (m_mode == Mode::Text || m_mode == Mode::Binary || m_mode == Mode::Images)
         {
             return m_mode;
+        }
+        if (m_bothImages)
+        {
+            return Mode::Images;
         }
         return m_bothText ? Mode::Text : Mode::Binary;
     }
@@ -1269,7 +1491,14 @@ struct FileCompareDialog::Impl
         {
             return;
         }
-        if (effectiveMode() == Mode::Text)
+        const Mode mode = effectiveMode();
+        m_imageControls->setVisible(mode == Mode::Images);
+        if (mode == Mode::Images)
+        {
+            m_stack->setCurrentWidget(m_imagePane);
+            updateImageViews();
+        }
+        else if (mode == Mode::Text)
         {
             m_stack->setCurrentWidget(m_textSplitter);
             if (m_textReady)
@@ -1294,6 +1523,113 @@ struct FileCompareDialog::Impl
         }
         updateSummary();
         updateNavButtons();
+    }
+
+    void renderImage(QLabel* label, QScrollArea* scroll, const QImage& image)
+    {
+        if (image.isNull())
+        {
+            label->setPixmap(QPixmap{});
+            label->setText(FileCompareDialog::tr("No image"));
+            QSize fallback = scroll->viewport()->size();
+            if (fallback.width() <= 0 || fallback.height() <= 0)
+            {
+                fallback = QSize(320, 200);
+            }
+            label->resize(fallback);
+            return;
+        }
+
+        QPixmap pixmap = QPixmap::fromImage(image);
+        if (m_fitImages)
+        {
+            QSize available = scroll->viewport()->size();
+            if (available.width() <= 8 || available.height() <= 8)
+            {
+                available = QSize(800, 600);
+            }
+            available -= QSize(4, 4);
+            pixmap = pixmap.scaled(available, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        else if (m_zoomPercent != 100)
+        {
+            const QSize scaledSize(
+                std::max(1, qRound(image.width() * m_zoomPercent / 100.0)),
+                std::max(1, qRound(image.height() * m_zoomPercent / 100.0)));
+            pixmap = pixmap.scaled(scaledSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+
+        label->setText(QString{});
+        label->setPixmap(pixmap);
+        label->resize(pixmap.size());
+    }
+
+    [[nodiscard]] QString imageInfoText(const QImage& image) const
+    {
+        if (image.isNull())
+        {
+            return FileCompareDialog::tr("No image");
+        }
+        return FileCompareDialog::tr("%1 x %2").arg(image.width()).arg(image.height());
+    }
+
+    void updateImageViews()
+    {
+        if (m_imageLeftLabel == nullptr || m_imageRightLabel == nullptr || !m_hasData)
+        {
+            return;
+        }
+        m_updatingImages = true;
+
+        // The red overlay is precomputed at native (100%) resolution and
+        // is therefore only offered at exactly 100% zoom.
+        const bool canHighlight = m_pixelDiffAvailable && !m_fitImages && m_zoomPercent == 100;
+        m_highlightCheck->setEnabled(canHighlight);
+        if (!canHighlight && m_highlightCheck->isChecked())
+        {
+            const QSignalBlocker blocker(m_highlightCheck);
+            m_highlightCheck->setChecked(false);
+        }
+        const bool highlightActive = canHighlight && m_highlightCheck->isChecked();
+
+        renderImage(m_imageLeftLabel, m_imageLeftScroll, m_leftImage);
+        renderImage(m_imageRightLabel, m_imageRightScroll,
+                    highlightActive ? m_diffImage : m_rightImage);
+        m_imageLeftInfoLabel->setText(imageInfoText(m_leftImage));
+        m_imageRightInfoLabel->setText(
+            imageInfoText(highlightActive ? m_diffImage : m_rightImage));
+
+        if (m_fitImages)
+        {
+            m_zoomValueLabel->setText(FileCompareDialog::tr("Fit"));
+        }
+        else
+        {
+            m_zoomValueLabel->setText(FileCompareDialog::tr("%1%").arg(m_zoomPercent));
+        }
+
+        if (!m_bothImages)
+        {
+            m_imageNoteLabel->setText(
+                FileCompareDialog::tr("At least one file could not be decoded as an image."));
+        }
+        else if (m_leftImage.size() != m_rightImage.size())
+        {
+            m_imageNoteLabel->setText(
+                FileCompareDialog::tr("The images have different sizes (%1 x %2 and %3 x %4). "
+                                      "Difference highlighting is unavailable.")
+                    .arg(m_leftImage.width())
+                    .arg(m_leftImage.height())
+                    .arg(m_rightImage.width())
+                    .arg(m_rightImage.height()));
+        }
+        else
+        {
+            m_imageNoteLabel->setText(QString{});
+        }
+
+        m_updatingImages = false;
+        updateSummary();
     }
 
     void prepareTextPanes()
@@ -1351,6 +1687,7 @@ struct FileCompareDialog::Impl
     [[nodiscard]] QString summaryText() const
     {
         const bool textMode = effectiveMode() == Mode::Text;
+        const bool imageMode = effectiveMode() == Mode::Images;
         const bool byteIdentical = m_differingBytes == 0 && m_leftBytes.size() == m_rightBytes.size();
         const bool truncated = m_leftTruncated || m_rightTruncated;
         QString text;
@@ -1362,6 +1699,35 @@ struct FileCompareDialog::Impl
         else if (byteIdentical)
         {
             text = FileCompareDialog::tr("No differences in the first %1 MB.").arg(maxFileBytes / (1024 * 1024));
+        }
+        else if (imageMode)
+        {
+            if (!m_bothImages)
+            {
+                text = FileCompareDialog::tr(
+                    "At least one file could not be decoded as an image.");
+            }
+            else if (m_leftImage.size() != m_rightImage.size())
+            {
+                text = FileCompareDialog::tr(
+                           "The images have different sizes (%1 x %2 and %3 x %4).")
+                           .arg(m_leftImage.width())
+                           .arg(m_leftImage.height())
+                           .arg(m_rightImage.width())
+                           .arg(m_rightImage.height());
+            }
+            else if (m_pixelDiffAvailable)
+            {
+                text = FileCompareDialog::tr("%1 differing pixel(s).").arg(m_differingPixels);
+                if (m_differingPixels == 0)
+                {
+                    text = FileCompareDialog::tr("The images are identical.");
+                }
+            }
+            else
+            {
+                text = FileCompareDialog::tr("The images could not be compared pixel by pixel.");
+            }
         }
         else if (textMode && m_textReady)
         {
@@ -1413,9 +1779,10 @@ struct FileCompareDialog::Impl
             m_nextButton->setEnabled(false);
             return;
         }
-        const bool textMode = effectiveMode() == Mode::Text;
+        const Mode mode = effectiveMode();
         const bool hasDifferences =
-            textMode ? (m_textReady && !m_hunks.empty()) : m_binaryView->hasDifferences();
+            mode == Mode::Text ? (m_textReady && !m_hunks.empty())
+                               : (mode == Mode::Binary && m_binaryView->hasDifferences());
         m_previousButton->setEnabled(hasDifferences);
         m_nextButton->setEnabled(hasDifferences);
     }
@@ -1423,6 +1790,10 @@ struct FileCompareDialog::Impl
     void navigate(int direction)
     {
         if (!m_hasData)
+        {
+            return;
+        }
+        if (m_stack->currentWidget() == m_imagePane)
         {
             return;
         }
@@ -1533,6 +1904,19 @@ struct FileCompareDialog::Impl
     DiffTextEdit* m_rightEdit = nullptr;      // NOLINT: Qt-parented widget
     QSplitter* m_textSplitter = nullptr;      // NOLINT: Qt-parented widget
     BinaryDiffView* m_binaryView = nullptr;   // NOLINT: Qt-parented widget
+    QWidget* m_imagePane = nullptr;           // NOLINT: Qt-parented widget
+    QWidget* m_imageControls = nullptr;       // NOLINT: Qt-parented widget
+    QLabel* m_imageLeftLabel = nullptr;       // NOLINT: Qt-parented widget
+    QLabel* m_imageRightLabel = nullptr;      // NOLINT: Qt-parented widget
+    ImageScrollArea* m_imageLeftScroll = nullptr;  // NOLINT: Qt-parented widget
+    ImageScrollArea* m_imageRightScroll = nullptr; // NOLINT: Qt-parented widget
+    QLabel* m_imageLeftInfoLabel = nullptr;   // NOLINT: Qt-parented widget
+    QLabel* m_imageRightInfoLabel = nullptr;  // NOLINT: Qt-parented widget
+    QLabel* m_imageNoteLabel = nullptr;       // NOLINT: Qt-parented widget
+    QSlider* m_zoomSlider = nullptr;          // NOLINT: Qt-parented widget
+    QLabel* m_zoomValueLabel = nullptr;       // NOLINT: Qt-parented widget
+    QPushButton* m_fitButton = nullptr;       // NOLINT: Qt-parented widget
+    QCheckBox* m_highlightCheck = nullptr;    // NOLINT: Qt-parented widget
     QStackedWidget* m_stack = nullptr;        // NOLINT: Qt-parented widget
 
     QByteArray m_leftBytes;
@@ -1540,6 +1924,9 @@ struct FileCompareDialog::Impl
     QString m_leftText;
     QString m_rightText;
     std::vector<DiffHunk> m_hunks;
+    QImage m_leftImage;
+    QImage m_rightImage;
+    QImage m_diffImage;
 
     std::shared_ptr<CancelSource> m_loadCancel;
     std::shared_ptr<CancelSource> m_textCancel;
@@ -1550,12 +1937,18 @@ struct FileCompareDialog::Impl
     qint64 m_leftSize = -1;
     qint64 m_rightSize = -1;
     qint64 m_differingBytes = 0;
+    qint64 m_differingPixels = 0;
     int m_differingLines = 0;
     int m_currentHunk = -1;
+    int m_zoomPercent = 100;
 
     Mode m_mode = Mode::Automatic;
     bool m_hasData = false;
     bool m_bothText = false;
+    bool m_bothImages = false;
+    bool m_pixelDiffAvailable = false;
+    bool m_fitImages = true;
+    bool m_updatingImages = false;
     bool m_textReady = false;
     bool m_textDiffPending = false;
     bool m_textPanesFilled = false;

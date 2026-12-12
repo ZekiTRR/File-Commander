@@ -9,6 +9,11 @@
 #include "fcui/CreateShortcutDialog.h"
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
+#include "fcui/DiskToolsDialog.h"
+#include "fcui/GitHistoryDialog.h"
+#include "fcui/PerfMonitorDialog.h"
+#include "fcui/SyncDialog.h"
+#include "fcui/TreeExportDialog.h"
 #include "fcui/CompareDialog.h"
 #include "fcui/DeveloperToolsDialog.h"
 #include "fcui/FileCompareDialog.h"
@@ -29,6 +34,10 @@
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
+#include "fcwin/FileLocks.h"
+#include "fcwin/LinkCreator.h"
+#include "fcwin/SendToItems.h"
+#include "fcwin/VolumeWatcher.h"
 #include "fcwin/VfsProvider.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/ShellActions.h"
@@ -71,6 +80,7 @@
 #include <QWheelEvent>
 #include <QScreen>
 #include <QSplitter>
+#include <QTimer>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QToolBar>
@@ -78,6 +88,11 @@
 #include <QtConcurrentRun>
 
 #include <QFutureWatcher>
+
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#undef CreateDirectory
 
 #include <algorithm>
 #include <expected>
@@ -235,6 +250,29 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     setCentralWidget(m_outerSplitter);
 
     createActions();
+
+    // Removable-drive arrival/removal refreshes drive lists and Places.
+    m_volumeWatcher = new win::VolumeWatcher(this);
+    m_volumeRefreshTimer = new QTimer(this);
+    m_volumeRefreshTimer->setSingleShot(true);
+    m_volumeRefreshTimer->setInterval(300);
+    connect(m_volumeRefreshTimer, &QTimer::timeout, this, [this] {
+        for (PanelTabs* tabs : m_panes)
+        {
+            if (tabs != nullptr && tabs->currentPanel() != nullptr)
+            {
+                tabs->currentPanel()->refreshDrives();
+            }
+        }
+        if (m_quickAccess != nullptr)
+        {
+            m_quickAccess->refreshPlaces();
+        }
+        refreshAllPanes();
+    });
+    connect(m_volumeWatcher, &win::VolumeWatcher::volumesChanged, this, [this] {
+        m_volumeRefreshTimer->start();
+    });
 
     // The active panel follows keyboard/mouse focus.
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
@@ -1553,6 +1591,216 @@ void MainWindow::openDiskAnalyzer()
     dialog->show();
 }
 
+namespace {
+
+QString localPanelPathOrHome(PanelWidget* panel)
+{
+    if (panel != nullptr && !panel->isArchivePath() && !win::isVfsPath(panel->currentPath()))
+    {
+        return panel->currentPath();
+    }
+    return QDir::homePath();
+}
+
+} // namespace
+
+void MainWindow::openDiskTools()
+{
+    auto* dialog = new DiskToolsDialog(localPanelPathOrHome(m_activePanel), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &DiskToolsDialog::openPathRequested, this, [this](const QString& path) {
+        if (m_activePanel != nullptr)
+        {
+            m_activePanel->navigateTo(path);
+        }
+    });
+    dialog->show();
+}
+
+void MainWindow::openSyncDialog()
+{
+    PanelWidget* left = m_panes[0] != nullptr ? m_panes[0]->currentPanel() : nullptr;
+    PanelWidget* right = m_panes[1] != nullptr ? m_panes[1]->currentPanel() : nullptr;
+    if (right == nullptr)
+    {
+        right = otherPanel();
+    }
+    auto* dialog = new SyncDialog(localPanelPathOrHome(left), localPanelPathOrHome(right), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &SyncDialog::changed, this, [this] { refreshAllPanes(); });
+    dialog->show();
+}
+
+void MainWindow::openGitHistory()
+{
+    auto* dialog = new GitHistoryDialog(localPanelPathOrHome(m_activePanel), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::openPerfMonitor()
+{
+    auto* dialog = new PerfMonitorDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::openTreeExport()
+{
+    auto* dialog = new TreeExportDialog(localPanelPathOrHome(m_activePanel), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->show();
+}
+
+void MainWindow::createLinkSelected(int kind)
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item"), 2000);
+        return;
+    }
+    const QString targetPath = paths.first();
+    if (win::isVfsPath(targetPath) || targetPath.startsWith(QStringLiteral("archive://")))
+    {
+        statusBar()->showMessage(tr("Links can only be created for local files"), 2500);
+        return;
+    }
+    const QFileInfo info(targetPath);
+    const bool isDirectory = info.isDir();
+    if (kind == 1 && !isDirectory)
+    {
+        statusBar()->showMessage(tr("Junctions can only point to folders"), 2500);
+        return;
+    }
+    if (kind == 2 && isDirectory)
+    {
+        statusBar()->showMessage(tr("Hard links cannot point to folders"), 2500);
+        return;
+    }
+
+    bool accepted = false;
+    const QString defaultName = info.fileName()
+                                  + (kind == 2 ? QStringLiteral(" - hardlink") : QStringLiteral(" - link"));
+    const QString entered = QInputDialog::getText(this, tr("Create Link"), tr("Link name:"),
+                                                  QLineEdit::Normal, defaultName, &accepted)
+                                .trimmed();
+    if (!accepted || entered.isEmpty())
+    {
+        return;
+    }
+    const QString linkPath = QFileInfo(entered).isAbsolute() ? entered : info.absolutePath() + u'/' + entered;
+    if (QFileInfo::exists(linkPath))
+    {
+        QMessageBox::warning(this, tr("Create Link"), tr("A file or folder with that name already exists."));
+        return;
+    }
+
+    const std::expected<void, QString> result =
+        kind == 0 ? win::createSymlink(linkPath, targetPath, isDirectory)
+        : kind == 1 ? win::createJunction(linkPath, targetPath)
+                    : win::createHardLink(linkPath, targetPath);
+    if (!result)
+    {
+        QMessageBox::warning(this, tr("Create Link"), result.error());
+        return;
+    }
+    statusBar()->showMessage(tr("Link created"), 2500);
+    refreshAllPanes();
+}
+
+void MainWindow::createSymlinkSelected()
+{
+    createLinkSelected(0);
+}
+
+void MainWindow::createJunctionSelected()
+{
+    createLinkSelected(1);
+}
+
+void MainWindow::createHardLinkSelected()
+{
+    createLinkSelected(2);
+}
+
+void MainWindow::showLockingProcesses()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.size() != 1 || win::isVfsPath(paths.first())
+        || paths.first().startsWith(QStringLiteral("archive://")) || QFileInfo(paths.first()).isDir())
+    {
+        statusBar()->showMessage(tr("Select exactly one local file"), 2000);
+        return;
+    }
+    const QString path = paths.first();
+    auto* watcher = new QFutureWatcher<std::expected<QList<win::LockingProcess>, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (!result)
+        {
+            QMessageBox::warning(this, tr("Locking Processes"), result.error());
+            return;
+        }
+        if (result->isEmpty())
+        {
+            QMessageBox::information(this, tr("Locking Processes"),
+                                     tr("No process is locking this file:\n%1").arg(QDir::toNativeSeparators(path)));
+            return;
+        }
+        QStringList lines;
+        for (const win::LockingProcess& process : *result)
+        {
+            lines.append(tr("PID %1: %2 (%3) - %4")
+                             .arg(process.pid)
+                             .arg(process.name, process.appType, process.status));
+        }
+        QMessageBox::information(this, tr("Locking Processes"),
+                                 tr("Processes locking %1:\n\n%2")
+                                     .arg(QDir::toNativeSeparators(path), lines.join(u'\n')));
+    });
+    watcher->setFuture(QtConcurrent::run([path] { return win::processesLockingFile(path); }));
+}
+
+void MainWindow::sendToSelected(const QString& sendToPath)
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedPaths();
+    if (paths.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    QStringList quoted;
+    for (const QString& path : paths)
+    {
+        quoted.append(QStringLiteral("\"%1\"").arg(QDir::toNativeSeparators(path)));
+    }
+    const std::wstring parameters = quoted.join(u' ').toStdWString();
+    const HINSTANCE executed = ShellExecuteW(reinterpret_cast<HWND>(winId()), L"open",
+                                             reinterpret_cast<LPCWSTR>(sendToPath.toStdWString().c_str()),
+                                             parameters.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<quintptr>(executed) <= 32)
+    {
+        QMessageBox::warning(this, tr("Send to"), tr("Could not invoke the Send To item (error %1).")
+                                                       .arg(reinterpret_cast<quintptr>(executed)));
+        return;
+    }
+    statusBar()->showMessage(tr("Sent to %1").arg(QFileInfo(sendToPath).completeBaseName()), 2500);
+}
+
 void MainWindow::openCompareDialog()
 {
     PanelWidget* left = m_panes[0] != nullptr ? m_panes[0]->currentPanel() : nullptr;
@@ -2569,6 +2817,33 @@ void MainWindow::createActions()
     developerToolsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+F3")));
     connect(developerToolsAction, &QAction::triggered, this, &MainWindow::openDeveloperTools);
 
+    auto* diskToolsAction = new QAction(tr("Disk Tools..."), this);
+    connect(diskToolsAction, &QAction::triggered, this, &MainWindow::openDiskTools);
+
+    auto* syncAction = new QAction(tr("Synchronize Directories..."), this);
+    connect(syncAction, &QAction::triggered, this, &MainWindow::openSyncDialog);
+
+    auto* gitHistoryAction = new QAction(tr("Git History..."), this);
+    connect(gitHistoryAction, &QAction::triggered, this, &MainWindow::openGitHistory);
+
+    auto* perfMonitorAction = new QAction(tr("Performance Monitor..."), this);
+    connect(perfMonitorAction, &QAction::triggered, this, &MainWindow::openPerfMonitor);
+
+    auto* treeExportAction = new QAction(tr("Export Directory Tree..."), this);
+    connect(treeExportAction, &QAction::triggered, this, &MainWindow::openTreeExport);
+
+    auto* createSymlinkAction = new QAction(tr("Create Symbolic Link..."), this);
+    connect(createSymlinkAction, &QAction::triggered, this, &MainWindow::createSymlinkSelected);
+
+    auto* createJunctionAction = new QAction(tr("Create Junction..."), this);
+    connect(createJunctionAction, &QAction::triggered, this, &MainWindow::createJunctionSelected);
+
+    auto* createHardLinkAction = new QAction(tr("Create Hard Link..."), this);
+    connect(createHardLinkAction, &QAction::triggered, this, &MainWindow::createHardLinkSelected);
+
+    auto* lockingAction = new QAction(tr("Show Locking Processes..."), this);
+    connect(lockingAction, &QAction::triggered, this, &MainWindow::showLockingProcesses);
+
     auto* compareFilesAction = new QAction(tr("Compare Files..."), this);
     connect(compareFilesAction, &QAction::triggered, this, &MainWindow::compareFiles);
 
@@ -2698,6 +2973,38 @@ void MainWindow::createActions()
     fileMenu->addAction(openWithAction);
     fileMenu->addAction(runAsAdminAction);
     fileMenu->addAction(shortcutAction);
+    fileMenu->addAction(createSymlinkAction);
+    fileMenu->addAction(createJunctionAction);
+    fileMenu->addAction(createHardLinkAction);
+    fileMenu->addAction(lockingAction);
+    {
+        QMenu* sendToMenu = fileMenu->addMenu(tr("Send to"));
+        connect(sendToMenu, &QMenu::aboutToShow, this, [this, sendToMenu] {
+            sendToMenu->clear();
+            const QList<win::SendToItem> items = win::sendToItems();
+            bool any = false;
+            for (const win::SendToItem& item : items)
+            {
+                if (item.name.compare(QStringLiteral("desktop.ini"), Qt::CaseInsensitive) == 0)
+                {
+                    continue;
+                }
+                any = true;
+                QString label = QFileInfo(item.path).completeBaseName();
+                if (label.isEmpty())
+                {
+                    label = item.name;
+                }
+                QAction* action = sendToMenu->addAction(label);
+                connect(action, &QAction::triggered, this, [this, target = item.path] { sendToSelected(target); });
+            }
+            if (!any)
+            {
+                QAction* empty = sendToMenu->addAction(tr("(none)"));
+                empty->setEnabled(false);
+            }
+        });
+    }
     fileMenu->addAction(attributesAction);
     fileMenu->addAction(propertiesAction);
     fileMenu->addSeparator();
@@ -2749,6 +3056,11 @@ void MainWindow::createActions()
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
+    toolsMenu->addAction(diskToolsAction);
+    toolsMenu->addAction(syncAction);
+    toolsMenu->addAction(gitHistoryAction);
+    toolsMenu->addAction(perfMonitorAction);
+    toolsMenu->addAction(treeExportAction);
     toolsMenu->addAction(compareAction);
     toolsMenu->addAction(developerToolsAction);
     toolsMenu->addAction(compareFilesAction);
@@ -2811,8 +3123,66 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("attributes"), attributesAction);
     registerToolbarAction(QStringLiteral("runas"), runAsAdminAction);
     registerToolbarAction(QStringLiteral("shortcut"), shortcutAction);
+
+    // Customizable hotkeys: Settings key "shortcuts/<id>" wins over the
+    // defaults set above; an empty stored value unbinds the action. The
+    // Settings dialog Hotkeys page edits these; newTab/closeTab live in
+    // PanelTabs and listen separately.
+    m_hotkeyActions = {
+        {QStringLiteral("quit"), quitAction},
+        {QStringLiteral("copy"), copyAction},
+        {QStringLiteral("move"), moveAction},
+        {QStringLiteral("view"), viewAction},
+        {QStringLiteral("toggleViewer"), toggleViewerAction},
+        {QStringLiteral("delete"), deleteAction},
+        {QStringLiteral("newFolder"), newFolderAction},
+        {QStringLiteral("rename"), renameAction},
+        {QStringLiteral("duplicate"), duplicateAction},
+        {QStringLiteral("find"), findAction},
+        {QStringLiteral("refresh"), refreshAction},
+        {QStringLiteral("goBack"), backAction},
+        {QStringLiteral("goForward"), forwardAction},
+        {QStringLiteral("up"), upAction},
+        {QStringLiteral("terminal"), terminalAction},
+        {QStringLiteral("driveLeft"), driveLeftAction},
+        {QStringLiteral("driveRight"), driveRightAction},
+        {QStringLiteral("selectAll"), selectAllAction},
+        {QStringLiteral("invertSelection"), invertAction},
+        {QStringLiteral("multiRename"), multiRenameAction},
+        {QStringLiteral("hashDialog"), hashAction},
+        {QStringLiteral("diskAnalyzer"), diskAnalyzerAction},
+        {QStringLiteral("developerTools"), developerToolsAction},
+    };
+    applyHotkeys();
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key.startsWith(QStringLiteral("shortcuts/")))
+        {
+            applyHotkeys();
+        }
+    });
+
     rebuildToolbar();
     createViewMenu();
+}
+
+void MainWindow::applyHotkeys()
+{
+    for (auto it = m_hotkeyActions.constBegin(); it != m_hotkeyActions.constEnd(); ++it)
+    {
+        const QVariant stored =
+            Settings::instance().value(QStringLiteral("shortcuts/%1").arg(it.key()));
+        if (!stored.isValid())
+        {
+            continue; // keep the built-in default from createActions()
+        }
+        if (it.key() == QStringLiteral("delete") && stored.toString().isEmpty())
+        {
+            it.value()->setShortcuts(
+                {QKeySequence(QStringLiteral("F8")), QKeySequence(Qt::Key_Delete)});
+            continue;
+        }
+        it.value()->setShortcut(QKeySequence(stored.toString()));
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

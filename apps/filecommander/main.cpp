@@ -1,10 +1,12 @@
 #include "fcui/MainWindow.h"
 
 #include "fccore/Settings.h"
+#include "fcwin/CrashDump.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/ThemeManager.h"
 
 #include <QApplication>
+#include <QDir>
 
 int main(int argc, char* argv[])
 {
@@ -12,6 +14,9 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+
+    fc::win::installCrashDumpHandler(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("dumps")));
 
     fc::Settings::instance().initialize();
     if (fc::Settings::instance().value(QLatin1String(fc::settingsKey::previewCommand)).toString().isEmpty())

@@ -11,6 +11,7 @@ class QAction;
 class QDockWidget;
 class QListWidget;
 class QSplitter;
+class QTimer;
 class QToolBar;
 
 namespace fc {
@@ -22,6 +23,10 @@ class PanelTabs;
 class PanelWidget;
 class QuickAccessPanel;
 class ViewerWindow;
+
+namespace win {
+class VolumeWatcher;
+} // namespace win
 
 class MainWindow final : public QMainWindow
 {
@@ -119,6 +124,18 @@ private:
     void copySelectedNamesWithoutExtension();
     void openTerminal();
     void pastePathFromClipboard();
+    void openDiskTools();
+    void openSyncDialog();
+    void openGitHistory();
+    void openPerfMonitor();
+    void openTreeExport();
+    void createLinkSelected(int kind); // 0 symlink, 1 junction, 2 hard link
+    void createSymlinkSelected();
+    void createJunctionSelected();
+    void createHardLinkSelected();
+    void showLockingProcesses();
+    void sendToSelected(const QString& sendToPath);
+    void applyHotkeys();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
@@ -135,6 +152,9 @@ private:
     QDockWidget* m_operationsDock = nullptr;
     QDockWidget* m_stagingDock = nullptr;
     QuickAccessPanel* m_quickAccess = nullptr;
+    QPointer<win::VolumeWatcher> m_volumeWatcher;
+    QTimer* m_volumeRefreshTimer = nullptr;
+    QHash<QString, QAction*> m_hotkeyActions;
     int m_fontZoom = 100;
     int m_wheelZoomAccum = 0;
     QHash<QString, QAction*> m_toolbarActions;

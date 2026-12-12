@@ -21,7 +21,8 @@ constexpr char profileBootstrapFileName[] = "profile.txt";
 
 QString configDirectory()
 {
-    return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    // Portable layout: profiles and bootstrap live next to the executable.
+    return QCoreApplication::applicationDirPath();
 }
 
 QString portableSettingsPath()
@@ -230,10 +231,7 @@ bool Settings::isPortableMode()
 
 QString Settings::dataDirectory()
 {
-    if (isPortableMode())
-    {
-        return QCoreApplication::applicationDirPath();
-    }
+    // All mutable data lives next to the executable (portable app).
     return configDirectory();
 }
 

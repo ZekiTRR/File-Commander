@@ -1,6 +1,11 @@
 #include "fcui/ViewerWindow.h"
 
 #include "fcui/HexEditorView.h"
+#include "fcui/PeReport.h"
+#include "fcwin/FileSecurityInfo.h"
+#include "fcwin/Hash.h"
+#include "fcwin/PeInspector.h"
+#include "fcwin/SignatureVerifier.h"
 #include "fcwin/WicImage.h"
 
 #include <QCloseEvent>
@@ -10,6 +15,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
+#include <QMap>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -21,11 +27,20 @@
 
 #include <algorithm>
 #include <expected>
+#include <optional>
+#include <utility>
 
 namespace fc {
 namespace {
 
-using LoadResult = std::expected<QByteArray, QString>;
+struct LoadedFile
+{
+    QByteArray content;
+    QString peReport;
+    QString infoReport;
+};
+
+using LoadResult = std::expected<LoadedFile, QString>;
 
 constexpr qint64 maxFileBytes = 64 * 1024 * 1024;
 constexpr qsizetype maxTextBytes = 8 * 1024 * 1024;
@@ -81,6 +96,68 @@ QString decodeText(const QByteArray& data)
         return text;
     }
     return QString::fromLocal8Bit(data); // ANSI fallback (native NLS, no ICU)
+}
+
+// Runs on the worker thread: builds the PE and Info page texts for `path`.
+// The PE inspector only runs when the loaded content starts with the MZ
+// signature; hash failures are carried into the report as "error: ..."
+// values (see buildInfoReport).
+LoadedFile analyzeFile(const QString& path, QByteArray content)
+{
+    LoadedFile loaded;
+    const bool hasMz = content.size() >= 2 && content[0] == 'M' && content[1] == 'Z';
+    loaded.content = std::move(content);
+
+    if (hasMz)
+    {
+        auto pe = win::inspectPeFile(path);
+        if (pe)
+        {
+            loaded.peReport = buildPeReport(*pe);
+        }
+        else
+        {
+            win::PeFileInfo notPe;
+            notPe.isPe = false;
+            notPe.notes << pe.error();
+            loaded.peReport = buildPeReport(notPe);
+        }
+    }
+    else
+    {
+        loaded.peReport = QStringLiteral("Not a PE file.");
+    }
+
+    std::optional<win::FileSecurityInfo> security;
+    if (auto result = win::fileSecurityInfo(path))
+    {
+        security = *result;
+    }
+    const win::SignatureInfo signature = win::verifyFileSignature(path);
+
+    QMap<QString, QString> hashes;
+    for (const QString& algorithm : {QStringLiteral("MD5"), QStringLiteral("SHA1"), QStringLiteral("SHA256"),
+                                     QStringLiteral("SHA512")})
+    {
+        auto digest = win::hashFile(path, algorithm);
+        if (digest)
+        {
+            hashes.insert(algorithm, *digest);
+        }
+        else
+        {
+            QString error = digest.error().message.isEmpty() ? QStringLiteral("hash computation failed")
+                                                             : digest.error().message;
+            if (digest.error().code != 0)
+            {
+                error += QStringLiteral(" (0x") + QString::number(digest.error().code, 16).toUpper() + u')';
+            }
+            hashes.insert(algorithm, QStringLiteral("error: %1").arg(error));
+        }
+    }
+
+    loaded.infoReport = buildInfoReport(path, security ? &*security : nullptr, signature, hashes);
+    return loaded;
 }
 
 // Draws the image centered and aspect-preserving; repaints on resize.
@@ -145,6 +222,8 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_modeCombo->addItem(tr("Text"), static_cast<int>(Mode::Text));
     m_modeCombo->addItem(tr("Hex"), static_cast<int>(Mode::Hex));
     m_modeCombo->addItem(tr("Image"), static_cast<int>(Mode::Image));
+    m_modeCombo->addItem(tr("PE"), static_cast<int>(Mode::Pe));
+    m_modeCombo->addItem(tr("Info"), static_cast<int>(Mode::Info));
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
@@ -165,6 +244,18 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     textFont.setPointSize(10);
     m_text->setFont(textFont);
 
+    m_peView = new QPlainTextEdit(this);
+    m_peView->setReadOnly(true);
+    m_peView->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_peView->setFont(textFont);
+    m_peView->setPlainText(tr("Loading..."));
+
+    m_infoView = new QPlainTextEdit(this);
+    m_infoView->setReadOnly(true);
+    m_infoView->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_infoView->setFont(textFont);
+    m_infoView->setPlainText(tr("Loading..."));
+
     m_hexEditor = new HexEditorView(this);
     connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool modified) {
         m_saveButton->setEnabled(modified && !m_hexEditor->isReadOnly());
@@ -178,6 +269,8 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_stack->addWidget(m_text);
     m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
+    m_stack->addWidget(m_peView);
+    m_stack->addWidget(m_infoView);
     setCentralWidget(m_stack);
 
     load();
@@ -192,10 +285,18 @@ void ViewerWindow::load()
         if (!result)
         {
             m_text->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
+            if (m_peView != nullptr)
+            {
+                m_peView->setPlainText(tr("Not a PE file."));
+            }
+            if (m_infoView != nullptr)
+            {
+                m_infoView->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
+            }
             setMode(Mode::Text);
             return;
         }
-        applyContent(*result);
+        applyContent(result->content, result->peReport, result->infoReport);
     });
     watcher->setFuture(QtConcurrent::run([path = m_path]() -> LoadResult {
         QFile file(path);
@@ -203,12 +304,25 @@ void ViewerWindow::load()
         {
             return std::unexpected(file.errorString());
         }
-        return file.read(maxFileBytes);
+        return analyzeFile(path, file.read(maxFileBytes));
     }));
 }
 
-void ViewerWindow::applyContent(const QByteArray& content)
+void ViewerWindow::applyContent(const QByteArray& content, const QString& peReport, const QString& infoReport)
 {
+    // Fill the PE/Info pages unconditionally (before the mode decisions
+    // below, which may return early for images). The current mode is not
+    // forced: the automatic Text/Hex/Image choice below still decides, and
+    // PE/Info are reached by selecting them in the combo.
+    if (m_peView != nullptr)
+    {
+        m_peView->setPlainText(peReport);
+    }
+    if (m_infoView != nullptr)
+    {
+        m_infoView->setPlainText(infoReport);
+    }
+
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated
     // view over the real file.

@@ -27,6 +27,9 @@ public:
     // Font/icon zoom shared with the file panels (50..250 percent).
     void setZoomPercent(int percent);
 
+public slots:
+    void refreshPlaces();
+
 signals:
     void pathRequested(const QString& path);
 
@@ -38,6 +41,7 @@ private:
     void refreshIcons();
     [[nodiscard]] int iconPixelSize() const;
     void populateQuickAccess();
+    void populatePinned();
     void populateDrives();
     void populateRecent();
     void populateSystem();
@@ -46,6 +50,8 @@ private:
     void activateItem(QTreeWidgetItem* item);
     void showContextMenu(const QPoint& position);
     void removeBookmark(const QString& path);
+    void pinFile(const QString& path);
+    void unpinFile(const QString& path);
 
     QTreeWidget* m_tree = nullptr;
     QLabel* m_titleLabel = nullptr;

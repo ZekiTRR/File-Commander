@@ -9,8 +9,9 @@ namespace fc {
 
 // Side-by-side compare dialog for two files. Both files are read and diffed on
 // a worker thread; the UI thread only renders the result. The view switches
-// automatically between a line diff for text and a virtualized hex diff for
-// binary data, and the user can force either mode.
+// automatically between a line diff for text, a virtualized hex diff for
+// binary data, and a side-by-side image view when both files decode as
+// images, and the user can force any of the modes.
 class FileCompareDialog final : public QDialog
 {
     Q_OBJECT

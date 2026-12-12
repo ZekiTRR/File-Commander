@@ -6,7 +6,14 @@ add_library(fcui STATIC
     include/fcui/PreviewPane.h
     include/fcui/DirectoryTreeListModel.h
     include/fcui/DiskAnalyzerDialog.h
+    include/fcui/DiskToolsDialog.h
     include/fcui/DeveloperToolsDialog.h
+    include/fcui/GitGraphLayout.h
+    include/fcui/GitHistoryDialog.h
+    include/fcui/PeReport.h
+    include/fcui/PerfMonitorDialog.h
+    include/fcui/SyncDialog.h
+    include/fcui/TreeExportDialog.h
     include/fcui/ExternalPreviewer.h
     include/fcui/CompareDialog.h
     include/fcui/FileCompareDialog.h
@@ -47,7 +54,14 @@ add_library(fcui STATIC
     src/PreviewPane.cpp
     src/DirectoryTreeListModel.cpp
     src/DiskAnalyzerDialog.cpp
+    src/DiskToolsDialog.cpp
     src/DeveloperToolsDialog.cpp
+    src/GitGraphLayout.cpp
+    src/GitHistoryDialog.cpp
+    src/PeReport.cpp
+    src/PerfMonitorDialog.cpp
+    src/SyncDialog.cpp
+    src/TreeExportDialog.cpp
     src/ExternalPreviewer.cpp
     src/CompareDialog.cpp
     src/FileCompareDialog.cpp

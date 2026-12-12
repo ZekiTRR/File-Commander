@@ -36,6 +36,11 @@ constexpr qint64 kMaxAsciiLength = 4096;
 constexpr qint64 kMaxCodeViewBytes = 1LL * 1024 * 1024;
 constexpr qint64 kMaxCertificateReadBytes = 16LL * 1024 * 1024;
 constexpr qint64 kMaxSeekReadBytes = 64LL * 1024 * 1024;
+constexpr int kMaxBoundImportDlls = 4096;
+constexpr quint32 kMaxBoundForwardersPerDll = 4096;
+constexpr qint64 kMaxVersionInfoBytes = 16LL * 1024 * 1024;
+constexpr qsizetype kMaxVersionStrings = 10000;
+constexpr qsizetype kMaxVersionKeyChars = 4096;
 
 QString hexText(quint64 value, int width)
 {
@@ -247,6 +252,62 @@ QString resourceTypeName(quint32 id)
 QString formatLangId(quint32 id)
 {
     return QStringLiteral("0x") + QString::number(id, 16).toUpper().rightJustified(4, u'0');
+}
+
+QString debugTypeName(quint32 type)
+{
+    switch (type)
+    {
+    case 0:
+        return QStringLiteral("Unknown");
+    case 1:
+        return QStringLiteral("Coff");
+    case 2:
+        return QStringLiteral("CodeView");
+    case 3:
+        return QStringLiteral("Fpo");
+    case 4:
+        return QStringLiteral("Misc");
+    case 5:
+        return QStringLiteral("Exception");
+    case 6:
+        return QStringLiteral("Fixup");
+    case 7:
+        return QStringLiteral("OmapToSrc");
+    case 8:
+        return QStringLiteral("OmapFromSrc");
+    case 9:
+        return QStringLiteral("Borland");
+    case 10:
+        return QStringLiteral("Reserved10");
+    case 11:
+        return QStringLiteral("CLSID");
+    case 12:
+        return QStringLiteral("VCFeature");
+    case 13:
+        return QStringLiteral("Pogo");
+    case 14:
+        return QStringLiteral("ILTCG");
+    case 15:
+        return QStringLiteral("MPX");
+    case 16:
+        return QStringLiteral("Repro");
+    default:
+        return {};
+    }
+}
+
+QString dataDirectoryName(quint32 index)
+{
+    static constexpr std::array<const char*, 16> kNames{
+        "Export",       "Import",    "Resource",        "Exception",   "Security",       "Base Relocation",
+        "Debug",        "Architecture", "Global Ptr",   "TLS",         "Load Config",    "Bound Import",
+        "IAT",          "Delay Import", "CLR Runtime Header", "Reserved"};
+    if (index >= kNames.size())
+    {
+        return QStringLiteral("#%1").arg(index);
+    }
+    return QString::fromLatin1(kNames[index]);
 }
 
 QByteArray readUpTo(QFile& file, qint64 amount)
@@ -673,8 +734,11 @@ void parseDelayImports(PeContext& ctx, const DataDirectory& dir)
             break;
         }
         const quint32 nameRva = asRva(attributes, *fields[1]);
+        const quint32 handleRva = asRva(attributes, *fields[2]);
         const quint32 iatRva = asRva(attributes, *fields[3]);
         const quint32 intRva = asRva(attributes, *fields[4]);
+        const quint32 boundIatRva = asRva(attributes, *fields[5]);
+        const quint32 unloadIatRva = asRva(attributes, *fields[6]);
         PeImportDll dll;
         dll.delayLoaded = true;
         const std::optional<qint64> nameOffset = ctx.rvaToOffset(nameRva);
@@ -687,6 +751,16 @@ void parseDelayImports(PeContext& ctx, const DataDirectory& dir)
         }
         const quint32 thunkRva = intRva != 0 ? intRva : iatRva;
         parseImportThunks(ctx, dll, thunkRva, label);
+        PeDelayLoadDll delay;
+        delay.name = dll.name;
+        delay.attributes = attributes;
+        delay.handleRva = handleRva;
+        delay.importAddressTableRva = iatRva;
+        delay.importNameTableRva = intRva;
+        delay.boundImportAddressTableRva = boundIatRva;
+        delay.unloadInformationTableRva = unloadIatRva;
+        delay.functions = dll.functions;
+        ctx.info.delayLoadImports.append(std::move(delay));
         ctx.info.imports.append(std::move(dll));
     }
     if (!terminated)
@@ -730,6 +804,20 @@ void parseExports(PeContext& ctx, const DataDirectory& dir)
                      .arg(nameCount)
                      .arg(kMaxExportNames));
         nameCount = kMaxExportNames;
+    }
+    ctx.info.exportOrdinalBase = ordinalBase;
+    const quint32 exportNameRva = ctx.u32(*base + 12).value_or(0);
+    if (exportNameRva != 0)
+    {
+        const std::optional<qint64> exportNameOffset = ctx.rvaToOffset(exportNameRva);
+        if (exportNameOffset)
+        {
+            ctx.info.exportName = view.asciiZ(*exportNameOffset, kMaxAsciiLength);
+        }
+        else
+        {
+            ctx.note(QStringLiteral("Export directory name RVA %1 is unreadable.").arg(hexText(exportNameRva, 8)));
+        }
     }
     if (functionCount == 0)
     {
@@ -974,8 +1062,11 @@ void parseDebug(PeContext& ctx, const DataDirectory& dir)
         }
         PeDebugEntry entry;
         entry.type = ctx.u32(entryOffset + 12).value_or(0);
+        entry.typeName = debugTypeName(entry.type);
         entry.sizeOfData = ctx.u32(entryOffset + 16).value_or(0);
-        const quint32 pointerToRawData = ctx.u32(entryOffset + 24).value_or(0);
+        entry.addressOfRawData = ctx.u32(entryOffset + 20).value_or(0);
+        entry.pointerToRawData = ctx.u32(entryOffset + 24).value_or(0);
+        const quint32 pointerToRawData = entry.pointerToRawData;
         if (entry.type == 2 && entry.sizeOfData != 0)
         {
             const qint64 wanted = static_cast<qint64>(
@@ -1146,6 +1237,12 @@ void parseResources(PeContext& ctx, const DataDirectory& dir)
                 entry.language = nextLabels[2];
                 entry.rva = ctx.u32(dataEntryOffset).value_or(0);
                 entry.size = ctx.u32(dataEntryOffset + 4).value_or(0);
+                entry.codePage = ctx.u32(dataEntryOffset + 8).value_or(0);
+                if (const std::optional<qint64> dataOffset = ctx.rvaToOffset(entry.rva);
+                    dataOffset && *dataOffset >= 0 && *dataOffset <= 0xFFFFFFFFLL)
+                {
+                    entry.offsetToData = static_cast<quint32>(*dataOffset);
+                }
                 ctx.info.resources.append(std::move(entry));
             }
         }
@@ -1156,6 +1253,436 @@ void parseResources(PeContext& ctx, const DataDirectory& dir)
     {
         ctx.note(QStringLiteral("Resource entry count exceeds %1 and was truncated.")
                      .arg(kMaxResourceEntries));
+    }
+}
+
+void parseBoundImports(PeContext& ctx, const DataDirectory& dir)
+{
+    const ByteView view(ctx.data);
+    const std::optional<qint64> base = ctx.rvaToOffset(dir.rva);
+    if (!base)
+    {
+        ctx.note(QStringLiteral("Bound import directory RVA %1 lies outside the file.").arg(hexText(dir.rva, 8)));
+        return;
+    }
+    const qint64 totalSize = dir.size;
+    bool terminated = false;
+    bool truncated = false;
+    qint64 relative = 0;
+    for (int index = 0; index < kMaxBoundImportDlls; ++index)
+    {
+        if (relative + 8 > totalSize)
+        {
+            truncated = true;
+            break;
+        }
+        const qint64 descriptor = *base + relative;
+        if (!ctx.contains(descriptor, 8))
+        {
+            truncated = true;
+            break;
+        }
+        const quint32 timeDateStamp = ctx.u32(descriptor).value_or(0);
+        const quint16 offsetModuleName = ctx.u16(descriptor + 4).value_or(0);
+        const quint16 forwarderCount = ctx.u16(descriptor + 6).value_or(0);
+        if (timeDateStamp == 0 && offsetModuleName == 0 && forwarderCount == 0)
+        {
+            terminated = true;
+            break;
+        }
+        PeBoundImportDll dll;
+        dll.timeDateStamp = timeDateStamp;
+        // OffsetModuleName is relative to the start of the bound import
+        // directory, not to this descriptor and not an RVA by itself.
+        const qint64 nameOffset = *base + offsetModuleName;
+        if (ctx.contains(nameOffset, 1))
+        {
+            dll.name = view.asciiZ(nameOffset, kMaxAsciiLength);
+        }
+        if (dll.name.isEmpty())
+        {
+            dll.name = QStringLiteral("DLL #%1").arg(index + 1);
+            ctx.note(QStringLiteral("Bound import DLL name offset %1 is unreadable.").arg(offsetModuleName));
+        }
+        quint32 symbolCount = forwarderCount;
+        if (symbolCount > kMaxBoundForwardersPerDll)
+        {
+            ctx.note(QStringLiteral("Bound import forwarder count %1 for %2 exceeds the %3 entry cap.")
+                         .arg(forwarderCount)
+                         .arg(dll.name)
+                         .arg(kMaxBoundForwardersPerDll));
+            symbolCount = kMaxBoundForwardersPerDll;
+        }
+        bool forwardersTruncated = false;
+        for (quint32 symbolIndex = 0; symbolIndex < symbolCount; ++symbolIndex)
+        {
+            const qint64 forwarderRelative = relative + 8 + static_cast<qint64>(symbolIndex) * 8;
+            const qint64 forwarderOffset = *base + forwarderRelative;
+            if (forwarderRelative + 8 > totalSize || !ctx.contains(forwarderOffset, 8))
+            {
+                ctx.note(QStringLiteral("Bound import forwarder references of %1 are truncated.").arg(dll.name));
+                forwardersTruncated = true;
+                break;
+            }
+            const quint16 forwarderNameOffset = ctx.u16(forwarderOffset + 4).value_or(0);
+            PeBoundSymbol symbol;
+            // IMAGE_BOUND_FORWARDER_REF carries no separate thunk RVA field;
+            // its OffsetModuleName is likewise relative to the directory
+            // start, so dir.rva + offset is the RVA of the forwarder name.
+            symbol.thunkRva =
+                static_cast<quint32>(static_cast<quint64>(dir.rva) + forwarderNameOffset);
+            const qint64 forwarderNameAt = *base + forwarderNameOffset;
+            if (ctx.contains(forwarderNameAt, 1))
+            {
+                symbol.name = view.asciiZ(forwarderNameAt, kMaxAsciiLength);
+            }
+            if (symbol.name.isEmpty())
+            {
+                ctx.note(QStringLiteral("Bound import forwarder name offset %1 of %2 is unreadable.")
+                             .arg(forwarderNameOffset)
+                             .arg(dll.name));
+            }
+            dll.symbols.append(std::move(symbol));
+        }
+        ctx.info.boundImports.append(std::move(dll));
+        if (forwardersTruncated)
+        {
+            truncated = true;
+            break;
+        }
+        relative += 8 + static_cast<qint64>(forwarderCount) * 8;
+    }
+    if (truncated)
+    {
+        ctx.note(QStringLiteral("Bound import directory is truncated."));
+    }
+    else if (!terminated)
+    {
+        ctx.note(QStringLiteral(
+            "Bound import table ended without a null descriptor (file may be truncated or patched)."));
+    }
+}
+
+qint64 alignUp4(qint64 value)
+{
+    return (value + 3) & ~3LL;
+}
+
+struct VersionHeaderInfo
+{
+    quint16 length = 0;
+    quint16 valueLength = 0;
+    quint16 type = 0;
+    QString key;
+    qint64 afterKey = 0;
+};
+
+bool readVersionHeader(const ByteView& view, qint64 offset, qint64 blockEnd, VersionHeaderInfo& header)
+{
+    if (offset < 0 || !view.contains(offset, 6) || offset + 6 > blockEnd)
+    {
+        return false;
+    }
+    header.length = view.u16(offset).value_or(0);
+    header.valueLength = view.u16(offset + 2).value_or(0);
+    header.type = view.u16(offset + 4).value_or(0);
+    qint64 pos = offset + 6;
+    QString key;
+    bool terminated = false;
+    while (pos + 2 <= blockEnd)
+    {
+        const std::optional<quint16> unit = view.u16(pos);
+        if (!unit)
+        {
+            break;
+        }
+        pos += 2;
+        if (*unit == 0)
+        {
+            terminated = true;
+            break;
+        }
+        key += QChar(static_cast<char16_t>(*unit));
+        if (key.size() > kMaxVersionKeyChars)
+        {
+            break;
+        }
+    }
+    if (!terminated)
+    {
+        return false;
+    }
+    header.key = key;
+    header.afterKey = pos;
+    return true;
+}
+
+void forEachVersionChild(PeContext& ctx,
+                         const ByteView& view,
+                         qint64 start,
+                         qint64 end,
+                         const QString& label,
+                         const std::function<void(qint64, qint64, const VersionHeaderInfo&)>& handler)
+{
+    qint64 pos = alignUp4(start);
+    while (pos >= 0 && pos + 6 <= end)
+    {
+        VersionHeaderInfo header;
+        if (!readVersionHeader(view, pos, end, header))
+        {
+            ctx.note(QStringLiteral("%1 child header is truncated or malformed.").arg(label));
+            return;
+        }
+        if (header.length == 0)
+        {
+            ctx.note(QStringLiteral("%1 child has a zero length and was skipped.").arg(label));
+            return;
+        }
+        const qint64 childEnd = pos + header.length;
+        qint64 effectiveEnd = childEnd;
+        if (childEnd > end)
+        {
+            ctx.note(QStringLiteral("%1 child extends past its parent block.").arg(label));
+            effectiveEnd = end;
+        }
+        handler(pos, effectiveEnd, header);
+        const qint64 next = alignUp4(childEnd);
+        if (next <= pos)
+        {
+            return;
+        }
+        pos = next;
+    }
+}
+
+void parseVersionStringTable(PeContext& ctx,
+                             const ByteView& view,
+                             qint64 start,
+                             qint64 end,
+                             const QString& language,
+                             qsizetype& stringCount)
+{
+    forEachVersionChild(ctx, view, start, end, QStringLiteral("Version StringFileInfo"),
+                        [&](qint64 childPos, qint64 childEnd, const VersionHeaderInfo& header) {
+                            (void)childPos;
+                            const qint64 valueStart = alignUp4(header.afterKey);
+                            QString value;
+                            bool truncated = false;
+                            if (header.type == 1)
+                            {
+                                for (quint32 unitIndex = 0; unitIndex < header.valueLength; ++unitIndex)
+                                {
+                                    const qint64 unitOffset = valueStart + static_cast<qint64>(unitIndex) * 2;
+                                    if (unitOffset + 2 > childEnd)
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    const std::optional<quint16> unit = view.u16(unitOffset);
+                                    if (!unit)
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    value += QChar(static_cast<char16_t>(*unit));
+                                }
+                            }
+                            else if (header.type == 0)
+                            {
+                                for (quint32 byteIndex = 0; byteIndex < header.valueLength; ++byteIndex)
+                                {
+                                    const qint64 byteOffset = valueStart + byteIndex;
+                                    if (byteOffset >= childEnd)
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    const std::optional<quint8> byte = view.u8(byteOffset);
+                                    if (!byte)
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    value += QChar(static_cast<char16_t>(*byte));
+                                }
+                            }
+                            else
+                            {
+                                ctx.note(QStringLiteral("Version string '%1' has unsupported type %2.")
+                                             .arg(header.key)
+                                             .arg(header.type));
+                                return;
+                            }
+                            if (truncated)
+                            {
+                                ctx.note(QStringLiteral("Version string '%1' value is truncated.").arg(header.key));
+                            }
+                            const qsizetype nulIndex = value.indexOf(QChar(u'\0'));
+                            if (nulIndex >= 0)
+                            {
+                                value.truncate(nulIndex);
+                            }
+                            if (header.key.isEmpty())
+                            {
+                                return;
+                            }
+                            if (stringCount >= kMaxVersionStrings)
+                            {
+                                ctx.note(QStringLiteral("Version string count exceeds %1 and was truncated.")
+                                             .arg(kMaxVersionStrings));
+                                return;
+                            }
+                            ctx.info.versionInfo.strings[language][header.key] = value;
+                            ++stringCount;
+                        });
+}
+
+bool parseVersionData(PeContext& ctx, const QByteArray& data)
+{
+    const ByteView view(data);
+    VersionHeaderInfo root;
+    if (!readVersionHeader(view, 0, view.size(), root))
+    {
+        ctx.note(QStringLiteral("Version resource is truncated or malformed (no VS_VERSION_INFO key)."));
+        return false;
+    }
+    if (root.key != QStringLiteral("VS_VERSION_INFO"))
+    {
+        ctx.note(QStringLiteral("Version resource key '%1' is not VS_VERSION_INFO.").arg(root.key));
+        return false;
+    }
+    const qint64 rootLength = root.length != 0 ? root.length : view.size();
+    const qint64 rootEnd = std::min<qint64>(rootLength, view.size());
+    if (rootLength > view.size())
+    {
+        ctx.note(QStringLiteral("Version resource is truncated (declared length exceeds the available data)."));
+    }
+    const qint64 fixedOffset = alignUp4(root.afterKey);
+    constexpr qint64 kFixedFileInfoSize = 52;
+    if (fixedOffset < 0 || fixedOffset + kFixedFileInfoSize > rootEnd || !view.contains(fixedOffset, kFixedFileInfoSize))
+    {
+        ctx.note(QStringLiteral("Version resource VS_FIXEDFILEINFO block is truncated."));
+        return false;
+    }
+    const quint32 signature = view.u32(fixedOffset).value_or(0);
+    if (signature != 0xFEEF04BDu)
+    {
+        ctx.note(QStringLiteral("Version resource VS_FIXEDFILEINFO signature %1 is unexpected.")
+                     .arg(hexText(signature, 8)));
+        return false;
+    }
+    PeVersionInfo& version = ctx.info.versionInfo;
+    version.fileVersionMS = view.u32(fixedOffset + 8).value_or(0);
+    version.fileVersionLS = view.u32(fixedOffset + 12).value_or(0);
+    version.productVersionMS = view.u32(fixedOffset + 16).value_or(0);
+    version.productVersionLS = view.u32(fixedOffset + 20).value_or(0);
+    version.fileFlags = view.u32(fixedOffset + 28).value_or(0);
+    version.fileOS = view.u32(fixedOffset + 32).value_or(0);
+    version.fileType = view.u32(fixedOffset + 36).value_or(0);
+    version.fileSubtype = view.u32(fixedOffset + 40).value_or(0);
+    version.fileDateMS = view.u32(fixedOffset + 44).value_or(0);
+    version.fileDateLS = view.u32(fixedOffset + 48).value_or(0);
+    version.present = true;
+
+    const qint64 valueBytes = root.valueLength >= kFixedFileInfoSize ? root.valueLength : kFixedFileInfoSize;
+    const qint64 childrenStart = alignUp4(fixedOffset + valueBytes);
+    qsizetype stringCount = 0;
+    forEachVersionChild(ctx, view, childrenStart, rootEnd, QStringLiteral("Version info"),
+                        [&](qint64 childPos, qint64 childEnd, const VersionHeaderInfo& header) {
+                            (void)childPos;
+                            const qint64 innerStart = alignUp4(header.afterKey);
+                            if (header.key == QStringLiteral("StringFileInfo"))
+                            {
+                                forEachVersionChild(ctx, view, innerStart, childEnd,
+                                                    QStringLiteral("Version StringFileInfo"),
+                                                    [&](qint64 tablePos, qint64 tableEnd,
+                                                        const VersionHeaderInfo& table) {
+                                                        (void)tablePos;
+                                                        parseVersionStringTable(ctx,
+                                                                                view,
+                                                                                alignUp4(table.afterKey),
+                                                                                tableEnd,
+                                                                                table.key,
+                                                                                stringCount);
+                                                    });
+                            }
+                            else if (header.key == QStringLiteral("VarFileInfo"))
+                            {
+                                forEachVersionChild(ctx, view, innerStart, childEnd,
+                                                    QStringLiteral("Version VarFileInfo"),
+                                                    [&](qint64 varPos, qint64 varEnd,
+                                                        const VersionHeaderInfo& var) {
+                                                        (void)varPos;
+                                                        if (var.key != QStringLiteral("Translation")
+                                                            || !ctx.info.versionInfo.translation.isEmpty())
+                                                        {
+                                                            return;
+                                                        }
+                                                        if (var.valueLength < 4)
+                                                        {
+                                                            return;
+                                                        }
+                                                        const qint64 valueAt = alignUp4(var.afterKey);
+                                                        if (valueAt + 4 > varEnd)
+                                                        {
+                                                            ctx.note(QStringLiteral(
+                                                                "Version Translation value is truncated."));
+                                                            return;
+                                                        }
+                                                        const std::optional<quint32> translation =
+                                                            view.u32(valueAt);
+                                                        if (!translation)
+                                                        {
+                                                            return;
+                                                        }
+                                                        const quint32 languageId = *translation & 0xFFFFu;
+                                                        const quint32 codePage = (*translation >> 16) & 0xFFFFu;
+                                                        ctx.info.versionInfo.translation =
+                                                            QStringLiteral("%1%2").arg(languageId, 4, 16, QLatin1Char('0'))
+                                                                .arg(codePage, 4, 16, QLatin1Char('0'));
+                                                    });
+                            }
+                        });
+    return true;
+}
+
+void parseVersionInfo(PeContext& ctx)
+{
+    for (const PeResourceEntry& entry : ctx.info.resources)
+    {
+        if (entry.type != QStringLiteral("RT_VERSION") && entry.type != QStringLiteral("#16"))
+        {
+            continue;
+        }
+        if (entry.size == 0)
+        {
+            ctx.note(QStringLiteral("Version resource is empty."));
+            continue;
+        }
+        const std::optional<qint64> dataOffset = ctx.rvaToOffset(entry.rva);
+        if (!dataOffset)
+        {
+            ctx.note(QStringLiteral("Version resource data RVA %1 lies outside the file.").arg(hexText(entry.rva, 8)));
+            continue;
+        }
+        if (static_cast<qint64>(entry.size) > kMaxVersionInfoBytes)
+        {
+            ctx.note(QStringLiteral("Version resource exceeds %1 bytes; only the first %2 bytes are parsed.")
+                         .arg(kMaxVersionInfoBytes)
+                         .arg(kMaxVersionInfoBytes));
+        }
+        const qint64 wanted =
+            std::min<qint64>(static_cast<qint64>(entry.size), kMaxVersionInfoBytes);
+        const QByteArray data = ctx.readRange(*dataOffset, wanted);
+        if (data.size() < 6)
+        {
+            ctx.note(QStringLiteral("Version resource data is truncated or unreadable."));
+            continue;
+        }
+        if (parseVersionData(ctx, data))
+        {
+            return;
+        }
     }
 }
 
@@ -1363,6 +1890,21 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
         ctx.note(QStringLiteral("Not a PE file: missing MZ signature."));
         return info;
     }
+    info.dosHeader.present = true;
+    info.dosHeader.lastPageBytes = view.u16(2).value_or(0);
+    info.dosHeader.pagesInFile = view.u16(4).value_or(0);
+    info.dosHeader.relocations = view.u16(6).value_or(0);
+    info.dosHeader.headerParagraphs = view.u16(8).value_or(0);
+    info.dosHeader.minAlloc = view.u16(10).value_or(0);
+    info.dosHeader.maxAlloc = view.u16(12).value_or(0);
+    info.dosHeader.initialSS = view.u16(14).value_or(0);
+    info.dosHeader.initialSP = view.u16(16).value_or(0);
+    info.dosHeader.checksum = view.u16(18).value_or(0);
+    info.dosHeader.initialIP = view.u16(20).value_or(0);
+    info.dosHeader.initialCS = view.u16(22).value_or(0);
+    info.dosHeader.relocTableOffset = view.u16(24).value_or(0);
+    info.dosHeader.overlayNumber = view.u16(26).value_or(0);
+    info.dosHeader.peOffset = view.u32(0x3C).value_or(0);
 
     const std::optional<quint32> peOffset = view.u32(0x3C);
     if (!peOffset)
@@ -1387,6 +1929,14 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
     info.machine = machine.value_or(0);
     info.timestamp = timeStamp.value_or(0);
     info.characteristics = characteristics.value_or(0);
+    info.fileHeader.present = view.contains(ntOffset + 4, 20);
+    info.fileHeader.machine = info.machine;
+    info.fileHeader.numberOfSections = sectionCount.value_or(0);
+    info.fileHeader.timeDateStamp = info.timestamp;
+    info.fileHeader.pointerToSymbolTable = view.u32(ntOffset + 12).value_or(0);
+    info.fileHeader.numberOfSymbols = view.u32(ntOffset + 16).value_or(0);
+    info.fileHeader.sizeOfOptionalHeader = optionalSize.value_or(0);
+    info.fileHeader.characteristics = info.characteristics;
     if (!machine || !sectionCount || !timeStamp || !optionalSize || !characteristics)
     {
         ctx.note(QStringLiteral("PE COFF header is truncated."));
@@ -1427,6 +1977,49 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
             ctx.sizeOfHeaders = view.u32(optionalOffset + 60).value_or(0);
             info.subsystem = view.u16(optionalOffset + 68).value_or(0);
 
+            PeOptionalHeaderInfo& optional = info.optionalHeader;
+            optional.present = true;
+            optional.magic = *optionalMagic;
+            optional.majorLinkerVersion = view.u8(optionalOffset + 2).value_or(0);
+            optional.minorLinkerVersion = view.u8(optionalOffset + 3).value_or(0);
+            optional.sizeOfCode = view.u32(optionalOffset + 4).value_or(0);
+            optional.sizeOfInitializedData = view.u32(optionalOffset + 8).value_or(0);
+            optional.sizeOfUninitializedData = view.u32(optionalOffset + 12).value_or(0);
+            optional.entryPointRva = info.entryPointRva;
+            optional.baseOfCode = view.u32(optionalOffset + 20).value_or(0);
+            optional.baseOfData = is64 ? 0 : view.u32(optionalOffset + 24).value_or(0);
+            optional.imageBase = info.imageBase;
+            optional.sectionAlignment = view.u32(optionalOffset + 32).value_or(0);
+            optional.fileAlignment = view.u32(optionalOffset + 36).value_or(0);
+            optional.majorOperatingSystemVersion = view.u16(optionalOffset + 40).value_or(0);
+            optional.minorOperatingSystemVersion = view.u16(optionalOffset + 42).value_or(0);
+            optional.majorImageVersion = view.u16(optionalOffset + 44).value_or(0);
+            optional.minorImageVersion = view.u16(optionalOffset + 46).value_or(0);
+            optional.majorSubsystemVersion = view.u16(optionalOffset + 48).value_or(0);
+            optional.minorSubsystemVersion = view.u16(optionalOffset + 50).value_or(0);
+            optional.win32VersionValue = view.u32(optionalOffset + 52).value_or(0);
+            optional.sizeOfImage = info.sizeOfImage;
+            optional.sizeOfHeaders = ctx.sizeOfHeaders;
+            optional.checksum = view.u32(optionalOffset + 64).value_or(0);
+            optional.subsystem = info.subsystem;
+            optional.dllCharacteristics = view.u16(optionalOffset + 70).value_or(0);
+            if (is64)
+            {
+                optional.sizeOfStackReserve = view.u64(optionalOffset + 72).value_or(0);
+                optional.sizeOfStackCommit = view.u64(optionalOffset + 80).value_or(0);
+                optional.sizeOfHeapReserve = view.u64(optionalOffset + 88).value_or(0);
+                optional.sizeOfHeapCommit = view.u64(optionalOffset + 96).value_or(0);
+                optional.loaderFlags = view.u32(optionalOffset + 104).value_or(0);
+            }
+            else
+            {
+                optional.sizeOfStackReserve = view.u32(optionalOffset + 72).value_or(0);
+                optional.sizeOfStackCommit = view.u32(optionalOffset + 76).value_or(0);
+                optional.sizeOfHeapReserve = view.u32(optionalOffset + 80).value_or(0);
+                optional.sizeOfHeapCommit = view.u32(optionalOffset + 84).value_or(0);
+                optional.loaderFlags = view.u32(optionalOffset + 88).value_or(0);
+            }
+
             const std::optional<quint32> directoryCount =
                 view.u32(optionalOffset + (is64 ? 108 : 92));
             const qint64 directoriesOffset = optionalOffset + (is64 ? 112 : 96);
@@ -1437,6 +2030,7 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
             else
             {
                 hasDirectories = true;
+                info.optionalHeader.numberOfRvaAndSizes = *directoryCount;
                 const quint32 count = std::min<quint32>(*directoryCount, 16u);
                 const qint64 optionalEnd = optionalOffset + *optionalSize;
                 for (quint32 index = 0; index < count; ++index)
@@ -1455,10 +2049,16 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
                         break;
                     }
                     ctx.directories[index] = DataDirectory{*rva, *size};
+                    PeDataDirectory named;
+                    named.name = dataDirectoryName(index);
+                    named.rva = *rva;
+                    named.size = *size;
+                    info.optionalHeader.dataDirectories.append(std::move(named));
                 }
             }
         }
     }
+    info.dataDirectories = info.optionalHeader.dataDirectories;
     if (hasDirectories)
     {
         const DataDirectory& clr = ctx.directories[14];
@@ -1487,6 +2087,10 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
         section.rawSize = *rawSize;
         section.rawPtr = *rawOffset;
         section.characteristics = *sectionCharacteristics;
+        section.pointerToRelocations = view.u32(base + 24).value_or(0);
+        section.pointerToLineNumbers = view.u32(base + 28).value_or(0);
+        section.numberOfRelocations = view.u16(base + 32).value_or(0);
+        section.numberOfLineNumbers = view.u16(base + 34).value_or(0);
         info.sections.append(std::move(section));
     }
 
@@ -1507,6 +2111,7 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
         if (present(2))
         {
             parseResources(ctx, ctx.directories[2]);
+            parseVersionInfo(ctx);
         }
         if (present(4))
         {
@@ -1527,6 +2132,10 @@ std::expected<PeFileInfo, QString> inspectPeFile(const QString& path)
         if (present(13))
         {
             parseDelayImports(ctx, ctx.directories[13]);
+        }
+        if (present(11))
+        {
+            parseBoundImports(ctx, ctx.directories[11]);
         }
     }
 

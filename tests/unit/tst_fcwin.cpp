@@ -383,6 +383,20 @@ void FcwinTest::peInspectorSystemDll()
     QVERIFY(inspected->isPe);
     QVERIFY(!inspected->sections.isEmpty());
     QVERIFY(!inspected->imports.isEmpty());
+    QVERIFY(inspected->dosHeader.present);
+    QVERIFY(inspected->dosHeader.peOffset > 0);
+    QVERIFY(inspected->fileHeader.present);
+    QCOMPARE(inspected->fileHeader.numberOfSections,
+             static_cast<quint16>(inspected->sections.size()));
+    QVERIFY(inspected->optionalHeader.present);
+    QCOMPARE(inspected->optionalHeader.magic, static_cast<quint16>(0x20B));
+    QVERIFY(!inspected->dataDirectories.isEmpty());
+    QVERIFY(inspected->dataDirectories.size() >= 2);
+    QCOMPARE(inspected->dataDirectories.size(), inspected->optionalHeader.dataDirectories.size());
+    QVERIFY(inspected->dataDirectories.at(1).rva != 0);
+    QVERIFY(inspected->versionInfo.present);
+    QVERIFY(!inspected->versionInfo.strings.isEmpty());
+    QVERIFY(!inspected->exportName.isEmpty());
 }
 
 void FcwinTest::signatureVerificationSystemDll()

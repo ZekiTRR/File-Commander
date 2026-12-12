@@ -1,5 +1,6 @@
 #include "fcui/PanelTabs.h"
 
+#include "fccore/Settings.h"
 #include "fcui/PanelWidget.h"
 
 #include <QApplication>
@@ -187,12 +188,34 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         auto* shortcut = new QShortcut(sequence, m_tabs);
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, handler);
+        return shortcut;
     };
-    addShortcut(QKeySequence(QStringLiteral("Ctrl+T")), [this] {
+    auto* newTabShortcut = addShortcut(QKeySequence(QStringLiteral("Ctrl+T")), [this] {
         const QString path = currentPanel() != nullptr ? currentPanel()->currentPath() : QDir::homePath();
         addTab(path);
     });
-    addShortcut(QKeySequence(QStringLiteral("Ctrl+W")), [this] { closeTab(m_tabs->currentIndex()); });
+    auto* closeTabShortcut =
+        addShortcut(QKeySequence(QStringLiteral("Ctrl+W")), [this] { closeTab(m_tabs->currentIndex()); });
+    const auto applyTabShortcuts = [newTabShortcut, closeTabShortcut] {
+        const auto customSequence = [](const QString& id) {
+            return Settings::instance().value(QStringLiteral("shortcuts/%1").arg(id));
+        };
+        if (const QVariant value = customSequence(QStringLiteral("newTab")); value.isValid())
+        {
+            newTabShortcut->setKey(QKeySequence(value.toString()));
+        }
+        if (const QVariant value = customSequence(QStringLiteral("closeTab")); value.isValid())
+        {
+            closeTabShortcut->setKey(QKeySequence(value.toString()));
+        }
+    };
+    applyTabShortcuts();
+    connect(&Settings::instance(), &Settings::changed, this, [applyTabShortcuts](const QString& key) {
+        if (key.startsWith(QStringLiteral("shortcuts/")))
+        {
+            applyTabShortcuts();
+        }
+    });
     addShortcut(QKeySequence(QStringLiteral("Ctrl+Tab")), [this] {
         if (m_tabs->count() > 1)
         {
