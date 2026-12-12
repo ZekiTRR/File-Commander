@@ -54,6 +54,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QStyle>
 #include <QApplication>
 #include <array>
 #include <QClipboard>
@@ -2704,6 +2705,21 @@ void MainWindow::createViewMenu()
     auto* zoomResetAction = new QAction(tr("Reset Zoom"), this);
     zoomResetAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
     connect(zoomResetAction, &QAction::triggered, this, &MainWindow::zoomReset);
+
+    registerToolbarAction(QStringLiteral("fullScreen"), fullScreenAction);
+    registerToolbarAction(QStringLiteral("compact"), compactAction);
+    registerToolbarAction(QStringLiteral("customizeToolbars"), customizeToolbarsAction);
+    registerToolbarAction(QStringLiteral("fileColors"), fileColorsAction);
+    registerToolbarAction(QStringLiteral("zoomIn"), zoomInAction);
+    registerToolbarAction(QStringLiteral("zoomOut"), zoomOutAction);
+    registerToolbarAction(QStringLiteral("zoomReset"), zoomResetAction);
+    for (const char* id : {"fullScreen", "compact", "customizeToolbars", "fileColors", "zoomIn", "zoomOut", "zoomReset"})
+    {
+        if (QAction* action = m_toolbarActions.value(QString::fromLatin1(id)))
+        {
+            action->setIcon(toolbarActionIcon(QString::fromLatin1(id)));
+        }
+    }
     viewMenu->addAction(zoomInAction);
     viewMenu->addAction(zoomOutAction);
     viewMenu->addAction(zoomResetAction);
@@ -2721,6 +2737,87 @@ void MainWindow::setCompactMode(bool compact)
 void MainWindow::registerToolbarAction(const QString& key, QAction* action)
 {
     m_toolbarActions.insert(key, action);
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setActions(m_toolbarActions);
+    }
+}
+
+QIcon MainWindow::toolbarActionIcon(const QString& id) const
+{
+    QIcon icon = actionIcons::resolvedActionIcon(id);
+    if (!icon.isNull() || style() == nullptr)
+    {
+        return icon;
+    }
+    static const QHash<QString, QStyle::StandardPixmap> standardIcons = {
+        {QStringLiteral("address"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("orientation"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("fourPanes"), QStyle::SP_FileDialogListView},
+        {QStringLiteral("addToCollection"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("toggleViewer"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("driveLeft"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("driveRight"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("newFolder"), QStyle::SP_DirClosedIcon},
+        {QStringLiteral("rename"), QStyle::SP_DialogApplyButton},
+        {QStringLiteral("permanentDelete"), QStyle::SP_TrashIcon},
+        {QStringLiteral("newFile"), QStyle::SP_FileIcon},
+        {QStringLiteral("openWith"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("properties"), QStyle::SP_FileDialogInfoView},
+        {QStringLiteral("selectAll"), QStyle::SP_DialogOkButton},
+        {QStringLiteral("selectMask"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("selectRegex"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("invertSelection"), QStyle::SP_DialogResetButton},
+        {QStringLiteral("find"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("multiRename"), QStyle::SP_DialogApplyButton},
+        {QStringLiteral("createArchive"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("testArchive"), QStyle::SP_DialogOkButton},
+        {QStringLiteral("archiveProperties"), QStyle::SP_FileDialogInfoView},
+        {QStringLiteral("hashDialog"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("export"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("diskAnalyzer"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("compareDirs"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("developerTools"), QStyle::SP_ComputerIcon},
+        {QStringLiteral("diskTools"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("folderIntelligence"), QStyle::SP_DirOpenIcon},
+        {QStringLiteral("sync"), QStyle::SP_BrowserReload},
+        {QStringLiteral("gitHistory"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("perfMonitor"), QStyle::SP_DialogApplyButton},
+        {QStringLiteral("treeExport"), QStyle::SP_FileDialogListView},
+        {QStringLiteral("createSymlink"), QStyle::SP_FileDialogToParent},
+        {QStringLiteral("createJunction"), QStyle::SP_FileDialogToParent},
+        {QStringLiteral("createHardLink"), QStyle::SP_FileDialogToParent},
+        {QStringLiteral("locking"), QStyle::SP_DialogCloseButton},
+        {QStringLiteral("compareFiles"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("undo"), QStyle::SP_ArrowBack},
+        {QStringLiteral("history"), QStyle::SP_FileDialogListView},
+        {QStringLiteral("wipe"), QStyle::SP_TrashIcon},
+        {QStringLiteral("split"), QStyle::SP_DialogDiscardButton},
+        {QStringLiteral("combine"), QStyle::SP_DialogOkButton},
+        {QStringLiteral("streams"), QStyle::SP_FileDialogInfoView},
+        {QStringLiteral("commandPalette"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("copyPath"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("copyNames"), QStyle::SP_FileDialogListView},
+        {QStringLiteral("copyBaseNames"), QStyle::SP_FileDialogListView},
+        {QStringLiteral("pastePath"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("terminal"), QStyle::SP_ComputerIcon},
+        {QStringLiteral("quit"), QStyle::SP_DialogCloseButton},
+        {QStringLiteral("newWindow"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("profiles"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("about"), QStyle::SP_DialogHelpButton},
+        {QStringLiteral("indexFiles"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("folderSizes"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("saveWorkspace"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("fullScreen"), QStyle::SP_DialogOkButton},
+        {QStringLiteral("compact"), QStyle::SP_DialogDiscardButton},
+        {QStringLiteral("customizeToolbars"), QStyle::SP_DialogResetButton},
+        {QStringLiteral("fileColors"), QStyle::SP_DialogApplyButton},
+        {QStringLiteral("zoomIn"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("zoomOut"), QStyle::SP_FileDialogContentsView},
+        {QStringLiteral("zoomReset"), QStyle::SP_BrowserReload},
+    };
+    const auto it = standardIcons.constFind(id);
+    return it != standardIcons.constEnd() ? style()->standardIcon(it.value()) : QIcon{};
 }
 
 void MainWindow::rebuildToolbar()
@@ -3266,12 +3363,72 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("runas"), runAsAdminAction);
     registerToolbarAction(QStringLiteral("shortcut"), shortcutAction);
 
+    // Every other MainWindow action is also available on toolbars (the
+    // Settings "Action Icons" section and the toolbar editors list them).
+    registerToolbarAction(QStringLiteral("address"), addressAction);
+    registerToolbarAction(QStringLiteral("orientation"), orientationAction);
+    registerToolbarAction(QStringLiteral("fourPanes"), m_fourPanesAction);
+    registerToolbarAction(QStringLiteral("addToCollection"), addToCollectionAction);
+    registerToolbarAction(QStringLiteral("toggleViewer"), toggleViewerAction);
+    registerToolbarAction(QStringLiteral("driveLeft"), driveLeftAction);
+    registerToolbarAction(QStringLiteral("driveRight"), driveRightAction);
+    registerToolbarAction(QStringLiteral("newFolder"), newFolderAction);
+    registerToolbarAction(QStringLiteral("rename"), renameAction);
+    registerToolbarAction(QStringLiteral("permanentDelete"), permanentDeleteAction);
+    registerToolbarAction(QStringLiteral("newFile"), newFileAction);
+    registerToolbarAction(QStringLiteral("openWith"), openWithAction);
+    registerToolbarAction(QStringLiteral("properties"), propertiesAction);
+    registerToolbarAction(QStringLiteral("selectAll"), selectAllAction);
+    registerToolbarAction(QStringLiteral("selectMask"), selectMaskAction);
+    registerToolbarAction(QStringLiteral("selectRegex"), selectRegexAction);
+    registerToolbarAction(QStringLiteral("invertSelection"), invertAction);
+    registerToolbarAction(QStringLiteral("find"), findAction);
+    registerToolbarAction(QStringLiteral("multiRename"), multiRenameAction);
+    registerToolbarAction(QStringLiteral("createArchive"), createArchiveAction);
+    registerToolbarAction(QStringLiteral("testArchive"), testArchiveAction);
+    registerToolbarAction(QStringLiteral("archiveProperties"), archivePropertiesAction);
+    registerToolbarAction(QStringLiteral("hashDialog"), hashAction);
+    registerToolbarAction(QStringLiteral("export"), exportAction);
+    registerToolbarAction(QStringLiteral("diskAnalyzer"), diskAnalyzerAction);
+    registerToolbarAction(QStringLiteral("compareDirs"), compareAction);
+    registerToolbarAction(QStringLiteral("developerTools"), developerToolsAction);
+    registerToolbarAction(QStringLiteral("diskTools"), diskToolsAction);
+    registerToolbarAction(QStringLiteral("folderIntelligence"), folderIntelligenceAction);
+    registerToolbarAction(QStringLiteral("sync"), syncAction);
+    registerToolbarAction(QStringLiteral("gitHistory"), gitHistoryAction);
+    registerToolbarAction(QStringLiteral("perfMonitor"), perfMonitorAction);
+    registerToolbarAction(QStringLiteral("treeExport"), treeExportAction);
+    registerToolbarAction(QStringLiteral("createSymlink"), createSymlinkAction);
+    registerToolbarAction(QStringLiteral("createJunction"), createJunctionAction);
+    registerToolbarAction(QStringLiteral("createHardLink"), createHardLinkAction);
+    registerToolbarAction(QStringLiteral("locking"), lockingAction);
+    registerToolbarAction(QStringLiteral("compareFiles"), compareFilesAction);
+    registerToolbarAction(QStringLiteral("undo"), undoAction);
+    registerToolbarAction(QStringLiteral("history"), historyAction);
+    registerToolbarAction(QStringLiteral("wipe"), wipeAction);
+    registerToolbarAction(QStringLiteral("split"), splitAction);
+    registerToolbarAction(QStringLiteral("combine"), combineAction);
+    registerToolbarAction(QStringLiteral("streams"), streamsAction);
+    registerToolbarAction(QStringLiteral("commandPalette"), commandPaletteAction);
+    registerToolbarAction(QStringLiteral("copyPath"), copyPathAction);
+    registerToolbarAction(QStringLiteral("copyNames"), copyNamesAction);
+    registerToolbarAction(QStringLiteral("copyBaseNames"), copyBaseNamesAction);
+    registerToolbarAction(QStringLiteral("pastePath"), pastePathAction);
+    registerToolbarAction(QStringLiteral("terminal"), terminalAction);
+    registerToolbarAction(QStringLiteral("quit"), quitAction);
+    registerToolbarAction(QStringLiteral("newWindow"), newWindowAction);
+    registerToolbarAction(QStringLiteral("profiles"), profilesAction);
+    registerToolbarAction(QStringLiteral("about"), aboutAction);
+    registerToolbarAction(QStringLiteral("indexFiles"), indexFilesAction);
+    registerToolbarAction(QStringLiteral("folderSizes"), folderSizesAction);
+    registerToolbarAction(QStringLiteral("saveWorkspace"), saveWorkspaceAction);
+
     // Distinct icons per toolbar action: Settings overrides win over the
     // built-in line icons (toolbar clones show these unless a button
     // defines its own custom icon).
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
     {
-        it.value()->setIcon(actionIcons::resolvedActionIcon(it.key()));
+        it.value()->setIcon(toolbarActionIcon(it.key()));
     }
 
     // Customizable hotkeys: Settings key "shortcuts/<id>" wins over the
@@ -3645,7 +3802,7 @@ void MainWindow::applySettings()
     // Per-action icon overrides may have changed in Settings.
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
     {
-        it.value()->setIcon(actionIcons::resolvedActionIcon(it.key()));
+        it.value()->setIcon(toolbarActionIcon(it.key()));
     }
 
     // Toolbars were persisted by the Settings dialog (toolbars.xml).

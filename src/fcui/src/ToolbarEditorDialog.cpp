@@ -141,6 +141,14 @@ void ToolbarEditorDialog::buildUi()
     m_iconSizeCombo->addItem(QStringLiteral("48"), 48);
     settingsForm->addRow(tr("Icon size:"), m_iconSizeCombo);
 
+    m_buttonSizeCombo = new QComboBox(settingsBox);
+    m_buttonSizeCombo->addItem(tr("Auto"), 0);
+    for (int size : {20, 24, 28, 32, 40, 48, 64})
+    {
+        m_buttonSizeCombo->addItem(QString::number(size), size);
+    }
+    settingsForm->addRow(tr("Button size:"), m_buttonSizeCombo);
+
     m_textModeCombo = new QComboBox(settingsBox);
     m_textModeCombo->addItem(tr("Icon only"), 0);
     m_textModeCombo->addItem(tr("Beside icon"), 1);
@@ -149,6 +157,17 @@ void ToolbarEditorDialog::buildUi()
 
     m_visibleCheck = new QCheckBox(tr("Visible"), settingsBox);
     settingsForm->addRow(QString(), m_visibleCheck);
+
+    m_breakBeforeCheck = new QCheckBox(tr("New row (stack below previous bar on this edge)"), settingsBox);
+    settingsForm->addRow(QString(), m_breakBeforeCheck);
+    m_flatCheck = new QCheckBox(tr("Flat buttons"), settingsBox);
+    settingsForm->addRow(QString(), m_flatCheck);
+    m_reportErrorsCheck = new QCheckBox(tr("Report launch failures"), settingsBox);
+    settingsForm->addRow(QString(), m_reportErrorsCheck);
+    m_movableCheck = new QCheckBox(tr("Movable (drag to reposition)"), settingsBox);
+    settingsForm->addRow(QString(), m_movableCheck);
+    m_floatableCheck = new QCheckBox(tr("Floatable (detachable palette)"), settingsBox);
+    settingsForm->addRow(QString(), m_floatableCheck);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
     outerLayout->addWidget(buttons);
@@ -163,8 +182,14 @@ void ToolbarEditorDialog::buildUi()
     });
     connect(m_positionCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitSettings(); });
     connect(m_iconSizeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitSettings(); });
+    connect(m_buttonSizeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitSettings(); });
     connect(m_textModeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitSettings(); });
     connect(m_visibleCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
+    connect(m_breakBeforeCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
+    connect(m_flatCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
+    connect(m_reportErrorsCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
+    connect(m_movableCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
+    connect(m_floatableCheck, &QCheckBox::toggled, this, [this](bool) { commitSettings(); });
 
     connect(m_buttonList, &QListWidget::currentRowChanged, this, [this](int row) {
         const int toolbarIndex = currentToolbarIndex();
@@ -181,6 +206,7 @@ void ToolbarEditorDialog::buildUi()
         commitSettings();
         ToolbarDef def;
         def.name = uniqueToolbarName(tr("New Toolbar"));
+        def.breakBefore = true; // new bars stack below the previous one by default
         m_toolbars.append(def);
         m_currentIndex = m_toolbars.size() - 1;
         refreshToolbarList();
@@ -228,6 +254,7 @@ void ToolbarEditorDialog::buildUi()
         commitSettings();
         ToolbarDef copy = m_toolbars.at(index);
         copy.name = uniqueToolbarName(QStringLiteral("%1 %2").arg(copy.name, tr("Copy")));
+        copy.breakBefore = true;
         m_toolbars.insert(index + 1, copy);
         m_currentIndex = index + 1;
         refreshToolbarList();
@@ -278,8 +305,14 @@ void ToolbarEditorDialog::commitSettings()
         def.position = position;
     }
     def.iconSize = m_iconSizeCombo->currentData().toInt();
+    def.buttonSize = m_buttonSizeCombo->currentData().toInt();
     def.textMode = m_textModeCombo->currentData().toInt();
     def.visible = m_visibleCheck->isChecked();
+    def.breakBefore = m_breakBeforeCheck->isChecked();
+    def.flat = m_flatCheck->isChecked();
+    def.reportErrors = m_reportErrorsCheck->isChecked();
+    def.movable = m_movableCheck->isChecked();
+    def.floatable = m_floatableCheck->isChecked();
 }
 
 void ToolbarEditorDialog::loadSettingsForCurrent()
@@ -289,8 +322,14 @@ void ToolbarEditorDialog::loadSettingsForCurrent()
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
     m_positionCombo->setEnabled(hasToolbar);
     m_iconSizeCombo->setEnabled(hasToolbar);
+    m_buttonSizeCombo->setEnabled(hasToolbar);
     m_textModeCombo->setEnabled(hasToolbar);
     m_visibleCheck->setEnabled(hasToolbar);
+    m_breakBeforeCheck->setEnabled(hasToolbar);
+    m_flatCheck->setEnabled(hasToolbar);
+    m_reportErrorsCheck->setEnabled(hasToolbar);
+    m_movableCheck->setEnabled(hasToolbar);
+    m_floatableCheck->setEnabled(hasToolbar);
     m_deleteToolbarButton->setEnabled(hasToolbar);
     m_renameToolbarButton->setEnabled(hasToolbar);
     m_duplicateToolbarButton->setEnabled(hasToolbar);
@@ -298,8 +337,14 @@ void ToolbarEditorDialog::loadSettingsForCurrent()
         const ToolbarDef& def = m_toolbars.at(index);
         setComboData(m_positionCombo, def.position);
         setComboData(m_iconSizeCombo, def.iconSize);
+        setComboData(m_buttonSizeCombo, def.buttonSize);
         setComboData(m_textModeCombo, def.textMode);
         m_visibleCheck->setChecked(def.visible);
+        m_breakBeforeCheck->setChecked(def.breakBefore);
+        m_flatCheck->setChecked(def.flat);
+        m_reportErrorsCheck->setChecked(def.reportErrors);
+        m_movableCheck->setChecked(def.movable);
+        m_floatableCheck->setChecked(def.floatable);
     }
     m_loading = false;
     refreshButtonList();
@@ -359,7 +404,9 @@ QString ToolbarEditorDialog::buttonDisplayText(const ToolbarButtonDef& def) cons
         type = tr("Program");
         break;
     case ToolbarButtonType::Separator:
-        return tr("Separator");
+        return def.separatorStyle == 1 ? tr("Space")
+               : def.separatorStyle == 2 ? tr("Line break")
+                                         : tr("Separator");
     case ToolbarButtonType::Submenu:
         main = !def.label.isEmpty() ? def.label : tr("Submenu");
         type = tr("Submenu");
@@ -665,6 +712,34 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     return true;
 }
 
+bool ToolbarEditorDialog::editSeparatorButton(QWidget* parent, ToolbarButtonDef& def)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(tr("Separator"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* styleCombo = new QComboBox(&dialog);
+    styleCombo->addItem(tr("Line"), 0);
+    styleCombo->addItem(tr("Space (empty gap)"), 1);
+    styleCombo->addItem(tr("Line break (new row below)"), 2);
+    styleCombo->setCurrentIndex(qBound(0, def.separatorStyle, 2));
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Style:"), styleCombo);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    def.type = ToolbarButtonType::Separator;
+    def.separatorStyle = styleCombo->currentData().toInt();
+    return true;
+}
+
 void ToolbarEditorDialog::addActionButton()
 {
     ToolbarButtonDef def;
@@ -718,7 +793,8 @@ void ToolbarEditorDialog::editSelectedButton()
         editSubmenuButton(this, def);
         break;
     case ToolbarButtonType::Separator:
-        return;
+        editSeparatorButton(this, def);
+        break;
     }
     refreshButtonList();
     m_buttonList->setCurrentRow(row);

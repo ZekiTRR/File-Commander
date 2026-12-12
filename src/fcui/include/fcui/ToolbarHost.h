@@ -67,12 +67,13 @@ private:
     [[nodiscard]] QString otherPanelPath() const;
     [[nodiscard]] QStringList selectedPaths() const;
     [[nodiscard]] QString expandPlaceholders(const QString& text) const;
-    void launchProgram(const ToolbarButtonDef& def);
+    void launchProgram(const ToolbarButtonDef& def, bool reportErrors = false);
 
     // Creates one QAction for a non-separator button (owned by parent).
-    [[nodiscard]] QAction* makeButtonAction(const ToolbarButtonDef& def, QObject* parent);
+    [[nodiscard]] QAction* makeButtonAction(const ToolbarButtonDef& def, QObject* parent,
+                                            bool reportErrors = false);
     [[nodiscard]] QMenu* makeSubmenu(const ToolbarButtonDef& def, QObject* parent);
-    void populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons);
+    void populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons, bool reportErrors = false);
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
 
     QHash<QString, QAction*> m_actions;  // borrowed

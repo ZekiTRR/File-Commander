@@ -9,6 +9,7 @@
 
 class QAction;
 class QDockWidget;
+class QIcon;
 class QListWidget;
 class QSplitter;
 class QTimer;
@@ -48,6 +49,7 @@ private:
     void createViewMenu();
     void createOperationsDock();
     void registerToolbarAction(const QString& key, QAction* action);
+    [[nodiscard]] QIcon toolbarActionIcon(const QString& id) const;
     void rebuildToolbar();
     void setCompactMode(bool compact);
     void zoomIn();

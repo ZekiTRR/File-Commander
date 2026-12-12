@@ -136,8 +136,14 @@ private:
     QListWidget* m_settingsButtonList = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarPositionCombo = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarIconSizeCombo = nullptr;    // NOLINT: Qt-parented widget
+    QComboBox* m_toolbarButtonSizeCombo = nullptr;  // NOLINT: Qt-parented widget
     QComboBox* m_toolbarTextModeCombo = nullptr;    // NOLINT: Qt-parented widget
     QCheckBox* m_toolbarVisibleCheck = nullptr;     // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarBreakBeforeCheck = nullptr; // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarFlatCheck = nullptr;        // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarReportErrorsCheck = nullptr; // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarMovableCheck = nullptr;     // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarFloatableCheck = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_deleteToolbarButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_renameToolbarButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_duplicateToolbarButton = nullptr; // NOLINT: Qt-parented widget

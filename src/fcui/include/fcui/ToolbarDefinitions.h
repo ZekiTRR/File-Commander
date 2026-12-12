@@ -24,6 +24,7 @@ struct ToolbarButtonDef
     QString iconPath;       // Optional icon file (png/ico/icl/dll/...); empty = default icon
     int iconIndex = 0;      // Zero-based index into an icon library (icl/dll/exe/ico)
     QString tooltip;
+    int separatorStyle = 0; // Separator only: 0 line, 1 space (divider), 2 line break (new row)
     QList<ToolbarButtonDef> children;  // Submenu: nested buttons
 };
 
@@ -32,8 +33,14 @@ struct ToolbarDef
     QString name;
     QString position = QStringLiteral("top");  // top | bottom | left | right
     int iconSize = 0;                          // 0 = auto (global zoom), else px (16/24/32/48)
+    int buttonSize = 0;                        // 0 = auto, else square button px (20..80)
     int textMode = 0;                          // 0 icon only, 1 beside icon, 2 under icon
     bool visible = true;
+    bool breakBefore = false;   // Start a new row on this edge (stacked bars)
+    bool flat = false;          // Flat buttons (no 3D frame)
+    bool reportErrors = false;  // Report launch/command failures to the user
+    bool movable = false;       // Allow dragging the bar to another position
+    bool floatable = false;     // Allow detaching the bar as a floating palette
     QList<ToolbarButtonDef> buttons;
 };
 
@@ -41,18 +48,22 @@ struct ToolbarDef
 // Double-Commander-style concepts only (button types, dock position,
 // icon size, captions); the XML schema below is our own:
 //
-//   <toolbars>
-//     <toolbar name="Main Toolbar" position="top" iconSize="0" textMode="0" visible="true">
+//   <toolbars version="2">
+//     <toolbar name="Main Toolbar" position="top" iconSize="0" buttonSize="0"
+//              textMode="0" visible="true" breakBefore="false" flat="false"
+//              reportErrors="false" movable="false" floatable="false">
 //       <button type="action" id="copy" label=".." icon=".." tooltip=".."/>
 //       <button type="program" command=".." label=".." icon=".." tooltip="..">
 //         <args><arg>..</arg></args>
 //       </button>
-//       <button type="separator"/>
+//       <button type="separator" style="line|space|break"/>
 //       <button type="submenu" label=".." icon=".." tooltip="..">
 //         ... nested <button> children ...
 //       </button>
 //     </toolbar>
 //   </toolbars>
+// Multiple toolbars on one edge stack as separate rows when breakBefore
+// is set (new bars created in the editors default to breakBefore).
 class ToolbarDefinitions final
 {
 public:

@@ -27,6 +27,31 @@ bool isValidIconSize(int iconSize)
     return iconSize == 0 || iconSize == 16 || iconSize == 24 || iconSize == 32 || iconSize == 48;
 }
 
+bool isValidButtonSize(int buttonSize)
+{
+    return buttonSize == 0 || (buttonSize >= 20 && buttonSize <= 80);
+}
+
+bool parseBoolAttribute(const QXmlStreamReader& reader, const char* name)
+{
+    const QString value = attribute(reader, name);
+    return value == QStringLiteral("true") || value == QStringLiteral("1");
+}
+
+int parseSeparatorStyle(const QXmlStreamReader& reader)
+{
+    const QString style = attribute(reader, "style").toLower();
+    if (style == QStringLiteral("space") || style == QStringLiteral("divider"))
+    {
+        return 1;
+    }
+    if (style == QStringLiteral("break") || style == QStringLiteral("linebreak"))
+    {
+        return 2;
+    }
+    return 0;
+}
+
 int parseIntAttribute(const QXmlStreamReader& reader, const char* name, int fallback)
 {
     bool ok = false;
@@ -34,10 +59,17 @@ int parseIntAttribute(const QXmlStreamReader& reader, const char* name, int fall
     return ok ? value : fallback;
 }
 
+constexpr int kMaxButtonNestingDepth = 32;
+
 // Parses one <button> element (recursively for submenus). The reader must be
 // positioned on the <button> start element and is left after its end element.
-std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader)
+std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader, int depth = 0)
 {
+    if (depth > kMaxButtonNestingDepth)
+    {
+        reader.skipCurrentElement();
+        return std::nullopt;
+    }
     const QString typeName = attribute(reader, "type").toLower();
 
     ToolbarButtonDef def;
@@ -58,6 +90,7 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader)
     def.iconPath = attribute(reader, "icon");
     def.iconIndex = parseIntAttribute(reader, "iconIndex", 0);
     def.tooltip = attribute(reader, "tooltip");
+    def.separatorStyle = parseSeparatorStyle(reader);
 
     if (def.type == ToolbarButtonType::Action) {
         def.id = attribute(reader, "id");
@@ -111,7 +144,7 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader)
             break;
         }
         if (reader.isStartElement() && reader.name() == QStringLiteral("button")) {
-            if (const std::optional<ToolbarButtonDef> child = parseButton(reader)) {
+            if (const std::optional<ToolbarButtonDef> child = parseButton(reader, depth + 1)) {
                 def.children.append(*child);
             }
         } else if (reader.isStartElement()) {
@@ -140,10 +173,17 @@ std::optional<ToolbarDef> parseToolbar(QXmlStreamReader& reader)
     }
     const int iconSize = parseIntAttribute(reader, "iconSize", 0);
     def.iconSize = isValidIconSize(iconSize) ? iconSize : 0;
+    const int buttonSize = parseIntAttribute(reader, "buttonSize", 0);
+    def.buttonSize = isValidButtonSize(buttonSize) ? buttonSize : 0;
     const int textMode = parseIntAttribute(reader, "textMode", 0);
     def.textMode = textMode < 0 ? 0 : (textMode > 2 ? 2 : textMode);
     const QString visible = attribute(reader, "visible");
     def.visible = visible != QStringLiteral("false") && visible != QStringLiteral("0");
+    def.breakBefore = parseBoolAttribute(reader, "breakBefore");
+    def.flat = parseBoolAttribute(reader, "flat");
+    def.reportErrors = parseBoolAttribute(reader, "reportErrors");
+    def.movable = parseBoolAttribute(reader, "movable");
+    def.floatable = parseBoolAttribute(reader, "floatable");
 
     while (reader.readNext() != QXmlStreamReader::EndDocument) {
         if (reader.isEndElement()) {
@@ -201,6 +241,12 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
     if (!def.tooltip.isEmpty()) {
         writer.writeAttribute(QStringLiteral("tooltip"), def.tooltip);
     }
+    if (def.type == ToolbarButtonType::Separator) {
+        const QString styleName = def.separatorStyle == 1 ? QStringLiteral("space")
+                                  : def.separatorStyle == 2 ? QStringLiteral("break")
+                                                            : QStringLiteral("line");
+        writer.writeAttribute(QStringLiteral("style"), styleName);
+    }
 
     if (def.type == ToolbarButtonType::Program && !def.arguments.isEmpty()) {
         writer.writeStartElement(QStringLiteral("args"));
@@ -241,38 +287,56 @@ QString ToolbarDefinitions::filePath()
 
 QList<ToolbarDef> ToolbarDefinitions::load()
 {
-    QFile file(filePath());
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        return {};
-    }
+    const auto parseFile = [](const QString& path) -> std::optional<QList<ToolbarDef>> {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return std::nullopt;
+        }
 
-    QXmlStreamReader reader(&file);
-    QList<ToolbarDef> result;
-    bool sawToolbars = false;
-    while (reader.readNext() != QXmlStreamReader::EndDocument) {
-        if (reader.isStartElement() && reader.name() == QStringLiteral("toolbars")) {
-            sawToolbars = true;
-        } else if (reader.isStartElement() && reader.name() == QStringLiteral("toolbar")) {
-            if (const std::optional<ToolbarDef> toolbar = parseToolbar(reader)) {
-                result.append(*toolbar);
+        QXmlStreamReader reader(&file);
+        QList<ToolbarDef> result;
+        bool sawToolbars = false;
+        while (reader.readNext() != QXmlStreamReader::EndDocument) {
+            if (reader.isStartElement() && reader.name() == QStringLiteral("toolbars")) {
+                sawToolbars = true;
+            } else if (reader.isStartElement() && reader.name() == QStringLiteral("toolbar")) {
+                if (const std::optional<ToolbarDef> toolbar = parseToolbar(reader)) {
+                    result.append(*toolbar);
+                }
+            } else if (reader.isStartElement()) {
+                reader.skipCurrentElement();
             }
-        } else if (reader.isStartElement()) {
-            reader.skipCurrentElement();
+            if (reader.hasError()) {
+                break;
+            }
         }
-        if (reader.hasError()) {
-            break;
-        }
-    }
 
-    if (reader.hasError() || !sawToolbars) {
-        return {};
+        if (reader.hasError() || !sawToolbars) {
+            return std::nullopt;
+        }
+        return result;
+    };
+
+    if (const std::optional<QList<ToolbarDef>> parsed = parseFile(filePath()))
+    {
+        return *parsed;
     }
-    return result;
+    // Fall back to the pre-save backup written by save().
+    if (const std::optional<QList<ToolbarDef>> parsed = parseFile(filePath() + QStringLiteral(".bak")))
+    {
+        return *parsed;
+    }
+    return {};
 }
 
 bool ToolbarDefinitions::save(const QList<ToolbarDef>& defs)
 {
-    QFile file(filePath());
+    // Atomic replace via a temp file in the same directory; the previous
+    // file is kept as toolbars.xml.bak.
+    const QString targetPath = filePath();
+    const QString tempPath = targetPath + QStringLiteral(".tmp");
+    const QString backupPath = targetPath + QStringLiteral(".bak");
+    QFile file(tempPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
         return false;
     }
@@ -281,15 +345,23 @@ bool ToolbarDefinitions::save(const QList<ToolbarDef>& defs)
     writer.setAutoFormatting(true);
     writer.writeStartDocument();
     writer.writeStartElement(QStringLiteral("toolbars"));
+    writer.writeAttribute(QStringLiteral("version"), QStringLiteral("2"));
+    const auto boolText = [](bool value) { return value ? QStringLiteral("true") : QStringLiteral("false"); };
     for (const ToolbarDef& def : defs) {
         writer.writeStartElement(QStringLiteral("toolbar"));
         writer.writeAttribute(QStringLiteral("name"), def.name);
         writer.writeAttribute(QStringLiteral("position"),
                               isValidPosition(def.position) ? def.position : QStringLiteral("top"));
         writer.writeAttribute(QStringLiteral("iconSize"), QString::number(def.iconSize));
+        writer.writeAttribute(QStringLiteral("buttonSize"),
+                              QString::number(isValidButtonSize(def.buttonSize) ? def.buttonSize : 0));
         writer.writeAttribute(QStringLiteral("textMode"), QString::number(def.textMode));
-        writer.writeAttribute(QStringLiteral("visible"),
-                              def.visible ? QStringLiteral("true") : QStringLiteral("false"));
+        writer.writeAttribute(QStringLiteral("visible"), boolText(def.visible));
+        writer.writeAttribute(QStringLiteral("breakBefore"), boolText(def.breakBefore));
+        writer.writeAttribute(QStringLiteral("flat"), boolText(def.flat));
+        writer.writeAttribute(QStringLiteral("reportErrors"), boolText(def.reportErrors));
+        writer.writeAttribute(QStringLiteral("movable"), boolText(def.movable));
+        writer.writeAttribute(QStringLiteral("floatable"), boolText(def.floatable));
         for (const ToolbarButtonDef& button : def.buttons) {
             writeButton(writer, button);
         }
@@ -300,7 +372,26 @@ bool ToolbarDefinitions::save(const QList<ToolbarDef>& defs)
 
     const bool ok = !writer.hasError();
     file.close();
-    return ok;
+    if (!ok)
+    {
+        QFile::remove(tempPath);
+        return false;
+    }
+    QFile::remove(backupPath);
+    const bool hadTarget = QFileInfo::exists(targetPath);
+    if (hadTarget)
+    {
+        QFile::rename(targetPath, backupPath);
+    }
+    if (!QFile::rename(tempPath, targetPath))
+    {
+        if (hadTarget)
+        {
+            QFile::rename(backupPath, targetPath);
+        }
+        return false;
+    }
+    return true;
 }
 
 QList<ToolbarDef> ToolbarDefinitions::defaultMainToolbar()

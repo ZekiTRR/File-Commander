@@ -33,6 +33,7 @@ public:
     static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds);
     static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def);
     static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def);
+    static bool editSeparatorButton(QWidget* parent, ToolbarButtonDef& def);
 
 signals:
     void changed();
@@ -66,8 +67,14 @@ private:
     QListWidget* m_buttonList = nullptr;              // NOLINT: Qt-parented widget
     QComboBox* m_positionCombo = nullptr;             // NOLINT: Qt-parented widget
     QComboBox* m_iconSizeCombo = nullptr;             // NOLINT: Qt-parented widget
+    QComboBox* m_buttonSizeCombo = nullptr;           // NOLINT: Qt-parented widget
     QComboBox* m_textModeCombo = nullptr;             // NOLINT: Qt-parented widget
     QCheckBox* m_visibleCheck = nullptr;              // NOLINT: Qt-parented widget
+    QCheckBox* m_breakBeforeCheck = nullptr;          // NOLINT: Qt-parented widget
+    QCheckBox* m_flatCheck = nullptr;                 // NOLINT: Qt-parented widget
+    QCheckBox* m_reportErrorsCheck = nullptr;         // NOLINT: Qt-parented widget
+    QCheckBox* m_movableCheck = nullptr;              // NOLINT: Qt-parented widget
+    QCheckBox* m_floatableCheck = nullptr;            // NOLINT: Qt-parented widget
     QPushButton* m_deleteToolbarButton = nullptr;     // NOLINT: Qt-parented widget
     QPushButton* m_renameToolbarButton = nullptr;     // NOLINT: Qt-parented widget
     QPushButton* m_duplicateToolbarButton = nullptr;  // NOLINT: Qt-parented widget

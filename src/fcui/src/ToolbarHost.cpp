@@ -9,11 +9,13 @@
 #include <QIcon>
 #include <QMainWindow>
 #include <QMenu>
+#include <QMessageBox>
 #include <QProcess>
 #include <QSet>
 #include <QStatusBar>
 #include <QStyle>
 #include <QToolBar>
+#include <QWidget>
 
 #include <QtCore/qdebug.h>
 
@@ -192,7 +194,7 @@ int ToolbarHost::effectiveIconSize(const ToolbarDef& def) const
     return m_baseIconSize > 0 ? m_baseIconSize : 24;
 }
 
-void ToolbarHost::launchProgram(const ToolbarButtonDef& def)
+void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
 {
     const QString program = expandPlaceholders(def.command).trimmed();
     if (program.isEmpty()) {
@@ -216,10 +218,14 @@ void ToolbarHost::launchProgram(const ToolbarButtonDef& def)
         if (m_window != nullptr && m_window->statusBar() != nullptr) {
             m_window->statusBar()->showMessage(tr("Failed to start \"%1\"").arg(program), 5000);
         }
+        if (reportErrors && m_window != nullptr) {
+            QMessageBox::warning(m_window, tr("Toolbar"),
+                                 tr("Failed to start \"%1\".").arg(program));
+        }
     }
 }
 
-QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* parent)
+QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* parent, bool reportErrors)
 {
     if (def.type == ToolbarButtonType::Separator) {
         return nullptr;
@@ -303,9 +309,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         action->setText(label.isEmpty() ? tr("Program") : label);
         action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
         const QPointer<ToolbarHost> host(this);
-        connect(action, &QAction::triggered, action, [host, def] {
+        connect(action, &QAction::triggered, action, [host, def, reportErrors] {
             if (host != nullptr) {
-                host->launchProgram(def);
+                host->launchProgram(def, reportErrors);
             }
         });
         break;
@@ -343,14 +349,27 @@ QMenu* ToolbarHost::makeSubmenu(const ToolbarButtonDef& def, QObject* parent)
     return menu;
 }
 
-void ToolbarHost::populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons)
+void ToolbarHost::populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons, bool reportErrors)
 {
     for (const ToolbarButtonDef& def : buttons) {
         if (def.type == ToolbarButtonType::Separator) {
-            toolbar->addSeparator();
+            if (def.separatorStyle == 1) {
+                // Space/divider: empty gap instead of a line.
+                auto* spacer = new QWidget(toolbar);
+                if (toolbar->orientation() == Qt::Vertical) {
+                    spacer->setFixedHeight(12);
+                } else {
+                    spacer->setFixedWidth(12);
+                }
+                toolbar->addWidget(spacer);
+            } else {
+                // Line (and line-break, which is split into separate
+                // toolbar rows by rebuildFromDefs before we get here).
+                toolbar->addSeparator();
+            }
             continue;
         }
-        if (QAction* action = makeButtonAction(def, toolbar)) {
+        if (QAction* action = makeButtonAction(def, toolbar, reportErrors)) {
             toolbar->addAction(action);
         }
     }
@@ -373,6 +392,9 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
 {
     for (const QPointer<QToolBar>& toolbarPtr : std::as_const(m_toolbars)) {
         if (toolbarPtr != nullptr) {
+            // Remove any break inserted before this bar first, or orphan
+            // breaks would accumulate across rebuilds.
+            window->removeToolBarBreak(toolbarPtr.data());
             window->removeToolBar(toolbarPtr.data());
             delete toolbarPtr.data();
         }
@@ -380,6 +402,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
     m_toolbars.clear();
 
     QSet<QString> usedObjectNames;
+    QSet<int> edgesWithBars; // Qt::ToolBarArea values (int to keep QSet simple)
     for (int index = 0; index < defs.size(); ++index) {
         const ToolbarDef& def = defs.at(index);
         if (!def.visible) {
@@ -387,29 +410,73 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         }
 
         const QString displayName = def.name.trimmed().isEmpty() ? tr("Toolbar %1").arg(index + 1) : def.name;
-        QString objectName = QStringLiteral("userToolbar_") + sanitizedObjectNameBase(def.name, index + 1);
-        const QString uniqueBase = objectName;
-        int suffix = 2;
-        while (usedObjectNames.contains(objectName)) {
-            objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
-        }
-        usedObjectNames.insert(objectName);
-
         const Qt::ToolBarArea area = dockAreaFor(def.position);
-        auto* toolbar = new QToolBar(displayName, window);
-        toolbar->setObjectName(objectName);
-        toolbar->setMovable(false);
-        toolbar->setFloatable(false);
-        toolbar->setAllowedAreas(area);
-        if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
-            toolbar->setOrientation(Qt::Vertical);
+
+        // Split the button list into rows at line-break separators; each
+        // row becomes its own QToolBar stacked below the previous one.
+        QList<QList<ToolbarButtonDef>> segments;
+        QList<ToolbarButtonDef> current;
+        for (const ToolbarButtonDef& button : def.buttons) {
+            if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 2) {
+                segments.append(current);
+                current.clear();
+            } else {
+                current.append(button);
+            }
         }
-        const int pixels = effectiveIconSize(def);
-        toolbar->setIconSize(QSize(pixels, pixels));
-        toolbar->setToolButtonStyle(toolButtonStyleFor(def.textMode));
-        populateToolbar(toolbar, def.buttons);
-        window->addToolBar(area, toolbar);
-        m_toolbars.append(toolbar);
+        segments.append(current);
+
+        for (int segmentIndex = 0; segmentIndex < segments.size(); ++segmentIndex) {
+            const QList<ToolbarButtonDef>& segment = segments.at(segmentIndex);
+            if (segment.isEmpty()) {
+                continue;
+            }
+
+            QString objectName = QStringLiteral("userToolbar_") + sanitizedObjectNameBase(def.name, index + 1);
+            if (segments.size() > 1) {
+                objectName += QStringLiteral("_seg%1").arg(segmentIndex + 1);
+            }
+            const QString uniqueBase = objectName;
+            int suffix = 2;
+            while (usedObjectNames.contains(objectName)) {
+                objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
+            }
+            usedObjectNames.insert(objectName);
+
+            auto* toolbar = new QToolBar(displayName, window);
+            toolbar->setObjectName(objectName);
+            toolbar->setMovable(def.movable || def.floatable);
+            toolbar->setFloatable(def.floatable);
+            toolbar->setAllowedAreas(area);
+            if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
+                toolbar->setOrientation(Qt::Vertical);
+            }
+            const int pixels = effectiveIconSize(def);
+            toolbar->setIconSize(QSize(pixels, pixels));
+            toolbar->setToolButtonStyle(toolButtonStyleFor(def.textMode));
+            if (def.flat) {
+                toolbar->setStyleSheet(
+                    QStringLiteral("QToolButton { border: none; background: transparent; }"
+                                   "QToolButton:pressed { background: rgba(128,128,128,55); }"));
+            }
+            populateToolbar(toolbar, segment, def.reportErrors);
+            if (def.buttonSize > 0 && def.textMode == 0) {
+                for (QAction* action : toolbar->actions()) {
+                    if (QWidget* widget = toolbar->widgetForAction(action)) {
+                        widget->setFixedSize(def.buttonSize, def.buttonSize);
+                    }
+                }
+            }
+
+            const bool needBreak =
+                segmentIndex > 0 || (def.breakBefore && edgesWithBars.contains(static_cast<int>(area)));
+            if (needBreak) {
+                window->addToolBarBreak(area);
+            }
+            window->addToolBar(area, toolbar);
+            edgesWithBars.insert(static_cast<int>(area));
+            m_toolbars.append(toolbar);
+        }
     }
 }
 

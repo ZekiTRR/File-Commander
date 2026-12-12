@@ -122,7 +122,9 @@ QString settingsButtonText(const ToolbarButtonDef& def)
         type = QStringLiteral("Program");
         break;
     case ToolbarButtonType::Separator:
-        return QStringLiteral("Separator");
+        return def.separatorStyle == 1 ? QStringLiteral("Space")
+               : def.separatorStyle == 2 ? QStringLiteral("Line break")
+                                         : QStringLiteral("Separator");
     case ToolbarButtonType::Submenu:
         main = !def.label.isEmpty() ? def.label : QStringLiteral("Submenu");
         type = QStringLiteral("Submenu");
@@ -457,10 +459,28 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     auto* toolbarSettingsBox = new QGroupBox(tr("Toolbar Settings"), this);
     auto* toolbarSettingsForm = new QFormLayout(toolbarSettingsBox);
+    m_toolbarButtonSizeCombo = new QComboBox(this);
+    m_toolbarButtonSizeCombo->addItem(tr("Auto"), 0);
+    for (int size : {20, 24, 28, 32, 40, 48, 64})
+    {
+        m_toolbarButtonSizeCombo->addItem(QString::number(size), size);
+    }
+    m_toolbarBreakBeforeCheck = new QCheckBox(tr("New row (stack below previous bar on this edge)"), this);
+    m_toolbarFlatCheck = new QCheckBox(tr("Flat buttons"), this);
+    m_toolbarReportErrorsCheck = new QCheckBox(tr("Report launch failures"), this);
+    m_toolbarMovableCheck = new QCheckBox(tr("Movable (drag to reposition)"), this);
+    m_toolbarFloatableCheck = new QCheckBox(tr("Floatable (detachable palette)"), this);
+
     toolbarSettingsForm->addRow(tr("Position:"), m_toolbarPositionCombo);
     toolbarSettingsForm->addRow(tr("Icon size:"), m_toolbarIconSizeCombo);
+    toolbarSettingsForm->addRow(tr("Button size:"), m_toolbarButtonSizeCombo);
     toolbarSettingsForm->addRow(tr("Text:"), m_toolbarTextModeCombo);
     toolbarSettingsForm->addRow(QString(), m_toolbarVisibleCheck);
+    toolbarSettingsForm->addRow(QString(), m_toolbarBreakBeforeCheck);
+    toolbarSettingsForm->addRow(QString(), m_toolbarFlatCheck);
+    toolbarSettingsForm->addRow(QString(), m_toolbarReportErrorsCheck);
+    toolbarSettingsForm->addRow(QString(), m_toolbarMovableCheck);
+    toolbarSettingsForm->addRow(QString(), m_toolbarFloatableCheck);
 
     auto* toolbarRightLayout = new QVBoxLayout();
     toolbarRightLayout->addWidget(new QLabel(tr("Buttons:"), this));
@@ -552,8 +572,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     connect(m_toolbarPositionCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
     connect(m_toolbarIconSizeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
+    connect(m_toolbarButtonSizeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
     connect(m_toolbarTextModeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
     connect(m_toolbarVisibleCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_toolbarBreakBeforeCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_toolbarFlatCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_toolbarReportErrorsCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_toolbarMovableCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_toolbarFloatableCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
     connect(m_settingsButtonList, &QListWidget::currentRowChanged, this, [this](int) { updateSettingsButtonActions(); });
     connect(m_settingsButtonList, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem*) { editSelectedSettingsButton(); });
@@ -562,6 +588,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         commitToolbarSettings();
         ToolbarDef def;
         def.name = uniqueSettingsToolbarName(tr("New Toolbar"));
+        def.breakBefore = true; // new bars stack below the previous one by default
         m_toolbars.append(def);
         m_currentSettingsToolbar = m_toolbars.size() - 1;
         refreshSettingsToolbarList();
@@ -616,6 +643,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         commitToolbarSettings();
         ToolbarDef copy = m_toolbars.at(index);
         copy.name = uniqueSettingsToolbarName(QStringLiteral("%1 %2").arg(copy.name, tr("Copy")));
+        copy.breakBefore = true;
         m_toolbars.insert(index + 1, copy);
         m_currentSettingsToolbar = index + 1;
         refreshSettingsToolbarList();
@@ -1185,8 +1213,14 @@ void SettingsDialog::commitToolbarSettings()
         def.position = position;
     }
     def.iconSize = m_toolbarIconSizeCombo->currentData().toInt();
+    def.buttonSize = m_toolbarButtonSizeCombo->currentData().toInt();
     def.textMode = m_toolbarTextModeCombo->currentData().toInt();
     def.visible = m_toolbarVisibleCheck->isChecked();
+    def.breakBefore = m_toolbarBreakBeforeCheck->isChecked();
+    def.flat = m_toolbarFlatCheck->isChecked();
+    def.reportErrors = m_toolbarReportErrorsCheck->isChecked();
+    def.movable = m_toolbarMovableCheck->isChecked();
+    def.floatable = m_toolbarFloatableCheck->isChecked();
 }
 
 void SettingsDialog::loadToolbarSettingsForCurrent()
@@ -1196,8 +1230,14 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
     m_toolbarPositionCombo->setEnabled(hasToolbar);
     m_toolbarIconSizeCombo->setEnabled(hasToolbar);
+    m_toolbarButtonSizeCombo->setEnabled(hasToolbar);
     m_toolbarTextModeCombo->setEnabled(hasToolbar);
     m_toolbarVisibleCheck->setEnabled(hasToolbar);
+    m_toolbarBreakBeforeCheck->setEnabled(hasToolbar);
+    m_toolbarFlatCheck->setEnabled(hasToolbar);
+    m_toolbarReportErrorsCheck->setEnabled(hasToolbar);
+    m_toolbarMovableCheck->setEnabled(hasToolbar);
+    m_toolbarFloatableCheck->setEnabled(hasToolbar);
     m_deleteToolbarButton->setEnabled(hasToolbar);
     m_renameToolbarButton->setEnabled(hasToolbar);
     m_duplicateToolbarButton->setEnabled(hasToolbar);
@@ -1206,8 +1246,14 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
         const ToolbarDef& def = m_toolbars.at(index);
         setComboBoxData(m_toolbarPositionCombo, def.position);
         setComboBoxData(m_toolbarIconSizeCombo, def.iconSize);
+        setComboBoxData(m_toolbarButtonSizeCombo, def.buttonSize);
         setComboBoxData(m_toolbarTextModeCombo, def.textMode);
         m_toolbarVisibleCheck->setChecked(def.visible);
+        m_toolbarBreakBeforeCheck->setChecked(def.breakBefore);
+        m_toolbarFlatCheck->setChecked(def.flat);
+        m_toolbarReportErrorsCheck->setChecked(def.reportErrors);
+        m_toolbarMovableCheck->setChecked(def.movable);
+        m_toolbarFloatableCheck->setChecked(def.floatable);
     }
     m_loadingSettingsToolbar = false;
     refreshSettingsButtonList();
@@ -1353,7 +1399,8 @@ void SettingsDialog::editSelectedSettingsButton()
         ToolbarEditorDialog::editSubmenuButton(this, def);
         break;
     case ToolbarButtonType::Separator:
-        return;
+        ToolbarEditorDialog::editSeparatorButton(this, def);
+        break;
     }
     refreshSettingsButtonList();
     m_settingsButtonList->setCurrentRow(row);
