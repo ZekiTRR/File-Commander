@@ -319,7 +319,9 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
     m_rightColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
     m_middleHost = new QWidget(m_outerSplitter);
-    m_middleLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_middleHost);
+    // Side-by-side panels (the default) get a vertical strip; ToolbarHost
+    // re-syncs this direction when the splitter orientation changes.
+    m_middleLayout = new QBoxLayout(QBoxLayout::TopToBottom, m_middleHost);
     m_middleLayout->setContentsMargins(0, 0, 0, 0);
     m_middleLayout->setSpacing(0);
     m_middleHost->setObjectName(QStringLiteral("middleBarHost"));
@@ -418,9 +420,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     }
     restoreSession();
     // The restored splitter state may predate the middle bar (or carry a
-    // stale middle size); re-apply its fixed thickness / zero width.
-    refreshMiddleBar(ToolbarDefinitions::load());
-    fixMiddleSplitter();
+    // stale middle size), and restoreSession() may have changed the
+    // splitter orientation after createActions() synced the middle bar.
+    // Re-sync and rebuild so the middle toolbar orientation/layout match
+    // the actual orientation; this also re-applies the fixed thickness.
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
+                                              && m_outerSplitter->orientation() == Qt::Vertical);
+    }
+    rebuildToolbar();
 
     if (m_primary
         && Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
@@ -3401,6 +3410,15 @@ void MainWindow::loadWorkspace(const QString& name)
             panel->focusView();
         }
     }
+
+    // The workspace may have changed the splitter orientation; resync
+    // the middle bar with it (rebuildToolbar also refreshes its size).
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
+                                              && m_outerSplitter->orientation() == Qt::Vertical);
+    }
+    rebuildToolbar();
 }
 
 void MainWindow::addSelectionToStaging()
@@ -5318,6 +5336,12 @@ void MainWindow::refreshMiddleBar(const QList<ToolbarDef>& defs)
     if (m_middleHost == nullptr || m_middleLayout == nullptr || m_outerSplitter == nullptr)
     {
         return;
+    }
+    // Keep the host layout direction in step with the actual splitter
+    // orientation (restore/loadWorkspace can change it between rebuilds).
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter->orientation() == Qt::Vertical);
     }
     // Mirror ToolbarHost: a visible "middle" def with at least one
     // non-line-break button produces a bar in the middle host. The bar is

@@ -139,6 +139,7 @@ private slots:
     void dcBarImportExportRoundtrip();
     void toolbarRelativePathsResolve();
     void middleBarHostShowsButtons();
+    void middleBarButtonsVisibleInGutter();
     void middleBarMaterializesFromToggle();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
@@ -1802,6 +1803,84 @@ void PanelWidgetTest::middleBarHostShowsButtons()
     QTest::mouseClick(widget, Qt::LeftButton);
     QVERIFY(triggered);
     QCOMPARE(spy.count(), 1);
+}
+
+void PanelWidgetTest::middleBarButtonsVisibleInGutter()
+{
+    // Mirror MainWindow's gutter: a 40px middle host between two panes
+    // in a horizontal splitter, wired via setMiddleBarHost() +
+    // setMiddleBarHorizontal(false) (panels side by side). Unlike
+    // middleBarHostShowsButtons the host is constrained to the real
+    // gutter width, so clipped/squeezed buttons fail here.
+    QMainWindow window;
+    auto* splitter = new QSplitter(Qt::Horizontal, &window);
+    auto* leftPane = new QWidget(splitter);
+    auto* rightPane = new QWidget(splitter);
+    auto* middleHost = new QWidget(splitter);
+    middleHost->setObjectName(QStringLiteral("middleBarHost"));
+    middleHost->setMinimumWidth(40);
+    middleHost->setMinimumHeight(40);
+    auto* middleLayout = new QBoxLayout(QBoxLayout::TopToBottom, middleHost);
+    middleLayout->setContentsMargins(0, 0, 0, 0);
+    middleLayout->setSpacing(0);
+    splitter->addWidget(leftPane);
+    splitter->addWidget(middleHost);
+    splitter->addWidget(rightPane);
+    splitter->setChildrenCollapsible(false);
+    window.setCentralWidget(splitter);
+
+    QHash<QString, QAction*> actions;
+    for (int index = 0; index < 3; ++index)
+    {
+        auto* action = new QAction(QStringLiteral("Middle Gutter Action %1").arg(index + 1), &window);
+        actions.insert(QStringLiteral("testMiddleAction%1").arg(index + 1), action);
+    }
+
+    fc::ToolbarHost host(&window);
+    host.setActions(actions);
+    host.setMiddleBarHost(middleHost, middleLayout);
+    host.setMiddleBarHorizontal(false);
+
+    fc::ToolbarDef def;
+    def.name = QStringLiteral("Middle Bar");
+    def.position = QStringLiteral("middle");
+    for (int index = 0; index < 3; ++index)
+    {
+        fc::ToolbarButtonDef button;
+        button.type = fc::ToolbarButtonType::Action;
+        button.id = QStringLiteral("testMiddleAction%1").arg(index + 1);
+        def.buttons.append(button);
+    }
+
+    host.rebuild(&window, QList<fc::ToolbarDef>{def}, 24);
+    window.resize(800, 600);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    splitter->setSizes({380, 40, 380});
+    QApplication::processEvents();
+
+    QVERIFY(middleHost->isVisible());
+    QCOMPARE(middleHost->width(), 40);
+    QCOMPARE(middleLayout->direction(), QBoxLayout::TopToBottom);
+
+    QToolBar* toolbar = middleHost->findChild<QToolBar*>();
+    QVERIFY(toolbar != nullptr);
+    QCOMPARE(toolbar->orientation(), Qt::Vertical);
+    QCOMPARE(toolbar->actions().size(), 3);
+
+    int previousTop = -1;
+    for (QAction* action : toolbar->actions())
+    {
+        QWidget* widget = toolbar->widgetForAction(action);
+        QVERIFY(widget != nullptr);
+        QVERIFY(widget->isVisible());
+        QVERIFY(widget->height() > 0);
+        QVERIFY(widget->width() <= middleHost->width());
+        const QRect inHost(widget->mapTo(middleHost, widget->rect().topLeft()), widget->size());
+        QVERIFY(middleHost->rect().contains(inHost));
+        QVERIFY(inHost.top() > previousTop);
+        previousTop = inHost.top();
+    }
 }
 
 void PanelWidgetTest::middleBarMaterializesFromToggle()

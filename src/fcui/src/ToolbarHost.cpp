@@ -13,6 +13,7 @@
 #include <QMainWindow>
 #include <QKeySequence>
 #include <QBoxLayout>
+#include <QSizePolicy>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileIconProvider>
@@ -36,6 +37,14 @@
 
 namespace fc {
 namespace {
+
+// Host-layout direction for the between-panels strip: stacked panels
+// get a horizontal strip (LeftToRight), side-by-side panels a vertical
+// strip (TopToBottom) — matching the middle toolbar's orientation.
+QBoxLayout::Direction middleLayoutDirection(bool horizontal)
+{
+    return horizontal ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
+}
 
 Qt::ToolBarArea dockAreaFor(const QString& position)
 {
@@ -148,7 +157,7 @@ void ToolbarHost::setMiddleBarHost(QWidget* host, QBoxLayout* layout)
     m_middleLayout = layout;
     if (m_middleLayout != nullptr)
     {
-        m_middleLayout->setDirection(m_middleHorizontal ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        m_middleLayout->setDirection(middleLayoutDirection(m_middleHorizontal));
     }
 }
 
@@ -157,7 +166,7 @@ void ToolbarHost::setMiddleBarHorizontal(bool horizontal)
     m_middleHorizontal = horizontal;
     if (m_middleLayout != nullptr)
     {
-        m_middleLayout->setDirection(horizontal ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        m_middleLayout->setDirection(middleLayoutDirection(horizontal));
     }
 }
 
@@ -665,10 +674,23 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             toolbar->setAllowedAreas(isMiddle ? Qt::NoToolBarArea : area);
             if (isMiddle) {
                 toolbar->setOrientation(m_middleHorizontal ? Qt::Horizontal : Qt::Vertical);
+                // Fill the gutter across the strip and take only the
+                // content size along it, so segments stack tightly from
+                // the start instead of being squeezed/clipped by the
+                // host box layout.
+                toolbar->setSizePolicy(m_middleHorizontal
+                                           ? QSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding)
+                                           : QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred));
             } else if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
                 toolbar->setOrientation(Qt::Vertical);
             }
-            const int pixels = effectiveIconSize(def);
+            int pixels = effectiveIconSize(def);
+            if (isMiddle && def.iconSize <= 0) {
+                // The auto size follows the panel icon size (48px by
+                // default), wider than the fixed 40px gutter; keep
+                // auto-sized middle-strip buttons fitting the strip.
+                pixels = qMin(pixels, 24);
+            }
             toolbar->setIconSize(QSize(pixels, pixels));
             toolbar->setToolButtonStyle(toolButtonStyleFor(def.textMode));
             if (def.flat) {
