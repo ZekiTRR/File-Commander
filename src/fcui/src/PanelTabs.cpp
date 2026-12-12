@@ -13,6 +13,10 @@
 #include <QMimeData>
 #include <QColor>
 #include <QColorDialog>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QContextMenuEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -48,6 +52,50 @@ QSet<PanelTabs*>& livePanels()
 bool panelProp(const PanelWidget* panel, const char* name)
 {
     return panel != nullptr && panel->property(name).toBool();
+}
+
+QList<TabGroupDef> loadTabGroups()
+{
+    QList<TabGroupDef> groups;
+    const QJsonDocument document = QJsonDocument::fromJson(
+        Settings::instance().value(QStringLiteral("tabs/groupsV1")).toString().toUtf8());
+    if (document.isArray())
+    {
+        for (const QJsonValue& value : document.array())
+        {
+            const QJsonObject object = value.toObject();
+            const QString name = object.value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+            {
+                groups.append({name, QColor(object.value(QStringLiteral("color")).toString())});
+            }
+        }
+    }
+    return groups;
+}
+
+void saveTabGroups(const QList<TabGroupDef>& groups)
+{
+    QJsonArray array;
+    for (const TabGroupDef& group : groups)
+    {
+        array.append(QJsonObject{{QStringLiteral("name"), group.name},
+                                 {QStringLiteral("color"), group.color.name()}});
+    }
+    Settings::instance().setValue(QStringLiteral("tabs/groupsV1"),
+                                  QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+}
+
+QColor colorOfGroup(const QString& name)
+{
+    for (const TabGroupDef& group : loadTabGroups())
+    {
+        if (group.name.compare(name, Qt::CaseInsensitive) == 0)
+        {
+            return group.color;
+        }
+    }
+    return {};
 }
 
 QIcon makePinIcon()
@@ -147,6 +195,24 @@ protected:
         auto* lockAction = menu.addAction(tr("Lock Tab (prevent navigation)"));
         lockAction->setCheckable(true);
         lockAction->setChecked(m_owner->isTabLocked(index));
+        auto* groupsMenu = menu.addMenu(tr("Tab Group"));
+        const QList<TabGroupDef> groups = PanelTabs::tabGroups();
+        QList<QAction*> groupActions;
+        for (int i = 0; i < groups.size(); ++i)
+        {
+            auto* groupAction = groupsMenu->addAction(groups.at(i).name);
+            groupAction->setCheckable(true);
+            groupAction->setChecked(
+                m_owner->tabGroup(index).compare(groups.at(i).name, Qt::CaseInsensitive) == 0);
+            groupAction->setData(i);
+            groupActions.append(groupAction);
+        }
+        auto* noGroupAction = groupsMenu->addAction(tr("No Group"));
+        noGroupAction->setCheckable(true);
+        noGroupAction->setChecked(m_owner->tabGroup(index).isEmpty());
+        groupsMenu->addSeparator();
+        auto* newGroupAction = groupsMenu->addAction(tr("New Group..."));
+
         auto* colorAction = menu.addAction(tr("Tab Color..."));
         auto* resetColorAction = menu.addAction(tr("Reset Tab Color"));
         resetColorAction->setEnabled(m_owner->tabColor(index).isValid());
@@ -164,6 +230,32 @@ protected:
         else if (chosen == lockAction)
         {
             m_owner->setTabLocked(index, lockAction->isChecked());
+        }
+        else if (chosen == noGroupAction)
+        {
+            m_owner->setTabGroup(index, QString());
+        }
+        else if (chosen == newGroupAction)
+        {
+            const QString name = QInputDialog::getText(this, tr("New Tab Group"), tr("Group name:")).trimmed();
+            if (!name.isEmpty())
+            {
+                const QColor color =
+                    QColorDialog::getColor(QColor(QStringLiteral("#8a8f98")), this, tr("Group Color"));
+                if (color.isValid())
+                {
+                    const TabGroupDef created = PanelTabs::addTabGroup(name, color);
+                    m_owner->setTabGroup(index, created.name);
+                }
+            }
+        }
+        else if (groupActions.contains(chosen))
+        {
+            const int groupIndex = chosen->data().toInt();
+            if (groupIndex >= 0 && groupIndex < groups.size())
+            {
+                m_owner->setTabGroup(index, groups.at(groupIndex).name);
+            }
         }
         else if (chosen == colorAction)
         {
@@ -615,6 +707,60 @@ QColor PanelTabs::tabColor(int index) const
     return QColor(m_tabs->widget(index)->property("fcTabColor").toString());
 }
 
+QList<TabGroupDef> PanelTabs::tabGroups()
+{
+    return loadTabGroups();
+}
+
+TabGroupDef PanelTabs::addTabGroup(const QString& name, const QColor& color)
+{
+    QList<TabGroupDef> groups = loadTabGroups();
+    const QString trimmed = name.trimmed();
+    for (const TabGroupDef& group : groups)
+    {
+        if (group.name.compare(trimmed, Qt::CaseInsensitive) == 0)
+        {
+            return group;
+        }
+    }
+    TabGroupDef created{trimmed, color.isValid() ? color : QColor(QStringLiteral("#8a8f98"))};
+    groups.append(created);
+    saveTabGroups(groups);
+    return created;
+}
+
+void PanelTabs::setTabGroup(int index, const QString& groupName)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget != nullptr)
+    {
+        widget->setProperty("fcTabGroup", groupName.trimmed());
+        updateTabTitle(static_cast<PanelWidget*>(widget));
+    }
+}
+
+QString PanelTabs::tabGroup(int index) const
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    return m_tabs->widget(index)->property("fcTabGroup").toString();
+}
+
+QColor PanelTabs::effectiveTabColor(int index) const
+{
+    const QString group = tabGroup(index);
+    if (!group.isEmpty())
+    {
+        if (const QColor groupColor = colorOfGroup(group); groupColor.isValid())
+        {
+            return groupColor;
+        }
+    }
+    return tabColor(index);
+}
+
 QString PanelTabs::detachTab(int index)
 {
     if (m_tabs->count() <= 1 || index < 0 || index >= m_tabs->count())
@@ -691,7 +837,10 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     m_tabs->setTabIcon(index, panelProp(panel, "fcTabLocked") ? makeLockIcon()
                                 : panelProp(panel, "fcTabPinned") ? makePinIcon()
                                                                    : QIcon());
-    m_tabs->tabBar()->setTabTextColor(index, QColor(panel->property("fcTabColor").toString()));
+    const QString groupName = panel->property("fcTabGroup").toString();
+    const QColor groupColor = groupName.isEmpty() ? QColor() : colorOfGroup(groupName);
+    m_tabs->tabBar()->setTabTextColor(
+        index, groupColor.isValid() ? groupColor : QColor(panel->property("fcTabColor").toString()));
 }
 
 } // namespace fc

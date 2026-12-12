@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QList>
 #include <QWidget>
 
@@ -10,6 +11,13 @@ class QTabWidget;
 class QToolButton;
 
 namespace fc {
+
+struct TabGroupDef
+{
+    QString name;
+    QColor color;
+    bool operator==(const TabGroupDef&) const = default;
+};
 
 class IconService;
 class PanelWidget;
@@ -53,6 +61,14 @@ public:
     [[nodiscard]] bool isTabLocked(int index) const;
     void setTabColor(int index, const QColor& color);
     [[nodiscard]] QColor tabColor(int index) const;
+
+    // Named tab groups (Settings tabs/groupsV1): assigning a group colors
+    // the tab with the group color, overriding any direct tab color.
+    [[nodiscard]] static QList<TabGroupDef> tabGroups();
+    static TabGroupDef addTabGroup(const QString& name, const QColor& color);
+    void setTabGroup(int index, const QString& groupName);
+    [[nodiscard]] QString tabGroup(int index) const;
+    [[nodiscard]] QColor effectiveTabColor(int index) const;
 
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);

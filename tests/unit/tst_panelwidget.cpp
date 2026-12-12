@@ -845,6 +845,18 @@ void PanelWidgetTest::tabPinAndLock()
     QCOMPARE(tabs.tabColor(pinnedIndex).name(), QStringLiteral("#c0392b"));
     tabs.setTabColor(pinnedIndex, QColor());
     QVERIFY(!tabs.tabColor(pinnedIndex).isValid());
+
+    // Named groups: assignment overrides the direct color effectively.
+    fc::Settings::instance().initialize();
+    const QString groupName =
+        QStringLiteral("Group") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    const fc::TabGroupDef created = fc::PanelTabs::addTabGroup(groupName, QColor(QStringLiteral("#2471a3")));
+    QCOMPARE(created.name, groupName);
+    tabs.setTabGroup(pinnedIndex, groupName);
+    QCOMPARE(tabs.tabGroup(pinnedIndex), groupName);
+    QCOMPARE(tabs.effectiveTabColor(pinnedIndex).name(), QStringLiteral("#2471a3"));
+    tabs.setTabGroup(pinnedIndex, QString());
+    QVERIFY(tabs.tabGroup(pinnedIndex).isEmpty());
 }
 
 void PanelWidgetTest::minimizeToTrayHidesInsteadOfClosing()
