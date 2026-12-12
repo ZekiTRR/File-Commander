@@ -19,7 +19,9 @@ class HexEditorView final : public QAbstractScrollArea
 public:
     explicit HexEditorView(QWidget* parent = nullptr);
 
-    void loadFile(const QString& path); // reads whole file; clears edits/undo
+    // Reads the whole file (bounded to 512 MiB; larger files are refused
+    // with lastError set); clears edits/undo.
+    void loadFile(const QString& path);
     // In-memory buffer mode: save() is a no-op returning false unless
     // displayPath is given, in which case it is used as the save path.
     void setData(const QByteArray& bytes, const QString& displayPath = {});

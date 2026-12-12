@@ -1,5 +1,7 @@
 #include "fcui/HexEditorView.h"
 
+#include "fccore/PathUtils.h"
+
 #include <QFile>
 #include <QFontDatabase>
 #include <QKeyEvent>
@@ -13,6 +15,10 @@ namespace fc {
 namespace {
 
 constexpr char hexDigits[] = "0123456789ABCDEF";
+
+// Whole-file loads are bounded: the editor edits an in-memory buffer, so
+// refuse files that cannot reasonably be held (mirrors the archive cap).
+constexpr qint64 maxLoadBytes = 512ll * 1024 * 1024;
 
 // Amber foreground for bytes that differ from the loaded/last-saved buffer.
 const QColor modifiedColor(217, 119, 6);
@@ -88,11 +94,19 @@ void HexEditorView::setReadOnly(bool readOnly)
 
 void HexEditorView::loadFile(const QString& path)
 {
-    QFile file(path);
+    QFile file(toWin32Path(path));
     if (!file.open(QIODevice::ReadOnly))
     {
         resetBuffer({}, {});
         m_lastError = file.errorString();
+        return;
+    }
+    if (file.size() > maxLoadBytes)
+    {
+        resetBuffer({}, {});
+        m_lastError = tr("File is too large for the hex editor (%1 bytes, limit %2)")
+                          .arg(file.size())
+                          .arg(maxLoadBytes);
         return;
     }
     const QByteArray bytes = file.readAll();
@@ -154,7 +168,7 @@ bool HexEditorView::save()
     commitPendingOverwrite();
     cancelPendingNibble();
 
-    QFile file(m_filePath);
+    QFile file(toWin32Path(m_filePath));
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
         m_lastError = file.errorString();
@@ -194,8 +208,8 @@ void HexEditorView::revert()
     QByteArray restored = m_original;
     if (!m_filePath.isEmpty())
     {
-        QFile file(m_filePath);
-        if (file.open(QIODevice::ReadOnly))
+        QFile file(toWin32Path(m_filePath));
+        if (file.open(QIODevice::ReadOnly) && file.size() <= maxLoadBytes)
         {
             const QByteArray fromFile = file.readAll();
             if (file.error() == QFileDevice::NoError)
@@ -212,7 +226,11 @@ void HexEditorView::revert()
         else
         {
             // Fall back to the in-memory original buffer.
-            m_lastError = file.errorString();
+            m_lastError = file.isOpen()
+                              ? tr("File is too large for the hex editor (%1 bytes, limit %2)")
+                                    .arg(file.size())
+                                    .arg(maxLoadBytes)
+                              : file.errorString();
         }
     }
 

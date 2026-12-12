@@ -3,6 +3,7 @@
 #include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/GitGraphLayout.h"
+#include "fcui/HexEditorView.h"
 #include "fcui/SmartWorkspace.h"
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/FileTableModel.h"
@@ -92,6 +93,7 @@ private slots:
     void panelSizesStableOnNavigate();
     void sideButtonsNavigateHistory();
     void failedNavigationRollsBack();
+    void hexEditorRejectsOversizedFile();
     void viewerOpensImageInImageMode();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
@@ -743,6 +745,33 @@ void PanelWidgetTest::failedNavigationRollsBack()
     // A subsequent good navigation still works.
     panel.navigateTo(dirB);
     QVERIFY(QTest::qWaitFor([&panel, &dirB] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
+}
+
+void PanelWidgetTest::hexEditorRejectsOversizedFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString bigPath = temp.path() + QStringLiteral("/big.bin");
+    {
+        QFile big(bigPath);
+        QVERIFY(big.open(QIODevice::WriteOnly));
+        QVERIFY(big.resize(512ll * 1024 * 1024 + 1)); // sparse on NTFS
+    }
+
+    fc::HexEditorView editor;
+    editor.loadFile(bigPath);
+    QVERIFY(editor.data().isEmpty());
+    QVERIFY2(editor.lastError().contains(QStringLiteral("too large")), qPrintable(editor.lastError()));
+
+    const QString smallPath = temp.path() + QStringLiteral("/small.bin");
+    {
+        QFile small(smallPath);
+        QVERIFY(small.open(QIODevice::WriteOnly));
+        QVERIFY(small.write("AB") == 2);
+    }
+    editor.loadFile(smallPath);
+    QCOMPARE(editor.data(), QByteArray("AB"));
+    QVERIFY(editor.lastError().isEmpty());
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()
