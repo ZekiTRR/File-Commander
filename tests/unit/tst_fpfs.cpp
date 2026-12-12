@@ -112,6 +112,7 @@ private slots:
     void misnamedArchiveOpensByContent();
     void openedArchiveDoesNotLockFile();
     void paxLongNameRoundTrip();
+    void udfExtensionIsProbed();
     void isoRockRidge();
     void spannedCabinet();
 };
@@ -449,6 +450,26 @@ void FpfsTest::paxLongNameRoundTrip()
         QCOMPARE(*data, QByteArrayLiteral("long name payload"));
         QVERIFY(provider->verify().has_value());
     }
+}
+
+void FpfsTest::udfExtensionIsProbed()
+{
+    // No fixture generator is available in CI, so assert the routing only:
+    // .udf must be a supported archive extension probed by libarchive,
+    // not rejected up front as an unsupported format.
+    QVERIFY(ArchiveProvider::isSupportedArchive(QStringLiteral("image.udf")));
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString bogus = temp.path() + QStringLiteral("/bogus.udf");
+    QVERIFY(writeTextFile(bogus, QByteArrayLiteral("this is not a UDF image")));
+    const auto opened = ArchiveProvider::open(bogus);
+    // Routing assertion: libarchive probes the file (it may even surface
+    // the bytes as one raw entry); the failure mode being guarded against
+    // is rejection up front as an unsupported extension.
+    const QString errorText = opened.has_value() ? QStringLiteral("opened") : opened.error();
+    QVERIFY2(opened.has_value() || !errorText.contains(QStringLiteral("Unsupported archive format")),
+             qPrintable(errorText));
 }
 
 void FpfsTest::isoRockRidge()

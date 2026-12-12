@@ -70,7 +70,7 @@ bool ArchiveProvider::isSupportedArchive(const QString& filePath)
     return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
            suffix == QStringLiteral("tgz") || suffix == QStringLiteral("xz") || suffix == QStringLiteral("bz2") ||
            suffix == QStringLiteral("lzma") || suffix == QStringLiteral("7z") || suffix == QStringLiteral("iso") ||
-           suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
+           suffix == QStringLiteral("udf") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
@@ -126,10 +126,19 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
         : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)
         : suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz")
             ? detail::openGzArchive(absolutePath)
+        : suffix == QStringLiteral("udf") ? detail::openLibarchiveArchive(absolutePath, password)
         : suffix == QStringLiteral("iso") ? detail::openIsoArchive(absolutePath)
         : suffix == QStringLiteral("cab") ? detail::openCabArchive(absolutePath)
         : suffix == QStringLiteral("rar") ? detail::openRarArchive(absolutePath, password)
                                           : detail::openLibarchiveArchive(absolutePath, password);
+    if (!opened && suffix == QStringLiteral("iso")) {
+        // UDF-only images carry no ISO9660 tree for the native reader;
+        // libarchive probes them (UDF) transparently.
+        auto retry = detail::openLibarchiveArchive(absolutePath, password);
+        if (retry) {
+            opened = std::move(retry);
+        }
+    }
     if (!opened) {
         return std::unexpected(opened.error());
     }
