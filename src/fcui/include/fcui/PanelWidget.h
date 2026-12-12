@@ -97,6 +97,7 @@ public slots:
     void focusAddressBar();
     void showDriveMenu();
     void refreshDrives();
+    void restoreViewMode(int mode);
     void selectByMask(const QString& mask);
     void selectByRegex(const QString& pattern);
     void invertSelection();

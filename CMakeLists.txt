@@ -50,3 +50,8 @@ add_subdirectory(src/fcsearch)
 add_subdirectory(src/fcui)
 add_subdirectory(apps/filecommander)
 add_subdirectory(tests)
+
+option(FC_BUILD_FUZZ "Build ASan parser fuzz harness (tests/fuzz)" OFF)
+if(FC_BUILD_FUZZ)
+    add_subdirectory(tests/fuzz)
+endif()

@@ -1090,6 +1090,20 @@ QString securityText(const win::FileSecurityInfo& security, bool available)
                  .arg(security.daclPresent ? DeveloperToolsDialog::tr("present") : DeveloperToolsDialog::tr("none"),
                       security.daclProtected ? DeveloperToolsDialog::tr(" (protected, inheritance blocked)") : QString{});
     lines << DeveloperToolsDialog::tr("Hard links: %1").arg(security.hardLinkCount);
+    if (!security.hardLinkPaths.isEmpty())
+    {
+        lines << DeveloperToolsDialog::tr("Other hard link paths (%1):")
+                     .arg(security.hardLinkPaths.size());
+        for (const QString& hardLinkPath : security.hardLinkPaths)
+        {
+            lines << QStringLiteral("    %1").arg(hardLinkPath);
+        }
+    }
+    else if (security.hardLinkCount > 1)
+    {
+        lines << DeveloperToolsDialog::tr("Other hard link paths: (unavailable, %1 links total)")
+                     .arg(security.hardLinkCount);
+    }
     if (!security.fileIdHex.isEmpty())
     {
         lines << DeveloperToolsDialog::tr("File ID:    %1").arg(security.fileIdHex);
@@ -1109,6 +1123,20 @@ QString securityText(const win::FileSecurityInfo& security, bool available)
     lines << QString();
     lines << DeveloperToolsDialog::tr("Access control entries (%1)").arg(security.dacl.size());
     for (const win::AceInfo& ace : security.dacl)
+    {
+        lines << QStringLiteral("    %1 %2: %3%4")
+                     .arg(ace.type, ace.principal, ace.rights,
+                          ace.inherited ? DeveloperToolsDialog::tr(" (inherited)") : QString{});
+    }
+    lines << QString();
+    lines << DeveloperToolsDialog::tr("SACL:   %1%2")
+                 .arg(security.saclPresent ? DeveloperToolsDialog::tr("present")
+                                           : DeveloperToolsDialog::tr("none"),
+                      security.saclProtected
+                          ? DeveloperToolsDialog::tr(" (protected, inheritance blocked)")
+                          : QString{});
+    lines << DeveloperToolsDialog::tr("System audit control entries (%1)").arg(security.sacl.size());
+    for (const win::AceInfo& ace : security.sacl)
     {
         lines << QStringLiteral("    %1 %2: %3%4")
                      .arg(ace.type, ace.principal, ace.rights,

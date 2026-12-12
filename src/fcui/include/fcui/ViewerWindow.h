@@ -2,7 +2,9 @@
 
 #include <QByteArray>
 #include <QImage>
+#include <QList>
 #include <QMainWindow>
+#include <QPair>
 #include <QString>
 
 class QCloseEvent;
@@ -11,14 +13,15 @@ class QLabel;
 class QPlainTextEdit;
 class QPushButton;
 class QStackedWidget;
+class QTabWidget;
 
 namespace fc {
 
 class HexEditorView;
 
-// Internal viewer for text, hex, images, PE details and file info. Files are
-// read (and analysed for the PE/Info pages) asynchronously on a worker;
-// nothing blocks the UI thread.
+// Internal viewer for text, hex, images and PE details (with file info on
+// the PE page's final "Info" sub-tab). Files are read (and analysed for the
+// PE page) asynchronously on a worker; nothing blocks the UI thread.
 class ViewerWindow final : public QMainWindow
 {
     Q_OBJECT
@@ -38,11 +41,15 @@ private:
         Hex = 1,
         Image = 2,
         Pe = 3,
-        Info = 4,
     };
 
     void load();
-    void applyContent(const QByteArray& content, const QString& peReport, const QString& infoReport);
+    void applyContent(const QByteArray& content, const QList<QPair<QString, QString>>& peSections,
+                      const QString& infoReport);
+    // Fills the PE sub-tab editors from titled sections (in the order
+    // returned by peReportSections(), matched by title; missing sections
+    // stay empty) and the final Info sub-tab from infoReport.
+    void applyPeSections(const QList<QPair<QString, QString>>& peSections, const QString& infoReport);
     void setMode(Mode mode);
     // Warns, creates a .bak backup, then asks the editor to save.
     // Returns true when the buffer matches the file afterwards.
@@ -53,8 +60,10 @@ private:
     QPlainTextEdit* m_text = nullptr;
     HexEditorView* m_hexEditor = nullptr;
     QWidget* m_imagePage = nullptr;
-    QPlainTextEdit* m_peView = nullptr;
-    QPlainTextEdit* m_infoView = nullptr;
+    QWidget* m_pePage = nullptr;
+    QTabWidget* m_peTabs = nullptr;
+    QList<QPlainTextEdit*> m_peSectionEditors;
+    QPlainTextEdit* m_infoEditor = nullptr;
     QComboBox* m_modeCombo = nullptr;
     QPushButton* m_saveButton = nullptr;
     QImage m_imageData;

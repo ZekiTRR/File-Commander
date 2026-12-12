@@ -417,10 +417,44 @@ void FcwinTest::fileSecurityInfoTempFile()
     QVERIFY(temp.isValid());
     const QString path = createTempFile(temp.path(), QStringLiteral("secured.txt"));
     QVERIFY(!path.isEmpty());
+
+    const QString linkPath = QDir(temp.path()).filePath(QStringLiteral("secured-hardlink.txt"));
+    const std::wstring linkWide = QDir::toNativeSeparators(linkPath).toStdWString();
+    const std::wstring targetWide = QDir::toNativeSeparators(path).toStdWString();
+    QVERIFY2(CreateHardLinkW(linkWide.c_str(), targetWide.c_str(), nullptr) != 0,
+             qPrintable(QStringLiteral("CreateHardLinkW failed with Win32 error %1").arg(GetLastError())));
+
     const auto secured = fc::win::fileSecurityInfo(path);
     QVERIFY(secured.has_value());
     QVERIFY(!secured->owner.isEmpty());
-    QVERIFY(secured->hardLinkCount >= 1);
+    QVERIFY(secured->hardLinkCount >= 2);
+
+    // fsutil enumeration must surface the second name but not the queried
+    // path itself.
+    bool foundLinkPath = false;
+    bool foundOriginalPath = false;
+    for (const QString& hardLinkPath : secured->hardLinkPaths)
+    {
+        foundLinkPath = foundLinkPath || samePath(hardLinkPath, linkPath);
+        foundOriginalPath = foundOriginalPath || samePath(hardLinkPath, path);
+    }
+    QVERIFY2(foundLinkPath,
+             qPrintable(QStringLiteral("hardLinkPaths [%1] does not contain link '%2'")
+                             .arg(secured->hardLinkPaths.join(QStringLiteral(", ")), linkPath)));
+    QVERIFY(!foundOriginalPath);
+
+    // SACL fields must exist; their values depend on the default descriptor
+    // and on whether this process holds SeSecurityPrivilege, so only the
+    // types/shape are asserted here.
+    const bool saclPresent = secured->saclPresent;
+    const bool saclProtected = secured->saclProtected;
+    const qsizetype saclCount = secured->sacl.size();
+    QVERIFY(saclCount >= 0);
+    (void)saclPresent;
+    (void)saclProtected;
+
+    forceRemove(linkPath);
+    forceRemove(path);
 }
 
 void FcwinTest::registryProviderRoundtrip()

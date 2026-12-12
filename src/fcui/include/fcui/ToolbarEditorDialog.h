@@ -1,0 +1,78 @@
+#pragma once
+
+#include "fcui/ToolbarDefinitions.h"
+
+#include <QDialog>
+#include <QStringList>
+
+class QCheckBox;
+class QComboBox;
+class QListWidget;
+class QPushButton;
+
+namespace fc {
+
+// Modal editor for toolbars.xml (Double-Commander-style: a list of toolbars
+// on the left, the selected toolbar's buttons on the right, per-toolbar
+// position/icon-size/text-mode/visibility settings). Works on an in-memory
+// copy; nothing is written until Save is pressed, which persists via
+// ToolbarDefinitions::save() and emits changed().
+//
+// The button list shows the selected toolbar's top-level buttons only.
+// Submenu buttons can be created here (empty) but their children are edited
+// by hand in toolbars.xml.
+class ToolbarEditorDialog final : public QDialog
+{
+    Q_OBJECT
+
+public:
+    explicit ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent = nullptr);
+
+signals:
+    void changed();
+
+private:
+    void buildUi();
+    [[nodiscard]] int currentToolbarIndex() const;
+    void commitSettings();
+    void loadSettingsForCurrent();
+    void refreshToolbarList();
+    void refreshButtonList();
+    [[nodiscard]] QString buttonDisplayText(const ToolbarButtonDef& def) const;
+    [[nodiscard]] QString uniqueToolbarName(const QString& wanted) const;
+    void insertButton(const ToolbarButtonDef& def);
+    void addActionButton();
+    void addProgramButton();
+    void addSubmenuButton();
+    void editSelectedButton();
+    void deleteSelectedButton();
+    void moveSelectedButton(int direction);
+    bool saveToFile();
+    bool editActionDef(ToolbarButtonDef& def);
+    bool editProgramDef(ToolbarButtonDef& def);
+
+    QStringList m_knownActionIds;
+    QList<ToolbarDef> m_toolbars;
+    int m_currentIndex = -1;
+    bool m_loading = false;
+
+    QListWidget* m_toolbarList = nullptr;             // NOLINT: Qt-parented widget
+    QListWidget* m_buttonList = nullptr;              // NOLINT: Qt-parented widget
+    QComboBox* m_positionCombo = nullptr;             // NOLINT: Qt-parented widget
+    QComboBox* m_iconSizeCombo = nullptr;             // NOLINT: Qt-parented widget
+    QComboBox* m_textModeCombo = nullptr;             // NOLINT: Qt-parented widget
+    QCheckBox* m_visibleCheck = nullptr;              // NOLINT: Qt-parented widget
+    QPushButton* m_deleteToolbarButton = nullptr;     // NOLINT: Qt-parented widget
+    QPushButton* m_renameToolbarButton = nullptr;     // NOLINT: Qt-parented widget
+    QPushButton* m_duplicateToolbarButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_addActionButton = nullptr;         // NOLINT: Qt-parented widget
+    QPushButton* m_addProgramButton = nullptr;        // NOLINT: Qt-parented widget
+    QPushButton* m_addSeparatorButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_addSubmenuButton = nullptr;        // NOLINT: Qt-parented widget
+    QPushButton* m_editButtonButton = nullptr;        // NOLINT: Qt-parented widget
+    QPushButton* m_deleteButtonButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_moveUpButton = nullptr;            // NOLINT: Qt-parented widget
+    QPushButton* m_moveDownButton = nullptr;          // NOLINT: Qt-parented widget
+};
+
+}  // namespace fc

@@ -22,11 +22,28 @@ struct GitCommitRecord
     bool operator==(const GitCommitRecord&) const = default;
 };
 
+// Number of distinct colors laneColor values rotate through. Painters map a
+// lane color index onto their own fixed palette of this size; values stored
+// in a row are always in [0, gitGraphLaneColorCount) when produced by
+// computeGitGraph.
+inline constexpr int gitGraphLaneColorCount = 10;
+
 // Lane assignment for one commit (see computeGitGraph). `lane` is the column
 // of the commit's dot, `parentLanes` the lanes leaving the dot towards the
 // bottom edge (one per parent, duplicates kept), `incomingLanes` the lanes
 // entering the dot from the top edge (children waiting for this commit) and
 // `throughLanes` the lanes passing straight through the row.
+//
+// The color fields appended below follow lane *identity*, not the column
+// index: `laneColor` is the palette index of this commit's lane and the
+// three parallel lists hold, in the same order as their lane lists, the
+// palette index of each incoming/parent/through lane. A lane keeps its
+// color for its whole life (the first parent inherits the commit lane's
+// color, a parent joining an already-waiting lane takes that lane's color);
+// a brand-new branch tip lane, or a second parent opening the lowest free
+// lane, takes the next unused color from the palette rotation. When a lane
+// ends (its waiting commit is taken by another lane, or a root commit has
+// no parent to inherit it) its color is released for reuse.
 struct GitGraphRow
 {
     int commitIndex = -1;
@@ -35,6 +52,10 @@ struct GitGraphRow
     bool isMerge = false;
     QList<int> incomingLanes;
     QList<int> throughLanes;
+    int laneColor = 0;
+    QList<int> incomingLaneColors;
+    QList<int> parentLaneColors;
+    QList<int> throughLaneColors;
 
     bool operator==(const GitGraphRow&) const = default;
 };

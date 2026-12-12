@@ -22,6 +22,7 @@ struct OperationRequest;
 class PanelTabs;
 class PanelWidget;
 class QuickAccessPanel;
+class ToolbarHost;
 class ViewerWindow;
 
 namespace win {
@@ -136,6 +137,9 @@ private:
     void showLockingProcesses();
     void sendToSelected(const QString& sendToPath);
     void applyHotkeys();
+    void openFolderIntelligence();
+    void customizeToolbars();
+    void saveSmartWorkspace();
 
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
@@ -154,6 +158,8 @@ private:
     QuickAccessPanel* m_quickAccess = nullptr;
     QPointer<win::VolumeWatcher> m_volumeWatcher;
     QTimer* m_volumeRefreshTimer = nullptr;
+    QTimer* m_smartWorkspaceTimer = nullptr;
+    ToolbarHost* m_toolbarHost = nullptr;
     QHash<QString, QAction*> m_hotkeyActions;
     int m_fontZoom = 100;
     int m_wheelZoomAccum = 0;

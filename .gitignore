@@ -1,6 +1,7 @@
 # Root build output only; vendored trees keep sources under their own
 # build/ directories (e.g. third_party/libarchive/build/version).
 /build/
+/fuzz-crashes/
 /out/
 .vs/
 .vscode/

@@ -307,13 +307,13 @@ QString signatureStatusText(win::SignatureStatus status)
 
 } // namespace
 
-QString buildPeReport(const win::PeFileInfo& pe)
+QList<QPair<QString, QString>> peReportSections(const win::PeFileInfo& pe)
 {
     if (!pe.isPe)
     {
         QStringList lines{QStringLiteral("Not a PE file.")};
         appendNotes(lines, pe.notes);
-        return lines.join(u'\n');
+        return {{QStringLiteral("Headers"), lines.join(u'\n')}};
     }
 
     QStringList lines;
@@ -474,6 +474,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Sections
+    const qsizetype sectionsStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Sections (%1)").arg(pe.sections.size());
     if (pe.sections.isEmpty())
@@ -498,6 +499,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Imports
+    const qsizetype importsStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Imports (%1)").arg(pe.imports.size());
     if (pe.imports.isEmpty())
@@ -563,6 +565,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Exports
+    const qsizetype exportsStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Exports (%1)").arg(pe.exports.size());
     lines << QStringLiteral("  DLL name: %1").arg(pe.exportName.isEmpty() ? QStringLiteral("(none)") : pe.exportName);
@@ -596,6 +599,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // TLS
+    const qsizetype tlsRelocationsStart = lines.size();
     lines << QString();
     if (pe.tls.present)
     {
@@ -646,6 +650,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Debug Directory
+    const qsizetype debugStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Debug Directory (%1)").arg(pe.debugEntries.size());
     if (pe.debugEntries.isEmpty())
@@ -675,6 +680,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Resources
+    const qsizetype resourcesStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Resources (%1)").arg(pe.resources.size());
     if (pe.resources.isEmpty())
@@ -700,6 +706,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Version Info
+    const qsizetype versionInfoStart = lines.size();
     lines << QString();
     if (pe.versionInfo.present)
     {
@@ -755,6 +762,7 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     // Certificate
+    const qsizetype certificateStart = lines.size();
     lines << QString();
     lines << QStringLiteral("Certificate");
     if (pe.certificate.present)
@@ -783,7 +791,46 @@ QString buildPeReport(const win::PeFileInfo& pe)
     }
 
     appendNotes(lines, pe.notes);
-    return lines.join(u'\n');
+
+    // The *Start indexes above point at the blank separator line preceding
+    // each section group; sectionText() trims those edge blanks so joining
+    // the sections with a blank line reproduces the previous single-text
+    // output exactly.
+    const auto sectionText = [&lines](qsizetype start, qsizetype end) {
+        qsizetype first = start;
+        qsizetype last = end;
+        while (first < last && lines.at(first).isEmpty())
+        {
+            ++first;
+        }
+        while (last > first && lines.at(last - 1).isEmpty())
+        {
+            --last;
+        }
+        return lines.mid(first, last - first).join(u'\n');
+    };
+
+    return {
+        {QStringLiteral("Headers"), sectionText(0, sectionsStart)},
+        {QStringLiteral("Sections"), sectionText(sectionsStart, importsStart)},
+        {QStringLiteral("Imports"), sectionText(importsStart, exportsStart)},
+        {QStringLiteral("Exports"), sectionText(exportsStart, tlsRelocationsStart)},
+        {QStringLiteral("TLS & Relocations"), sectionText(tlsRelocationsStart, debugStart)},
+        {QStringLiteral("Debug"), sectionText(debugStart, resourcesStart)},
+        {QStringLiteral("Resources"), sectionText(resourcesStart, versionInfoStart)},
+        {QStringLiteral("Version Info"), sectionText(versionInfoStart, certificateStart)},
+        {QStringLiteral("Certificate & Signature"), sectionText(certificateStart, lines.size())},
+    };
+}
+
+QString buildPeReport(const win::PeFileInfo& pe)
+{
+    QStringList sectionTexts;
+    for (const auto& section : peReportSections(pe))
+    {
+        sectionTexts << section.second;
+    }
+    return sectionTexts.join(QStringLiteral("\n\n"));
 }
 
 QString buildInfoReport(const QString& path, const win::FileSecurityInfo* security,
@@ -821,6 +868,19 @@ QString buildInfoReport(const QString& path, const win::FileSecurityInfo* securi
                      .arg(security->daclPresent ? QStringLiteral("present") : QStringLiteral("none"),
                           security->daclProtected ? QStringLiteral(" (protected, inheritance blocked)") : QString{});
         lines << QStringLiteral("  Hard links: %1").arg(security->hardLinkCount);
+        if (!security->hardLinkPaths.isEmpty())
+        {
+            lines << QStringLiteral("  Other hard link paths (%1):").arg(security->hardLinkPaths.size());
+            for (const QString& hardLinkPath : security->hardLinkPaths)
+            {
+                lines << QStringLiteral("    %1").arg(hardLinkPath);
+            }
+        }
+        else if (security->hardLinkCount > 1)
+        {
+            lines << QStringLiteral("  Other hard link paths: (unavailable, %1 links total)")
+                         .arg(security->hardLinkCount);
+        }
         lines << QStringLiteral("  File ID:    %1")
                      .arg(security->fileIdHex.isEmpty() ? QStringLiteral("(unavailable)") : security->fileIdHex);
         lines << QStringLiteral("  Final path: %1")
@@ -844,6 +904,23 @@ QString buildInfoReport(const QString& path, const win::FileSecurityInfo* securi
             lines << QStringLiteral("    (none)");
         }
         for (const win::AceInfo& ace : security->dacl)
+        {
+            lines << QStringLiteral("    %1 %2: %3%4")
+                         .arg(ace.type.isEmpty() ? QStringLiteral("(unknown)") : ace.type,
+                              ace.principal.isEmpty() ? QStringLiteral("(unknown)") : ace.principal, ace.rights,
+                              ace.inherited ? QStringLiteral(" (inherited)") : QString{});
+        }
+        lines << QString();
+        lines << QStringLiteral("  SACL:   %1%2")
+                     .arg(security->saclPresent ? QStringLiteral("present") : QStringLiteral("none"),
+                          security->saclProtected ? QStringLiteral(" (protected, inheritance blocked)")
+                                                  : QString{});
+        lines << QStringLiteral("  System audit control entries (%1)").arg(security->sacl.size());
+        if (security->sacl.isEmpty())
+        {
+            lines << QStringLiteral("    (none)");
+        }
+        for (const win::AceInfo& ace : security->sacl)
         {
             lines << QStringLiteral("    %1 %2: %3%4")
                          .arg(ace.type.isEmpty() ? QStringLiteral("(unknown)") : ace.type,

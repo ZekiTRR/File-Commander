@@ -4,22 +4,31 @@
 #include "fcwin/PeInspector.h"
 #include "fcwin/SignatureVerifier.h"
 
+#include <QList>
 #include <QMap>
+#include <QPair>
 #include <QString>
 
 namespace fc {
 
-// Plain-text PE report for the internal viewer's PE page.
+// Plain-text PE report for the internal viewer's PE page, split into titled
+// sections for the PE sub-tabs.
 //
-// Sections, in order: DOS Header, File Header (COFF), Optional Header
-// (with decoded DLL characteristics), Data Directories, Sections, Imports,
-// Delay-Load Imports, Bound Imports, Exports, TLS, Relocations, Debug
-// Directory, Resources, Version Info and Certificate, followed by any
-// parser notes. A non-PE result (isPe == false) yields a single
-// "Not a PE file." line plus its notes, when present.
+// Sections, in order: "Headers" (DOS Header, File Header (COFF), Optional
+// Header with decoded DLL characteristics, Data Directories), "Sections",
+// "Imports" (normal, delay-load and bound imports), "Exports",
+// "TLS & Relocations", "Debug", "Resources", "Version Info" and
+// "Certificate & Signature" (followed by any parser notes). A non-PE result
+// (isPe == false) yields a single ("Headers", "Not a PE file.") section plus
+// its notes, when present.
+[[nodiscard]] QList<QPair<QString, QString>> peReportSections(const win::PeFileInfo& pe);
+
+// Aggregates peReportSections() into the single plain-text report formerly
+// returned directly: section texts joined by a blank line. Output is
+// unchanged from the previous single-text builder.
 QString buildPeReport(const win::PeFileInfo& pe);
 
-// Plain-text file report for the internal viewer's Info page: hashes,
+// Plain-text file report for the internal viewer's PE "Info" sub-tab: hashes,
 // security descriptor / link metadata, then Authenticode signature state.
 //
 // `security` may be nullptr when that information is unavailable.

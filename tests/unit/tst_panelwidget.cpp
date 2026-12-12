@@ -1,4 +1,6 @@
 #include "fcui/DirectorySizeService.h"
+#include "fcui/GitGraphLayout.h"
+#include "fcui/SmartWorkspace.h"
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
@@ -80,6 +82,8 @@ private slots:
     void sideButtonsNavigateHistory();
     void viewerOpensImageInImageMode();
     void folderSizeServiceToggle();
+    void smartWorkspaceRoundtrip();
+    void gitGraphLanesBasic();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -734,6 +738,81 @@ void PanelWidgetTest::folderSizeServiceToggle()
     service.request(temp.path());
     QVERIFY(QTest::qWaitFor([&service, &temp] { return service.cachedSize(temp.path()).has_value(); }, 5000));
     QCOMPARE(service.cachedSize(temp.path()).value(), 5);
+}
+
+void PanelWidgetTest::smartWorkspaceRoundtrip()
+{
+    fc::WorkspaceSnapshot snapshot;
+    snapshot.geometry = QByteArrayLiteral("geo-bytes");
+    snapshot.splitterState = QByteArrayLiteral("splitter-bytes");
+    snapshot.paneCount = 2;
+    snapshot.activePane = 1;
+    snapshot.fontZoom = 120;
+    snapshot.panes = {
+        fc::WorkspacePaneState{{QStringLiteral("C:/one"), QStringLiteral("C:/two")}, 1, 4},
+        fc::WorkspacePaneState{{QStringLiteral("D:/three")}, 0, 0},
+    };
+
+    const auto restored = fc::SmartWorkspace::fromJson(fc::SmartWorkspace::toJson(snapshot));
+    QVERIFY(restored.has_value());
+    QCOMPARE(restored->paneCount, 2);
+    QCOMPARE(restored->activePane, 1);
+    QCOMPARE(restored->fontZoom, 120);
+    QCOMPARE(restored->geometry, QByteArrayLiteral("geo-bytes"));
+    QCOMPARE(restored->splitterState, QByteArrayLiteral("splitter-bytes"));
+    QCOMPARE(restored->panes.size(), 2);
+    QCOMPARE(restored->panes.at(0).tabPaths, QStringList({QStringLiteral("C:/one"), QStringLiteral("C:/two")}));
+    QCOMPARE(restored->panes.at(0).activeTab, 1);
+    QCOMPARE(restored->panes.at(0).viewMode, 4);
+    QCOMPARE(restored->panes.at(1).tabPaths, QStringList({QStringLiteral("D:/three")}));
+
+    fc::WorkspaceSnapshot wild;
+    wild.paneCount = 99;
+    wild.fontZoom = 9999;
+    const auto clamped = fc::SmartWorkspace::fromJson(fc::SmartWorkspace::toJson(wild));
+    QVERIFY(clamped.has_value());
+    QCOMPARE(clamped->paneCount, 4);
+    QCOMPARE(clamped->fontZoom, 250);
+}
+
+void PanelWidgetTest::gitGraphLanesBasic()
+{
+    const auto record = [](const char* hash, const QStringList& parents) {
+        fc::GitCommitRecord result;
+        result.hash = QString::fromLatin1(hash);
+        result.parents = parents;
+        return result;
+    };
+
+    // Linear history stays in lane 0.
+    const QList<fc::GitCommitRecord> linear = {
+        record("c3", {QStringLiteral("c2")}),
+        record("c2", {QStringLiteral("c1")}),
+        record("c1", {}),
+    };
+    const QList<fc::GitGraphRow> linearRows = fc::computeGitGraph(linear);
+    QCOMPARE(linearRows.size(), 3);
+    QCOMPARE(linearRows.at(2).lane, 0);
+    QCOMPARE(fc::gitGraphWidth(linearRows), 1);
+
+    // Merge: m -> (a, b), both -> base. a keeps lane 0, b opens lane 1,
+    // base is reached in lane 0.
+    const QList<fc::GitCommitRecord> merge = {
+        record("m", {QStringLiteral("a"), QStringLiteral("b")}),
+        record("a", {QStringLiteral("base")}),
+        record("b", {QStringLiteral("base")}),
+        record("base", {}),
+    };
+    const QList<fc::GitGraphRow> rows = fc::computeGitGraph(merge);
+    QCOMPARE(rows.size(), 4);
+    QVERIFY(rows.at(0).isMerge);
+    QCOMPARE(rows.at(0).parentLanes, QList<int>({0, 1}));
+    QCOMPARE(rows.at(1).lane, 0);
+    QCOMPARE(rows.at(2).lane, 1);
+    QCOMPARE(rows.at(3).lane, 0);
+    QCOMPARE(fc::gitGraphWidth(rows), 2);
+    // Lane colors: branch lane differs from main lane and survives to its tip.
+    QVERIFY(rows.at(0).laneColor != rows.at(2).laneColor);
 }
 
 QTEST_MAIN(PanelWidgetTest)

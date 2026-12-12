@@ -1102,6 +1102,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 {
                     updatePreviewForIndex(current);
                 }
+                else if (!Settings::instance()
+                              .value(QLatin1String(settingsKey::previewCommand), QString())
+                              .toString()
+                              .isEmpty())
+                {
+                    // External previewer (qlite/QuickLook) follows the
+                    // current file when its preview window is open; the
+                    // Switch message is a no-op when nothing is previewing.
+                    if (const Entry* entry = current.isValid() ? m_model->entryAt(current) : nullptr;
+                        entry != nullptr && !entry->isDirectory())
+                    {
+                        ExternalPreviewer::switchViaRunningInstance(
+                            joinPath(m_currentPath, m_model->nameView(current).toString()));
+                    }
+                }
             });
 
     auto* addressEscape = new QShortcut(QKeySequence(Qt::Key_Escape), m_pathEdit);
@@ -2689,6 +2704,11 @@ void PanelWidget::populateDrives()
         }
         m_driveCombo->addItem(driveIcon, QStringLiteral("%1 (%2)").arg(label, root), root);
     }
+}
+
+void PanelWidget::restoreViewMode(int mode)
+{
+    setViewMode(mode);
 }
 
 void PanelWidget::refreshDrives()

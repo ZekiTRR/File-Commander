@@ -8,11 +8,16 @@ add_library(fcui STATIC
     include/fcui/DiskAnalyzerDialog.h
     include/fcui/DiskToolsDialog.h
     include/fcui/DeveloperToolsDialog.h
+    include/fcui/FolderIntelligenceDialog.h
     include/fcui/GitGraphLayout.h
     include/fcui/GitHistoryDialog.h
     include/fcui/PeReport.h
     include/fcui/PerfMonitorDialog.h
+    include/fcui/SmartWorkspace.h
     include/fcui/SyncDialog.h
+    include/fcui/ToolbarDefinitions.h
+    include/fcui/ToolbarEditorDialog.h
+    include/fcui/ToolbarHost.h
     include/fcui/TreeExportDialog.h
     include/fcui/ExternalPreviewer.h
     include/fcui/CompareDialog.h
@@ -56,11 +61,16 @@ add_library(fcui STATIC
     src/DiskAnalyzerDialog.cpp
     src/DiskToolsDialog.cpp
     src/DeveloperToolsDialog.cpp
+    src/FolderIntelligenceDialog.cpp
     src/GitGraphLayout.cpp
     src/GitHistoryDialog.cpp
     src/PeReport.cpp
     src/PerfMonitorDialog.cpp
+    src/SmartWorkspace.cpp
     src/SyncDialog.cpp
+    src/ToolbarDefinitions.cpp
+    src/ToolbarEditorDialog.cpp
+    src/ToolbarHost.cpp
     src/TreeExportDialog.cpp
     src/ExternalPreviewer.cpp
     src/CompareDialog.cpp

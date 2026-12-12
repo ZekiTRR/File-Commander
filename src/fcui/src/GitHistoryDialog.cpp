@@ -1,5 +1,7 @@
 #include "fcui/GitHistoryDialog.h"
 
+#include "fccore/Settings.h"
+
 #include <QDir>
 #include <QFontDatabase>
 #include <QHBoxLayout>
@@ -13,10 +15,13 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QSlider>
 #include <QSplitter>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QTableView>
 #include <QVBoxLayout>
+#include <QVariant>
 
 #include <algorithm>
 #include <memory>
@@ -31,8 +36,19 @@ namespace {
 constexpr QChar fieldSeparator = QChar(0x1f);
 constexpr QChar recordSeparator = QChar(0x1e);
 constexpr int maxCommits = 5000;
-constexpr int laneWidth = 18;
+constexpr int baseLaneWidth = 18; // lane width at 100% graph zoom
+constexpr int minGraphZoomPercent = 50;
+constexpr int maxGraphZoomPercent = 200;
+constexpr int defaultGraphZoomPercent = 100;
 constexpr int graphPadding = 6;
+constexpr int maxGraphColumnWidth = 640;
+// Default interactive column widths by GitHistoryModel::Column (graph: 0,
+// recomputed from the lane count and zoom instead).
+constexpr int defaultColumnWidths[] = {0, 90, 170, 160, 420, 220};
+constexpr int defaultColumnWidthCount =
+    static_cast<int>(sizeof(defaultColumnWidths) / sizeof(defaultColumnWidths[0]));
+static_assert(defaultColumnWidthCount == GitHistoryModel::ColumnCount,
+              "defaultColumnWidths must have one entry per column");
 
 QString formatDate(const QDateTime& date)
 {
@@ -48,17 +64,100 @@ QString shortHash(const QString& hash)
     return hash.left(8);
 }
 
-QColor laneColor(int lane)
+// Fixed 10-entry palette indexed by GitGraphRow lane color indices (see
+// GitGraphLayout.h). Indices outside the palette range wrap modulo its size.
+QColor laneColor(int colorIndex)
 {
     static const QColor palette[] = {
-        QColor(QStringLiteral("#e53935")), QColor(QStringLiteral("#1e88e5")),
-        QColor(QStringLiteral("#2e7d32")), QColor(QStringLiteral("#ef6c00")),
-        QColor(QStringLiteral("#8e24aa")), QColor(QStringLiteral("#00897b")),
-        QColor(QStringLiteral("#6d4c41")), QColor(QStringLiteral("#c2185b")),
+        QColor(QStringLiteral("#e53935")), // red
+        QColor(QStringLiteral("#1e88e5")), // blue
+        QColor(QStringLiteral("#43a047")), // green
+        QColor(QStringLiteral("#fb8c00")), // orange
+        QColor(QStringLiteral("#8e24aa")), // purple
+        QColor(QStringLiteral("#00897b")), // teal
+        QColor(QStringLiteral("#6d4c41")), // brown
+        QColor(QStringLiteral("#c2185b")), // pink
+        QColor(QStringLiteral("#3949ab")), // indigo
+        QColor(QStringLiteral("#9e9d24")), // olive
     };
     constexpr int count = static_cast<int>(sizeof(palette) / sizeof(palette[0]));
-    const int index = ((lane % count) + count) % count;
+    static_assert(count == gitGraphLaneColorCount, "palette must match gitGraphLaneColorCount");
+    const int index = ((colorIndex % count) + count) % count;
     return palette[index];
+}
+
+// Color for one lane of a row: the palette index recorded for it, or (for
+// rows built without parallel color lists) the lane/column index itself.
+QColor laneColorFor(const QList<int>& colors, qsizetype position, int fallbackLane)
+{
+    if (position >= 0 && position < colors.size())
+    {
+        const int colorIndex = colors.at(position);
+        if (colorIndex >= 0 && colorIndex < gitGraphLaneColorCount)
+        {
+            return laneColor(colorIndex);
+        }
+    }
+    return laneColor(fallbackLane);
+}
+
+QColor laneColorForRow(int colorIndex, int fallbackLane)
+{
+    return colorIndex >= 0 && colorIndex < gitGraphLaneColorCount ? laneColor(colorIndex)
+                                                                  : laneColor(fallbackLane);
+}
+
+int lanePixelWidthForZoom(int zoomPercent)
+{
+    const int percent = std::clamp(zoomPercent, minGraphZoomPercent, maxGraphZoomPercent);
+    return std::max(8, (baseLaneWidth * percent + 50) / 100);
+}
+
+int graphColumnWidthFor(int laneCount, int lanePixelWidth)
+{
+    const int lanes = std::max(1, laneCount);
+    const int width = lanes * std::max(8, lanePixelWidth) + 2 * graphPadding;
+    return std::min(maxGraphColumnWidth, std::max(36, width));
+}
+
+// Reads persisted column widths. Primary format is a QVariantList of ints
+// (as written by saveColumnWidths); a single comma-separated string (which
+// is how QSettings' INI format may surface a list) is accepted as well.
+// Entry positions are preserved (unparseable entries become 0) so a
+// malformed entry cannot shift the remaining columns; callers skip
+// non-positive widths.
+QList<int> parsePersistedWidths(const QVariant& stored)
+{
+    QList<int> widths;
+    const auto appendText = [&widths](const QString& text) {
+        const QStringList parts = text.split(u',', Qt::KeepEmptyParts);
+        widths.clear();
+        widths.reserve(parts.size());
+        for (const QString& part : parts)
+        {
+            widths.append(part.trimmed().toInt());
+        }
+    };
+
+    const QVariantList list = stored.toList();
+    widths.reserve(list.size());
+    for (const QVariant& entry : list)
+    {
+        widths.append(entry.toInt());
+    }
+    if (widths.size() == 1 && list.first().toString().contains(u','))
+    {
+        appendText(list.first().toString());
+    }
+    else if (widths.isEmpty())
+    {
+        const QString text = stored.toString();
+        if (text.contains(u','))
+        {
+            appendText(text);
+        }
+    }
+    return widths;
 }
 
 QList<GitCommitRecord> parseLogOutput(const QString& output)
@@ -294,6 +393,16 @@ GitGraphDelegate::GitGraphDelegate(QObject* parent)
 {
 }
 
+void GitGraphDelegate::setLanePixelWidth(int width)
+{
+    m_lanePixelWidth = std::clamp(width, 8, 2 * baseLaneWidth);
+}
+
+int GitGraphDelegate::lanePixelWidth() const
+{
+    return m_lanePixelWidth;
+}
+
 void GitGraphDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const
 {
     const auto* model = qobject_cast<const GitHistoryModel*>(index.model());
@@ -307,7 +416,10 @@ void GitGraphDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
     const QRect rect = option.rect;
     const int centerY = rect.top() + rect.height() / 2;
-    const auto xForLane = [&rect](int lane) { return rect.left() + graphPadding + lane * laneWidth + laneWidth / 2; };
+    const int laneWidthPx = std::max(8, m_lanePixelWidth);
+    const auto xForLane = [&rect, laneWidthPx](int lane) {
+        return rect.left() + graphPadding + lane * laneWidthPx + laneWidthPx / 2;
+    };
     const int nodeX = xForLane(row->lane);
 
     painter->save();
@@ -325,58 +437,99 @@ void GitGraphDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     }
     painter->setClipRect(rect);
 
-    const auto drawEdge = [painter, centerY](int fromX, int fromY, int toX, int toY, const QColor& color) {
+    const qreal edgeWidth = std::clamp(laneWidthPx / 9.0, 1.0, 2.5);
+    const auto edgePen = [edgeWidth](const QColor& color) {
+        QPen pen(color, edgeWidth);
+        pen.setCapStyle(Qt::RoundCap);
+        pen.setJoinStyle(Qt::RoundJoin);
+        return pen;
+    };
+    // Corner from a lane at the top edge into the dot: leaves the lane
+    // vertically, then bends into the dot at its centre height.
+    const auto drawIncomingEdge = [painter, centerY, &edgePen](int laneX, int topY, int dotX, const QColor& color) {
         QPainterPath path;
-        path.moveTo(fromX, fromY);
-        path.quadTo(fromX, centerY, toX, toY);
-        painter->setPen(QPen(color, 2));
+        path.moveTo(laneX, topY);
+        path.quadTo(laneX, centerY, dotX, centerY);
+        painter->setPen(edgePen(color));
+        painter->drawPath(path);
+    };
+    // Corner leaving the dot towards a parent lane: leaves the dot
+    // horizontally towards the parent lane, then bends vertical and reaches
+    // the bottom edge inside the parent lane.
+    const auto drawOutgoingEdge = [painter, centerY, &edgePen](int dotX, int laneX, int bottomY,
+                                                              const QColor& color) {
+        QPainterPath path;
+        path.moveTo(dotX, centerY);
+        path.quadTo(laneX, centerY, laneX, bottomY);
+        painter->setPen(edgePen(color));
         painter->drawPath(path);
     };
 
-    // Lanes passing straight through this row.
-    for (const int lane : row->throughLanes)
+    // Passing-through lanes first, behind edges and dots.
+    for (qsizetype i = 0; i < row->throughLanes.size(); ++i)
     {
-        painter->setPen(QPen(laneColor(lane), 2));
+        const int lane = row->throughLanes.at(i);
+        painter->setPen(edgePen(laneColorFor(row->throughLaneColors, i, lane)));
         painter->drawLine(xForLane(lane), rect.top(), xForLane(lane), rect.bottom());
     }
     // Edges coming from children at the top edge into the dot.
-    for (const int lane : row->incomingLanes)
+    for (qsizetype i = 0; i < row->incomingLanes.size(); ++i)
     {
+        const int lane = row->incomingLanes.at(i);
+        const QColor color = laneColorFor(row->incomingLaneColors, i, lane);
         if (lane == row->lane)
         {
-            painter->setPen(QPen(laneColor(lane), 2));
+            painter->setPen(edgePen(color));
             painter->drawLine(xForLane(lane), rect.top(), nodeX, centerY);
         }
         else
         {
-            drawEdge(xForLane(lane), rect.top(), nodeX, centerY, laneColor(lane));
+            drawIncomingEdge(xForLane(lane), rect.top(), nodeX, color);
         }
     }
     // Edges leaving the dot towards the bottom edge, one per parent lane.
-    for (const int lane : row->parentLanes)
+    for (qsizetype i = 0; i < row->parentLanes.size(); ++i)
     {
+        const int lane = row->parentLanes.at(i);
+        const QColor color = laneColorFor(row->parentLaneColors, i, lane);
         if (lane == row->lane)
         {
-            painter->setPen(QPen(laneColor(lane), 2));
+            painter->setPen(edgePen(color));
             painter->drawLine(nodeX, centerY, xForLane(lane), rect.bottom());
         }
         else
         {
-            drawEdge(nodeX, centerY, xForLane(lane), rect.bottom(), laneColor(lane));
+            drawOutgoingEdge(nodeX, xForLane(lane), rect.bottom(), color);
         }
     }
 
-    // The commit dot: small for merges, with a hollow centre at HEAD.
-    const QColor color = laneColor(row->lane);
-    const int radius = row->isMerge ? 4 : 6;
+    // The commit dot: small for merges. HEAD gets an outer ring plus a
+    // hollow centre; other decorated commits (branch/tag tips, whose names
+    // are listed in the Refs column) get a lighter outer ring.
+    const QColor color = laneColorForRow(row->laneColor, row->lane);
+    const auto scaledRadius = [laneWidthPx](int baseRadius, int minimum) {
+        return std::clamp((baseRadius * laneWidthPx + baseLaneWidth / 2) / baseLaneWidth, minimum, 10);
+    };
+    const int radius = row->isMerge ? scaledRadius(4, 2) : scaledRadius(6, 3);
+    const bool isHead = commit != nullptr && commit->decorations.contains(QStringLiteral("HEAD"));
+    const bool hasDecorations = commit != nullptr && !commit->decorations.trimmed().isEmpty();
     painter->setPen(QPen(color.darker(130), 1));
     painter->setBrush(color);
     painter->drawEllipse(QPoint(nodeX, centerY), radius, radius);
-    if (commit != nullptr && commit->decorations.contains(QStringLiteral("HEAD")))
+    if (isHead)
     {
+        painter->setPen(QPen(color.darker(150), std::max<qreal>(1.5, edgeWidth)));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawEllipse(QPoint(nodeX, centerY), radius + 3, radius + 3);
         painter->setPen(Qt::NoPen);
         painter->setBrush(option.palette.color(QPalette::Base));
-        painter->drawEllipse(QPoint(nodeX, centerY), 2, 2);
+        painter->drawEllipse(QPoint(nodeX, centerY), std::max(1, radius / 3), std::max(1, radius / 3));
+    }
+    else if (hasDecorations)
+    {
+        painter->setPen(QPen(color.darker(120), 1.5));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawEllipse(QPoint(nodeX, centerY), radius + 2, radius + 2);
     }
 
     painter->restore();
@@ -387,8 +540,7 @@ QSize GitGraphDelegate::sizeHint(const QStyleOptionViewItem& option, const QMode
     const QSize base = QStyledItemDelegate::sizeHint(option, index);
     const auto* model = qobject_cast<const GitHistoryModel*>(index.model());
     const int lanes = model != nullptr ? std::max(1, model->laneCount()) : 1;
-    const int width = std::max(36, lanes * laneWidth + 2 * graphPadding);
-    return QSize(width, base.height());
+    return QSize(graphColumnWidthFor(lanes, m_lanePixelWidth), base.height());
 }
 
 GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* parent)
@@ -412,6 +564,20 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
 
     m_refreshButton = new QPushButton(tr("&Refresh"), this); // NOLINT: Qt-parented widget
 
+    auto* zoomLabel = new QLabel(tr("Graph &zoom:"), this);
+    m_graphZoomSlider = new QSlider(Qt::Horizontal, this); // NOLINT: Qt-parented widget
+    m_graphZoomSlider->setRange(minGraphZoomPercent, maxGraphZoomPercent);
+    m_graphZoomSlider->setSingleStep(5);
+    m_graphZoomSlider->setPageStep(25);
+    m_graphZoomSlider->setValue(defaultGraphZoomPercent);
+    m_graphZoomSlider->setFixedWidth(140);
+    m_graphZoomSlider->setToolTip(tr("Adjust the width of the graph lanes"));
+    zoomLabel->setBuddy(m_graphZoomSlider);
+    m_graphZoomLabel = new QLabel(QStringLiteral("100%"), this); // NOLINT: Qt-parented widget
+    m_graphZoomLabel->setFixedWidth(40);
+    m_resetWidthsButton = new QPushButton(tr("Reset column widths"), this); // NOLINT: Qt-parented widget
+    m_resetWidthsButton->setToolTip(tr("Restore the default history column widths"));
+
     m_table = new QTableView(this);              // NOLINT: Qt-parented widget
     m_table->setModel(m_model);
     m_table->setItemDelegateForColumn(GitHistoryModel::GraphColumn, m_delegate);
@@ -422,12 +588,20 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
     m_table->setWordWrap(false);
     m_table->setSortingEnabled(false);
     m_table->verticalHeader()->setVisible(false);
+    // Interactive resize for every column but the graph, whose width is
+    // derived from the lane count and zoom (see updateGraphColumnWidth()).
     m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::GraphColumn, QHeaderView::Fixed);
-    m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::HashColumn, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::AuthorColumn, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::DateColumn, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::SubjectColumn, QHeaderView::Stretch);
-    m_table->horizontalHeader()->setSectionResizeMode(GitHistoryModel::RefsColumn, QHeaderView::ResizeToContents);
+    for (int column = GitHistoryModel::HashColumn; column < GitHistoryModel::ColumnCount; ++column)
+    {
+        m_table->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Interactive);
+        m_table->setColumnWidth(column, defaultColumnWidths[column]);
+    }
+    const int storedZoom = Settings::instance()
+                               .value(QStringLiteral("gitHistory/graphZoom"), defaultGraphZoomPercent)
+                               .toInt();
+    m_graphZoomSlider->setValue(std::clamp(storedZoom, minGraphZoomPercent, maxGraphZoomPercent));
+    applyGraphZoom(m_graphZoomSlider->value());
+    restoreColumnWidths();
     updateGraphColumnWidth();
 
     m_detailEdit = new QPlainTextEdit(this);     // NOLINT: Qt-parented widget
@@ -452,6 +626,10 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
     searchLayout->addWidget(searchLabel);
     searchLayout->addWidget(m_searchEdit, 1);
     searchLayout->addWidget(m_refreshButton);
+    searchLayout->addWidget(zoomLabel);
+    searchLayout->addWidget(m_graphZoomSlider);
+    searchLayout->addWidget(m_graphZoomLabel);
+    searchLayout->addWidget(m_resetWidthsButton);
 
     auto* buttonLayout = new QHBoxLayout;
     buttonLayout->addStretch(1);
@@ -465,6 +643,13 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
 
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString& text) { applyFilter(text); });
     connect(m_refreshButton, &QPushButton::clicked, this, [this] { startLoad(); });
+    // Connected only after the initial restore above, so construction does
+    // not persist transient widths; programmatic changes after this point
+    // (zoom, reset) are additionally guarded by m_suspendColumnWidthSave.
+    connect(m_table->horizontalHeader(), &QHeaderView::sectionResized, this,
+            [this](int, int, int) { saveColumnWidths(); });
+    connect(m_graphZoomSlider, &QSlider::valueChanged, this, [this](int percent) { applyGraphZoom(percent); });
+    connect(m_resetWidthsButton, &QPushButton::clicked, this, [this] { resetColumnWidths(); });
     connect(m_table->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) { onCurrentChanged(current); });
 
@@ -488,6 +673,8 @@ GitHistoryDialog::~GitHistoryDialog()
 
 void GitHistoryDialog::done(int result)
 {
+    saveColumnWidths();
+    Settings::instance().setValue(QStringLiteral("gitHistory/graphZoom"), m_graphZoomPercent);
     ++m_loadGeneration;
     ++m_detailGeneration;
     cancelProcesses();
@@ -841,9 +1028,112 @@ void GitHistoryDialog::updateStatus(const QString& text)
 
 void GitHistoryDialog::updateGraphColumnWidth()
 {
+    if (m_table == nullptr)
+    {
+        return;
+    }
     const int lanes = std::max(1, m_model != nullptr ? m_model->laneCount() : 1);
-    const int width = std::min(420, std::max(36, lanes * laneWidth + 2 * graphPadding));
-    m_table->setColumnWidth(GitHistoryModel::GraphColumn, width);
+    const int lanePixelWidth = m_delegate != nullptr ? m_delegate->lanePixelWidth()
+                                                     : lanePixelWidthForZoom(m_graphZoomPercent);
+    const bool wasSuspended = m_suspendColumnWidthSave;
+    m_suspendColumnWidthSave = true;
+    m_table->setColumnWidth(GitHistoryModel::GraphColumn, graphColumnWidthFor(lanes, lanePixelWidth));
+    m_suspendColumnWidthSave = wasSuspended;
+}
+
+void GitHistoryDialog::applyGraphZoom(int percent)
+{
+    m_graphZoomPercent = std::clamp(percent, minGraphZoomPercent, maxGraphZoomPercent);
+    if (m_delegate != nullptr)
+    {
+        m_delegate->setLanePixelWidth(lanePixelWidthForZoom(m_graphZoomPercent));
+    }
+    if (m_graphZoomLabel != nullptr)
+    {
+        m_graphZoomLabel->setText(QStringLiteral("%1%").arg(m_graphZoomPercent));
+    }
+    updateGraphColumnWidth();
+    // Repaint with the new lane width even where the capped column width
+    // did not change.
+    if (m_table != nullptr)
+    {
+        m_table->viewport()->update();
+    }
+    Settings::instance().setValue(QStringLiteral("gitHistory/graphZoom"), m_graphZoomPercent);
+}
+
+void GitHistoryDialog::saveColumnWidths()
+{
+    if (m_table == nullptr || m_suspendColumnWidthSave)
+    {
+        return;
+    }
+    QVariantList widths;
+    widths.reserve(GitHistoryModel::ColumnCount);
+    for (int column = 0; column < GitHistoryModel::ColumnCount; ++column)
+    {
+        widths.append(m_table->horizontalHeader()->sectionSize(column));
+    }
+    Settings::instance().setValue(QStringLiteral("gitHistory/columnWidths"), widths);
+}
+
+bool GitHistoryDialog::restoreColumnWidths()
+{
+    if (m_table == nullptr)
+    {
+        return false;
+    }
+    const QList<int> widths =
+        parsePersistedWidths(Settings::instance().value(QStringLiteral("gitHistory/columnWidths")));
+    if (widths.size() != GitHistoryModel::ColumnCount && widths.size() != GitHistoryModel::ColumnCount - 1)
+    {
+        return false;
+    }
+    // ColumnCount entries are in logical column order (the stored graph
+    // width is superseded by the lane-count/zoom computation in
+    // updateGraphColumnWidth()); ColumnCount-1 entries cover only the
+    // resizable columns, in order.
+    const bool includesGraph = widths.size() == GitHistoryModel::ColumnCount;
+
+    const bool wasSuspended = m_suspendColumnWidthSave;
+    m_suspendColumnWidthSave = true;
+    for (int column = GitHistoryModel::HashColumn; column < GitHistoryModel::ColumnCount; ++column)
+    {
+        const int width = includesGraph ? widths.at(column) : widths.at(column - GitHistoryModel::HashColumn);
+        if (width > 0)
+        {
+            m_table->setColumnWidth(column, std::clamp(width, 20, 4000));
+        }
+    }
+    m_suspendColumnWidthSave = wasSuspended;
+    return true;
+}
+
+void GitHistoryDialog::resetColumnWidths()
+{
+    if (m_table == nullptr)
+    {
+        return;
+    }
+    const bool wasSuspended = m_suspendColumnWidthSave;
+    m_suspendColumnWidthSave = true;
+    for (int column = GitHistoryModel::HashColumn; column < GitHistoryModel::ColumnCount; ++column)
+    {
+        m_table->setColumnWidth(column, defaultColumnWidths[column]);
+    }
+    if (m_graphZoomSlider != nullptr)
+    {
+        // Fires applyGraphZoom(); still suspended here, and
+        // updateGraphColumnWidth() preserves the suspended state it finds.
+        m_graphZoomSlider->setValue(defaultGraphZoomPercent);
+    }
+    applyGraphZoom(defaultGraphZoomPercent);
+    m_suspendColumnWidthSave = wasSuspended;
+
+    // Defaults apply from now on, whether or not the user resizes again.
+    // (An empty QVariantList never matches the expected count on restore.)
+    Settings::instance().setValue(QStringLiteral("gitHistory/columnWidths"), QVariantList{});
+    Settings::instance().setValue(QStringLiteral("gitHistory/graphZoom"), defaultGraphZoomPercent);
 }
 
 } // namespace fc

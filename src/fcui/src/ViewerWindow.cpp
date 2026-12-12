@@ -15,14 +15,18 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
+#include <QKeySequence>
 #include <QMap>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QToolBar>
+#include <QVBoxLayout>
 #include <QtConcurrentRun>
 
 #include <algorithm>
@@ -36,7 +40,7 @@ namespace {
 struct LoadedFile
 {
     QByteArray content;
-    QString peReport;
+    QList<QPair<QString, QString>> peSections;
     QString infoReport;
 };
 
@@ -98,10 +102,10 @@ QString decodeText(const QByteArray& data)
     return QString::fromLocal8Bit(data); // ANSI fallback (native NLS, no ICU)
 }
 
-// Runs on the worker thread: builds the PE and Info page texts for `path`.
-// The PE inspector only runs when the loaded content starts with the MZ
-// signature; hash failures are carried into the report as "error: ..."
-// values (see buildInfoReport).
+// Runs on the worker thread: builds the PE section texts and the Info
+// sub-tab text for `path`. The PE inspector only runs when the loaded
+// content starts with the MZ signature; hash failures are carried into the
+// report as "error: ..." values (see buildInfoReport).
 LoadedFile analyzeFile(const QString& path, QByteArray content)
 {
     LoadedFile loaded;
@@ -113,19 +117,21 @@ LoadedFile analyzeFile(const QString& path, QByteArray content)
         auto pe = win::inspectPeFile(path);
         if (pe)
         {
-            loaded.peReport = buildPeReport(*pe);
+            loaded.peSections = peReportSections(*pe);
         }
         else
         {
             win::PeFileInfo notPe;
             notPe.isPe = false;
             notPe.notes << pe.error();
-            loaded.peReport = buildPeReport(notPe);
+            loaded.peSections = peReportSections(notPe);
         }
     }
     else
     {
-        loaded.peReport = QStringLiteral("Not a PE file.");
+        win::PeFileInfo notPe;
+        notPe.isPe = false;
+        loaded.peSections = peReportSections(notPe);
     }
 
     std::optional<win::FileSecurityInfo> security;
@@ -223,7 +229,6 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_modeCombo->addItem(tr("Hex"), static_cast<int>(Mode::Hex));
     m_modeCombo->addItem(tr("Image"), static_cast<int>(Mode::Image));
     m_modeCombo->addItem(tr("PE"), static_cast<int>(Mode::Pe));
-    m_modeCombo->addItem(tr("Info"), static_cast<int>(Mode::Info));
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
@@ -244,17 +249,40 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     textFont.setPointSize(10);
     m_text->setFont(textFont);
 
-    m_peView = new QPlainTextEdit(this);
-    m_peView->setReadOnly(true);
-    m_peView->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_peView->setFont(textFont);
-    m_peView->setPlainText(tr("Loading..."));
+    // PE page: one sub-tab per peReportSections() section (titles fixed
+    // here, in section order), plus a final "Info" sub-tab holding the
+    // buildInfoReport() text. Editors are filled in applyPeSections().
+    m_pePage = new QWidget(this);
+    auto* peLayout = new QVBoxLayout(m_pePage);
+    peLayout->setContentsMargins(0, 0, 0, 0);
+    m_peTabs = new QTabWidget(m_pePage);
+    peLayout->addWidget(m_peTabs);
 
-    m_infoView = new QPlainTextEdit(this);
-    m_infoView->setReadOnly(true);
-    m_infoView->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_infoView->setFont(textFont);
-    m_infoView->setPlainText(tr("Loading..."));
+    const auto addPeSectionTab = [this, &textFont](const QString& title) {
+        auto* editor = new QPlainTextEdit(m_peTabs);
+        editor->setReadOnly(true);
+        editor->setLineWrapMode(QPlainTextEdit::NoWrap);
+        editor->setFont(textFont);
+        editor->setPlainText(tr("Loading..."));
+        m_peTabs->addTab(editor, title);
+        m_peSectionEditors.append(editor);
+    };
+    addPeSectionTab(tr("Headers"));
+    addPeSectionTab(tr("Sections"));
+    addPeSectionTab(tr("Imports"));
+    addPeSectionTab(tr("Exports"));
+    addPeSectionTab(tr("TLS & Relocations"));
+    addPeSectionTab(tr("Debug"));
+    addPeSectionTab(tr("Resources"));
+    addPeSectionTab(tr("Version Info"));
+    addPeSectionTab(tr("Certificate & Signature"));
+
+    m_infoEditor = new QPlainTextEdit(m_peTabs);
+    m_infoEditor->setReadOnly(true);
+    m_infoEditor->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_infoEditor->setFont(textFont);
+    m_infoEditor->setPlainText(tr("Loading..."));
+    m_peTabs->addTab(m_infoEditor, tr("Info"));
 
     m_hexEditor = new HexEditorView(this);
     connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool modified) {
@@ -269,9 +297,18 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_stack->addWidget(m_text);
     m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
-    m_stack->addWidget(m_peView);
-    m_stack->addWidget(m_infoView);
+    m_stack->addWidget(m_pePage);
     setCentralWidget(m_stack);
+
+    // F3 / Ctrl+Q close this viewer itself (closeEvent() still guards any
+    // unsaved hex edits). WidgetWithChildrenShortcut so they also fire while
+    // a child editor has focus; the hex editor does not use these keys.
+    auto* closeOnCtrlQ = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q), this);
+    closeOnCtrlQ->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(closeOnCtrlQ, &QShortcut::activated, this, [this] { close(); });
+    auto* closeOnF3 = new QShortcut(QKeySequence(Qt::Key_F3), this);
+    closeOnF3->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(closeOnF3, &QShortcut::activated, this, [this] { close(); });
 
     load();
 }
@@ -285,18 +322,12 @@ void ViewerWindow::load()
         if (!result)
         {
             m_text->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
-            if (m_peView != nullptr)
-            {
-                m_peView->setPlainText(tr("Not a PE file."));
-            }
-            if (m_infoView != nullptr)
-            {
-                m_infoView->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
-            }
+            applyPeSections({{QStringLiteral("Headers"), tr("Not a PE file.")}},
+                            tr("Could not read file:\n%1").arg(result.error()));
             setMode(Mode::Text);
             return;
         }
-        applyContent(result->content, result->peReport, result->infoReport);
+        applyContent(result->content, result->peSections, result->infoReport);
     });
     watcher->setFuture(QtConcurrent::run([path = m_path]() -> LoadResult {
         QFile file(path);
@@ -308,20 +339,54 @@ void ViewerWindow::load()
     }));
 }
 
-void ViewerWindow::applyContent(const QByteArray& content, const QString& peReport, const QString& infoReport)
+void ViewerWindow::applyPeSections(const QList<QPair<QString, QString>>& peSections, const QString& infoReport)
 {
-    // Fill the PE/Info pages unconditionally (before the mode decisions
-    // below, which may return early for images). The current mode is not
-    // forced: the automatic Text/Hex/Image choice below still decides, and
-    // PE/Info are reached by selecting them in the combo.
-    if (m_peView != nullptr)
+    // Canonical peReportSections() titles, in the order the sub-tabs were
+    // created in the constructor. Matching is by these (untranslated) titles
+    // so a translated tab label cannot misroute a section; a section whose
+    // title is unknown falls back to its position (a lone non-PE section
+    // therefore lands in the first tab).
+    static const QStringList sectionTitles = {QStringLiteral("Headers"), QStringLiteral("Sections"),
+                                              QStringLiteral("Imports"), QStringLiteral("Exports"),
+                                              QStringLiteral("TLS & Relocations"), QStringLiteral("Debug"),
+                                              QStringLiteral("Resources"), QStringLiteral("Version Info"),
+                                              QStringLiteral("Certificate & Signature")};
+
+    for (QPlainTextEdit* editor : m_peSectionEditors)
     {
-        m_peView->setPlainText(peReport);
+        if (editor != nullptr)
+        {
+            editor->clear();
+        }
     }
-    if (m_infoView != nullptr)
+    int position = 0;
+    for (const auto& section : peSections)
     {
-        m_infoView->setPlainText(infoReport);
+        int index = sectionTitles.indexOf(section.first);
+        if (index < 0)
+        {
+            index = position;
+        }
+        if (index >= 0 && index < m_peSectionEditors.size() && m_peSectionEditors.at(index) != nullptr)
+        {
+            m_peSectionEditors.at(index)->setPlainText(section.second);
+        }
+        ++position;
     }
+    if (m_infoEditor != nullptr)
+    {
+        m_infoEditor->setPlainText(infoReport);
+    }
+}
+
+void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QString, QString>>& peSections,
+                                const QString& infoReport)
+{
+    // Fill the PE page (including its Info sub-tab) unconditionally (before
+    // the mode decisions below, which may return early for images). The
+    // current mode is not forced: the automatic Text/Hex/Image choice below
+    // still decides, and PE is reached by selecting it in the combo.
+    applyPeSections(peSections, infoReport);
 
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated

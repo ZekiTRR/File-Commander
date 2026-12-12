@@ -15,6 +15,7 @@ class QLineEdit;
 class QPlainTextEdit;
 class QProcess;
 class QPushButton;
+class QSlider;
 class QTableView;
 
 namespace fc {
@@ -67,10 +68,14 @@ private:
     int m_laneCount = 0;
 };
 
-// Paints the graph column: vertical through-lanes, edges from the top edge
-// into the dot, edges leaving the dot towards parent lanes at the bottom
-// edge (curved corners approximated with quadratic curves), and the commit
-// dot itself (small for merges, hollow centre at HEAD).
+// Paints the graph column: vertical through-lanes behind everything, edges
+// from the top edge into the dot, edges leaving the dot towards parent
+// lanes at the bottom edge (merge/fork corners as quadratic bezier curves),
+// and the commit dot itself (small for merges, outer ring and hollow centre
+// at HEAD, lighter ring on commits carrying branch/tag decorations). Lane
+// colors come from GitGraphRow's per-lane palette indices, so a color
+// follows its branch lane; rows built without color data fall back to the
+// column index. The lane pixel width is adjustable (graph zoom slider).
 class GitGraphDelegate final : public QStyledItemDelegate
 {
     Q_OBJECT
@@ -78,14 +83,22 @@ class GitGraphDelegate final : public QStyledItemDelegate
 public:
     explicit GitGraphDelegate(QObject* parent = nullptr);
 
+    void setLanePixelWidth(int width);
+    [[nodiscard]] int lanePixelWidth() const;
+
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     [[nodiscard]] QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+
+private:
+    int m_lanePixelWidth = 18;
 };
 
 // Read-only Git history viewer for one repository directory: commit graph,
 // live search over hash/author/subject/refs, and a detail pane with the full
 // message, parents and changed files of the selected commit. No operation
-// in this dialog modifies the repository.
+// in this dialog modifies the repository. The non-graph columns are
+// interactively resizable and their widths persist under
+// "gitHistory/columnWidths" (the graph zoom under "gitHistory/graphZoom").
 //
 // All git calls run asynchronously through QProcess owned by the dialog
 // (`git -C <dir> rev-parse --git-dir` to check the repository, one
@@ -113,6 +126,18 @@ private:
     void clearDetail(const QString& placeholder);
     void updateStatus(const QString& text);
     void updateGraphColumnWidth();
+    // Applies a graph zoom percentage (50..200): delegate lane width, graph
+    // column width, zoom label and the persisted zoom value.
+    void applyGraphZoom(int percent);
+    // Persists the current header widths (all columns, logical order) as a
+    // QVariantList under "gitHistory/columnWidths"; no-op while widths are
+    // being restored/reset programmatically.
+    void saveColumnWidths();
+    // Restores persisted widths for the interactive columns if the stored
+    // list has ColumnCount entries (logical order, graph entry ignored) or
+    // ColumnCount-1 entries (resizable columns only).
+    bool restoreColumnWidths();
+    void resetColumnWidths();
     void cancelProcesses();
 
     // Runs git with `arguments`, invoking `callback` on the dialog thread
@@ -131,6 +156,9 @@ private:
     GitGraphDelegate* m_delegate = nullptr;          // NOLINT: Qt-parented object
     QLineEdit* m_searchEdit = nullptr;               // NOLINT: Qt-parented widget
     QPushButton* m_refreshButton = nullptr;          // NOLINT: Qt-parented widget
+    QSlider* m_graphZoomSlider = nullptr;            // NOLINT: Qt-parented widget
+    QLabel* m_graphZoomLabel = nullptr;              // NOLINT: Qt-parented widget
+    QPushButton* m_resetWidthsButton = nullptr;      // NOLINT: Qt-parented widget
     QTableView* m_table = nullptr;                   // NOLINT: Qt-parented widget
     QPlainTextEdit* m_detailEdit = nullptr;          // NOLINT: Qt-parented widget
     QLabel* m_statusLabel = nullptr;                 // NOLINT: Qt-parented widget
@@ -146,6 +174,11 @@ private:
     QString m_detailFiles;
     bool m_detailMessageLoaded = false;
     bool m_detailFilesLoaded = false;
+
+    int m_graphZoomPercent = 100;
+    // True while widths are set programmatically (restore/reset/zoom), so
+    // the resulting sectionResized signals do not persist transient state.
+    bool m_suspendColumnWidthSave = false;
 };
 
 } // namespace fc

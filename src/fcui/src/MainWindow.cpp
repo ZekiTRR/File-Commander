@@ -10,7 +10,12 @@
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/DiskToolsDialog.h"
+#include "fcui/FolderIntelligenceDialog.h"
 #include "fcui/GitHistoryDialog.h"
+#include "fcui/SmartWorkspace.h"
+#include "fcui/ToolbarDefinitions.h"
+#include "fcui/ToolbarEditorDialog.h"
+#include "fcui/ToolbarHost.h"
 #include "fcui/PerfMonitorDialog.h"
 #include "fcui/SyncDialog.h"
 #include "fcui/TreeExportDialog.h"
@@ -297,6 +302,15 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         resize(1200, 800);
     }
     restoreSession();
+
+    if (m_primary
+        && Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
+    {
+        m_smartWorkspaceTimer = new QTimer(this);
+        m_smartWorkspaceTimer->setInterval(60'000);
+        connect(m_smartWorkspaceTimer, &QTimer::timeout, this, [this] { saveSmartWorkspace(); });
+        m_smartWorkspaceTimer->start();
+    }
 }
 
 void MainWindow::openPath(const QString& path)
@@ -932,6 +946,11 @@ void MainWindow::setFontZoomAll(int percent)
     if (m_quickAccess != nullptr)
     {
         m_quickAccess->setZoomPercent(m_fontZoom);
+    }
+    if (m_toolbarHost != nullptr && m_activePanel != nullptr)
+    {
+        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                               std::clamp(m_activePanel->iconPixelSize(), 16, 48));
     }
 }
 
@@ -1615,6 +1634,34 @@ void MainWindow::openDiskTools()
         }
     });
     dialog->show();
+}
+
+void MainWindow::openFolderIntelligence()
+{
+    auto* dialog = new FolderIntelligenceDialog(localPanelPathOrHome(m_activePanel), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &FolderIntelligenceDialog::openPathRequested, this, [this](const QString& path) {
+        if (m_activePanel != nullptr)
+        {
+            m_activePanel->navigateTo(path);
+        }
+    });
+    dialog->show();
+}
+
+void MainWindow::customizeToolbars()
+{
+    QStringList knownIds = m_toolbarActions.keys();
+    std::sort(knownIds.begin(), knownIds.end());
+    ToolbarEditorDialog dialog(knownIds, this);
+    connect(&dialog, &ToolbarEditorDialog::changed, this, [this] {
+        if (m_toolbarHost != nullptr)
+        {
+            m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                                   m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        }
+    });
+    dialog.exec();
 }
 
 void MainWindow::openSyncDialog()
@@ -2407,6 +2454,9 @@ void MainWindow::createViewMenu()
     auto* customizeToolbarAction = new QAction(tr("Customize Toolbar..."), this);
     connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbar);
 
+    auto* customizeToolbarsAction = new QAction(tr("Customize Toolbars..."), this);
+    connect(customizeToolbarsAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
+
     // Icon size presets for the icon-based view modes.
     auto* iconSizeMenu = viewMenu->addMenu(tr("Icon Size"));
     auto* iconSizeGroup = new QActionGroup(this);
@@ -2478,6 +2528,7 @@ void MainWindow::createViewMenu()
     viewMenu->addSeparator();
 
     viewMenu->addAction(customizeToolbarAction);
+    viewMenu->addAction(customizeToolbarsAction);
 }
 
 void MainWindow::setCompactMode(bool compact)
@@ -2820,6 +2871,9 @@ void MainWindow::createActions()
     auto* diskToolsAction = new QAction(tr("Disk Tools..."), this);
     connect(diskToolsAction, &QAction::triggered, this, &MainWindow::openDiskTools);
 
+    auto* folderIntelligenceAction = new QAction(tr("Folder Intelligence..."), this);
+    connect(folderIntelligenceAction, &QAction::triggered, this, &MainWindow::openFolderIntelligence);
+
     auto* syncAction = new QAction(tr("Synchronize Directories..."), this);
     connect(syncAction, &QAction::triggered, this, &MainWindow::openSyncDialog);
 
@@ -3057,6 +3111,7 @@ void MainWindow::createActions()
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
     toolsMenu->addAction(diskToolsAction);
+    toolsMenu->addAction(folderIntelligenceAction);
     toolsMenu->addAction(syncAction);
     toolsMenu->addAction(gitHistoryAction);
     toolsMenu->addAction(perfMonitorAction);
@@ -3161,6 +3216,19 @@ void MainWindow::createActions()
         }
     });
 
+    // User-defined toolbars from toolbars.xml next to the executable.
+    m_toolbarHost = new ToolbarHost(this);
+    m_toolbarHost->setActions(m_toolbarActions);
+    m_toolbarHost->setContextProvider(
+        [this] { return m_activePanel ? m_activePanel->currentPath() : QString{}; },
+        [this] { return m_activePanel ? m_activePanel->selectedPaths() : QStringList{}; },
+        [this] {
+            PanelWidget* other = otherPanel();
+            return other != nullptr ? other->currentPath() : QString{};
+        });
+    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                           m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+
     rebuildToolbar();
     createViewMenu();
 }
@@ -3193,6 +3261,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         return;
     }
     m_queue->saveQueueSnapshot();
+    saveSmartWorkspace();
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
@@ -3235,12 +3304,21 @@ void MainWindow::restoreSession()
         return;
     }
     Settings& settings = Settings::instance();
-    const QByteArray geometry = settings.value(QStringLiteral("window/geometry")).toByteArray();
+    // Smart Workspace autosave (next to the exe) supersedes the Settings
+    // session when present; Settings remain the fallback.
+    const std::optional<WorkspaceSnapshot> smartSnapshot =
+        settings.value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool()
+            ? SmartWorkspace::loadAutosave()
+            : std::nullopt;
+    const QByteArray geometry = smartSnapshot ? smartSnapshot->geometry
+                                              : settings.value(QStringLiteral("window/geometry")).toByteArray();
     if (!geometry.isEmpty())
     {
         restoreGeometry(geometry);
     }
-    const QByteArray splitterState = settings.value(QStringLiteral("window/splitter")).toByteArray();
+    const QByteArray splitterState = smartSnapshot
+                                         ? smartSnapshot->splitterState
+                                         : settings.value(QStringLiteral("window/splitter")).toByteArray();
     if (!splitterState.isEmpty())
     {
         m_outerSplitter->restoreState(splitterState);
@@ -3282,11 +3360,15 @@ void MainWindow::restoreSession()
             }
         }
     }
-    const auto orientation = static_cast<Qt::Orientation>(
-        settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
-    m_outerSplitter->setOrientation(orientation);
+    if (!smartSnapshot)
+    {
+        const auto orientation = static_cast<Qt::Orientation>(
+            settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
+        m_outerSplitter->setOrientation(orientation);
+    }
 
-    setPaneCount(settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
+    setPaneCount(smartSnapshot ? smartSnapshot->paneCount
+                               : settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
     for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
     {
         PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
@@ -3295,9 +3377,13 @@ void MainWindow::restoreSession()
             continue;
         }
         const QString prefix = QStringLiteral("session/pane%1").arg(index);
+        const bool smartPane = smartSnapshot && index < smartSnapshot->panes.size()
+                               && !smartSnapshot->panes.at(static_cast<std::size_t>(index)).tabPaths.isEmpty();
         const QStringList paths =
-            settings.value(prefix + QStringLiteral("Tabs")).toString().split(u'\n', Qt::SkipEmptyParts);
-        const int active = settings.value(prefix + QStringLiteral("Active"), 0).toInt();
+            smartPane ? smartSnapshot->panes.at(static_cast<std::size_t>(index)).tabPaths
+                      : settings.value(prefix + QStringLiteral("Tabs")).toString().split(u'\n', Qt::SkipEmptyParts);
+        const int active = smartPane ? smartSnapshot->panes.at(static_cast<std::size_t>(index)).activeTab
+                                     : settings.value(prefix + QStringLiteral("Active"), 0).toInt();
         if (paths.isEmpty())
         {
             if (pane->currentPanel() == nullptr)
@@ -3308,15 +3394,60 @@ void MainWindow::restoreSession()
         else
         {
             pane->resetTabs(paths, active);
+            if (smartPane)
+            {
+                if (PanelWidget* panel = pane->currentPanel())
+                {
+                    panel->restoreViewMode(
+                        smartSnapshot->panes.at(static_cast<std::size_t>(index)).viewMode);
+                }
+            }
         }
     }
 
-    const int activePane =
-        std::clamp(settings.value(QStringLiteral("session/activePane"), 0).toInt(), 0, m_paneCount - 1);
+    if (smartSnapshot)
+    {
+        setFontZoomAll(smartSnapshot->fontZoom);
+    }
+
+    const int activePane = std::clamp(smartSnapshot ? smartSnapshot->activePane
+                                                    : settings.value(QStringLiteral("session/activePane"), 0).toInt(),
+                                      0, m_paneCount - 1);
     if (PanelWidget* panel = m_panes[static_cast<std::size_t>(activePane)]->currentPanel())
     {
         panel->focusView();
     }
+}
+
+void MainWindow::saveSmartWorkspace()
+{
+    if (!m_primary
+        || !Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
+    {
+        return;
+    }
+    WorkspaceSnapshot snapshot;
+    snapshot.geometry = saveGeometry();
+    snapshot.splitterState = m_outerSplitter->saveState();
+    snapshot.paneCount = m_paneCount;
+    snapshot.activePane = m_activeTabs != nullptr ? paneIndexOf(m_activeTabs) : 0;
+    snapshot.fontZoom = m_fontZoom;
+    snapshot.savedAtUtc = QDateTime::currentDateTimeUtc();
+    for (int index = 0; index < m_paneCount; ++index)
+    {
+        WorkspacePaneState paneState;
+        if (PanelTabs* pane = m_panes[static_cast<std::size_t>(index)])
+        {
+            paneState.tabPaths = pane->tabPaths();
+            paneState.activeTab = pane->currentIndex();
+            if (PanelWidget* panel = pane->currentPanel())
+            {
+                paneState.viewMode = panel->currentViewMode();
+            }
+        }
+        snapshot.panes.append(paneState);
+    }
+    SmartWorkspace::saveAutosave(snapshot);
 }
 
 void MainWindow::toggleSplitOrientation()
