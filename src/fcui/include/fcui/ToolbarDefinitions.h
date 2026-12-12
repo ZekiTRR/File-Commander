@@ -21,7 +21,8 @@ struct ToolbarButtonDef
     QString command;        // Program: executable
     QStringList arguments;  // Program: one entry per argument
     QString label;          // Caption override / submenu caption (empty = action text)
-    QString iconPath;       // Optional icon file (png/ico/...); empty = default icon
+    QString iconPath;       // Optional icon file (png/ico/icl/dll/...); empty = default icon
+    int iconIndex = 0;      // Zero-based index into an icon library (icl/dll/exe/ico)
     QString tooltip;
     QList<ToolbarButtonDef> children;  // Submenu: nested buttons
 };

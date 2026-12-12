@@ -1,5 +1,7 @@
 #include "fcui/ToolbarHost.h"
 
+#include "fcwin/IconLibrary.h"
+
 #include <QAction>
 #include <QApplication>
 #include <QFileInfo>
@@ -63,13 +65,10 @@ QString sanitizedObjectNameBase(const QString& name, int fallbackIndex)
     return base;
 }
 
-QIcon iconFromPath(const QString& iconPath)
+QIcon iconFromPath(const QString& iconPath, int iconIndex = 0)
 {
     if (!iconPath.isEmpty() && QFileInfo::exists(iconPath)) {
-        const QIcon icon(iconPath);
-        if (!icon.isNull()) {
-            return icon;
-        }
+        return win::loadLibraryIcon(iconPath, iconIndex);
     }
     return {};
 }
@@ -229,7 +228,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
     switch (def.type) {
     case ToolbarButtonType::Action: {
         QAction* const original = m_actions.value(def.id);
-        QIcon icon = iconFromPath(def.iconPath);
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
         if (icon.isNull() && original != nullptr) {
             icon = original->icon();
         }
@@ -288,7 +287,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         break;
     }
     case ToolbarButtonType::Program: {
-        QIcon icon = iconFromPath(def.iconPath);
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
         if (icon.isNull()) {
             icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
         }
@@ -308,7 +307,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         break;
     }
     case ToolbarButtonType::Submenu: {
-        QIcon icon = iconFromPath(def.iconPath);
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
         if (icon.isNull()) {
             icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
         }
@@ -328,7 +327,7 @@ QMenu* ToolbarHost::makeSubmenu(const ToolbarButtonDef& def, QObject* parent)
 {
     auto* menu = new QMenu(qobject_cast<QWidget*>(parent));
     menu->setTitle(!def.label.isEmpty() ? def.label : tr("Submenu"));
-    const QIcon icon = iconFromPath(def.iconPath);
+    const QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
     if (!icon.isNull()) {
         menu->setIcon(icon);
     }

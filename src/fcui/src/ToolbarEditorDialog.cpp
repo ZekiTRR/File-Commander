@@ -1,7 +1,10 @@
 #include "fcui/ToolbarEditorDialog.h"
 
+#include "fcwin/IconLibrary.h"
+
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
@@ -16,6 +19,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QVBoxLayout>
 
 #include <QtAlgorithms>
@@ -416,10 +420,39 @@ bool ToolbarEditorDialog::editActionDef(ToolbarButtonDef& def)
     labelEdit->setPlaceholderText(tr("Blank = the action's own text"));
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
     tooltipEdit->setPlaceholderText(tr("Blank = the action's own tooltip"));
+    auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
+    iconEdit->setPlaceholderText(tr("Blank = the action's own icon"));
+    auto* browseIconButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* iconIndexSpin = new QSpinBox(&dialog);
+    iconIndexSpin->setRange(0, 100000);
+    iconIndexSpin->setValue(def.iconIndex);
+    iconIndexSpin->setToolTip(tr("Zero-based icon index for icon libraries (.icl/.dll/.exe/.ico)"));
+    auto* iconRow = new QWidget(&dialog);
+    auto* iconRowLayout = new QHBoxLayout(iconRow);
+    iconRowLayout->setContentsMargins(0, 0, 0, 0);
+    iconRowLayout->addWidget(iconEdit, 1);
+    iconRowLayout->addWidget(iconIndexSpin);
+    iconRowLayout->addWidget(browseIconButton);
+    connect(browseIconButton, &QPushButton::clicked, &dialog, [iconEdit, this] {
+        QString startDir = QFileInfo(iconEdit->text()).absolutePath();
+        const QString iconsDir =
+            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
+        if (iconEdit->text().trimmed().isEmpty() && QDir(iconsDir).exists())
+        {
+            startDir = iconsDir;
+        }
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Select Icon"), startDir,
+            tr("Icon Libraries (*.icl *.dll *.exe);;Images (*.png *.ico *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
+        if (!path.isEmpty()) {
+            iconEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
 
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Action id:"), idCombo);
     form->addRow(tr("Label:"), labelEdit);
+    form->addRow(tr("Icon:"), iconRow);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -439,6 +472,8 @@ bool ToolbarEditorDialog::editActionDef(ToolbarButtonDef& def)
     def.type = ToolbarButtonType::Action;
     def.id = idCombo->currentText().trimmed();
     def.label = labelEdit->text().trimmed();
+    def.iconPath = iconEdit->text().trimmed();
+    def.iconIndex = iconIndexSpin->value();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
@@ -472,15 +507,43 @@ bool ToolbarEditorDialog::editProgramDef(ToolbarButtonDef& def)
     argumentsEdit->setPlainText(def.arguments.join(u'\n'));
     auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
     auto* browseIconButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* iconIndexSpin = new QSpinBox(&dialog);
+    iconIndexSpin->setRange(0, 100000);
+    iconIndexSpin->setValue(def.iconIndex);
+    iconIndexSpin->setToolTip(tr("Zero-based icon index for icon libraries (.icl/.dll/.exe/.ico)"));
+    auto* iconPreview = new QLabel(&dialog);
+    iconPreview->setFixedSize(32, 32);
+    auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
+        const QString path = iconEdit->text().trimmed();
+        const int count = win::iconLibraryCount(path);
+        if (count > 0)
+        {
+            iconIndexSpin->setMaximum(count - 1);
+        }
+        const QIcon icon = win::loadLibraryIcon(path, iconIndexSpin->value(), 32);
+        iconPreview->setPixmap(icon.isNull() ? QPixmap{} : icon.pixmap(32, 32));
+    };
+    connect(iconEdit, &QLineEdit::textChanged, &dialog, refreshIconPreview);
+    connect(iconIndexSpin, &QSpinBox::valueChanged, &dialog, refreshIconPreview);
+    refreshIconPreview();
     auto* iconRow = new QWidget(&dialog);
     auto* iconRowLayout = new QHBoxLayout(iconRow);
     iconRowLayout->setContentsMargins(0, 0, 0, 0);
-    iconRowLayout->addWidget(iconEdit);
+    iconRowLayout->addWidget(iconEdit, 1);
+    iconRowLayout->addWidget(iconIndexSpin);
+    iconRowLayout->addWidget(iconPreview);
     iconRowLayout->addWidget(browseIconButton);
     connect(browseIconButton, &QPushButton::clicked, &dialog, [iconEdit, this] {
-        const QString path =
-            QFileDialog::getOpenFileName(this, tr("Select Icon"), QFileInfo(iconEdit->text()).absolutePath(),
-                                         tr("Images (*.png *.ico *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
+        QString startDir = QFileInfo(iconEdit->text()).absolutePath();
+        const QString iconsDir =
+            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
+        if (iconEdit->text().trimmed().isEmpty() && QDir(iconsDir).exists())
+        {
+            startDir = iconsDir;
+        }
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Select Icon"), startDir,
+            tr("Icon Libraries (*.icl *.dll *.exe);;Images (*.png *.ico *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
         if (!path.isEmpty()) {
             iconEdit->setText(QDir::toNativeSeparators(path));
         }
@@ -513,6 +576,7 @@ bool ToolbarEditorDialog::editProgramDef(ToolbarButtonDef& def)
     def.command = commandEdit->text().trimmed();
     def.arguments = trimmedLines(argumentsEdit->toPlainText());
     def.iconPath = iconEdit->text().trimmed();
+    def.iconIndex = iconIndexSpin->value();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }

@@ -1,6 +1,7 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/FileSecurityInfo.h"
+#include "fcwin/IconLibrary.h"
 #include "fcwin/PeInspector.h"
 #include "fcwin/RegistryProvider.h"
 #include "fcwin/ShellIcons.h"
@@ -11,6 +12,8 @@
 #include <QDateTime>
 #include <QRandomGenerator>
 #include <QGuiApplication>
+#include <QImage>
+#include <QProcessEnvironment>
 #include <QMimeData>
 #include <QTimeZone>
 #include <QUrl>
@@ -80,6 +83,7 @@ private slots:
     void signatureVerificationSystemDll();
     void fileSecurityInfoTempFile();
     void registryProviderRoundtrip();
+    void iconLibraryFormats();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -504,6 +508,142 @@ void FcwinTest::registryProviderRoundtrip()
     QVERIFY(!provider->writeFile(keyPath + QStringLiteral("/Other"), QByteArrayLiteral("x")).has_value());
     QVERIFY(!provider->makeDirectory(keyPath + QStringLiteral("/Sub")).has_value());
     cleanup();
+}
+
+void FcwinTest::iconLibraryFormats()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QImage image(8, 8, QImage::Format_RGB32);
+    image.fill(Qt::blue);
+
+    const QString pngPath = temp.path() + QStringLiteral("/icon.png");
+    QVERIFY(image.save(pngPath, "PNG"));
+    QVERIFY(fc::win::isIconLibraryFile(pngPath));
+    QCOMPARE(fc::win::iconLibraryCount(pngPath), 1);
+    QVERIFY(!fc::win::loadLibraryIcon(pngPath, 0).isNull());
+
+    const QString icoPath = temp.path() + QStringLiteral("/icon.ico");
+    QVERIFY(image.save(icoPath, "ICO"));
+    QVERIFY(fc::win::isIconLibraryFile(icoPath));
+    QVERIFY(fc::win::iconLibraryCount(icoPath) >= 1);
+    QVERIFY(!fc::win::loadLibraryIcon(icoPath, 0, 32).isNull());
+
+    const QString jpgPath = temp.path() + QStringLiteral("/photo.jpg");
+    QVERIFY(image.save(jpgPath, "JPG"));
+    QVERIFY(fc::win::isIconLibraryFile(jpgPath));
+    QCOMPARE(fc::win::iconLibraryCount(jpgPath), 1);
+    QVERIFY(!fc::win::loadLibraryIcon(jpgPath, 0).isNull());
+
+    // PE resource libraries: user32.dll ships RT_GROUP_ICON resources on
+    // every Windows system (modern shell32.dll famously ships none).
+    const QString user32 = systemDllPath(QStringLiteral("user32.dll"));
+    QVERIFY(!user32.isEmpty() && QFileInfo::exists(user32));
+    QVERIFY(fc::win::isIconLibraryFile(user32));
+    QVERIFY(fc::win::iconLibraryCount(user32) > 0);
+    QVERIFY(!fc::win::loadLibraryIcon(user32, 0, 32).isNull());
+    QVERIFY(fc::win::loadLibraryIcon(user32, 999999, 32).isNull());
+
+    // Synthetic classic NE .icl: MZ header pointing at an NE header whose
+    // resource table (shift 2 = 4-byte units) holds one RT_GROUP_ICON
+    // referencing one 8x8 24bpp RT_ICON. Guards the 16-bit library path
+    // used by downloaded icon packs without depending on external files.
+    {
+        const qsizetype neOffset = 0x80;
+        const qsizetype rsrcOffset = neOffset + 0x40;
+        const qsizetype groupOffset = 0xF0;
+        const qsizetype iconOffset = 0x104;
+        const qsizetype iconSize = 264; // DIB 40 + XOR 24*8 + AND 4*8
+        QByteArray icl(static_cast<qsizetype>(iconOffset + iconSize), '\0');
+        const auto put16 = [&icl](qsizetype at, std::uint16_t value) {
+            icl[at] = static_cast<char>(value & 0xFF);
+            icl[at + 1] = static_cast<char>((value >> 8) & 0xFF);
+        };
+        const auto put32 = [&icl](qsizetype at, std::uint32_t value) {
+            for (int i = 0; i < 4; ++i)
+            {
+                icl[at + i] = static_cast<char>((value >> (8 * i)) & 0xFF);
+            }
+        };
+        icl[0] = 'M';
+        icl[1] = 'Z';
+        put32(0x3C, static_cast<std::uint32_t>(neOffset));
+        icl[neOffset] = 'N';
+        icl[neOffset + 1] = 'E';
+        put16(neOffset + 0x24, 0x40); // ne_rsrctab
+        put16(neOffset + 0x26, 0x6D); // ne_restab: 0x40 + 45-byte table
+        qsizetype pos = rsrcOffset;
+        put16(pos, 2); // alignment shift: 4-byte units
+        pos += 2;
+        put16(pos, 0x800E); // RT_GROUP_ICON
+        put16(pos + 2, 1); // one group
+        pos += 8;
+        put16(pos, static_cast<std::uint16_t>(groupOffset / 4));
+        put16(pos + 2, 5); // 20 bytes rounded to 4-byte units
+        put16(pos + 4, 0x1C30);
+        put16(pos + 6, 0x8001); // group id 1
+        pos += 12;
+        put16(pos, 0x8003); // RT_ICON
+        put16(pos + 2, 1);
+        pos += 8;
+        put16(pos, static_cast<std::uint16_t>(iconOffset / 4));
+        put16(pos + 2, static_cast<std::uint16_t>(iconSize / 4));
+        put16(pos + 4, 0x1C30);
+        put16(pos + 6, 0x8001); // icon id 1
+        pos += 12;
+        put16(pos, 0); // end of types
+        // Group data: header + one 14-byte entry (8x8, 24bpp, icon id 1).
+        put16(groupOffset, 0);
+        put16(groupOffset + 2, 1);
+        put16(groupOffset + 4, 1);
+        icl[groupOffset + 6] = 8;
+        icl[groupOffset + 7] = 8;
+        // Entry fields at +6: width,height,color,reserved,planes,bits,size,id.
+        put16(groupOffset + 6 + 4, 1);
+        put16(groupOffset + 6 + 6, 24);
+        put32(groupOffset + 6 + 8, static_cast<std::uint32_t>(iconSize));
+        put16(groupOffset + 6 + 12, 1);
+        // Icon DIB: BITMAPINFOHEADER, 8x16 (doubled height), 24bpp, blue XOR.
+        put32(iconOffset, 40);
+        put32(iconOffset + 4, 8);
+        put32(iconOffset + 8, 16);
+        put16(iconOffset + 12, 1);
+        put16(iconOffset + 14, 24);
+        for (qsizetype i = iconOffset + 40; i < iconOffset + 40 + 192; ++i)
+        {
+            icl[i] = '\0';
+        }
+        for (int pixel = 0; pixel < 64; ++pixel)
+        {
+            icl[iconOffset + 40 + pixel * 3] = static_cast<char>(0xFF); // blue channel
+        }
+        const QString iclPath = temp.path() + QStringLiteral("/synthetic.icl");
+        QFile iclFile(iclPath);
+        QVERIFY(iclFile.open(QIODevice::WriteOnly));
+        QCOMPARE(iclFile.write(icl), static_cast<qint64>(icl.size()));
+        iclFile.close();
+
+        QVERIFY(fc::win::isIconLibraryFile(iclPath));
+        QCOMPARE(fc::win::iconLibraryCount(iclPath), 1);
+        const QIcon neIcon = fc::win::loadLibraryIcon(iclPath, 0, 32);
+        QVERIFY(!neIcon.isNull());
+        QCOMPARE(neIcon.pixmap(32, 32).size(), QSize(8, 8));
+        QVERIFY(fc::win::loadLibraryIcon(iclPath, 5, 32).isNull());
+    }
+
+    // Optional real-world check: FC_TEST_ICL=/path/to/pack.icl
+    const QString envPath = QProcessEnvironment::systemEnvironment().value(QStringLiteral("FC_TEST_ICL"));
+    if (!envPath.isEmpty())
+    {
+        const QString realIcl = envPath;
+        QVERIFY(fc::win::isIconLibraryFile(realIcl));
+        QVERIFY(fc::win::iconLibraryCount(realIcl) > 0);
+        QVERIFY(!fc::win::loadLibraryIcon(realIcl, 0, 32).isNull());
+    }
+
+    QVERIFY(!fc::win::isIconLibraryFile(QStringLiteral("notes.txt")));
+    QCOMPARE(fc::win::iconLibraryCount(temp.path() + QStringLiteral("/missing.png")), 0);
 }
 
 QTEST_MAIN(FcwinTest)

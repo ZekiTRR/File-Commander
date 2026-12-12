@@ -56,6 +56,7 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader)
 
     def.label = attribute(reader, "label");
     def.iconPath = attribute(reader, "icon");
+    def.iconIndex = parseIntAttribute(reader, "iconIndex", 0);
     def.tooltip = attribute(reader, "tooltip");
 
     if (def.type == ToolbarButtonType::Action) {
@@ -193,6 +194,9 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
     }
     if (!def.iconPath.isEmpty()) {
         writer.writeAttribute(QStringLiteral("icon"), def.iconPath);
+    }
+    if (def.iconIndex != 0) {
+        writer.writeAttribute(QStringLiteral("iconIndex"), QString::number(def.iconIndex));
     }
     if (!def.tooltip.isEmpty()) {
         writer.writeAttribute(QStringLiteral("tooltip"), def.tooltip);

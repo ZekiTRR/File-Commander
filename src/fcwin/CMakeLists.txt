@@ -6,6 +6,7 @@ add_library(fcwin STATIC
     include/fcwin/FileSecurityInfo.h
     include/fcwin/FtpProvider.h
     include/fcwin/Hash.h
+    include/fcwin/IconLibrary.h
     include/fcwin/LinkCreator.h
     include/fcwin/MtpProvider.h
     include/fcwin/PeInspector.h
@@ -27,6 +28,7 @@ add_library(fcwin STATIC
     src/FileOps.cpp
     src/FileSecurityInfo.cpp
     src/Hash.cpp
+    src/IconLibrary.cpp
     src/LinkCreator.cpp
     src/PeInspector.cpp
     src/RegistryProvider.cpp
