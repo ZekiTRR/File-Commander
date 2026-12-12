@@ -33,6 +33,7 @@ private slots:
     void streamedCopyCopiesAcl();
     void copiesDirectoryTree();
     void multiTargetCopy();
+    void scanAheadCountsTreeTotal();
     void movesFile();
     void deletesRecursively();
     void deleteDoesNotFollowJunction();
@@ -237,6 +238,39 @@ void FileOperationsTest::multiTargetCopy()
         QVERIFY(treeCopy.open(QIODevice::ReadOnly));
         QCOMPARE(treeCopy.readAll(), QByteArray("tree-data"));
     }
+}
+
+void FileOperationsTest::scanAheadCountsTreeTotal()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceTree = dir.filePath(QStringLiteral("scan-tree"));
+    std::uint64_t expectedTotal = 0;
+    for (int sub = 0; sub < 3; ++sub)
+    {
+        const QString subDir = sourceTree + QStringLiteral("/sub%1").arg(sub);
+        QVERIFY(QDir().mkpath(subDir));
+        for (int i = 0; i < 40; ++i)
+        {
+            const QByteArray content(17 + i + sub, 'x');
+            expectedTotal += static_cast<std::uint64_t>(content.size());
+            writeFile(subDir + QStringLiteral("/file%1.bin").arg(i), content);
+        }
+    }
+    const QString targetDir = dir.filePath(QStringLiteral("scan-target"));
+    QVERIFY(QDir().mkpath(targetDir));
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {sourceTree};
+    request.targetDirectory = targetDir;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QCOMPARE(operation.totalBytes(), expectedTotal);
+    QCOMPARE(operation.processedBytes(), expectedTotal);
+    QVERIFY(QFile::exists(targetDir + QStringLiteral("/scan-tree/sub2/file39.bin")));
 }
 
 void FileOperationsTest::movesFile()

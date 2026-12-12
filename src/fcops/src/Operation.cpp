@@ -10,6 +10,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -684,6 +685,68 @@ std::uint64_t Operation::computeTotalSize() const
         total *= static_cast<std::uint64_t>(qMax(1, effectiveTargetDirectories(m_request).size()));
     }
     return total;
+}
+
+std::optional<std::uint64_t> Operation::scanAheadTotalSize()
+{
+    const std::uint64_t multiplier =
+        (m_request.type == OperationType::Copy && !involvesVfs())
+            ? static_cast<std::uint64_t>(qMax(1, effectiveTargetDirectories(m_request).size()))
+            : 1;
+    const QSet<QString> completed(completedSources().begin(), completedSources().end());
+
+    std::uint64_t total = 0;
+    int entriesSinceCheck = 0;
+    QElapsedTimer reportTimer;
+    reportTimer.start();
+    const auto publishProgress = [&] {
+        // Provisional total (already scaled for multi-target copies) so the
+        // progress UI shows a growing denominator during the scan itself.
+        m_total.store(total * multiplier, std::memory_order_relaxed);
+        emit progressChanged();
+    };
+
+    for (const QString& source : m_request.sources)
+    {
+        if (completed.contains(source))
+        {
+            continue; // already done in a previous (restored) run
+        }
+        const QFileInfo info(source);
+        const auto accountEntry = [&](std::uint64_t size) -> bool {
+            total += size;
+            if (++entriesSinceCheck >= 1024)
+            {
+                entriesSinceCheck = 0;
+                waitPauseAware();
+                if (reportTimer.elapsed() >= 50)
+                {
+                    reportTimer.restart();
+                    publishProgress();
+                }
+            }
+            return !m_cancel.load(std::memory_order_relaxed);
+        };
+
+        if (info.isDir() && !info.isSymLink())
+        {
+            QDirIterator iterator(source, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+            while (iterator.hasNext())
+            {
+                iterator.next();
+                if (!accountEntry(static_cast<std::uint64_t>(std::max<qint64>(iterator.fileInfo().size(), 0))))
+                {
+                    return std::nullopt;
+                }
+            }
+        }
+        else if (!accountEntry(static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0))))
+        {
+            return std::nullopt;
+        }
+    }
+    publishProgress();
+    return total * multiplier;
 }
 
 QString Operation::resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const
@@ -2061,10 +2124,25 @@ void Operation::run()
 {
     noteRunStarted();
     setStatus(m_pause.load(std::memory_order_relaxed) ? OperationStatus::Paused : OperationStatus::Running);
-    std::uint64_t total = computeTotalSize();
+    std::uint64_t total = 0;
     if (m_request.type == OperationType::Combine)
     {
         total = partsTotalSize(m_request.sources.value(0));
+    }
+    else
+    {
+        // Scan ahead first: the total is known (and shown) before any byte
+        // moves, and cancelling during the scan aborts cleanly.
+        const std::optional<std::uint64_t> scanned = scanAheadTotalSize();
+        if (!scanned)
+        {
+            noteRunFinished();
+            setStatus(OperationStatus::Cancelled);
+            emit progressChanged();
+            emit finished();
+            return;
+        }
+        total = *scanned;
     }
     m_total.store(total, std::memory_order_relaxed);
     emit progressChanged();

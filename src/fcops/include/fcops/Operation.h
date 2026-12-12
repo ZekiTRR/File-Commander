@@ -190,6 +190,10 @@ private:
     void endPauseInterval();
 
     std::uint64_t computeTotalSize() const;
+    // Scan-ahead pass over the sources before work starts: walks the trees
+    // (cancellable, pause-aware) accumulating the byte total and publishing
+    // it progressively. nullopt when cancelled mid-scan.
+    std::optional<std::uint64_t> scanAheadTotalSize();
     QString resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
     QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
                                       const QString& fallbackDirectory) const;
