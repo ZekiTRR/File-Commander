@@ -11,7 +11,8 @@ enum class ToolbarButtonType
     Action,
     Program,
     Separator,
-    Submenu
+    Submenu,
+    Script
 };
 
 struct ToolbarButtonDef

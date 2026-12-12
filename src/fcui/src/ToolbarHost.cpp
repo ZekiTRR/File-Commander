@@ -102,6 +102,11 @@ void ToolbarHost::setCommandDispatcher(CommandDispatcher dispatcher)
     m_commandDispatcher = std::move(dispatcher);
 }
 
+void ToolbarHost::setScriptRunner(ScriptRunner runner)
+{
+    m_scriptRunner = std::move(runner);
+}
+
 void ToolbarHost::setBaseIconSize(int pixels)
 {
     if (pixels > 0) {
@@ -166,6 +171,39 @@ void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
         }
         if (reportErrors && m_window != nullptr) {
             QMessageBox::warning(m_window, tr("Toolbar"), message);
+        }
+    }
+}
+
+void ToolbarHost::runScript(const ToolbarButtonDef& def, bool reportErrors)
+{
+    const placeholders::Context ctx = placeholderContext();
+    const QString scriptPath = placeholders::expand(def.command, ctx).text.trimmed();
+    if (scriptPath.isEmpty())
+    {
+        qWarning() << "ToolbarHost: script button with an empty path";
+        return;
+    }
+    QStringList arguments;
+    arguments.reserve(def.arguments.size());
+    for (const QString& argument : def.arguments)
+    {
+        arguments.append(placeholders::expand(argument, ctx).text);
+    }
+    QString error;
+    const bool ok = m_scriptRunner && m_scriptRunner(scriptPath, arguments, &error);
+    if (!ok)
+    {
+        const QString message =
+            error.isEmpty() ? tr("Failed to run script \"%1\"").arg(scriptPath) : error;
+        qWarning() << "ToolbarHost: script failed" << scriptPath << message;
+        if (m_window != nullptr && m_window->statusBar() != nullptr)
+        {
+            m_window->statusBar()->showMessage(message, 8000);
+        }
+        if (reportErrors && m_window != nullptr)
+        {
+            QMessageBox::warning(m_window, tr("Script"), message);
         }
     }
 }
@@ -269,6 +307,26 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         connect(action, &QAction::triggered, action, [host, def, reportErrors] {
             if (host != nullptr) {
                 host->launchProgram(def, reportErrors);
+            }
+        });
+        break;
+    }
+    case ToolbarButtonType::Script: {
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
+        if (icon.isNull()) {
+            icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
+        }
+        action->setIcon(icon);
+        QString label = def.label;
+        if (label.isEmpty()) {
+            label = QFileInfo(def.command).fileName();
+        }
+        action->setText(label.isEmpty() ? tr("Script") : label);
+        action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
+        const QPointer<ToolbarHost> host(this);
+        connect(action, &QAction::triggered, action, [host, def, reportErrors] {
+            if (host != nullptr) {
+                host->runScript(def, reportErrors);
             }
         });
         break;

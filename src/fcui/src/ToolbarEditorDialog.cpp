@@ -98,6 +98,7 @@ void ToolbarEditorDialog::buildUi()
 
     m_addActionButton = new QPushButton(tr("Add Action..."), this);
     m_addProgramButton = new QPushButton(tr("Add Program..."), this);
+    m_addScriptButton = new QPushButton(tr("Add Script..."), this);
     m_addSeparatorButton = new QPushButton(tr("Add Separator"), this);
     m_addSubmenuButton = new QPushButton(tr("Add Submenu..."), this);
     m_editButtonButton = new QPushButton(tr("Edit..."), this);
@@ -108,6 +109,7 @@ void ToolbarEditorDialog::buildUi()
     auto* buttonRow1 = new QHBoxLayout();
     buttonRow1->addWidget(m_addActionButton);
     buttonRow1->addWidget(m_addProgramButton);
+    buttonRow1->addWidget(m_addScriptButton);
     buttonRow1->addWidget(m_addSeparatorButton);
     buttonRow1->addStretch(1);
     auto* buttonRow2 = new QHBoxLayout();
@@ -322,6 +324,7 @@ void ToolbarEditorDialog::buildUi()
 
     connect(m_addActionButton, &QPushButton::clicked, this, [this] { addActionButton(); });
     connect(m_addProgramButton, &QPushButton::clicked, this, [this] { addProgramButton(); });
+    connect(m_addScriptButton, &QPushButton::clicked, this, [this] { addScriptButton(); });
     connect(m_addSeparatorButton, &QPushButton::clicked, this, [this] {
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Separator;
@@ -441,6 +444,7 @@ void ToolbarEditorDialog::refreshButtonList()
     }
     m_addActionButton->setEnabled(hasToolbar);
     m_addProgramButton->setEnabled(hasToolbar);
+    m_addScriptButton->setEnabled(hasToolbar);
     m_addSeparatorButton->setEnabled(hasToolbar);
     m_addSubmenuButton->setEnabled(hasToolbar);
     m_editButtonButton->setEnabled(false);
@@ -462,6 +466,11 @@ QString ToolbarEditorDialog::buttonDisplayText(const ToolbarButtonDef& def) cons
         main = !def.label.isEmpty() ? def.label
                                     : (!def.command.isEmpty() ? QFileInfo(def.command).fileName() : tr("(no command)"));
         type = tr("Program");
+        break;
+    case ToolbarButtonType::Script:
+        main = !def.label.isEmpty() ? def.label
+                                    : (!def.command.isEmpty() ? QFileInfo(def.command).fileName() : tr("(no script)"));
+        type = tr("Script");
         break;
     case ToolbarButtonType::Separator:
         return def.separatorStyle == 1 ? tr("Space")
@@ -848,6 +857,111 @@ bool ToolbarEditorDialog::editSeparatorButton(QWidget* parent, ToolbarButtonDef&
     return true;
 }
 
+bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& def)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(tr("Script Button"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* labelEdit = new QLineEdit(def.label, &dialog);
+    auto* commandEdit = new QLineEdit(def.command, &dialog);
+    commandEdit->setPlaceholderText(tr("Lua script path (.lua)"));
+    auto* browseButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* commandRow = new QWidget(&dialog);
+    auto* commandRowLayout = new QHBoxLayout(commandRow);
+    commandRowLayout->setContentsMargins(0, 0, 0, 0);
+    commandRowLayout->addWidget(commandEdit, 1);
+    commandRowLayout->addWidget(browseButton);
+    connect(browseButton, &QPushButton::clicked, &dialog, [commandEdit, parent] {
+        const QString path =
+            QFileDialog::getOpenFileName(parent, tr("Select Lua Script"),
+                                         QFileInfo(commandEdit->text()).absolutePath(),
+                                         tr("Lua scripts (*.lua);;All Files (*.*)"));
+        if (!path.isEmpty())
+        {
+            commandEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+
+    auto* argumentsEdit = new QPlainTextEdit(&dialog);
+    argumentsEdit->setPlaceholderText(tr(
+        "One argument per line, passed to the script as varargs (...). "
+        "Placeholders: %p active panel, %t other panel, %n selected files, %f first selected"));
+    argumentsEdit->setPlainText(def.arguments.join(u'\n'));
+
+    auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
+    iconEdit->setPlaceholderText(tr("Blank = default icon"));
+    auto* pickIconButton = new QPushButton(tr("Pick Icon..."), &dialog);
+    auto* iconIndexSpin = new QSpinBox(&dialog);
+    iconIndexSpin->setRange(0, 100000);
+    iconIndexSpin->setValue(def.iconIndex);
+    auto* iconPreview = new QLabel(&dialog);
+    iconPreview->setFixedSize(32, 32);
+    auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
+        const QString path = iconEdit->text().trimmed();
+        const int count = win::iconLibraryCount(path);
+        if (count > 0)
+        {
+            iconIndexSpin->setMaximum(count - 1);
+        }
+        const QIcon icon = win::loadLibraryIcon(path, iconIndexSpin->value(), 32);
+        iconPreview->setPixmap(icon.isNull() ? QPixmap{} : icon.pixmap(32, 32));
+    };
+    connect(iconEdit, &QLineEdit::textChanged, &dialog, refreshIconPreview);
+    connect(iconIndexSpin, &QSpinBox::valueChanged, &dialog, refreshIconPreview);
+    refreshIconPreview();
+    auto* iconRow = new QWidget(&dialog);
+    auto* iconRowLayout = new QHBoxLayout(iconRow);
+    iconRowLayout->setContentsMargins(0, 0, 0, 0);
+    iconRowLayout->addWidget(iconEdit, 1);
+    iconRowLayout->addWidget(iconIndexSpin);
+    iconRowLayout->addWidget(iconPreview);
+    iconRowLayout->addWidget(pickIconButton);
+    connect(pickIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, parent] {
+        IconPickerDialog picker(parent);
+        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        if (picker.exec() == QDialog::Accepted)
+        {
+            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconIndexSpin->setValue(picker.iconIndex());
+        }
+    });
+
+    auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Label:"), labelEdit);
+    form->addRow(tr("Script:"), commandRow);
+    form->addRow(tr("Arguments:"), argumentsEdit);
+    form->addRow(tr("Icon:"), iconRow);
+    form->addRow(tr("Tooltip:"), tooltipEdit);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, commandEdit] {
+        if (commandEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Script Button"), tr("A script path is required."));
+            return;
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    def.type = ToolbarButtonType::Script;
+    def.label = labelEdit->text().trimmed();
+    def.command = commandEdit->text().trimmed();
+    def.arguments = trimmedLines(argumentsEdit->toPlainText());
+    def.iconPath = iconEdit->text().trimmed();
+    def.iconIndex = iconIndexSpin->value();
+    def.tooltip = tooltipEdit->text().trimmed();
+    return true;
+}
+
 void ToolbarEditorDialog::addActionButton()
 {
     ToolbarButtonDef def;
@@ -865,6 +979,16 @@ void ToolbarEditorDialog::addProgramButton()
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Program;
     if (editProgramDef(def)) {
+        insertButton(def);
+    }
+}
+
+void ToolbarEditorDialog::addScriptButton()
+{
+    ToolbarButtonDef def;
+    def.type = ToolbarButtonType::Script;
+    if (editScriptButton(this, def))
+    {
         insertButton(def);
     }
 }
@@ -896,6 +1020,9 @@ void ToolbarEditorDialog::editSelectedButton()
         break;
     case ToolbarButtonType::Program:
         editProgramDef(def);
+        break;
+    case ToolbarButtonType::Script:
+        editScriptButton(this, def);
         break;
     case ToolbarButtonType::Submenu:
         editSubmenuButton(this, def);

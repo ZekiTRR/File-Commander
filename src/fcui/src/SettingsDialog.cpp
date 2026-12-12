@@ -122,6 +122,12 @@ QString settingsButtonText(const ToolbarButtonDef& def)
                                                               : QStringLiteral("(no command)"));
         type = QStringLiteral("Program");
         break;
+    case ToolbarButtonType::Script:
+        main = !def.label.isEmpty() ? def.label
+                                    : (!def.command.isEmpty() ? QFileInfo(def.command).fileName()
+                                                              : QStringLiteral("(no script)"));
+        type = QStringLiteral("Script");
+        break;
     case ToolbarButtonType::Separator:
         return def.separatorStyle == 1 ? QStringLiteral("Space")
                : def.separatorStyle == 2 ? QStringLiteral("Line break")
@@ -449,6 +455,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     m_addActionButton = new QPushButton(tr("Add Action..."), this);
     m_addProgramButton = new QPushButton(tr("Add Program..."), this);
+    m_addScriptButton = new QPushButton(tr("Add Script..."), this);
     m_addSeparatorButton = new QPushButton(tr("Add Separator"), this);
     m_addSubmenuButton = new QPushButton(tr("Add Submenu..."), this);
     m_editSettingsButton = new QPushButton(tr("Edit..."), this);
@@ -489,6 +496,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* settingsButtonRow1 = new QHBoxLayout();
     settingsButtonRow1->addWidget(m_addActionButton);
     settingsButtonRow1->addWidget(m_addProgramButton);
+    settingsButtonRow1->addWidget(m_addScriptButton);
     settingsButtonRow1->addWidget(m_addSeparatorButton);
     settingsButtonRow1->addStretch(1);
     auto* settingsButtonRow2 = new QHBoxLayout();
@@ -727,6 +735,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Program;
         if (ToolbarEditorDialog::editProgramButton(this, def))
+        {
+            insertSettingsButton(def);
+        }
+    });
+    connect(m_addScriptButton, &QPushButton::clicked, this, [this] {
+        ToolbarButtonDef def;
+        def.type = ToolbarButtonType::Script;
+        if (ToolbarEditorDialog::editScriptButton(this, def))
         {
             insertSettingsButton(def);
         }
@@ -1392,6 +1408,7 @@ void SettingsDialog::refreshSettingsButtonList()
     }
     m_addActionButton->setEnabled(hasToolbar);
     m_addProgramButton->setEnabled(hasToolbar);
+    m_addScriptButton->setEnabled(hasToolbar);
     m_addSeparatorButton->setEnabled(hasToolbar);
     m_addSubmenuButton->setEnabled(hasToolbar);
     updateSettingsButtonActions();
@@ -1477,6 +1494,9 @@ void SettingsDialog::editSelectedSettingsButton()
     }
     case ToolbarButtonType::Program:
         ToolbarEditorDialog::editProgramButton(this, def);
+        break;
+    case ToolbarButtonType::Script:
+        ToolbarEditorDialog::editScriptButton(this, def);
         break;
     case ToolbarButtonType::Submenu:
         ToolbarEditorDialog::editSubmenuButton(this, def);

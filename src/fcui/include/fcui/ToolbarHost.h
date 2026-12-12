@@ -69,6 +69,11 @@ public:
     using CommandDispatcher = std::function<bool(const QString& id, const QStringList& parameters)>;
     void setCommandDispatcher(CommandDispatcher dispatcher);
 
+    // Runs a Lua script button (path + already-expanded arguments).
+    using ScriptRunner = std::function<bool(const QString& scriptPath, const QStringList& arguments,
+                                            QString* error)>;
+    void setScriptRunner(ScriptRunner runner);
+
     // Icon size used for toolbars whose def has iconSize == 0 ("auto").
     void setBaseIconSize(int pixels);
     [[nodiscard]] int baseIconSize() const;
@@ -86,6 +91,7 @@ private:
     [[nodiscard]] placeholders::Context placeholderContext() const;
     [[nodiscard]] QString expandPlaceholders(const QString& text) const;
     void launchProgram(const ToolbarButtonDef& def, bool reportErrors = false);
+    void runScript(const ToolbarButtonDef& def, bool reportErrors = false);
 
     // Creates one QAction for a non-separator button (owned by parent).
     [[nodiscard]] QAction* makeButtonAction(const ToolbarButtonDef& def, QObject* parent,
@@ -97,6 +103,7 @@ private:
     QHash<QString, QAction*> m_actions;  // borrowed
     ContextProvider m_contextProvider;
     CommandDispatcher m_commandDispatcher;
+    ScriptRunner m_scriptRunner;
     QList<QPointer<QToolBar>> m_toolbars;
     QPointer<QMainWindow> m_window;
     int m_baseIconSize = 24;

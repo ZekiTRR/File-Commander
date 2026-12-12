@@ -81,6 +81,8 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader, int depth 
         def.type = ToolbarButtonType::Separator;
     } else if (typeName == QStringLiteral("submenu")) {
         def.type = ToolbarButtonType::Submenu;
+    } else if (typeName == QStringLiteral("script")) {
+        def.type = ToolbarButtonType::Script;
     } else {
         reader.skipCurrentElement();
         return std::nullopt;
@@ -141,7 +143,7 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader, int depth 
         return def;
     }
 
-    if (def.type == ToolbarButtonType::Program) {
+    if (def.type == ToolbarButtonType::Program || def.type == ToolbarButtonType::Script) {
         def.command = attribute(reader, "command");
         while (reader.readNext() != QXmlStreamReader::EndDocument) {
             if (reader.isEndElement()) {
@@ -254,6 +256,9 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
     case ToolbarButtonType::Submenu:
         typeName = QStringLiteral("submenu");
         break;
+    case ToolbarButtonType::Script:
+        typeName = QStringLiteral("script");
+        break;
     }
 
     writer.writeStartElement(QStringLiteral("button"));
@@ -300,7 +305,8 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
         }
     }
 
-    if (def.type == ToolbarButtonType::Program && !def.arguments.isEmpty()) {
+    if ((def.type == ToolbarButtonType::Program || def.type == ToolbarButtonType::Script)
+        && !def.arguments.isEmpty()) {
         writer.writeStartElement(QStringLiteral("args"));
         for (const QString& argument : def.arguments) {
             writer.writeTextElement(QStringLiteral("arg"), argument);

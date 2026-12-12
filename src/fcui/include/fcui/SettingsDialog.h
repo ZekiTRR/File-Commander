@@ -149,6 +149,7 @@ private:
     QPushButton* m_duplicateToolbarButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_addActionButton = nullptr;       // NOLINT: Qt-parented widget
     QPushButton* m_addProgramButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_addScriptButton = nullptr;       // NOLINT: Qt-parented widget
     QPushButton* m_addSeparatorButton = nullptr;    // NOLINT: Qt-parented widget
     QPushButton* m_addSubmenuButton = nullptr;      // NOLINT: Qt-parented widget
     QPushButton* m_editSettingsButton = nullptr;    // NOLINT: Qt-parented widget
