@@ -316,9 +316,18 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // right-click toolbar menu as a duplicate "Main" entry.
 
     m_outerSplitter = new QSplitter(Qt::Horizontal, this);
-    m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
+    // The left container owns the left column plus the middle strip at
+    // its trailing edge, so the strip is visually part of the left
+    // pane (its "+" button sits over the strip column) rather than a
+    // separate panel in the outer splitter. fixMiddleSplitter() flips
+    // the container direction with the splitter orientation.
+    m_leftContainer = new QWidget(m_outerSplitter);
+    m_leftContainerLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_leftContainer);
+    m_leftContainerLayout->setContentsMargins(0, 0, 0, 0);
+    m_leftContainerLayout->setSpacing(0);
+    m_leftColumn = new QSplitter(Qt::Vertical, m_leftContainer);
     m_rightColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
-    m_middleHost = new QWidget(m_outerSplitter);
+    m_middleHost = new QWidget(m_leftContainer);
     // Side-by-side panels (the default) get a vertical strip; ToolbarHost
     // re-syncs this direction when the splitter orientation changes.
     m_middleLayout = new QBoxLayout(QBoxLayout::TopToBottom, m_middleHost);
@@ -334,13 +343,14 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             [this](const QPoint& pos) { showMiddleBarContextMenu(m_middleHost->mapToGlobal(pos)); });
     m_middleHost->setVisible(false);
 
-    m_outerSplitter->addWidget(m_leftColumn);
-    m_outerSplitter->addWidget(m_middleHost);
+    m_leftContainerLayout->addWidget(m_leftColumn, 1);
+    m_leftContainerLayout->addWidget(m_middleHost);
+    m_outerSplitter->addWidget(m_leftContainer);
     m_outerSplitter->addWidget(m_rightColumn);
     m_outerSplitter->setChildrenCollapsible(false);
     m_leftColumn->setChildrenCollapsible(false);
     m_rightColumn->setChildrenCollapsible(false);
-    m_outerSplitter->setSizes({600, 0, 600});
+    m_outerSplitter->setSizes({600, 600});
 
     m_panes[0] = new PanelTabs(m_icons, m_leftColumn);
     m_leftColumn->addWidget(m_panes[0]);
@@ -5142,9 +5152,22 @@ void MainWindow::restoreSession()
     const QByteArray splitterState = smartSnapshot
                                          ? smartSnapshot->splitterState
                                          : settings.value(QStringLiteral("window/splitter")).toByteArray();
-    if (!splitterState.isEmpty())
+    // One-time migration: splitter states saved by older builds encode
+    // three children (left column, middle strip, right column), while
+    // the strip now lives inside the left container (two children).
+    // Restoring a 3-child state into the 2-child splitter would map
+    // the strip's share onto the right column, so skip the saved
+    // sizes exactly once (panels reopen at the default split) and let
+    // the next save write the new format.
+    const bool splitterContainerInitialized =
+        settings.value(QStringLiteral("layout/splitterContainerV1"), false).toBool();
+    if (!splitterState.isEmpty() && splitterContainerInitialized)
     {
         m_outerSplitter->restoreState(splitterState);
+    }
+    if (!splitterContainerInitialized)
+    {
+        settings.setValue(QStringLiteral("layout/splitterContainerV1"), true);
     }
     const QByteArray windowState = settings.value(QStringLiteral("window/state")).toByteArray();
     if (!windowState.isEmpty())
@@ -5554,18 +5577,22 @@ void MainWindow::setMiddleBarVisible(bool visible)
 
 bool MainWindow::isMiddleBarGapPosition(const QPoint& splitterPos) const
 {
-    if (m_outerSplitter == nullptr || m_leftColumn == nullptr || m_rightColumn == nullptr)
+    if (m_outerSplitter == nullptr || m_leftContainer == nullptr || m_rightColumn == nullptr)
     {
         return false;
     }
+    // The strip sits at the left container's trailing edge, so the
+    // gap (splitter handle between the container and the right
+    // column, at zero strip width while hidden) is measured from the
+    // container's edge, not the left column's.
     const int tolerance = m_outerSplitter->handleWidth() + 2;
     if (m_outerSplitter->orientation() == Qt::Horizontal)
     {
-        const int leftRight = m_leftColumn->x() + m_leftColumn->width();
+        const int leftRight = m_leftContainer->x() + m_leftContainer->width();
         const int rightLeft = m_rightColumn->x();
         return splitterPos.x() >= leftRight - tolerance && splitterPos.x() < rightLeft + tolerance;
     }
-    const int topBottom = m_leftColumn->y() + m_leftColumn->height();
+    const int topBottom = m_leftContainer->y() + m_leftContainer->height();
     const int bottomTop = m_rightColumn->y();
     return splitterPos.y() >= topBottom - tolerance && splitterPos.y() < bottomTop + tolerance;
 }
@@ -5612,40 +5639,36 @@ void MainWindow::showMiddleBarContextMenu(const QPoint& globalPos)
 
 void MainWindow::fixMiddleSplitter()
 {
-    if (m_middleHost == nullptr || m_outerSplitter == nullptr)
+    if (m_middleHost == nullptr || m_outerSplitter == nullptr || m_leftContainerLayout == nullptr)
     {
         return;
     }
-
-    QList<int> sizes = m_outerSplitter->sizes();
-    if (sizes.size() != 3)
+    // The middle strip lives inside the left container at its trailing
+    // edge: the right edge for side-by-side panels (vertical strip in
+    // the column under the left pane's "+" button), the bottom edge
+    // for stacked panels (horizontal strip). Its thickness along the
+    // panels axis is fixed by ToolbarHost (40px while shown, 0 while
+    // hidden), so no outer-splitter sizes need enforcing here: the
+    // outer splitter only splits the container from the right column.
+    const bool stacked = m_outerSplitter->orientation() == Qt::Vertical;
+    m_leftContainerLayout->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    const QString borderStyle = stacked
+        ? QStringLiteral("QWidget#middleBarHost { border-top: 1px solid palette(mid); }")
+        : QStringLiteral("QWidget#middleBarHost { border-left: 1px solid palette(mid); }");
+    if (m_middleHost->styleSheet() != borderStyle)
     {
-        return;
+        m_middleHost->setStyleSheet(borderStyle);
     }
-    const int total = sizes.at(0) + sizes.at(1) + sizes.at(2);
-    if (total <= 0)
+    if (m_panes[0] != nullptr)
     {
-        return;
+        // Side-by-side with the strip shown: pane0's "+" is centered
+        // over the strip column, exactly on the vertical line of the
+        // middle-bar buttons below it. Otherwise (strip hidden, or
+        // stacked panels) it sits flush with the pane's right edge,
+        // with no reserved empty column inside the pane either way.
+        const int columnWidth = (!stacked && m_middleBarShown) ? kMiddleBarThickness : 0;
+        m_panes[0]->setNewTabButtonExternal(m_leftContainer, columnWidth, m_middleLayout);
     }
-    // The middle host only ever takes its fixed thickness out of the
-    // existing gutter: the two panel columns keep their relative sizes
-    // and absorb/give back the thickness proportionally when the bar is
-    // shown/hidden (0 exactly while hidden).
-    const int target = m_middleBarShown ? qMin(kMiddleBarThickness, total) : 0;
-    if (sizes.at(1) == target)
-    {
-        return;
-    }
-    const int available = total - target;
-    const int panelTotal = sizes.at(0) + sizes.at(2);
-    int first = available / 2;
-    if (panelTotal > 0)
-    {
-        first = qRound(static_cast<double>(available) * sizes.at(0) / panelTotal);
-    }
-    first = std::clamp(first, 0, available);
-    sizes = {first, target, available - first};
-    m_outerSplitter->setSizes(sizes);
 }
 
 void MainWindow::openSettings()

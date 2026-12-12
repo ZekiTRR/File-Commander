@@ -31,6 +31,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QHBoxLayout>
+#include <QSpacerItem>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -425,6 +426,10 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     layout->setSpacing(0);
     layout->addWidget(m_tabs, 1);
     layout->addSpacing(34);
+    if (layout->count() > 1 && layout->itemAt(1) != nullptr)
+    {
+        m_newTabSpacer = layout->itemAt(1)->spacerItem();
+    }
 
     const auto addShortcut = [this](const QKeySequence& sequence, const std::function<void()>& handler) {
         auto* shortcut = new QShortcut(sequence, m_tabs);
@@ -475,6 +480,47 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     }
 }
 
+void PanelTabs::setNewTabButtonExternal(QWidget* parent, int rightColumnWidth, QLayout* stripLayout)
+{
+    if (m_newTabButton == nullptr)
+    {
+        return;
+    }
+    const bool external = parent != nullptr;
+    const int columnWidth = external ? qMax(rightColumnWidth, 0) : 0;
+    QWidget* desiredParent = external ? parent : this;
+    // A null stripLayout keeps the previously registered one (callers
+    // that only toggle the column width need not repeat it).
+    QLayout* effectiveStripLayout = stripLayout != nullptr ? stripLayout : m_externalStripLayout;
+    if (external == m_newTabButtonExternal && columnWidth == m_newTabButtonColumnWidth
+        && effectiveStripLayout == m_externalStripLayout
+        && m_newTabButton->parentWidget() == desiredParent)
+    {
+        return;
+    }
+    m_newTabButtonExternal = external;
+    m_newTabButtonColumnWidth = columnWidth;
+    m_externalStripLayout = effectiveStripLayout;
+    if (m_newTabSpacer != nullptr)
+    {
+        // External placement frees the reserved internal column (the
+        // tab widget then extends to this widget's right edge, up to
+        // the external column); internal placement restores it.
+        m_newTabSpacer->changeSize(external ? 0 : 34, 0);
+        if (layout() != nullptr)
+        {
+            layout()->invalidate();
+        }
+    }
+    if (m_newTabButton->parentWidget() != desiredParent)
+    {
+        m_newTabButton->setParent(desiredParent);
+    }
+    m_newTabButton->raise();
+    scheduleNewTabButtonPosition();
+    positionNewTabButton();
+}
+
 void PanelTabs::positionNewTabButton()
 {
     if (m_newTabButton == nullptr || m_tabs == nullptr || m_tabs->tabBar() == nullptr)
@@ -488,8 +534,55 @@ void PanelTabs::positionNewTabButton()
     }
     const int tabBarTop = m_tabs->y() + tabBar->y();
     const int y = tabBarTop + (tabBar->height() - m_newTabButton->height()) / 2;
-    const int x = width() - 34 + (34 - m_newTabButton->width()) / 2;
-    m_newTabButton->setGeometry(x, y, m_newTabButton->width(), m_newTabButton->height());
+    if (m_externalStripLayout != nullptr)
+    {
+        // The strip buttons must start below the tab bar row that the
+        // external "+" occupies, not behind it: offset the strip
+        // layout by the lower of the tab bar / "+" bottom edges (0
+        // while the external column is inactive: strip hidden or
+        // stacked layout).
+        int topMargin = 0;
+        if (m_newTabButtonExternal && m_newTabButtonColumnWidth > 0
+            && m_externalStripLayout->parentWidget() != nullptr)
+        {
+            // The strip host is a sibling of this widget, not an
+            // ancestor, so mapTo() cannot be used: go via global
+            // coordinates (re-synced on show/resize once mapped).
+            const int tabBarBottomGlobalY =
+                mapToGlobal(QPoint(0, qMax(tabBarTop + tabBar->height(), y + m_newTabButton->height()))).y();
+            const int stripTopGlobalY =
+                m_externalStripLayout->parentWidget()->mapToGlobal(QPoint(0, 0)).y();
+            topMargin = qMax(0, tabBarBottomGlobalY - stripTopGlobalY);
+        }
+        if (m_externalStripLayout->contentsMargins().top() != topMargin)
+        {
+            m_externalStripLayout->setContentsMargins(0, topMargin, 0, 0);
+        }
+    }
+    int x = 0;
+    if (!m_newTabButtonExternal)
+    {
+        x = width() - 34 + (34 - m_newTabButton->width()) / 2;
+    }
+    else if (m_newTabButtonColumnWidth > 0)
+    {
+        // Centered over the external column that starts at this
+        // widget's right edge (the between-panels strip column).
+        x = width() + (m_newTabButtonColumnWidth - m_newTabButton->width()) / 2;
+    }
+    else
+    {
+        x = width() - m_newTabButton->width();
+    }
+    if (m_newTabButton->parentWidget() == this)
+    {
+        m_newTabButton->setGeometry(x, y, m_newTabButton->width(), m_newTabButton->height());
+    }
+    else if (m_newTabButton->parentWidget() != nullptr)
+    {
+        const QPoint inParent = mapTo(m_newTabButton->parentWidget(), QPoint(x, y));
+        m_newTabButton->setGeometry(inParent.x(), inParent.y(), m_newTabButton->width(), m_newTabButton->height());
+    }
     m_newTabButton->raise();
 }
 

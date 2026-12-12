@@ -38,6 +38,11 @@
 namespace fc {
 namespace {
 
+// Fixed thickness of the between-panels strip along the panels axis.
+// Mirrors MainWindow::kMiddleBarThickness (the splitter gutter size);
+// keep the two in sync.
+constexpr int kMiddleBarThickness = 40;
+
 // Host-layout direction for the between-panels strip: stacked panels
 // get a horizontal strip (LeftToRight), side-by-side panels a vertical
 // strip (TopToBottom) — matching the middle toolbar's orientation.
@@ -151,6 +156,34 @@ void ToolbarHost::setDriveDropHandler(DriveDropHandler handler)
     m_driveDropHandler = std::move(handler);
 }
 
+void ToolbarHost::applyMiddleThickness()
+{
+    if (m_middleHost == nullptr)
+    {
+        return;
+    }
+    // The strip's thickness along the panels axis is fixed (never
+    // resizable): 40px of gutter while a middle bar is built, 0 while
+    // none is. Enforcing it via min==max makes QSplitter clamp the
+    // host on drags, window resizes and restoreState() alike, so the
+    // strip cannot balloon into a wide empty column beside the panels.
+    const int thickness = m_middleShown ? kMiddleBarThickness : 0;
+    if (m_middleHorizontal)
+    {
+        // Stacked panels: horizontal strip, thickness is its height.
+        m_middleHost->setFixedHeight(thickness);
+        m_middleHost->setMaximumWidth(QWIDGETSIZE_MAX);
+        m_middleHost->setMinimumWidth(kMiddleBarThickness);
+    }
+    else
+    {
+        // Side-by-side panels: vertical strip, thickness is its width.
+        m_middleHost->setFixedWidth(thickness);
+        m_middleHost->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_middleHost->setMinimumHeight(kMiddleBarThickness);
+    }
+}
+
 void ToolbarHost::setMiddleBarHost(QWidget* host, QBoxLayout* layout)
 {
     m_middleHost = host;
@@ -159,6 +192,7 @@ void ToolbarHost::setMiddleBarHost(QWidget* host, QBoxLayout* layout)
     {
         m_middleLayout->setDirection(middleLayoutDirection(m_middleHorizontal));
     }
+    applyMiddleThickness();
 }
 
 void ToolbarHost::setMiddleBarHorizontal(bool horizontal)
@@ -168,6 +202,7 @@ void ToolbarHost::setMiddleBarHorizontal(bool horizontal)
     {
         m_middleLayout->setDirection(middleLayoutDirection(horizontal));
     }
+    applyMiddleThickness();
 }
 
 void ToolbarHost::applyMiddleBarOrientation(bool horizontal)
@@ -185,9 +220,12 @@ void ToolbarHost::applyMiddleBarOrientation(bool horizontal)
             continue;
         }
         toolbar->setOrientation(horizontal ? Qt::Horizontal : Qt::Vertical);
-        toolbar->setSizePolicy(horizontal ? QSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding)
-                                         : QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred));
+        // Preferred (not Expanding) across the strip: an expanded
+        // toolbar stretches its buttons and centers their icons in the
+        // empty space instead of hugging the start edge.
+        toolbar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     }
+    applyMiddleThickness();
 }
 
 bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
@@ -627,6 +665,8 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
     m_toolbars.clear();
     m_lastDefs = defs;
     m_barMappings.clear();
+    m_middleShown = false;
+    applyMiddleThickness();
     if (m_middleHost != nullptr)
     {
         m_middleHost->setVisible(false);
@@ -694,21 +734,22 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             toolbar->setAllowedAreas(isMiddle ? Qt::NoToolBarArea : area);
             if (isMiddle) {
                 toolbar->setOrientation(m_middleHorizontal ? Qt::Horizontal : Qt::Vertical);
-                // Fill the gutter across the strip and take only the
-                // content size along it, so segments stack tightly from
-                // the start instead of being squeezed/clipped by the
-                // host box layout.
-                toolbar->setSizePolicy(m_middleHorizontal
-                                           ? QSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding)
-                                           : QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred));
+                // Take only the content size in both axes (segments
+                // stack tightly from the start, aligned to the edge
+                // under the panel tab "+"): Expanding across the strip
+                // would stretch the buttons and center their icons in
+                // the empty space instead of hugging that edge.
+                toolbar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
             } else if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
                 toolbar->setOrientation(Qt::Vertical);
             }
             int pixels = effectiveIconSize(def);
-            if (isMiddle && def.iconSize <= 0) {
-                // The auto size follows the panel icon size (48px by
-                // default), wider than the fixed 40px gutter; keep
-                // auto-sized middle-strip buttons fitting the strip.
+            if (isMiddle) {
+                // The strip thickness is fixed (40px), so middle-strip
+                // buttons must fit it regardless of the icon size: the
+                // auto size follows the panel icon size (48px by
+                // default) and an explicit larger size would overflow
+                // the gutter the same way.
                 pixels = qMin(pixels, 24);
             }
             toolbar->setIconSize(QSize(pixels, pixels));
@@ -720,16 +761,24 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             }
             populateToolbar(toolbar, segment, def.reportErrors);
             if (def.buttonSize > 0 && def.textMode == 0) {
+                // Middle-strip buttons may not exceed the fixed strip
+                // thickness either (see the icon-size clamp above).
+                const int buttonSize =
+                    isMiddle ? qMin(def.buttonSize, kMiddleBarThickness) : def.buttonSize;
                 for (QAction* action : toolbar->actions()) {
                     if (QWidget* widget = toolbar->widgetForAction(action)) {
-                        widget->setFixedSize(def.buttonSize, def.buttonSize);
+                        widget->setFixedSize(buttonSize, buttonSize);
                     }
                 }
             }
 
             if (isMiddle) {
-                m_middleLayout->addWidget(toolbar);
+                // AlignTop|AlignLeft: segments start at the top edge of
+                // the strip (under the tab "+" row) and hug its left
+                // edge instead of filling/stretching across it.
+                m_middleLayout->addWidget(toolbar, 0, Qt::AlignTop | Qt::AlignLeft);
                 m_middleHost->setVisible(true);
+                m_middleShown = true;
             } else {
                 const bool needBreak =
                     segmentIndex > 0 || (def.breakBefore && edgesWithBars.contains(static_cast<int>(area)));
@@ -763,6 +812,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
                     [this, toolbar](const QPoint& position) { showBarButtonMenu(toolbar, position); });
         }
     }
+    applyMiddleThickness();
     addDriveBar(window, usedObjectNames, edgesWithBars);
     addHotPathsBar(window, usedObjectNames, edgesWithBars);
     addFKeyBar(window, usedObjectNames, edgesWithBars);

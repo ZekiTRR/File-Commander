@@ -7,7 +7,9 @@
 
 class QColor;
 class QEvent;
+class QLayout;
 class QResizeEvent;
+class QSpacerItem;
 class QTabWidget;
 class QToolButton;
 
@@ -94,6 +96,18 @@ public:
     [[nodiscard]] static QString serializeTabStates(const QList<TabSessionState>& states);
     [[nodiscard]] static QList<TabSessionState> deserializeTabStates(const QStringView& text);
 
+    // Places the "+" (new tab) button into an external parent over a
+    // column of rightColumnWidth px immediately to the right of this
+    // widget (0 = flush with this widget's right edge), instead of
+    // reserving a column inside this widget for it. MainWindow uses
+    // this for the left pane so "+" sits exactly over the
+    // between-panels strip column under which the middle-bar buttons
+    // are stacked; stripLayout (the strip's layout, borrowed) then
+    // gets its top margin synced to the tab bar height so the first
+    // strip button starts below "+". Pass parent=nullptr to restore
+    // the internal reserved column.
+    void setNewTabButtonExternal(QWidget* parent, int rightColumnWidth, QLayout* stripLayout = nullptr);
+
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);
     void removeTabByPath(const QString& path);
@@ -122,6 +136,10 @@ private:
     QStringList m_closedTabPaths;
     QToolButton* m_newTabButton = nullptr; // NOLINT: Qt-parented widget
     bool m_newTabButtonFixScheduled = false;
+    bool m_newTabButtonExternal = false;
+    int m_newTabButtonColumnWidth = 0; // external "+" column width (0 = flush right)
+    QLayout* m_externalStripLayout = nullptr; // strip layout under the external column (borrowed)
+    QSpacerItem* m_newTabSpacer = nullptr; // internal reserved column item (layout-owned)
 };
 
 } // namespace fc

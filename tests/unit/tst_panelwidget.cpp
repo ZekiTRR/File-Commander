@@ -133,6 +133,8 @@ private slots:
     void gitGraphLanesBasic();
     void actionIconsDistinct();
     void newTabButtonMatchesTabBarHeight();
+    void newTabButtonExternalAlignsWithStripColumn();
+    void middleBarAlignsUnderNewTabButton();
     void contextMenuCustomItemsMatchAndExpand();
     void actionIconOverridesRoundtrip();
     void tcBarImportExportRoundtrip();
@@ -140,6 +142,7 @@ private slots:
     void toolbarRelativePathsResolve();
     void middleBarHostShowsButtons();
     void middleBarButtonsVisibleInGutter();
+    void middleBarThicknessFollowsOrientation();
     void middleBarMaterializesFromToggle();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
@@ -1542,6 +1545,101 @@ void PanelWidgetTest::newTabButtonMatchesTabBarHeight()
     QVERIFY2(qAbs(buttonCenter.y() - tabBarCenter.y()) <= 1, qPrintable(geometryInfo));
 }
 
+void PanelWidgetTest::newTabButtonExternalAlignsWithStripColumn()
+{
+    // Mirror MainWindow's left-pane wiring: PanelTabs plus a 40px
+    // middle-strip column in a container, with the "+" button placed
+    // externally over the strip column instead of reserving an empty
+    // column inside the pane.
+    fc::IconService icons;
+    QWidget container;
+    auto* layout = new QHBoxLayout(&container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    auto* tabs = new fc::PanelTabs(&icons, &container);
+    layout->addWidget(tabs, 1);
+    auto* strip = new QWidget(&container);
+    strip->setObjectName(QStringLiteral("middleBarHost"));
+    strip->setFixedWidth(40);
+    auto* stripLayout = new QVBoxLayout(strip);
+    stripLayout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(strip);
+
+    tabs->addTab(QDir::tempPath());
+    tabs->setNewTabButtonExternal(&container, 40, stripLayout);
+    container.resize(480, 240);
+    container.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&container));
+    QCoreApplication::processEvents();
+    QTest::qWait(50); // let the deferred "+" positioning run
+
+    QToolButton* button = nullptr;
+    for (QToolButton* candidate : container.findChildren<QToolButton*>())
+    {
+        if (candidate->accessibleName() == QStringLiteral("New Tab"))
+        {
+            button = candidate;
+            break;
+        }
+    }
+    QVERIFY(button != nullptr);
+    QCOMPARE(button->parentWidget(), &container);
+
+    auto* tabWidget = tabs->findChild<QTabWidget*>();
+    QVERIFY(tabWidget != nullptr);
+    // No reserved empty column inside the pane anymore: the tab
+    // widget extends all the way to the strip.
+    QCOMPARE(tabWidget->width(), tabs->width());
+
+    // "+" centered exactly over the strip column (the vertical line
+    // of the middle-bar buttons below it), vertically centered on
+    // the tab bar.
+    const int buttonCenterX = button->mapTo(&container, button->rect().center()).x();
+    const int stripCenterX = strip->x() + strip->width() / 2;
+    QVERIFY2(qAbs(buttonCenterX - stripCenterX) <= 1,
+             qPrintable(QStringLiteral("btnC=%1 stripC=%2").arg(buttonCenterX).arg(stripCenterX)));
+    auto* tabBar = tabWidget->tabBar();
+    QVERIFY(tabBar != nullptr);
+    const int buttonCenterY = button->mapTo(&container, button->rect().center()).y();
+    const int tabBarCenterY = tabBar->mapTo(&container, tabBar->rect().center()).y();
+    QVERIFY(qAbs(buttonCenterY - tabBarCenterY) <= 1);
+    // The strip layout is offset by the tab bar height so the first
+    // strip button starts below "+", not behind it.
+    const int tabBarBottomInStrip =
+        tabBar->mapTo(&container, QPoint(0, tabBar->height())).y() - strip->y();
+    const int buttonBottomInStrip =
+        button->mapTo(&container, button->rect().bottomLeft()).y() - strip->y();
+    // Strip offset clears both the tab bar and the "+" button itself
+    // (the button can be taller than the tab bar at small fonts).
+    QVERIFY2(stripLayout->contentsMargins().top() >= tabBarBottomInStrip
+                 && stripLayout->contentsMargins().top() > buttonBottomInStrip,
+             qPrintable(QStringLiteral("margin=%1 tabBarBottom=%2 btnBottom=%3")
+                            .arg(stripLayout->contentsMargins().top())
+                            .arg(tabBarBottomInStrip)
+                            .arg(buttonBottomInStrip)));
+
+    // Flush-right external mode (stacked panels / strip hidden): the
+    // button's right edge ends at the pane's right edge (the strip's
+    // left edge), with no reserved column either.
+    tabs->setNewTabButtonExternal(&container, 0, stripLayout);
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+    const QRect buttonRectInContainer(
+        button->mapTo(&container, button->rect().topLeft()), button->size());
+    QCOMPARE(buttonRectInContainer.right(), strip->x() - 1);
+    QCOMPARE(tabWidget->width(), tabs->width());
+    QCOMPARE(stripLayout->contentsMargins().top(), 0);
+
+    // Back to internal placement: button returns into the pane and
+    // the reserved column is restored.
+    tabs->setNewTabButtonExternal(nullptr, 0, stripLayout);
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+    QCOMPARE(button->parentWidget(), tabs);
+    QCOMPARE(stripLayout->contentsMargins().top(), 0);
+    QCOMPARE(tabWidget->width(), tabs->width() - 34);
+}
+
 void PanelWidgetTest::contextMenuCustomItemsMatchAndExpand()
 {
     auto makeItem = [](const QString& name, const QString& appliesTo, bool enabled = true) {
@@ -1880,6 +1978,174 @@ void PanelWidgetTest::middleBarButtonsVisibleInGutter()
         QVERIFY(middleHost->rect().contains(inHost));
         QVERIFY(inHost.top() > previousTop);
         previousTop = inHost.top();
+    }
+
+    // The strip thickness is fixed: a wide setSizes (what a splitter
+    // drag or a restored wide session state amounts to) must not
+    // stretch the host into a wide empty column beside the panels,
+    // and the buttons must stay inside it, hugging its left edge
+    // under the tab "+" instead of drifting into the empty space.
+    splitter->setSizes({200, 400, 200});
+    QApplication::processEvents();
+    QCOMPARE(middleHost->width(), 40);
+    QCOMPARE(middleHost->maximumWidth(), 40);
+    QVERIFY(toolbar->width() <= 40);
+    for (QAction* action : toolbar->actions())
+    {
+        QWidget* widget = toolbar->widgetForAction(action);
+        QVERIFY(widget != nullptr);
+        const QRect inHost(widget->mapTo(middleHost, widget->rect().topLeft()), widget->size());
+        QVERIFY(middleHost->rect().contains(inHost));
+        QVERIFY(inHost.left() < 8);
+    }
+}
+
+void PanelWidgetTest::middleBarThicknessFollowsOrientation()
+{
+    // Stacked panels (vertical splitter): the strip is horizontal and
+    // its fixed thickness is the height. Switching the strip back to
+    // vertical must move the fixed dimension to the width.
+    QMainWindow window;
+    auto* splitter = new QSplitter(Qt::Vertical, &window);
+    auto* topPane = new QWidget(splitter);
+    auto* bottomPane = new QWidget(splitter);
+    auto* middleHost = new QWidget(splitter);
+    middleHost->setObjectName(QStringLiteral("middleBarHost"));
+    middleHost->setMinimumWidth(40);
+    middleHost->setMinimumHeight(40);
+    auto* middleLayout = new QBoxLayout(QBoxLayout::LeftToRight, middleHost);
+    middleLayout->setContentsMargins(0, 0, 0, 0);
+    middleLayout->setSpacing(0);
+    splitter->addWidget(topPane);
+    splitter->addWidget(middleHost);
+    splitter->addWidget(bottomPane);
+    splitter->setChildrenCollapsible(false);
+    window.setCentralWidget(splitter);
+
+    QHash<QString, QAction*> actions;
+    for (int index = 0; index < 2; ++index)
+    {
+        auto* action = new QAction(QStringLiteral("Stacked Middle Action %1").arg(index + 1), &window);
+        actions.insert(QStringLiteral("testStackedMiddleAction%1").arg(index + 1), action);
+    }
+
+    fc::ToolbarHost host(&window);
+    host.setActions(actions);
+    host.setMiddleBarHost(middleHost, middleLayout);
+    host.setMiddleBarHorizontal(true);
+
+    fc::ToolbarDef def;
+    def.name = QStringLiteral("Middle Bar");
+    def.position = QStringLiteral("middle");
+    for (int index = 0; index < 2; ++index)
+    {
+        fc::ToolbarButtonDef button;
+        button.type = fc::ToolbarButtonType::Action;
+        button.id = QStringLiteral("testStackedMiddleAction%1").arg(index + 1);
+        def.buttons.append(button);
+    }
+
+    host.rebuild(&window, QList<fc::ToolbarDef>{def}, 24);
+    window.resize(800, 600);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    splitter->setSizes({280, 40, 280});
+    QApplication::processEvents();
+
+    QVERIFY(middleHost->isVisible());
+    QCOMPARE(middleHost->height(), 40);
+    QCOMPARE(middleHost->maximumHeight(), 40);
+    QCOMPARE(middleLayout->direction(), QBoxLayout::LeftToRight);
+
+    QToolBar* toolbar = middleHost->findChild<QToolBar*>();
+    QVERIFY(toolbar != nullptr);
+    QCOMPARE(toolbar->orientation(), Qt::Horizontal);
+    int previousLeft = -1;
+    for (QAction* action : toolbar->actions())
+    {
+        QWidget* widget = toolbar->widgetForAction(action);
+        QVERIFY(widget != nullptr);
+        QVERIFY(widget->isVisible());
+        const QRect inHost(widget->mapTo(middleHost, widget->rect().topLeft()), widget->size());
+        QVERIFY(middleHost->rect().contains(inHost));
+        QVERIFY(inHost.left() > previousLeft);
+        previousLeft = inHost.left();
+    }
+
+    // A wide setSizes attempt must not stretch the strip height.
+    splitter->setSizes({200, 400, 200});
+    QApplication::processEvents();
+    QCOMPARE(middleHost->height(), 40);
+
+    // Switching back to a vertical strip moves the fixed dimension
+    // from height to width (and releases the height again).
+    host.setMiddleBarHorizontal(false);
+    QCOMPARE(middleHost->maximumWidth(), 40);
+    QCOMPARE(middleHost->maximumHeight(), QWIDGETSIZE_MAX);
+}
+
+void PanelWidgetTest::middleBarAlignsUnderNewTabButton()
+{
+    // Real MainWindow wiring (the test toolbars.xml has a visible
+    // Middle Bar): the strip lives inside the left container at its
+    // trailing edge — not as a separate splitter panel — and the left
+    // pane's "+" button is centered over the strip column, on the
+    // same vertical line as the middle-bar buttons below it.
+    fc::MainWindow window;
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QCoreApplication::processEvents();
+    QTest::qWait(50); // let the deferred "+" positioning run
+
+    auto* host = window.findChild<QWidget*>(QStringLiteral("middleBarHost"));
+    QVERIFY(host != nullptr);
+    QVERIFY(host->isVisible());
+    QWidget* container = host->parentWidget();
+    QVERIFY(container != nullptr);
+    QVERIFY(qobject_cast<QSplitter*>(container) == nullptr);
+    auto* containerLayout = qobject_cast<QBoxLayout*>(container->layout());
+    QVERIFY(containerLayout != nullptr);
+
+    QToolButton* externalButton = nullptr;
+    for (QToolButton* candidate : window.findChildren<QToolButton*>())
+    {
+        if (candidate->accessibleName() == QStringLiteral("New Tab")
+            && candidate->parentWidget() == container)
+        {
+            externalButton = candidate;
+            break;
+        }
+    }
+    QVERIFY(externalButton != nullptr);
+
+    if (containerLayout->direction() == QBoxLayout::LeftToRight)
+    {
+        // Side-by-side panels: vertical strip at the container's
+        // right edge, "+" centered over it.
+        QCOMPARE(host->width(), 40);
+        const int buttonCenterX = externalButton->mapTo(&window, externalButton->rect().center()).x();
+        const int hostCenterX = host->mapTo(&window, host->rect().center()).x();
+        QVERIFY2(qAbs(buttonCenterX - hostCenterX) <= 1,
+                 qPrintable(QStringLiteral("btnC=%1 hostC=%2").arg(buttonCenterX).arg(hostCenterX)));
+        // The first middle-bar button starts below the "+" button,
+        // not hidden behind it.
+        auto* toolbar = host->findChild<QToolBar*>();
+        QVERIFY(toolbar != nullptr);
+        QVERIFY(!toolbar->actions().isEmpty());
+        if (QWidget* firstButton = toolbar->widgetForAction(toolbar->actions().first()))
+        {
+            const int firstTopY = firstButton->mapTo(&window, firstButton->rect().topLeft()).y();
+            const int plusBottomY = externalButton->mapTo(&window, externalButton->rect().bottomLeft()).y();
+            QVERIFY2(firstTopY >= plusBottomY - 1,
+                     qPrintable(QStringLiteral("firstTop=%1 plusBottom=%2").arg(firstTopY).arg(plusBottomY)));
+        }
+    }
+    else
+    {
+        // Stacked panels: horizontal strip at the container's bottom
+        // edge with the fixed thickness as its height.
+        QCOMPARE(containerLayout->direction(), QBoxLayout::TopToBottom);
+        QCOMPARE(host->height(), 40);
     }
 }
 

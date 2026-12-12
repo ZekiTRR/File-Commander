@@ -86,7 +86,12 @@ public:
     void setDriveDropHandler(DriveDropHandler handler);
 
     // Bars with position "middle" are placed into this host widget
-    // between the panels instead of a QMainWindow toolbar area.
+    // between the panels instead of a QMainWindow toolbar area. The
+    // host is kept at a fixed thickness along the panels axis (40px
+    // when a middle bar is built, 0 while none is), so the strip can
+    // never be dragged/restored into a wide empty column next to the
+    // panels and the buttons always hug the start edge under the
+    // panel tab "+" button.
     void setMiddleBarHost(QWidget* host, QBoxLayout* layout);
     void setMiddleBarHorizontal(bool horizontal); // true when panels are stacked
     // Re-orients already built middle toolbars (splitter orientation may
@@ -126,6 +131,7 @@ private:
     [[nodiscard]] QAction* makeButtonAction(const ToolbarButtonDef& def, QObject* parent,
                                             bool reportErrors = false);
     [[nodiscard]] QMenu* makeSubmenu(const ToolbarButtonDef& def, QObject* parent);
+    void applyMiddleThickness();
     void populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons, bool reportErrors = false);
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
     void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
@@ -151,6 +157,7 @@ private:
     QWidget* m_middleHost = nullptr;    // NOLINT: not owned (MainWindow widget)
     QBoxLayout* m_middleLayout = nullptr; // NOLINT: not owned
     bool m_middleHorizontal = false;
+    bool m_middleShown = false; // last rebuild built a middle bar into the host
     QList<QPointer<QToolBar>> m_toolbars;
     QList<ToolbarDef> m_lastDefs;
     QList<BarMapping> m_barMappings;

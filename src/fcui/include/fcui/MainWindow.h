@@ -226,10 +226,16 @@ private:
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
     QSplitter* m_outerSplitter = nullptr;
+    // Container holding the left column plus the middle strip at its
+    // trailing edge (right edge side-by-side, bottom edge stacked), so
+    // the pane "+" button can sit over the strip column instead of in
+    // a reserved column inside the pane.
+    QWidget* m_leftContainer = nullptr;
+    QBoxLayout* m_leftContainerLayout = nullptr; // NOLINT: Qt-parented layout
     QSplitter* m_leftColumn = nullptr;
     QSplitter* m_rightColumn = nullptr;
-    static constexpr int kMiddleBarThickness = 40; // px taken from the existing gutter
-    QWidget* m_middleHost = nullptr;     // between-panels toolbar host
+    static constexpr int kMiddleBarThickness = 40; // fixed strip thickness along the panels axis
+    QWidget* m_middleHost = nullptr;     // between-panels toolbar host (inside m_leftContainer)
     QBoxLayout* m_middleLayout = nullptr; // NOLINT: Qt-parented layout
     bool m_hasUserMiddleBar = false;      // last rebuild had a visible user "middle" bar
     bool m_middleBarShown = false;        // m_middleHost visibility last applied by refreshMiddleBar()
