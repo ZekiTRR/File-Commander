@@ -94,6 +94,7 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader, int depth 
     def.tooltip = attribute(reader, "tooltip");
     def.separatorStyle = parseSeparatorStyle(reader);
     def.workingDirectory = attribute(reader, "workDir");
+    def.shortcut = attribute(reader, "hotkey");
     def.runMode = qBound(0, parseIntAttribute(reader, "runMode", 0), 4);
     def.waitForExit = parseBoolAttribute(reader, "wait");
     def.throughShell = parseBoolAttribute(reader, "throughShell");
@@ -286,6 +287,9 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
                                   : def.separatorStyle == 2 ? QStringLiteral("break")
                                                             : QStringLiteral("line");
         writer.writeAttribute(QStringLiteral("style"), styleName);
+    }
+    if (!def.shortcut.isEmpty()) {
+        writer.writeAttribute(QStringLiteral("hotkey"), def.shortcut);
     }
     if (def.type == ToolbarButtonType::Program) {
         if (!def.workingDirectory.isEmpty()) {

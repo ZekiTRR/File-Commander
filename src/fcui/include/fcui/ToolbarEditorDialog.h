@@ -32,7 +32,8 @@ public:
     // page. Each returns true when accepted and updates def in place.
     static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds);
     static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def);
-    static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def);
+    static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
+                                  const QStringList& knownActionIds = {});
     static bool editSeparatorButton(QWidget* parent, ToolbarButtonDef& def);
     static bool editScriptButton(QWidget* parent, ToolbarButtonDef& def);
 
@@ -55,6 +56,7 @@ private:
     void addSubmenuButton();
     void editSelectedButton();
     void deleteSelectedButton();
+    void duplicateSelectedButton();
     void moveSelectedButton(int direction);
     bool saveToFile();
     bool editActionDef(ToolbarButtonDef& def);
@@ -87,6 +89,7 @@ private:
     QPushButton* m_addSubmenuButton = nullptr;        // NOLINT: Qt-parented widget
     QPushButton* m_editButtonButton = nullptr;        // NOLINT: Qt-parented widget
     QPushButton* m_deleteButtonButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_duplicateButtonButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_moveUpButton = nullptr;            // NOLINT: Qt-parented widget
     QPushButton* m_moveDownButton = nullptr;          // NOLINT: Qt-parented widget
 };

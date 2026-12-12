@@ -1,6 +1,7 @@
 #include "fcui/ToolbarHost.h"
 
 #include "fcui/ActionIcons.h"
+#include "fcui/ToolbarEditorDialog.h"
 #include "fcwin/IconLibrary.h"
 
 #include <QAction>
@@ -8,6 +9,7 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QMainWindow>
+#include <QKeySequence>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
@@ -19,6 +21,7 @@
 
 #include <QtCore/qdebug.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace fc {
@@ -252,6 +255,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
             }
         }
         action->setToolTip(tooltip);
+        if (!def.shortcut.isEmpty()) {
+            action->setShortcut(QKeySequence(def.shortcut));
+        }
 
         if (original != nullptr) {
             action->setStatusTip(original->statusTip());
@@ -303,6 +309,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         }
         action->setText(label.isEmpty() ? tr("Program") : label);
         action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
+        if (!def.shortcut.isEmpty()) {
+            action->setShortcut(QKeySequence(def.shortcut));
+        }
         const QPointer<ToolbarHost> host(this);
         connect(action, &QAction::triggered, action, [host, def, reportErrors] {
             if (host != nullptr) {
@@ -323,6 +332,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         }
         action->setText(label.isEmpty() ? tr("Script") : label);
         action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
+        if (!def.shortcut.isEmpty()) {
+            action->setShortcut(QKeySequence(def.shortcut));
+        }
         const QPointer<ToolbarHost> host(this);
         connect(action, &QAction::triggered, action, [host, def, reportErrors] {
             if (host != nullptr) {
@@ -339,6 +351,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         action->setIcon(icon);
         action->setText(!def.label.isEmpty() ? def.label : tr("Submenu"));
         action->setToolTip(def.tooltip);
+        if (!def.shortcut.isEmpty()) {
+            action->setShortcut(QKeySequence(def.shortcut));
+        }
         action->setMenu(makeSubmenu(def, parent));
         break;
     }
@@ -415,6 +430,8 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         }
     }
     m_toolbars.clear();
+    m_lastDefs = defs;
+    m_barMappings.clear();
 
     QSet<QString> usedObjectNames;
     QSet<int> edgesWithBars; // Qt::ToolBarArea values (int to keep QSet simple)
@@ -429,26 +446,34 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
 
         // Split the button list into rows at line-break separators; each
         // row becomes its own QToolBar stacked below the previous one.
-        QList<QList<ToolbarButtonDef>> segments;
-        QList<ToolbarButtonDef> current;
-        for (const ToolbarButtonDef& button : def.buttons) {
+        // Segments keep indexes into def.buttons for the bar-button
+        // context menu mapping.
+        QList<QList<int>> segmentIndexes;
+        QList<int> currentIndexes;
+        for (int buttonIndex = 0; buttonIndex < def.buttons.size(); ++buttonIndex) {
+            const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
             if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 2) {
-                segments.append(current);
-                current.clear();
+                segmentIndexes.append(currentIndexes);
+                currentIndexes.clear();
             } else {
-                current.append(button);
+                currentIndexes.append(buttonIndex);
             }
         }
-        segments.append(current);
+        segmentIndexes.append(currentIndexes);
 
-        for (int segmentIndex = 0; segmentIndex < segments.size(); ++segmentIndex) {
-            const QList<ToolbarButtonDef>& segment = segments.at(segmentIndex);
+        for (int segmentIndex = 0; segmentIndex < segmentIndexes.size(); ++segmentIndex) {
+            const QList<int>& segmentButtonIndexes = segmentIndexes.at(segmentIndex);
+            QList<ToolbarButtonDef> segment;
+            segment.reserve(segmentButtonIndexes.size());
+            for (const int buttonIndex : segmentButtonIndexes) {
+                segment.append(def.buttons.at(buttonIndex));
+            }
             if (segment.isEmpty()) {
                 continue;
             }
 
             QString objectName = QStringLiteral("userToolbar_") + sanitizedObjectNameBase(def.name, index + 1);
-            if (segments.size() > 1) {
+            if (segmentIndexes.size() > 1) {
                 objectName += QStringLiteral("_seg%1").arg(segmentIndex + 1);
             }
             const QString uniqueBase = objectName;
@@ -491,8 +516,202 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             window->addToolBar(area, toolbar);
             edgesWithBars.insert(static_cast<int>(area));
             m_toolbars.append(toolbar);
+
+            // Map actions back to button indexes for the right-click menu.
+            BarMapping mapping;
+            mapping.toolbar = toolbar;
+            mapping.defIndex = index;
+            const QList<QAction*> actions = toolbar->actions();
+            qsizetype actionPos = 0;
+            for (const int buttonIndex : segmentButtonIndexes) {
+                const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
+                if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 1) {
+                    continue; // space separators are widgets, not actions
+                }
+                if (actionPos < actions.size()) {
+                    mapping.actionToButton.insert(actions.at(actionPos++), buttonIndex);
+                }
+            }
+            m_barMappings.append(mapping);
+
+            toolbar->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(toolbar, &QWidget::customContextMenuRequested, this,
+                    [this, toolbar](const QPoint& position) { showBarButtonMenu(toolbar, position); });
         }
     }
+}
+
+bool ToolbarHost::persistAndRebuild()
+{
+    if (m_window == nullptr)
+    {
+        return false;
+    }
+    if (!ToolbarDefinitions::save(m_lastDefs))
+    {
+        if (m_window->statusBar() != nullptr)
+        {
+            m_window->statusBar()->showMessage(
+                tr("Could not save toolbars to \"%1\".").arg(ToolbarDefinitions::filePath()), 5000);
+        }
+        return false;
+    }
+    rebuild(m_window.data(), m_lastDefs, m_baseIconSize);
+    return true;
+}
+
+void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)
+{
+    const QPoint globalPosition = toolbar->mapToGlobal(position);
+    const BarMapping* foundMapping = nullptr;
+    for (const BarMapping& mapping : m_barMappings)
+    {
+        if (mapping.toolbar.data() == toolbar)
+        {
+            foundMapping = &mapping;
+            break;
+        }
+    }
+
+    int buttonIndex = -1;
+    if (foundMapping != nullptr)
+    {
+        for (auto it = foundMapping->actionToButton.cbegin(); it != foundMapping->actionToButton.cend(); ++it)
+        {
+            QWidget* widget = toolbar->widgetForAction(it.key());
+            if (widget != nullptr && widget->rect().contains(widget->mapFromGlobal(globalPosition)))
+            {
+                buttonIndex = it.value();
+                break;
+            }
+        }
+    }
+
+    QMenu menu(toolbar);
+    const bool hasButton =
+        foundMapping != nullptr && buttonIndex >= 0
+        && buttonIndex < m_lastDefs.at(foundMapping->defIndex).buttons.size();
+    ToolbarButtonDef* button = nullptr;
+    ToolbarDef* barDef = nullptr;
+    if (hasButton)
+    {
+        barDef = &m_lastDefs[foundMapping->defIndex];
+        button = &barDef->buttons[buttonIndex];
+
+        QAction* editAction = menu.addAction(tr("Edit..."));
+        connect(editAction, &QAction::triggered, this, [this, button, barDef, buttonIndex] {
+            const QStringList knownIds = m_actions.keys();
+            bool changed = false;
+            switch (button->type)
+            {
+            case ToolbarButtonType::Action:
+                changed = ToolbarEditorDialog::editActionButton(m_window.data(), *button, knownIds);
+                break;
+            case ToolbarButtonType::Program:
+                changed = ToolbarEditorDialog::editProgramButton(m_window.data(), *button);
+                break;
+            case ToolbarButtonType::Script:
+                changed = ToolbarEditorDialog::editScriptButton(m_window.data(), *button);
+                break;
+            case ToolbarButtonType::Separator:
+                changed = ToolbarEditorDialog::editSeparatorButton(m_window.data(), *button);
+                break;
+            case ToolbarButtonType::Submenu:
+                changed = ToolbarEditorDialog::editSubmenuButton(m_window.data(), *button, knownIds);
+                break;
+            }
+            if (changed)
+            {
+                persistAndRebuild();
+            }
+            (void)barDef;
+            (void)buttonIndex;
+        });
+
+        QAction* deleteAction = menu.addAction(tr("Delete"));
+        connect(deleteAction, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
+            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
+            if (buttonIndex >= 0 && buttonIndex < target.buttons.size())
+            {
+                target.buttons.removeAt(buttonIndex);
+                persistAndRebuild();
+            }
+        });
+
+        QAction* duplicateAction = menu.addAction(tr("Duplicate"));
+        connect(duplicateAction, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
+            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
+            if (buttonIndex >= 0 && buttonIndex < target.buttons.size())
+            {
+                ToolbarButtonDef copy = target.buttons.at(buttonIndex);
+                copy.shortcut.clear();
+                target.buttons.insert(buttonIndex + 1, copy);
+                persistAndRebuild();
+            }
+        });
+
+        QAction* moveLeft = menu.addAction(tr("Move Left"));
+        moveLeft->setEnabled(buttonIndex > 0);
+        connect(moveLeft, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
+            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
+            if (buttonIndex > 0 && buttonIndex < target.buttons.size())
+            {
+                target.buttons.swapItemsAt(buttonIndex, buttonIndex - 1);
+                persistAndRebuild();
+            }
+        });
+
+        QAction* moveRight = menu.addAction(tr("Move Right"));
+        moveRight->setEnabled(buttonIndex >= 0 && buttonIndex + 1 < barDef->buttons.size());
+        connect(moveRight, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
+            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
+            if (buttonIndex >= 0 && buttonIndex + 1 < target.buttons.size())
+            {
+                target.buttons.swapItemsAt(buttonIndex, buttonIndex + 1);
+                persistAndRebuild();
+            }
+        });
+
+        QAction* copyAction = menu.addAction(tr("Copy Button"));
+        connect(copyAction, &QAction::triggered, this, [this, button] { m_buttonClipboard = *button; });
+
+        menu.addSeparator();
+    }
+
+    if (m_buttonClipboard.has_value())
+    {
+        QAction* pasteAction = menu.addAction(tr("Paste Button"));
+        connect(pasteAction, &QAction::triggered, this, [this, foundMapping, buttonIndex, hasButton] {
+            if (foundMapping == nullptr || !m_buttonClipboard.has_value())
+            {
+                return;
+            }
+            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
+            ToolbarButtonDef copy = *m_buttonClipboard;
+            copy.shortcut.clear();
+            if (hasButton && buttonIndex >= 0 && buttonIndex < target.buttons.size())
+            {
+                target.buttons.insert(buttonIndex + 1, copy);
+            }
+            else
+            {
+                target.buttons.append(copy);
+            }
+            persistAndRebuild();
+        });
+    }
+
+    QAction* customizeAction = menu.addAction(tr("Customize Toolbars..."));
+    connect(customizeAction, &QAction::triggered, this, [this] {
+        QStringList knownIds = m_actions.keys();
+        std::sort(knownIds.begin(), knownIds.end());
+        ToolbarEditorDialog dialog(knownIds, m_window.data());
+        dialog.exec();
+        // The editor saves toolbars.xml itself; reload and rebuild.
+        rebuild(m_window.data(), ToolbarDefinitions::load(), m_baseIconSize);
+    });
+
+    menu.exec(globalPosition);
 }
 
 void ToolbarHost::rebuild(QMainWindow* window, int baseIconSize)

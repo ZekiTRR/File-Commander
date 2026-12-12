@@ -5,12 +5,14 @@
 
 #include <QHash>
 #include <QList>
+#include <QPoint>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QStringList>
 
 #include <functional>
+#include <optional>
 
 class QAction;
 class QMainWindow;
@@ -99,12 +101,24 @@ private:
     [[nodiscard]] QMenu* makeSubmenu(const ToolbarButtonDef& def, QObject* parent);
     void populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons, bool reportErrors = false);
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
+    void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
+    bool persistAndRebuild();
+
+    struct BarMapping
+    {
+        QPointer<QToolBar> toolbar;
+        int defIndex = -1;
+        QHash<QAction*, int> actionToButton; // action -> index into the def's buttons
+    };
 
     QHash<QString, QAction*> m_actions;  // borrowed
     ContextProvider m_contextProvider;
     CommandDispatcher m_commandDispatcher;
     ScriptRunner m_scriptRunner;
     QList<QPointer<QToolBar>> m_toolbars;
+    QList<ToolbarDef> m_lastDefs;
+    QList<BarMapping> m_barMappings;
+    std::optional<ToolbarButtonDef> m_buttonClipboard;
     QPointer<QMainWindow> m_window;
     int m_baseIconSize = 24;
 };

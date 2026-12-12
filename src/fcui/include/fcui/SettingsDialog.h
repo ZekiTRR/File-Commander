@@ -62,6 +62,7 @@ private:
     void insertSettingsButton(const ToolbarButtonDef& def);
     void editSelectedSettingsButton();
     void deleteSelectedSettingsButton();
+    void duplicateSelectedSettingsButton();
     void moveSelectedSettingsButton(int direction);
     void pickIconForSelectedSettingsButton();
     void clearIconForSelectedSettingsButton();
@@ -154,6 +155,7 @@ private:
     QPushButton* m_addSubmenuButton = nullptr;      // NOLINT: Qt-parented widget
     QPushButton* m_editSettingsButton = nullptr;    // NOLINT: Qt-parented widget
     QPushButton* m_deleteSettingsButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_duplicateSettingsButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_moveSettingsUpButton = nullptr;  // NOLINT: Qt-parented widget
     QPushButton* m_moveSettingsDownButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_pickSettingsIconButton = nullptr; // NOLINT: Qt-parented widget

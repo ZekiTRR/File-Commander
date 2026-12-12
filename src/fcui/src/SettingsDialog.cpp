@@ -460,6 +460,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_addSubmenuButton = new QPushButton(tr("Add Submenu..."), this);
     m_editSettingsButton = new QPushButton(tr("Edit..."), this);
     m_deleteSettingsButton = new QPushButton(tr("Delete Button"), this);
+    m_duplicateSettingsButton = new QPushButton(tr("Duplicate"), this);
     m_moveSettingsUpButton = new QPushButton(tr("Move Up"), this);
     m_moveSettingsDownButton = new QPushButton(tr("Move Down"), this);
     m_pickSettingsIconButton = new QPushButton(tr("Set Icon..."), this);
@@ -503,6 +504,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     settingsButtonRow2->addWidget(m_addSubmenuButton);
     settingsButtonRow2->addWidget(m_editSettingsButton);
     settingsButtonRow2->addWidget(m_deleteSettingsButton);
+    settingsButtonRow2->addWidget(m_duplicateSettingsButton);
     settingsButtonRow2->addStretch(1);
     auto* settingsButtonRow3 = new QHBoxLayout();
     settingsButtonRow3->addWidget(m_moveSettingsUpButton);
@@ -755,13 +757,15 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_addSubmenuButton, &QPushButton::clicked, this, [this] {
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Submenu;
-        if (ToolbarEditorDialog::editSubmenuButton(this, def))
+        if (ToolbarEditorDialog::editSubmenuButton(
+                this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds))
         {
             insertSettingsButton(def);
         }
     });
     connect(m_editSettingsButton, &QPushButton::clicked, this, &SettingsDialog::editSelectedSettingsButton);
     connect(m_deleteSettingsButton, &QPushButton::clicked, this, &SettingsDialog::deleteSelectedSettingsButton);
+    connect(m_duplicateSettingsButton, &QPushButton::clicked, this, &SettingsDialog::duplicateSelectedSettingsButton);
     connect(m_moveSettingsUpButton, &QPushButton::clicked, this, [this] { moveSelectedSettingsButton(-1); });
     connect(m_moveSettingsDownButton, &QPushButton::clicked, this, [this] { moveSelectedSettingsButton(1); });
     connect(m_pickSettingsIconButton, &QPushButton::clicked, this, &SettingsDialog::pickIconForSelectedSettingsButton);
@@ -1424,6 +1428,7 @@ void SettingsDialog::updateSettingsButtonActions()
         hasSelection && m_toolbars.at(index).buttons.at(row).type != ToolbarButtonType::Separator;
     m_editSettingsButton->setEnabled(hasSelection);
     m_deleteSettingsButton->setEnabled(hasSelection);
+    m_duplicateSettingsButton->setEnabled(hasSelection);
     m_moveSettingsUpButton->setEnabled(hasSelection && row > 0);
     m_moveSettingsDownButton->setEnabled(hasSelection && row + 1 < count);
     m_pickSettingsIconButton->setEnabled(canEditIcon);
@@ -1499,7 +1504,8 @@ void SettingsDialog::editSelectedSettingsButton()
         ToolbarEditorDialog::editScriptButton(this, def);
         break;
     case ToolbarButtonType::Submenu:
-        ToolbarEditorDialog::editSubmenuButton(this, def);
+        ToolbarEditorDialog::editSubmenuButton(
+            this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds);
         break;
     case ToolbarButtonType::Separator:
         ToolbarEditorDialog::editSeparatorButton(this, def);
@@ -1528,6 +1534,26 @@ void SettingsDialog::deleteSelectedSettingsButton()
     {
         m_settingsButtonList->setCurrentRow(qMin(row, toolbar.buttons.size() - 1));
     }
+}
+
+void SettingsDialog::duplicateSelectedSettingsButton()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    ToolbarButtonDef copy = toolbar.buttons.at(row);
+    copy.shortcut.clear();
+    toolbar.buttons.insert(row + 1, copy);
+    refreshSettingsButtonList();
+    m_settingsButtonList->setCurrentRow(row + 1);
 }
 
 void SettingsDialog::moveSelectedSettingsButton(int direction)

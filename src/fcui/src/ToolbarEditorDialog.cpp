@@ -15,6 +15,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -103,6 +104,7 @@ void ToolbarEditorDialog::buildUi()
     m_addSubmenuButton = new QPushButton(tr("Add Submenu..."), this);
     m_editButtonButton = new QPushButton(tr("Edit..."), this);
     m_deleteButtonButton = new QPushButton(tr("Delete Button"), this);
+    m_duplicateButtonButton = new QPushButton(tr("Duplicate"), this);
     m_moveUpButton = new QPushButton(tr("Move Up"), this);
     m_moveDownButton = new QPushButton(tr("Move Down"), this);
 
@@ -116,6 +118,7 @@ void ToolbarEditorDialog::buildUi()
     buttonRow2->addWidget(m_addSubmenuButton);
     buttonRow2->addWidget(m_editButtonButton);
     buttonRow2->addWidget(m_deleteButtonButton);
+    buttonRow2->addWidget(m_duplicateButtonButton);
     buttonRow2->addStretch(1);
     auto* buttonRow3 = new QHBoxLayout();
     buttonRow3->addWidget(m_moveUpButton);
@@ -259,6 +262,7 @@ void ToolbarEditorDialog::buildUi()
         const bool hasSelection = row >= 0 && row < count;
         m_editButtonButton->setEnabled(hasSelection);
         m_deleteButtonButton->setEnabled(hasSelection);
+        m_duplicateButtonButton->setEnabled(hasSelection);
         m_moveUpButton->setEnabled(hasSelection && row > 0);
         m_moveDownButton->setEnabled(hasSelection && row + 1 < count);
     });
@@ -333,6 +337,7 @@ void ToolbarEditorDialog::buildUi()
     connect(m_addSubmenuButton, &QPushButton::clicked, this, [this] { addSubmenuButton(); });
     connect(m_editButtonButton, &QPushButton::clicked, this, [this] { editSelectedButton(); });
     connect(m_deleteButtonButton, &QPushButton::clicked, this, [this] { deleteSelectedButton(); });
+    connect(m_duplicateButtonButton, &QPushButton::clicked, this, [this] { duplicateSelectedButton(); });
     connect(m_moveUpButton, &QPushButton::clicked, this, [this] { moveSelectedButton(-1); });
     connect(m_moveDownButton, &QPushButton::clicked, this, [this] { moveSelectedButton(1); });
 
@@ -449,6 +454,7 @@ void ToolbarEditorDialog::refreshButtonList()
     m_addSubmenuButton->setEnabled(hasToolbar);
     m_editButtonButton->setEnabled(false);
     m_deleteButtonButton->setEnabled(false);
+    m_duplicateButtonButton->setEnabled(false);
     m_moveUpButton->setEnabled(false);
     m_moveDownButton->setEnabled(false);
 }
@@ -588,11 +594,15 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
            "Leave empty for plain actions."));
     parametersEdit->setPlainText(def.parameters.join(u'\n'));
 
+    auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
+    hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Action id:"), idCombo);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Icon:"), iconRow);
     form->addRow(tr("Parameters:"), parametersEdit);
+    form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -615,6 +625,7 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
     def.parameters = trimmedLines(parametersEdit->toPlainText());
+    def.shortcut = hotkeyEdit->keySequence().toString();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
@@ -719,6 +730,8 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     throughShellCheck->setChecked(def.throughShell);
     auto* closeShellCheck = new QCheckBox(tr("Close shell window after the run"), &dialog);
     closeShellCheck->setChecked(def.closeShell);
+    auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
+    hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
 
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
@@ -729,6 +742,7 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     form->addRow(waitCheck);
     form->addRow(throughShellCheck);
     form->addRow(closeShellCheck);
+    form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Icon:"), iconRow);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
@@ -755,13 +769,15 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     def.waitForExit = waitCheck->isChecked();
     def.throughShell = throughShellCheck->isChecked();
     def.closeShell = closeShellCheck->isChecked();
+    def.shortcut = hotkeyEdit->keySequence().toString();
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
 
-bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& def)
+bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
+                                            const QStringList& knownActionIds)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Submenu Button"));
@@ -769,6 +785,8 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
 
     auto* labelEdit = new QLineEdit(def.label, &dialog);
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
+    auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
+    hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
     auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
     iconEdit->setPlaceholderText(tr("Blank = default folder icon"));
     auto* pickIconButton = new QPushButton(tr("Pick Icon..."), &dialog);
@@ -808,10 +826,188 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
         }
     });
 
+    // Nested buttons editor (recursive).
+    QList<ToolbarButtonDef> children = def.children;
+    auto* childrenList = new QListWidget(&dialog);
+    const auto childText = [&dialog](const ToolbarButtonDef& child) {
+        QString main;
+        QString type;
+        switch (child.type)
+        {
+        case ToolbarButtonType::Action:
+            main = !child.label.isEmpty() ? child.label : child.id;
+            type = tr("Action");
+            break;
+        case ToolbarButtonType::Program:
+            main = !child.label.isEmpty() ? child.label : QFileInfo(child.command).fileName();
+            type = tr("Program");
+            break;
+        case ToolbarButtonType::Script:
+            main = !child.label.isEmpty() ? child.label : QFileInfo(child.command).fileName();
+            type = tr("Script");
+            break;
+        case ToolbarButtonType::Separator:
+            return child.separatorStyle == 1 ? tr("Space")
+                   : child.separatorStyle == 2 ? tr("Line break")
+                                               : tr("Separator");
+        case ToolbarButtonType::Submenu:
+            main = !child.label.isEmpty() ? child.label : tr("Submenu");
+            type = tr("Submenu");
+            break;
+        }
+        return QStringLiteral("%1  [%2]").arg(main, type);
+    };
+    const auto refreshChildren = [&children, childrenList, &childText](int selectRow) {
+        childrenList->clear();
+        for (int i = 0; i < children.size(); ++i)
+        {
+            auto* listItem = new QListWidgetItem(childText(children.at(i)), childrenList);
+            listItem->setData(Qt::UserRole, i);
+        }
+        if (!children.isEmpty())
+        {
+            childrenList->setCurrentRow(qBound(0, selectRow, children.size() - 1));
+        }
+    };
+    refreshChildren(0);
+
+    const auto editChildAt = [&dialog, &children, &refreshChildren, childrenList, &knownActionIds](int row) {
+        if (row < 0 || row >= children.size())
+        {
+            return;
+        }
+        ToolbarButtonDef& child = children[row];
+        switch (child.type)
+        {
+        case ToolbarButtonType::Action:
+            editActionButton(&dialog, child, knownActionIds);
+            break;
+        case ToolbarButtonType::Program:
+            editProgramButton(&dialog, child);
+            break;
+        case ToolbarButtonType::Script:
+            editScriptButton(&dialog, child);
+            break;
+        case ToolbarButtonType::Separator:
+            editSeparatorButton(&dialog, child);
+            break;
+        case ToolbarButtonType::Submenu:
+            editSubmenuButton(&dialog, child, knownActionIds);
+            break;
+        }
+        refreshChildren(row);
+    };
+    const auto insertChild = [&children, &refreshChildren, childrenList](const ToolbarButtonDef& child) {
+        const int row = childrenList->currentRow();
+        const int insertAt = row >= 0 && row < children.size() ? row + 1 : children.size();
+        children.insert(insertAt, child);
+        refreshChildren(insertAt);
+    };
+
+    auto* addActionChild = new QPushButton(tr("Add Action..."), &dialog);
+    auto* addProgramChild = new QPushButton(tr("Add Program..."), &dialog);
+    auto* addScriptChild = new QPushButton(tr("Add Script..."), &dialog);
+    auto* addSeparatorChild = new QPushButton(tr("Add Separator"), &dialog);
+    auto* addSubmenuChild = new QPushButton(tr("Add Submenu..."), &dialog);
+    auto* editChildButton = new QPushButton(tr("Edit..."), &dialog);
+    auto* deleteChildButton = new QPushButton(tr("Delete"), &dialog);
+    auto* moveChildUp = new QPushButton(tr("Move Up"), &dialog);
+    auto* moveChildDown = new QPushButton(tr("Move Down"), &dialog);
+    auto* childrenButtons = new QVBoxLayout();
+    childrenButtons->addWidget(addActionChild);
+    childrenButtons->addWidget(addProgramChild);
+    childrenButtons->addWidget(addScriptChild);
+    childrenButtons->addWidget(addSeparatorChild);
+    childrenButtons->addWidget(addSubmenuChild);
+    childrenButtons->addWidget(editChildButton);
+    childrenButtons->addWidget(deleteChildButton);
+    childrenButtons->addWidget(moveChildUp);
+    childrenButtons->addWidget(moveChildDown);
+    childrenButtons->addStretch(1);
+    auto* childrenRow = new QHBoxLayout();
+    childrenRow->addWidget(childrenList, 1);
+    childrenRow->addLayout(childrenButtons);
+
+    connect(addActionChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds] {
+        ToolbarButtonDef child;
+        child.type = ToolbarButtonType::Action;
+        if (!knownActionIds.isEmpty())
+        {
+            child.id = knownActionIds.first();
+        }
+        if (editActionButton(&dialog, child, knownActionIds))
+        {
+            insertChild(child);
+        }
+    });
+    connect(addProgramChild, &QPushButton::clicked, &dialog, [insertChild, &dialog] {
+        ToolbarButtonDef child;
+        child.type = ToolbarButtonType::Program;
+        if (editProgramButton(&dialog, child))
+        {
+            insertChild(child);
+        }
+    });
+    connect(addScriptChild, &QPushButton::clicked, &dialog, [insertChild, &dialog] {
+        ToolbarButtonDef child;
+        child.type = ToolbarButtonType::Script;
+        if (editScriptButton(&dialog, child))
+        {
+            insertChild(child);
+        }
+    });
+    connect(addSeparatorChild, &QPushButton::clicked, &dialog, [insertChild, &dialog] {
+        ToolbarButtonDef child;
+        child.type = ToolbarButtonType::Separator;
+        if (editSeparatorButton(&dialog, child))
+        {
+            insertChild(child);
+        }
+    });
+    connect(addSubmenuChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds] {
+        ToolbarButtonDef child;
+        child.type = ToolbarButtonType::Submenu;
+        if (editSubmenuButton(&dialog, child, knownActionIds))
+        {
+            insertChild(child);
+        }
+    });
+    connect(editChildButton, &QPushButton::clicked, &dialog,
+            [editChildAt, childrenList] { editChildAt(childrenList->currentRow()); });
+    connect(childrenList, &QListWidget::itemDoubleClicked, &dialog,
+            [editChildAt](QListWidgetItem* item) { editChildAt(item->data(Qt::UserRole).toInt()); });
+    connect(deleteChildButton, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
+        const int row = childrenList->currentRow();
+        if (row < 0 || row >= children.size())
+        {
+            return;
+        }
+        children.removeAt(row);
+        refreshChildren(row);
+    });
+    connect(moveChildUp, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
+        const int row = childrenList->currentRow();
+        if (row > 0 && row < children.size())
+        {
+            children.swapItemsAt(row, row - 1);
+            refreshChildren(row - 1);
+        }
+    });
+    connect(moveChildDown, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
+        const int row = childrenList->currentRow();
+        if (row >= 0 && row + 1 < children.size())
+        {
+            children.swapItemsAt(row, row + 1);
+            refreshChildren(row + 1);
+        }
+    });
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Icon:"), iconRow);
+    form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Tooltip:"), tooltipEdit);
+    form->addRow(tr("Buttons in submenu:"), childrenRow);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -825,7 +1021,9 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     def.label = labelEdit->text().trimmed();
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
+    def.shortcut = hotkeyEdit->keySequence().toString();
     def.tooltip = tooltipEdit->text().trimmed();
+    def.children = children;
     return true;
 }
 
@@ -929,11 +1127,15 @@ bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& de
 
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
 
+    auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
+    hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Script:"), commandRow);
     form->addRow(tr("Arguments:"), argumentsEdit);
     form->addRow(tr("Icon:"), iconRow);
+    form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -958,6 +1160,7 @@ bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& de
     def.arguments = trimmedLines(argumentsEdit->toPlainText());
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
+    def.shortcut = hotkeyEdit->keySequence().toString();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
@@ -997,7 +1200,7 @@ void ToolbarEditorDialog::addSubmenuButton()
 {
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Submenu;
-    if (editSubmenuButton(this, def)) {
+    if (editSubmenuButton(this, def, m_knownActionIds)) {
         insertButton(def);
     }
 }
@@ -1025,7 +1228,7 @@ void ToolbarEditorDialog::editSelectedButton()
         editScriptButton(this, def);
         break;
     case ToolbarButtonType::Submenu:
-        editSubmenuButton(this, def);
+        editSubmenuButton(this, def, m_knownActionIds);
         break;
     case ToolbarButtonType::Separator:
         editSeparatorButton(this, def);
@@ -1051,6 +1254,26 @@ void ToolbarEditorDialog::deleteSelectedButton()
     if (!toolbar.buttons.isEmpty()) {
         m_buttonList->setCurrentRow(qMin(row, toolbar.buttons.size() - 1));
     }
+}
+
+void ToolbarEditorDialog::duplicateSelectedButton()
+{
+    const int index = currentToolbarIndex();
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_buttonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    ToolbarButtonDef copy = toolbar.buttons.at(row);
+    copy.shortcut.clear(); // a clone must not steal the original's hotkey
+    toolbar.buttons.insert(row + 1, copy);
+    refreshButtonList();
+    m_buttonList->setCurrentRow(row + 1);
 }
 
 void ToolbarEditorDialog::moveSelectedButton(int direction)

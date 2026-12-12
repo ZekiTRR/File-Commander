@@ -29,6 +29,7 @@ struct ToolbarButtonDef
     QStringList parameters;   // Action: parameters for parameterized internal commands
     // Program launch options (placeholders expand in workingDirectory):
     QString workingDirectory;
+    QString shortcut;         // Optional per-button hotkey (e.g. "Ctrl+Shift+X")
     int runMode = 0;          // 0 normal, 1 terminal stay, 2 terminal close, 3 hidden, 4 elevated
     bool waitForExit = false;
     bool throughShell = false; // run via a generated .bat (one call per invocation)
