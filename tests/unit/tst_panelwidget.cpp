@@ -817,6 +817,12 @@ void PanelWidgetTest::tabPinAndLock()
         return tabs.currentPanel() != nullptr && tabs.currentPanel()->currentPath() == QDir::cleanPath(dirA);
     }, 5000));
     QVERIFY(tabs.isTabPinned(pinnedIndex));
+
+    // Tab color round-trips through the setter and resets with invalid.
+    tabs.setTabColor(pinnedIndex, QColor(QStringLiteral("#c0392b")));
+    QCOMPARE(tabs.tabColor(pinnedIndex).name(), QStringLiteral("#c0392b"));
+    tabs.setTabColor(pinnedIndex, QColor());
+    QVERIFY(!tabs.tabColor(pinnedIndex).isValid());
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

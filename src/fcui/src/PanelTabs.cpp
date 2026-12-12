@@ -11,6 +11,8 @@
 #include <QFileInfo>
 #include <QEvent>
 #include <QMimeData>
+#include <QColor>
+#include <QColorDialog>
 #include <QContextMenuEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -145,6 +147,9 @@ protected:
         auto* lockAction = menu.addAction(tr("Lock Tab (prevent navigation)"));
         lockAction->setCheckable(true);
         lockAction->setChecked(m_owner->isTabLocked(index));
+        auto* colorAction = menu.addAction(tr("Tab Color..."));
+        auto* resetColorAction = menu.addAction(tr("Reset Tab Color"));
+        resetColorAction->setEnabled(m_owner->tabColor(index).isValid());
         menu.addSeparator();
         auto* closeAction = menu.addAction(tr("Close Tab"));
         QAction* chosen = menu.exec(event->globalPos());
@@ -155,6 +160,18 @@ protected:
         else if (chosen == lockAction)
         {
             m_owner->setTabLocked(index, lockAction->isChecked());
+        }
+        else if (chosen == colorAction)
+        {
+            const QColor chosenColor = QColorDialog::getColor(m_owner->tabColor(index), this, tr("Tab Color"));
+            if (chosenColor.isValid())
+            {
+                m_owner->setTabColor(index, chosenColor);
+            }
+        }
+        else if (chosen == resetColorAction)
+        {
+            m_owner->setTabColor(index, QColor());
         }
         else if (chosen == closeAction)
         {
@@ -558,6 +575,25 @@ bool PanelTabs::isTabLocked(int index) const
     return panelProp(panel, "fcTabLocked");
 }
 
+void PanelTabs::setTabColor(int index, const QColor& color)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget != nullptr)
+    {
+        widget->setProperty("fcTabColor", color.isValid() ? color.name() : QString());
+        updateTabTitle(static_cast<PanelWidget*>(widget));
+    }
+}
+
+QColor PanelTabs::tabColor(int index) const
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    return QColor(m_tabs->widget(index)->property("fcTabColor").toString());
+}
+
 void PanelTabs::closeTab(int index)
 {
     if (m_tabs->count() <= 1 || index < 0)
@@ -591,6 +627,7 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     m_tabs->setTabIcon(index, panelProp(panel, "fcTabLocked") ? makeLockIcon()
                                 : panelProp(panel, "fcTabPinned") ? makePinIcon()
                                                                    : QIcon());
+    m_tabs->tabBar()->setTabTextColor(index, QColor(panel->property("fcTabColor").toString()));
 }
 
 } // namespace fc

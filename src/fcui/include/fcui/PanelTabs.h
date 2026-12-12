@@ -3,6 +3,7 @@
 #include <QList>
 #include <QWidget>
 
+class QColor;
 class QEvent;
 class QResizeEvent;
 class QTabWidget;
@@ -43,6 +44,8 @@ public:
     void setTabLocked(int index, bool locked);
     [[nodiscard]] bool isTabPinned(int index) const;
     [[nodiscard]] bool isTabLocked(int index) const;
+    void setTabColor(int index, const QColor& color);
+    [[nodiscard]] QColor tabColor(int index) const;
 
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);
