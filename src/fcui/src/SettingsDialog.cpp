@@ -1,25 +1,34 @@
 #include "fcui/SettingsDialog.h"
 
 #include "fccore/Settings.h"
+#include "fcui/ActionIcons.h"
 #include "fcui/ExternalPreviewer.h"
+#include "fcui/IconPickerDialog.h"
 #include "fcui/ThemeManager.h"
+#include "fcui/ToolbarEditorDialog.h"
+#include "fcwin/IconLibrary.h"
 
 #include <QCheckBox>
 #include <QColor>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
@@ -28,6 +37,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 namespace fc {
 namespace {
@@ -71,6 +81,55 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"developerTools", "Developer Tools...", "Ctrl+F3"},
 };
 
+void setComboBoxData(QComboBox* combo, const QVariant& data)
+{
+    const int index = combo->findData(data);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+QStringList defaultToolbarActionIds()
+{
+    QStringList ids;
+    const QList<ToolbarDef> defs = ToolbarDefinitions::defaultMainToolbar();
+    if (!defs.isEmpty())
+    {
+        for (const ToolbarButtonDef& button : defs.first().buttons)
+        {
+            if (button.type == ToolbarButtonType::Action && !button.id.isEmpty())
+            {
+                ids.append(button.id);
+            }
+        }
+    }
+    return ids;
+}
+
+QString settingsButtonText(const ToolbarButtonDef& def)
+{
+    QString main;
+    QString type;
+    switch (def.type)
+    {
+    case ToolbarButtonType::Action:
+        main = !def.label.isEmpty() ? def.label : (!def.id.isEmpty() ? def.id : QStringLiteral("(no id)"));
+        type = QStringLiteral("Action");
+        break;
+    case ToolbarButtonType::Program:
+        main = !def.label.isEmpty() ? def.label
+                                    : (!def.command.isEmpty() ? QFileInfo(def.command).fileName()
+                                                              : QStringLiteral("(no command)"));
+        type = QStringLiteral("Program");
+        break;
+    case ToolbarButtonType::Separator:
+        return QStringLiteral("Separator");
+    case ToolbarButtonType::Submenu:
+        main = !def.label.isEmpty() ? def.label : QStringLiteral("Submenu");
+        type = QStringLiteral("Submenu");
+        break;
+    }
+    return QStringLiteral("%1  [%2]").arg(main, type);
+}
+
 bool sameFilePath(const QString& lhs, const QString& rhs)
 {
     const QString left = QFileInfo(lhs).canonicalFilePath();
@@ -96,6 +155,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_fontSizeSpin = new QSpinBox(this);
     m_fontSizeSpin->setRange(6, 24);
     m_fontSizeSpin->setSuffix(tr(" pt"));
+    m_fontZoomSpin = new QSpinBox(this);
+    m_fontZoomSpin->setRange(50, 250);
+    m_fontZoomSpin->setSingleStep(5);
+    m_fontZoomSpin->setSuffix(tr(" %"));
+    m_fontZoomSpin->setToolTip(tr("Scales the interface font (also Ctrl+mouse wheel in the panels)"));
 
     m_accentColorPreview = new QLabel(this);
     m_accentColorPreview->setFixedSize(28, 20);
@@ -126,12 +190,21 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     appearanceForm->addRow(tr("Theme:"), m_themeCombo);
     appearanceForm->addRow(tr("Font:"), m_fontCombo);
     appearanceForm->addRow(tr("Font size:"), m_fontSizeSpin);
+    appearanceForm->addRow(tr("Interface zoom:"), m_fontZoomSpin);
     appearanceForm->addRow(tr("Accent color:"), accentRow);
 
     m_showHiddenCheck = new QCheckBox(tr("Show hidden and system files"), this);
     m_confirmDeleteCheck = new QCheckBox(tr("Confirm permanent deletion"), this);
     m_indexFilesCheck = new QCheckBox(tr("Index files for fast search"), this);
     m_countFolderSizesCheck = new QCheckBox(tr("Calculate folder sizes"), this);
+    m_smartWorkspaceCheck = new QCheckBox(tr("Restore smart workspace on startup"), this);
+    m_smartWorkspaceCheck->setToolTip(tr("Takes effect on the next start"));
+    m_thumbnailsCheck = new QCheckBox(tr("Generate thumbnails"), this);
+    m_previewPaneCheck = new QCheckBox(tr("Show preview pane"), this);
+    m_iconSizeSpin = new QSpinBox(this);
+    m_iconSizeSpin->setRange(16, 256);
+    m_iconSizeSpin->setSuffix(tr(" px"));
+    m_iconSizeSpin->setToolTip(tr("Default icon size in the panels (icon-based view modes)"));
 
     m_viewModeCombo = new QComboBox(this);
     // Values mirror PanelWidget::ViewMode (persisted in view/modeV2).
@@ -147,13 +220,26 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_viewModeCombo->addItem(tr("Flat"), 9);
     m_viewModeCombo->addItem(tr("Branch"), 10);
 
+    m_orientationCombo = new QComboBox(this);
+    m_orientationCombo->addItem(tr("Side by side"), static_cast<int>(Qt::Horizontal));
+    m_orientationCombo->addItem(tr("Stacked"), static_cast<int>(Qt::Vertical));
+    m_paneCountCombo = new QComboBox(this);
+    m_paneCountCombo->addItem(tr("2 panels"), 2);
+    m_paneCountCombo->addItem(tr("4 panels"), 4);
+
     auto* panelsPage = new QWidget(this);
     auto* panelsForm = new QFormLayout(panelsPage);
     panelsForm->addRow(m_showHiddenCheck);
     panelsForm->addRow(m_confirmDeleteCheck);
     panelsForm->addRow(m_indexFilesCheck);
     panelsForm->addRow(m_countFolderSizesCheck);
+    panelsForm->addRow(m_smartWorkspaceCheck);
+    panelsForm->addRow(m_thumbnailsCheck);
+    panelsForm->addRow(m_previewPaneCheck);
     panelsForm->addRow(tr("Default view mode:"), m_viewModeCombo);
+    panelsForm->addRow(tr("Panel icon size:"), m_iconSizeSpin);
+    panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
+    panelsForm->addRow(tr("Panel count:"), m_paneCountCombo);
 
     m_searchUseIndexCheck = new QCheckBox(tr("Use file index by default"), this);
     auto* searchPage = new QWidget(this);
@@ -200,10 +286,28 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     operationsForm->addRow(tr("When target exists:"), m_conflictPolicyCombo);
     operationsForm->addRow(m_verifyAfterCopyCheck);
 
+    m_unrarPathEdit = new QLineEdit(this);
+    m_unrarPathEdit->setPlaceholderText(tr("Auto-detected when empty (UnRAR.exe)"));
+    auto* browseUnrarButton = new QPushButton(tr("Browse..."), this);
+    auto* unrarRow = new QHBoxLayout();
+    unrarRow->addWidget(m_unrarPathEdit, 1);
+    unrarRow->addWidget(browseUnrarButton);
+    connect(browseUnrarButton, &QPushButton::clicked, this, [this] {
+        const QString path =
+            QFileDialog::getOpenFileName(this, tr("Select UnRAR Executable"), QString(),
+                                         tr("Executables (*.exe);;All files (*.*)"));
+        if (!path.isEmpty())
+        {
+            m_unrarPathEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+
     auto* previewPage = new QWidget(this);
     auto* previewForm = new QFormLayout(previewPage);
     previewForm->addRow(tr("Previewer command:"), previewRow);
     previewForm->addRow(tr("The selected file is appended as one argument (Space previews)."), new QWidget(this));
+    previewForm->addRow(tr("UnRAR executable:"), unrarRow);
+    previewForm->addRow(tr("Used to open RAR archives when the built-in reader cannot."), new QWidget(this));
 
     connect(browsePreviewButton, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, tr("Select Previewer"), QString(),
@@ -292,16 +396,273 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
                    this);
     importHint->setWordWrap(true);
 
+    m_profileCombo = new QComboBox(this);
+    m_profileCombo->setToolTip(tr("Switching the profile takes effect after restarting FileCommander"));
+    auto* profileNote =
+        new QLabel(tr("Switching profile requires a restart."), this);
+
     auto* configPage = new QWidget(this);
     auto* configForm = new QFormLayout(configPage);
     configForm->addRow(profileLabel);
+    configForm->addRow(tr("Active profile:"), m_profileCombo);
+    configForm->addRow(profileNote);
     configForm->addRow(profilePathLabel);
     configForm->addRow(configButtonsRow);
     configForm->addRow(importHint);
 
+    // Toolbars page: full in-memory editing of toolbars.xml (saved on OK),
+    // including per-button custom icons from packs or own image files.
+    m_settingsToolbarList = new QListWidget(this);
+    m_settingsButtonList = new QListWidget(this);
+    m_toolbarPositionCombo = new QComboBox(this);
+    m_toolbarPositionCombo->addItem(tr("Top"), QStringLiteral("top"));
+    m_toolbarPositionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
+    m_toolbarPositionCombo->addItem(tr("Left"), QStringLiteral("left"));
+    m_toolbarPositionCombo->addItem(tr("Right"), QStringLiteral("right"));
+    m_toolbarIconSizeCombo = new QComboBox(this);
+    m_toolbarIconSizeCombo->addItem(tr("Auto"), 0);
+    m_toolbarIconSizeCombo->addItem(QStringLiteral("16"), 16);
+    m_toolbarIconSizeCombo->addItem(QStringLiteral("24"), 24);
+    m_toolbarIconSizeCombo->addItem(QStringLiteral("32"), 32);
+    m_toolbarIconSizeCombo->addItem(QStringLiteral("48"), 48);
+    m_toolbarTextModeCombo = new QComboBox(this);
+    m_toolbarTextModeCombo->addItem(tr("Icon only"), 0);
+    m_toolbarTextModeCombo->addItem(tr("Beside icon"), 1);
+    m_toolbarTextModeCombo->addItem(tr("Under icon"), 2);
+    m_toolbarVisibleCheck = new QCheckBox(tr("Visible"), this);
+
+    auto* addToolbarButton = new QPushButton(tr("Add Toolbar"), this);
+    m_deleteToolbarButton = new QPushButton(tr("Delete Toolbar"), this);
+    m_renameToolbarButton = new QPushButton(tr("Rename..."), this);
+    m_duplicateToolbarButton = new QPushButton(tr("Duplicate"), this);
+    auto* toolbarLeftLayout = new QVBoxLayout();
+    toolbarLeftLayout->addWidget(new QLabel(tr("Toolbars:"), this));
+    toolbarLeftLayout->addWidget(m_settingsToolbarList, 1);
+    toolbarLeftLayout->addWidget(addToolbarButton);
+    toolbarLeftLayout->addWidget(m_deleteToolbarButton);
+    toolbarLeftLayout->addWidget(m_renameToolbarButton);
+    toolbarLeftLayout->addWidget(m_duplicateToolbarButton);
+
+    m_addActionButton = new QPushButton(tr("Add Action..."), this);
+    m_addProgramButton = new QPushButton(tr("Add Program..."), this);
+    m_addSeparatorButton = new QPushButton(tr("Add Separator"), this);
+    m_addSubmenuButton = new QPushButton(tr("Add Submenu..."), this);
+    m_editSettingsButton = new QPushButton(tr("Edit..."), this);
+    m_deleteSettingsButton = new QPushButton(tr("Delete Button"), this);
+    m_moveSettingsUpButton = new QPushButton(tr("Move Up"), this);
+    m_moveSettingsDownButton = new QPushButton(tr("Move Down"), this);
+    m_pickSettingsIconButton = new QPushButton(tr("Set Icon..."), this);
+    m_clearSettingsIconButton = new QPushButton(tr("Clear Icon"), this);
+
+    auto* toolbarSettingsBox = new QGroupBox(tr("Toolbar Settings"), this);
+    auto* toolbarSettingsForm = new QFormLayout(toolbarSettingsBox);
+    toolbarSettingsForm->addRow(tr("Position:"), m_toolbarPositionCombo);
+    toolbarSettingsForm->addRow(tr("Icon size:"), m_toolbarIconSizeCombo);
+    toolbarSettingsForm->addRow(tr("Text:"), m_toolbarTextModeCombo);
+    toolbarSettingsForm->addRow(QString(), m_toolbarVisibleCheck);
+
+    auto* toolbarRightLayout = new QVBoxLayout();
+    toolbarRightLayout->addWidget(new QLabel(tr("Buttons:"), this));
+    toolbarRightLayout->addWidget(m_settingsButtonList, 1);
+    auto* settingsButtonRow1 = new QHBoxLayout();
+    settingsButtonRow1->addWidget(m_addActionButton);
+    settingsButtonRow1->addWidget(m_addProgramButton);
+    settingsButtonRow1->addWidget(m_addSeparatorButton);
+    settingsButtonRow1->addStretch(1);
+    auto* settingsButtonRow2 = new QHBoxLayout();
+    settingsButtonRow2->addWidget(m_addSubmenuButton);
+    settingsButtonRow2->addWidget(m_editSettingsButton);
+    settingsButtonRow2->addWidget(m_deleteSettingsButton);
+    settingsButtonRow2->addStretch(1);
+    auto* settingsButtonRow3 = new QHBoxLayout();
+    settingsButtonRow3->addWidget(m_moveSettingsUpButton);
+    settingsButtonRow3->addWidget(m_moveSettingsDownButton);
+    settingsButtonRow3->addWidget(m_pickSettingsIconButton);
+    settingsButtonRow3->addWidget(m_clearSettingsIconButton);
+    settingsButtonRow3->addStretch(1);
+    toolbarRightLayout->addLayout(settingsButtonRow1);
+    toolbarRightLayout->addLayout(settingsButtonRow2);
+    toolbarRightLayout->addLayout(settingsButtonRow3);
+    toolbarRightLayout->addWidget(toolbarSettingsBox);
+
+    m_iconPackEdit = new QLineEdit(this);
+    m_iconPackEdit->setPlaceholderText(tr("Icon pack file (.icl/.dll/.exe/.ico) or a single image"));
+    auto* browsePackButton = new QPushButton(tr("Browse..."), this);
+    m_iconPackCountLabel = new QLabel(this);
+    auto* applyPackButton = new QPushButton(tr("Apply Pack to Toolbar"), this);
+    auto* clearPackButton = new QPushButton(tr("Clear Custom Icons in Toolbar"), this);
+    auto* packRow = new QHBoxLayout();
+    packRow->addWidget(m_iconPackEdit, 1);
+    packRow->addWidget(browsePackButton);
+    auto* packButtonsRow = new QHBoxLayout();
+    packButtonsRow->addWidget(applyPackButton);
+    packButtonsRow->addWidget(clearPackButton);
+    packButtonsRow->addWidget(m_iconPackCountLabel, 1);
+    auto* packBox = new QGroupBox(tr("Icon Pack"), this);
+    auto* packLayout = new QVBoxLayout(packBox);
+    packLayout->addLayout(packRow);
+    packLayout->addLayout(packButtonsRow);
+    packLayout->addWidget(new QLabel(
+        tr("Applying assigns pack icons sequentially to the selected toolbar's buttons. "
+           "Per-button icons via \"Set Icon...\" always win over the pack."),
+        this));
+
+    auto* toolbarsPage = new QWidget(this);
+    auto* toolbarsLayout = new QVBoxLayout(toolbarsPage);
+    auto* toolbarsMainRow = new QHBoxLayout();
+    toolbarsMainRow->addLayout(toolbarLeftLayout);
+    toolbarsMainRow->addLayout(toolbarRightLayout, 1);
+    toolbarsLayout->addLayout(toolbarsMainRow, 1);
+    toolbarsLayout->addWidget(packBox);
+    toolbarsLayout->addWidget(new QLabel(tr("Toolbar changes are saved when you press OK."), this));
+
+    connect(m_settingsToolbarList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (m_loadingSettingsToolbar)
+        {
+            return;
+        }
+        commitToolbarSettings();
+        m_currentSettingsToolbar = row;
+        loadToolbarSettingsForCurrent();
+    });
+    connect(m_toolbarPositionCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
+    connect(m_toolbarIconSizeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
+    connect(m_toolbarTextModeCombo, &QComboBox::currentIndexChanged, this, [this](int) { commitToolbarSettings(); });
+    connect(m_toolbarVisibleCheck, &QCheckBox::toggled, this, [this](bool) { commitToolbarSettings(); });
+    connect(m_settingsButtonList, &QListWidget::currentRowChanged, this, [this](int) { updateSettingsButtonActions(); });
+    connect(m_settingsButtonList, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem*) { editSelectedSettingsButton(); });
+
+    connect(addToolbarButton, &QPushButton::clicked, this, [this] {
+        commitToolbarSettings();
+        ToolbarDef def;
+        def.name = uniqueSettingsToolbarName(tr("New Toolbar"));
+        m_toolbars.append(def);
+        m_currentSettingsToolbar = m_toolbars.size() - 1;
+        refreshSettingsToolbarList();
+    });
+    connect(m_deleteToolbarButton, &QPushButton::clicked, this, [this] {
+        const int index = m_currentSettingsToolbar;
+        if (index < 0 || index >= m_toolbars.size())
+        {
+            return;
+        }
+        const QString name = m_toolbars.at(index).name;
+        if (QMessageBox::question(this, tr("Delete Toolbar"), tr("Delete toolbar \"%1\"?").arg(name)) != QMessageBox::Yes)
+        {
+            return;
+        }
+        m_toolbars.removeAt(index);
+        m_currentSettingsToolbar = m_toolbars.isEmpty() ? -1 : qMin(index, m_toolbars.size() - 1);
+        refreshSettingsToolbarList();
+    });
+    connect(m_renameToolbarButton, &QPushButton::clicked, this, [this] {
+        const int index = m_currentSettingsToolbar;
+        if (index < 0 || index >= m_toolbars.size())
+        {
+            return;
+        }
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Rename Toolbar"), tr("Name:"), QLineEdit::Normal,
+                                                   m_toolbars.at(index).name, &ok);
+        const QString trimmed = name.trimmed();
+        if (!ok || trimmed.isEmpty())
+        {
+            return;
+        }
+        for (int i = 0; i < m_toolbars.size(); ++i)
+        {
+            if (i != index && m_toolbars.at(i).name.compare(trimmed, Qt::CaseInsensitive) == 0)
+            {
+                QMessageBox::warning(this, tr("Rename Toolbar"),
+                                     tr("A toolbar named \"%1\" already exists.").arg(trimmed));
+                return;
+            }
+        }
+        m_toolbars[index].name = trimmed;
+        refreshSettingsToolbarList();
+    });
+    connect(m_duplicateToolbarButton, &QPushButton::clicked, this, [this] {
+        const int index = m_currentSettingsToolbar;
+        if (index < 0 || index >= m_toolbars.size())
+        {
+            return;
+        }
+        commitToolbarSettings();
+        ToolbarDef copy = m_toolbars.at(index);
+        copy.name = uniqueSettingsToolbarName(QStringLiteral("%1 %2").arg(copy.name, tr("Copy")));
+        m_toolbars.insert(index + 1, copy);
+        m_currentSettingsToolbar = index + 1;
+        refreshSettingsToolbarList();
+    });
+
+    connect(m_addActionButton, &QPushButton::clicked, this, [this] {
+        ToolbarButtonDef def;
+        def.type = ToolbarButtonType::Action;
+        const QStringList ids = m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds;
+        if (!ids.isEmpty())
+        {
+            def.id = ids.first();
+        }
+        if (ToolbarEditorDialog::editActionButton(this, def, ids))
+        {
+            insertSettingsButton(def);
+        }
+    });
+    connect(m_addProgramButton, &QPushButton::clicked, this, [this] {
+        ToolbarButtonDef def;
+        def.type = ToolbarButtonType::Program;
+        if (ToolbarEditorDialog::editProgramButton(this, def))
+        {
+            insertSettingsButton(def);
+        }
+    });
+    connect(m_addSeparatorButton, &QPushButton::clicked, this, [this] {
+        ToolbarButtonDef def;
+        def.type = ToolbarButtonType::Separator;
+        insertSettingsButton(def);
+    });
+    connect(m_addSubmenuButton, &QPushButton::clicked, this, [this] {
+        ToolbarButtonDef def;
+        def.type = ToolbarButtonType::Submenu;
+        if (ToolbarEditorDialog::editSubmenuButton(this, def))
+        {
+            insertSettingsButton(def);
+        }
+    });
+    connect(m_editSettingsButton, &QPushButton::clicked, this, &SettingsDialog::editSelectedSettingsButton);
+    connect(m_deleteSettingsButton, &QPushButton::clicked, this, &SettingsDialog::deleteSelectedSettingsButton);
+    connect(m_moveSettingsUpButton, &QPushButton::clicked, this, [this] { moveSelectedSettingsButton(-1); });
+    connect(m_moveSettingsDownButton, &QPushButton::clicked, this, [this] { moveSelectedSettingsButton(1); });
+    connect(m_pickSettingsIconButton, &QPushButton::clicked, this, &SettingsDialog::pickIconForSelectedSettingsButton);
+    connect(m_clearSettingsIconButton, &QPushButton::clicked, this, &SettingsDialog::clearIconForSelectedSettingsButton);
+    connect(applyPackButton, &QPushButton::clicked, this, &SettingsDialog::applyIconPackToSelectedToolbar);
+    connect(clearPackButton, &QPushButton::clicked, this, &SettingsDialog::clearIconsInSelectedToolbar);
+
+    connect(browsePackButton, &QPushButton::clicked, this, [this] {
+        QString startDir = QFileInfo(m_iconPackEdit->text()).absolutePath();
+        const QString iconsDir = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
+        if (m_iconPackEdit->text().trimmed().isEmpty() && QDir(iconsDir).exists())
+        {
+            startDir = iconsDir;
+        }
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Select Icon Pack"), startDir,
+            tr("Icon Libraries (*.icl *.dll *.exe);;Images (*.png *.ico *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
+        if (!path.isEmpty())
+        {
+            m_iconPackEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+    connect(m_iconPackEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
+        const int count = win::iconLibraryCount(text.trimmed());
+        m_iconPackCountLabel->setText(count > 0 ? tr("%n icon(s)", nullptr, count) : tr("No icons"));
+    });
+
     auto* tabs = new QTabWidget(this);
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(panelsPage, tr("Panels"));
+    tabs->addTab(toolbarsPage, tr("Toolbars & Icons"));
     tabs->addTab(searchPage, tr("Search"));
     tabs->addTab(previewPage, tr("Preview"));
     tabs->addTab(operationsPage, tr("Operations"));
@@ -320,7 +681,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     layout->addWidget(buttons);
 
     load();
-    resize(680, 520);
+    resize(880, 640);
 }
 
 void SettingsDialog::load()
@@ -335,6 +696,8 @@ void SettingsDialog::load()
         QFont(settings.value(QLatin1String(settingsKey::appearanceFontFamily), currentFont.family()).toString()));
     m_fontSizeSpin->setValue(
         settings.value(QLatin1String(settingsKey::appearanceFontSize), currentFont.pointSize()).toInt());
+    m_fontZoomSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250));
     m_accentColor = settings.value(QStringLiteral("appearance/accentColor")).toString();
     updateAccentColorUi();
 
@@ -349,9 +712,32 @@ void SettingsDialog::load()
         savedViewMode.isValid() ? savedViewMode.toInt() : settings.value(QStringLiteral("view/mode"), 0).toInt();
     m_viewModeCombo->setCurrentIndex(std::max(0, m_viewModeCombo->findData(std::clamp(viewMode, 0, 10))));
 
+    m_smartWorkspaceCheck->setChecked(
+        settings.value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool());
+    m_thumbnailsCheck->setChecked(settings.value(QStringLiteral("behavior/thumbnails"), true).toBool());
+    m_previewPaneCheck->setChecked(settings.value(QStringLiteral("behavior/previewPane"), true).toBool());
+    m_iconSizeSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256));
+    setComboBoxData(m_orientationCombo,
+                    settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
+    setComboBoxData(m_paneCountCombo,
+                    settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
+
     m_searchUseIndexCheck->setChecked(settings.value(QStringLiteral("search/useIndex"), false).toBool());
 
     m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
+    m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
+    m_iconPackEdit->setText(settings.value(QStringLiteral("toolbar/iconPackPath")).toString());
+    {
+        const int packCount = win::iconLibraryCount(m_iconPackEdit->text().trimmed());
+        m_iconPackCountLabel->setText(packCount > 0 ? tr("%n icon(s)", nullptr, packCount) : tr("No icons"));
+    }
+
+    m_profileCombo->clear();
+    const QStringList profiles = settings.availableProfiles();
+    m_profileCombo->addItems(profiles);
+    const int profileIndex = m_profileCombo->findText(settings.activeProfile());
+    m_profileCombo->setCurrentIndex(profileIndex >= 0 ? profileIndex : 0);
 
     m_maxParallelSpin->setValue(std::clamp(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt(), 1, 16));
     m_retryCountSpin->setValue(std::clamp(settings.value(QStringLiteral("operations/retryCount"), 2).toInt(), 0, 10));
@@ -369,6 +755,363 @@ void SettingsDialog::load()
         const QVariant saved = settings.value(QStringLiteral("shortcuts/%1").arg(row.id));
         row.edit->setKeySequence(saved.isValid() ? QKeySequence(saved.toString()) : row.defaultSequence);
     }
+
+    if (QFileInfo::exists(ToolbarDefinitions::filePath()))
+    {
+        m_toolbars = ToolbarDefinitions::load();
+    }
+    else
+    {
+        m_toolbars = ToolbarDefinitions::defaultMainToolbar();
+    }
+    m_currentSettingsToolbar = m_toolbars.isEmpty() ? -1 : 0;
+    refreshSettingsToolbarList();
+}
+
+void SettingsDialog::setToolbarActionIds(const QStringList& ids)
+{
+    m_toolbarActionIds = ids;
+}
+
+void SettingsDialog::commitToolbarSettings()
+{
+    if (m_loadingSettingsToolbar)
+    {
+        return;
+    }
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    ToolbarDef& def = m_toolbars[index];
+    const QString position = m_toolbarPositionCombo->currentData().toString();
+    if (!position.isEmpty())
+    {
+        def.position = position;
+    }
+    def.iconSize = m_toolbarIconSizeCombo->currentData().toInt();
+    def.textMode = m_toolbarTextModeCombo->currentData().toInt();
+    def.visible = m_toolbarVisibleCheck->isChecked();
+}
+
+void SettingsDialog::loadToolbarSettingsForCurrent()
+{
+    m_loadingSettingsToolbar = true;
+    const int index = m_currentSettingsToolbar;
+    const bool hasToolbar = index >= 0 && index < m_toolbars.size();
+    m_toolbarPositionCombo->setEnabled(hasToolbar);
+    m_toolbarIconSizeCombo->setEnabled(hasToolbar);
+    m_toolbarTextModeCombo->setEnabled(hasToolbar);
+    m_toolbarVisibleCheck->setEnabled(hasToolbar);
+    m_deleteToolbarButton->setEnabled(hasToolbar);
+    m_renameToolbarButton->setEnabled(hasToolbar);
+    m_duplicateToolbarButton->setEnabled(hasToolbar);
+    if (hasToolbar)
+    {
+        const ToolbarDef& def = m_toolbars.at(index);
+        setComboBoxData(m_toolbarPositionCombo, def.position);
+        setComboBoxData(m_toolbarIconSizeCombo, def.iconSize);
+        setComboBoxData(m_toolbarTextModeCombo, def.textMode);
+        m_toolbarVisibleCheck->setChecked(def.visible);
+    }
+    m_loadingSettingsToolbar = false;
+    refreshSettingsButtonList();
+}
+
+void SettingsDialog::refreshSettingsToolbarList()
+{
+    m_loadingSettingsToolbar = true;
+    m_settingsToolbarList->clear();
+    for (const ToolbarDef& def : m_toolbars)
+    {
+        m_settingsToolbarList->addItem(def.name.isEmpty() ? tr("(unnamed)") : def.name);
+    }
+    int row = m_currentSettingsToolbar;
+    if (!m_toolbars.isEmpty())
+    {
+        row = qBound(0, row, m_toolbars.size() - 1);
+    }
+    else
+    {
+        row = -1;
+    }
+    m_settingsToolbarList->setCurrentRow(row);
+    m_currentSettingsToolbar = row;
+    m_loadingSettingsToolbar = false;
+    loadToolbarSettingsForCurrent();
+}
+
+void SettingsDialog::refreshSettingsButtonList()
+{
+    m_settingsButtonList->clear();
+    const int index = m_currentSettingsToolbar;
+    const bool hasToolbar = index >= 0 && index < m_toolbars.size();
+    if (hasToolbar)
+    {
+        for (const ToolbarButtonDef& def : m_toolbars.at(index).buttons)
+        {
+            auto* item = new QListWidgetItem(settingsButtonText(def), m_settingsButtonList);
+            QIcon icon;
+            if (!def.iconPath.isEmpty())
+            {
+                icon = win::loadLibraryIcon(def.iconPath, def.iconIndex, 32);
+            }
+            if (icon.isNull() && def.type == ToolbarButtonType::Action)
+            {
+                icon = actionIcons::iconForActionId(def.id);
+            }
+            if (!icon.isNull())
+            {
+                item->setIcon(icon);
+            }
+        }
+    }
+    m_addActionButton->setEnabled(hasToolbar);
+    m_addProgramButton->setEnabled(hasToolbar);
+    m_addSeparatorButton->setEnabled(hasToolbar);
+    m_addSubmenuButton->setEnabled(hasToolbar);
+    updateSettingsButtonActions();
+}
+
+void SettingsDialog::updateSettingsButtonActions()
+{
+    const int index = m_currentSettingsToolbar;
+    const int row = m_settingsButtonList->currentRow();
+    const int count = (index >= 0 && index < m_toolbars.size()) ? m_toolbars.at(index).buttons.size() : 0;
+    const bool hasSelection = row >= 0 && row < count;
+    const bool canEditIcon =
+        hasSelection && m_toolbars.at(index).buttons.at(row).type != ToolbarButtonType::Separator;
+    m_editSettingsButton->setEnabled(hasSelection);
+    m_deleteSettingsButton->setEnabled(hasSelection);
+    m_moveSettingsUpButton->setEnabled(hasSelection && row > 0);
+    m_moveSettingsDownButton->setEnabled(hasSelection && row + 1 < count);
+    m_pickSettingsIconButton->setEnabled(canEditIcon);
+    m_clearSettingsIconButton->setEnabled(
+        canEditIcon && !m_toolbars.at(index).buttons.at(row).iconPath.isEmpty());
+}
+
+QString SettingsDialog::uniqueSettingsToolbarName(const QString& wanted) const
+{
+    const QString base = wanted.trimmed().isEmpty() ? tr("New Toolbar") : wanted.trimmed();
+    QString candidate = base;
+    int suffix = 2;
+    while (true)
+    {
+        bool taken = false;
+        for (const ToolbarDef& def : m_toolbars)
+        {
+            if (def.name.compare(candidate, Qt::CaseInsensitive) == 0)
+            {
+                taken = true;
+                break;
+            }
+        }
+        if (!taken)
+        {
+            return candidate;
+        }
+        candidate = QStringLiteral("%1 (%2)").arg(base).arg(suffix++);
+    }
+}
+
+void SettingsDialog::insertSettingsButton(const ToolbarButtonDef& def)
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    commitToolbarSettings();
+    ToolbarDef& toolbar = m_toolbars[index];
+    const int row = m_settingsButtonList->currentRow();
+    const int insertAt = row >= 0 && row < toolbar.buttons.size() ? row + 1 : toolbar.buttons.size();
+    toolbar.buttons.insert(insertAt, def);
+    refreshSettingsButtonList();
+    m_settingsButtonList->setCurrentRow(insertAt);
+}
+
+void SettingsDialog::editSelectedSettingsButton()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    ToolbarButtonDef& def = toolbar.buttons[row];
+    switch (def.type)
+    {
+    case ToolbarButtonType::Action: {
+        const QStringList ids = m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds;
+        ToolbarEditorDialog::editActionButton(this, def, ids);
+        break;
+    }
+    case ToolbarButtonType::Program:
+        ToolbarEditorDialog::editProgramButton(this, def);
+        break;
+    case ToolbarButtonType::Submenu:
+        ToolbarEditorDialog::editSubmenuButton(this, def);
+        break;
+    case ToolbarButtonType::Separator:
+        return;
+    }
+    refreshSettingsButtonList();
+    m_settingsButtonList->setCurrentRow(row);
+}
+
+void SettingsDialog::deleteSelectedSettingsButton()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    toolbar.buttons.removeAt(row);
+    refreshSettingsButtonList();
+    if (!toolbar.buttons.isEmpty())
+    {
+        m_settingsButtonList->setCurrentRow(qMin(row, toolbar.buttons.size() - 1));
+    }
+}
+
+void SettingsDialog::moveSelectedSettingsButton(int direction)
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    const int target = row + direction;
+    if (row < 0 || row >= toolbar.buttons.size() || target < 0 || target >= toolbar.buttons.size())
+    {
+        return;
+    }
+    toolbar.buttons.swapItemsAt(row, target);
+    refreshSettingsButtonList();
+    m_settingsButtonList->setCurrentRow(target);
+}
+
+void SettingsDialog::pickIconForSelectedSettingsButton()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    ToolbarButtonDef& def = toolbar.buttons[row];
+    if (def.type == ToolbarButtonType::Separator)
+    {
+        return;
+    }
+    IconPickerDialog picker(this);
+    const QString initialPath = !def.iconPath.isEmpty() ? def.iconPath : m_iconPackEdit->text().trimmed();
+    picker.setSelection(initialPath, def.iconIndex);
+    if (picker.exec() == QDialog::Accepted)
+    {
+        def.iconPath = picker.iconPath();
+        def.iconIndex = picker.iconIndex();
+        refreshSettingsButtonList();
+        m_settingsButtonList->setCurrentRow(row);
+    }
+}
+
+void SettingsDialog::clearIconForSelectedSettingsButton()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    const int row = m_settingsButtonList->currentRow();
+    ToolbarDef& toolbar = m_toolbars[index];
+    if (row < 0 || row >= toolbar.buttons.size())
+    {
+        return;
+    }
+    toolbar.buttons[row].iconPath.clear();
+    toolbar.buttons[row].iconIndex = 0;
+    refreshSettingsButtonList();
+    m_settingsButtonList->setCurrentRow(row);
+}
+
+void SettingsDialog::applyIconPackToSelectedToolbar()
+{
+    const QString packPath = m_iconPackEdit->text().trimmed();
+    const int packCount = win::iconLibraryCount(packPath);
+    if (packCount <= 0)
+    {
+        QMessageBox::warning(this, tr("Icon Pack"),
+                             tr("No icons found in:\n%1").arg(packPath.isEmpty() ? tr("(no file selected)") : packPath));
+        return;
+    }
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    std::function<void(QList<ToolbarButtonDef>&, int&)> applyToList;
+    applyToList = [&packPath, packCount, &applyToList](QList<ToolbarButtonDef>& buttons, int& counter) {
+            for (ToolbarButtonDef& button : buttons)
+            {
+                if (button.type == ToolbarButtonType::Separator)
+                {
+                    continue;
+                }
+                button.iconPath = packPath;
+                button.iconIndex = counter % packCount;
+                ++counter;
+                if (button.type == ToolbarButtonType::Submenu)
+                {
+                    applyToList(button.children, counter);
+                }
+            }
+        };
+    int counter = 0;
+    applyToList(m_toolbars[index].buttons, counter);
+    refreshSettingsButtonList();
+}
+
+void SettingsDialog::clearIconsInSelectedToolbar()
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    std::function<void(QList<ToolbarButtonDef>&)> clearList;
+    clearList = [&clearList](QList<ToolbarButtonDef>& buttons) {
+        for (ToolbarButtonDef& button : buttons)
+        {
+            button.iconPath.clear();
+            button.iconIndex = 0;
+            if (button.type == ToolbarButtonType::Submenu)
+            {
+                clearList(button.children);
+            }
+        }
+    };
+    clearList(m_toolbars[index].buttons);
+    refreshSettingsButtonList();
 }
 
 void SettingsDialog::save()
@@ -384,11 +1127,20 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::appearanceFontFamily), m_fontCombo->currentFont().family());
     settings.setValue(QLatin1String(settingsKey::appearanceFontSize), m_fontSizeSpin->value());
     settings.setValue(QStringLiteral("appearance/accentColor"), m_accentColor);
+    settings.setValue(QStringLiteral("view/fontZoom"), m_fontZoomSpin->value());
     settings.setValue(QLatin1String(settingsKey::behaviorShowHidden), m_showHiddenCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), m_confirmDeleteCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorIndexFiles), m_indexFilesCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorCountFolderSizes), m_countFolderSizesCheck->isChecked());
     settings.setValue(QStringLiteral("view/modeV2"), m_viewModeCombo->currentData().toInt());
+    settings.setValue(QStringLiteral("behavior/smartWorkspaceRestore"), m_smartWorkspaceCheck->isChecked());
+    settings.setValue(QStringLiteral("behavior/thumbnails"), m_thumbnailsCheck->isChecked());
+    settings.setValue(QStringLiteral("behavior/previewPane"), m_previewPaneCheck->isChecked());
+    settings.setValue(QStringLiteral("view/iconSizePx"), m_iconSizeSpin->value());
+    settings.setValue(QStringLiteral("layout/orientation"), m_orientationCombo->currentData().toInt());
+    settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
+    settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
+    settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
     settings.setValue(QStringLiteral("search/useIndex"), m_searchUseIndexCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());
@@ -402,6 +1154,19 @@ void SettingsDialog::save()
         if (row.edit != nullptr) {
             settings.setValue(QStringLiteral("shortcuts/%1").arg(row.id), row.edit->keySequence().toString());
         }
+    }
+
+    commitToolbarSettings();
+    if (!ToolbarDefinitions::save(m_toolbars))
+    {
+        QMessageBox::warning(this, tr("Settings"),
+                             tr("Could not save toolbars to \"%1\".").arg(ToolbarDefinitions::filePath()));
+    }
+
+    const QString selectedProfile = m_profileCombo->currentText().trimmed();
+    if (!selectedProfile.isEmpty() && selectedProfile != settings.activeProfile())
+    {
+        settings.setActiveProfile(selectedProfile);
     }
 
     settings.sync();

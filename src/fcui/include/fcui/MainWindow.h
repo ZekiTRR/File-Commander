@@ -48,9 +48,7 @@ private:
     void createViewMenu();
     void createOperationsDock();
     void registerToolbarAction(const QString& key, QAction* action);
-    [[nodiscard]] QStringList toolbarActionKeys() const;
     void rebuildToolbar();
-    void customizeToolbar();
     void setCompactMode(bool compact);
     void zoomIn();
     void zoomOut();
@@ -153,7 +151,6 @@ private:
     QPointer<PanelWidget> m_activePanel;
     QPointer<ViewerWindow> m_quickView; // Ctrl+Q toggle target
     QAction* m_fourPanesAction = nullptr;
-    QToolBar* m_mainToolBar = nullptr;
     QDockWidget* m_operationsDock = nullptr;
     QDockWidget* m_stagingDock = nullptr;
     QuickAccessPanel* m_quickAccess = nullptr;

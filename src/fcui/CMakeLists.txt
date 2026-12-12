@@ -15,6 +15,8 @@ add_library(fcui STATIC
     include/fcui/PerfMonitorDialog.h
     include/fcui/SmartWorkspace.h
     include/fcui/SyncDialog.h
+    include/fcui/ActionIcons.h
+    include/fcui/IconPickerDialog.h
     include/fcui/ToolbarDefinitions.h
     include/fcui/ToolbarEditorDialog.h
     include/fcui/ToolbarHost.h
@@ -68,6 +70,8 @@ add_library(fcui STATIC
     src/PerfMonitorDialog.cpp
     src/SmartWorkspace.cpp
     src/SyncDialog.cpp
+    src/ActionIcons.cpp
+    src/IconPickerDialog.cpp
     src/ToolbarDefinitions.cpp
     src/ToolbarEditorDialog.cpp
     src/ToolbarHost.cpp

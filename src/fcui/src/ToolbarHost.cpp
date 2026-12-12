@@ -1,5 +1,6 @@
 #include "fcui/ToolbarHost.h"
 
+#include "fcui/ActionIcons.h"
 #include "fcwin/IconLibrary.h"
 
 #include <QAction>
@@ -231,6 +232,9 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
         if (icon.isNull() && original != nullptr) {
             icon = original->icon();
+        }
+        if (icon.isNull()) {
+            icon = actionIcons::iconForActionId(def.id);
         }
         if (icon.isNull()) {
             icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);

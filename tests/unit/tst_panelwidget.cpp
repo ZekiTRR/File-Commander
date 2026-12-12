@@ -1,3 +1,4 @@
+#include "fcui/ActionIcons.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/GitGraphLayout.h"
 #include "fcui/SmartWorkspace.h"
@@ -6,6 +7,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/PreviewPane.h"
+#include "fcui/ToolbarDefinitions.h"
 #include "fcui/ViewerWindow.h"
 #include "fpfs/ArchiveProvider.h"
 
@@ -84,6 +86,7 @@ private slots:
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
+    void actionIconsDistinct();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -813,6 +816,36 @@ void PanelWidgetTest::gitGraphLanesBasic()
     QCOMPARE(fc::gitGraphWidth(rows), 2);
     // Lane colors: branch lane differs from main lane and survives to its tip.
     QVERIFY(rows.at(0).laneColor != rows.at(2).laneColor);
+}
+
+void PanelWidgetTest::actionIconsDistinct()
+{
+    const QStringList ids = {QStringLiteral("back"),     QStringLiteral("forward"), QStringLiteral("up"),
+                             QStringLiteral("refresh"),  QStringLiteral("copy"),    QStringLiteral("move"),
+                             QStringLiteral("delete"),   QStringLiteral("view"),    QStringLiteral("settings"),
+                             QStringLiteral("duplicate"), QStringLiteral("copyfiles"), QStringLiteral("cutfiles"),
+                             QStringLiteral("pastefiles"), QStringLiteral("attributes"), QStringLiteral("runas"),
+                             QStringLiteral("shortcut")};
+    QList<QByteArray> images;
+    for (const QString& id : ids)
+    {
+        const QIcon icon = fc::actionIcons::iconForActionId(id);
+        QVERIFY2(!icon.isNull(), qPrintable(id));
+        const QImage image = icon.pixmap(48, 48).toImage().convertToFormat(QImage::Format_RGBA8888);
+        QVERIFY2(!image.isNull(), qPrintable(id));
+        const QByteArray bytes(reinterpret_cast<const char*>(image.constBits()),
+                               static_cast<qsizetype>(image.sizeInBytes()));
+        QVERIFY2(!images.contains(bytes), qPrintable(QStringLiteral("icon for %1 duplicates another").arg(id)));
+        images.append(bytes);
+    }
+    QVERIFY(fc::actionIcons::iconForActionId(QStringLiteral("no-such-action")).isNull());
+
+    // The built-in default toolbar is the only toolbar whose popup-menu
+    // entry used to collide with the legacy hidden "Main" toolbar; it now
+    // carries its own distinct name.
+    const QList<fc::ToolbarDef> defaults = fc::ToolbarDefinitions::defaultMainToolbar();
+    QCOMPARE(defaults.size(), 1);
+    QCOMPARE(defaults.first().name, QStringLiteral("Main Toolbar"));
 }
 
 QTEST_MAIN(PanelWidgetTest)

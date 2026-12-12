@@ -28,6 +28,12 @@ class ToolbarEditorDialog final : public QDialog
 public:
     explicit ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent = nullptr);
 
+    // Shared per-button edit dialogs, also used by the Settings toolbars
+    // page. Each returns true when accepted and updates def in place.
+    static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds);
+    static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def);
+    static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def);
+
 signals:
     void changed();
 

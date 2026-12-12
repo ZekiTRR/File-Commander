@@ -1,8 +1,12 @@
 #pragma once
 
+#include "fcui/ToolbarDefinitions.h"
+
 #include <QDialog>
 #include <QKeySequence>
+#include <QList>
 #include <QString>
+#include <QStringList>
 
 #include <vector>
 
@@ -12,6 +16,7 @@ class QFontComboBox;
 class QKeySequenceEdit;
 class QLabel;
 class QLineEdit;
+class QListWidget;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
@@ -25,6 +30,11 @@ class SettingsDialog final : public QDialog
 public:
     explicit SettingsDialog(QWidget* parent = nullptr);
 
+    // Toolbar-registry action ids offered in the Toolbars page button
+    // editor (MainWindow passes its registered actions; without this the
+    // built-in default layout ids are used).
+    void setToolbarActionIds(const QStringList& ids);
+
 signals:
     void settingsApplied();
 
@@ -34,6 +44,23 @@ private:
     void exportConfig();
     void importConfig();
     void updateAccentColorUi();
+
+    // Toolbars page helpers. Edits are in-memory until save() persists
+    // them through ToolbarDefinitions::save().
+    void commitToolbarSettings();
+    void loadToolbarSettingsForCurrent();
+    void refreshSettingsToolbarList();
+    void refreshSettingsButtonList();
+    [[nodiscard]] QString uniqueSettingsToolbarName(const QString& wanted) const;
+    void insertSettingsButton(const ToolbarButtonDef& def);
+    void editSelectedSettingsButton();
+    void deleteSelectedSettingsButton();
+    void moveSelectedSettingsButton(int direction);
+    void pickIconForSelectedSettingsButton();
+    void clearIconForSelectedSettingsButton();
+    void applyIconPackToSelectedToolbar();
+    void clearIconsInSelectedToolbar();
+    void updateSettingsButtonActions();
 
     struct ShortcutRow
     {
@@ -51,15 +78,25 @@ private:
     QLabel* m_accentColorPreview = nullptr;
     QString m_accentColor;
 
+    QSpinBox* m_fontZoomSpin = nullptr;
+
     QCheckBox* m_showHiddenCheck = nullptr;
     QCheckBox* m_confirmDeleteCheck = nullptr;
     QCheckBox* m_indexFilesCheck = nullptr;
     QCheckBox* m_countFolderSizesCheck = nullptr;
+    QCheckBox* m_smartWorkspaceCheck = nullptr;
+    QCheckBox* m_thumbnailsCheck = nullptr;
+    QCheckBox* m_previewPaneCheck = nullptr;
+    QSpinBox* m_iconSizeSpin = nullptr;
     QComboBox* m_viewModeCombo = nullptr;
+    QComboBox* m_orientationCombo = nullptr;
+    QComboBox* m_paneCountCombo = nullptr;
 
     QCheckBox* m_searchUseIndexCheck = nullptr;
 
     QLineEdit* m_previewCommandEdit = nullptr;
+    QLineEdit* m_unrarPathEdit = nullptr;
+    QComboBox* m_profileCombo = nullptr;
     QSpinBox* m_maxParallelSpin = nullptr;
     QSpinBox* m_retryCountSpin = nullptr;
     QSpinBox* m_retryDelaySpin = nullptr;
@@ -68,6 +105,33 @@ private:
 
     QTableWidget* m_shortcutTable = nullptr;
     std::vector<ShortcutRow> m_shortcutRows;
+
+    // Toolbars page state.
+    QList<ToolbarDef> m_toolbars;
+    int m_currentSettingsToolbar = -1;
+    bool m_loadingSettingsToolbar = false;
+    QStringList m_toolbarActionIds;
+    QListWidget* m_settingsToolbarList = nullptr;   // NOLINT: Qt-parented widget
+    QListWidget* m_settingsButtonList = nullptr;    // NOLINT: Qt-parented widget
+    QComboBox* m_toolbarPositionCombo = nullptr;    // NOLINT: Qt-parented widget
+    QComboBox* m_toolbarIconSizeCombo = nullptr;    // NOLINT: Qt-parented widget
+    QComboBox* m_toolbarTextModeCombo = nullptr;    // NOLINT: Qt-parented widget
+    QCheckBox* m_toolbarVisibleCheck = nullptr;     // NOLINT: Qt-parented widget
+    QPushButton* m_deleteToolbarButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_renameToolbarButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_duplicateToolbarButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_addActionButton = nullptr;       // NOLINT: Qt-parented widget
+    QPushButton* m_addProgramButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_addSeparatorButton = nullptr;    // NOLINT: Qt-parented widget
+    QPushButton* m_addSubmenuButton = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_editSettingsButton = nullptr;    // NOLINT: Qt-parented widget
+    QPushButton* m_deleteSettingsButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_moveSettingsUpButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_moveSettingsDownButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_pickSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_clearSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
+    QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
+    QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
 
     // Set after a successful config import: the imported INI replaces the
     // profile file on disk, but the in-memory QSettings still holds the old

@@ -4,6 +4,7 @@
 #include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
+#include "fcui/ActionIcons.h"
 #include "fcui/AttributesDialog.h"
 #include "fcui/ConflictDialog.h"
 #include "fcui/CreateShortcutDialog.h"
@@ -230,12 +231,10 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         }
     }
 
-    m_mainToolBar = new QToolBar(tr("Main"), this);
-    m_mainToolBar->setObjectName(QStringLiteral("mainToolBar"));
-    m_mainToolBar->setMovable(true);
-    m_mainToolBar->setAllowedAreas(Qt::AllToolBarAreas);
-    // Not added to the window: the visible toolbars come from toolbars.xml
-    // via ToolbarHost (seeded on first run by rebuildToolbar()).
+    // Visible toolbars come from toolbars.xml via ToolbarHost (created in
+    // createActions()). There is deliberately no second built-in toolbar:
+    // a hidden QToolBar child would still appear in the window's
+    // right-click toolbar menu as a duplicate "Main" entry.
 
     m_outerSplitter = new QSplitter(Qt::Horizontal, this);
     m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
@@ -2508,9 +2507,6 @@ void MainWindow::createViewMenu()
     compactAction->setCheckable(true);
     connect(compactAction, &QAction::toggled, this, &MainWindow::setCompactMode);
 
-    auto* customizeToolbarAction = new QAction(tr("Customize Toolbar..."), this);
-    connect(customizeToolbarAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
-
     auto* customizeToolbarsAction = new QAction(tr("Customize Toolbars..."), this);
     connect(customizeToolbarsAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
 
@@ -2616,7 +2612,6 @@ void MainWindow::createViewMenu()
     viewMenu->addAction(zoomResetAction);
     viewMenu->addSeparator();
 
-    viewMenu->addAction(customizeToolbarAction);
     viewMenu->addAction(customizeToolbarsAction);
 }
 
@@ -2631,122 +2626,18 @@ void MainWindow::registerToolbarAction(const QString& key, QAction* action)
     m_toolbarActions.insert(key, action);
 }
 
-QStringList MainWindow::toolbarActionKeys() const
-{
-    const QString stored = Settings::instance().value(QStringLiteral("toolbar/actions")).toString();
-    if (!stored.isEmpty())
-    {
-        return stored.split(u'\n', Qt::SkipEmptyParts);
-    }
-    return {QStringLiteral("back"),     QStringLiteral("forward"), QStringLiteral("up"),
-            QStringLiteral("refresh"), QStringLiteral("copy"),    QStringLiteral("move"),
-            QStringLiteral("delete"),  QStringLiteral("view")};
-}
-
 void MainWindow::rebuildToolbar()
 {
-    if (m_toolbarHost != nullptr)
-    {
-        if (!QFileInfo::exists(ToolbarDefinitions::filePath()))
-        {
-            ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
-        }
-        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
-                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
-        return;
-    }
-    if (m_mainToolBar == nullptr)
+    if (m_toolbarHost == nullptr)
     {
         return;
     }
-    m_mainToolBar->clear();
-    for (const QString& key : toolbarActionKeys())
+    if (!QFileInfo::exists(ToolbarDefinitions::filePath()))
     {
-        if (QAction* action = m_toolbarActions.value(key))
-        {
-            m_mainToolBar->addAction(action);
-        }
+        ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
     }
-}
-
-void MainWindow::customizeToolbar()
-{
-    QDialog dialog(this);
-    dialog.setWindowTitle(tr("Customize Toolbar"));
-    auto* layout = new QVBoxLayout(&dialog);
-    auto* list = new QListWidget(&dialog);
-
-    const QStringList configured = toolbarActionKeys();
-    QStringList keys = configured;
-    for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
-    {
-        if (!keys.contains(it.key()))
-        {
-            keys.append(it.key());
-        }
-    }
-    for (const QString& key : keys)
-    {
-        QAction* action = m_toolbarActions.value(key);
-        if (action == nullptr)
-        {
-            continue;
-        }
-        auto* item = new QListWidgetItem(action->text().remove(u'&'), list);
-        item->setData(Qt::UserRole, key);
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(configured.contains(key) ? Qt::Checked : Qt::Unchecked);
-    }
-
-    auto* upButton = new QPushButton(tr("Move Up"), &dialog);
-    auto* downButton = new QPushButton(tr("Move Down"), &dialog);
-    connect(upButton, &QPushButton::clicked, &dialog, [list] {
-        const int row = list->currentRow();
-        if (row <= 0)
-        {
-            return;
-        }
-        QListWidgetItem* item = list->takeItem(row);
-        list->insertItem(row - 1, item);
-        list->setCurrentRow(row - 1);
-    });
-    connect(downButton, &QPushButton::clicked, &dialog, [list] {
-        const int row = list->currentRow();
-        if (row < 0 || row + 1 >= list->count())
-        {
-            return;
-        }
-        QListWidgetItem* item = list->takeItem(row);
-        list->insertItem(row + 1, item);
-        list->setCurrentRow(row + 1);
-    });
-    auto* orderRow = new QHBoxLayout();
-    orderRow->addWidget(upButton);
-    orderRow->addWidget(downButton);
-    orderRow->addStretch(1);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, list, &dialog] {
-        QStringList selected;
-        for (int row = 0; row < list->count(); ++row)
-        {
-            QListWidgetItem* item = list->item(row);
-            if (item->checkState() == Qt::Checked)
-            {
-                selected.append(item->data(Qt::UserRole).toString());
-            }
-        }
-        Settings::instance().setValue(QStringLiteral("toolbar/actions"), selected.join(u'\n'));
-        rebuildToolbar();
-        dialog.accept();
-    });
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-
-    layout->addWidget(list, 1);
-    layout->addLayout(orderRow);
-    layout->addWidget(buttons);
-    dialog.resize(420, 420);
-    dialog.exec();
+    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                           m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
 }
 
 void MainWindow::pastePathFromClipboard()
@@ -3278,6 +3169,13 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("runas"), runAsAdminAction);
     registerToolbarAction(QStringLiteral("shortcut"), shortcutAction);
 
+    // Distinct built-in icons per toolbar action (the toolbar clones show
+    // these unless a button defines its own custom icon).
+    for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
+    {
+        it.value()->setIcon(actionIcons::iconForActionId(it.key()));
+    }
+
     // Customizable hotkeys: Settings key "shortcuts/<id>" wins over the
     // defaults set above; an empty stored value unbinds the action. The
     // Settings dialog Hotkeys page edits these; newTab/closeTab live in
@@ -3586,16 +3484,41 @@ void MainWindow::toggleSplitOrientation()
 void MainWindow::openSettings()
 {
     SettingsDialog dialog(this);
+    QStringList knownIds = m_toolbarActions.keys();
+    std::sort(knownIds.begin(), knownIds.end());
+    dialog.setToolbarActionIds(knownIds);
     connect(&dialog, &SettingsDialog::settingsApplied, this, &MainWindow::applySettings);
     dialog.exec();
 }
 
 void MainWindow::applySettings()
 {
-    m_queue->setMaxParallelOperations(
-        Settings::instance().value(QStringLiteral("operations/maxParallel"), 2).toInt());
+    Settings& settings = Settings::instance();
+    m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
+
+    const int savedZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
+    if (savedZoom != m_fontZoom)
+    {
+        setFontZoomAll(savedZoom);
+    }
+
+    const auto orientation =
+        static_cast<Qt::Orientation>(settings.value(QStringLiteral("layout/orientation"),
+                                                     static_cast<int>(Qt::Horizontal))
+                                         .toInt());
+    if (m_outerSplitter != nullptr && m_outerSplitter->orientation() != orientation)
+    {
+        m_outerSplitter->setOrientation(orientation);
+    }
+    const int paneCount = settings.value(QStringLiteral("layout/paneCount"), 2).toInt();
+    if (m_fourPanesAction != nullptr && m_fourPanesAction->isChecked() != (paneCount == 4))
+    {
+        m_fourPanesAction->setChecked(paneCount == 4);
+    }
+
     const bool showHidden =
-        Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
+        settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
+    const int iconPixels = std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
     for (PanelTabs* pane : m_panes)
     {
         if (pane == nullptr)
@@ -3605,8 +3528,16 @@ void MainWindow::applySettings()
         for (PanelWidget* panel : pane->panels())
         {
             panel->model()->setShowHidden(showHidden);
+            panel->setIconPixelSize(iconPixels);
             panel->refresh();
         }
+    }
+
+    // Toolbars were persisted by the Settings dialog (toolbars.xml).
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
     }
 }
 

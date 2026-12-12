@@ -42,7 +42,7 @@ struct ToolbarDef
 // icon size, captions); the XML schema below is our own:
 //
 //   <toolbars>
-//     <toolbar name="Main" position="top" iconSize="0" textMode="0" visible="true">
+//     <toolbar name="Main Toolbar" position="top" iconSize="0" textMode="0" visible="true">
 //       <button type="action" id="copy" label=".." icon=".." tooltip=".."/>
 //       <button type="program" command=".." label=".." icon=".." tooltip="..">
 //         <args><arg>..</arg></args>

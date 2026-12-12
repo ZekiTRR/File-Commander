@@ -306,7 +306,7 @@ bool ToolbarDefinitions::save(const QList<ToolbarDef>& defs)
 QList<ToolbarDef> ToolbarDefinitions::defaultMainToolbar()
 {
     ToolbarDef main;
-    main.name = QStringLiteral("Main");
+    main.name = QStringLiteral("Main Toolbar");
     main.position = QStringLiteral("top");
     main.iconSize = 0;
     main.textMode = 0;
