@@ -152,6 +152,8 @@ protected:
         resetColorAction->setEnabled(m_owner->tabColor(index).isValid());
         menu.addSeparator();
         auto* closeAction = menu.addAction(tr("Close Tab"));
+        auto* detachAction = menu.addAction(tr("Detach to New Window"));
+        detachAction->setEnabled(m_owner->tabCount() > 1);
         QAction* chosen = menu.exec(event->globalPos());
         if (chosen == pinAction)
         {
@@ -176,6 +178,10 @@ protected:
         else if (chosen == closeAction)
         {
             m_owner->closeTab(index);
+        }
+        else if (chosen == detachAction)
+        {
+            m_owner->detachTab(index);
         }
         event->accept();
     }
@@ -592,6 +598,20 @@ QColor PanelTabs::tabColor(int index) const
         return {};
     }
     return QColor(m_tabs->widget(index)->property("fcTabColor").toString());
+}
+
+QString PanelTabs::detachTab(int index)
+{
+    if (m_tabs->count() <= 1 || index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    QWidget* widget = m_tabs->widget(index);
+    const QString path = static_cast<PanelWidget*>(widget)->currentPath();
+    m_tabs->removeTab(index);
+    widget->deleteLater();
+    emit detachTabRequested(path);
+    return path;
 }
 
 void PanelTabs::closeTab(int index)

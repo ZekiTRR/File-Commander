@@ -106,6 +106,7 @@ private slots:
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
+    void tabDetachRemovesTab();
     void minimizeToTrayHidesInsteadOfClosing();
     void fileTagsRoundtrip();
     void gitStatusColumnReflectsRepo();
@@ -965,6 +966,34 @@ void PanelWidgetTest::gitStatusColumnReflectsRepo()
     QVERIFY(QTest::qWaitFor([&readySpy] { return readySpy.count() >= 3; }, 15000));
     QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/clean.txt")).value_or(QStringLiteral("<none>")),
              QStringLiteral("M"));
+}
+
+void PanelWidgetTest::tabDetachRemovesTab()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons);
+    tabs.addTab(dirA);
+    tabs.addTab(dirB);
+    const int count = tabs.tabCount();
+    QVERIFY(count >= 2);
+    const int index = tabs.currentIndex();
+
+    QSignalSpy detachedSpy(&tabs, &fc::PanelTabs::detachTabRequested);
+    QVERIFY(detachedSpy.isValid());
+    // Pinning does not block detach (it is a move, not a close).
+    tabs.setTabPinned(index, true);
+    const QString detached = tabs.detachTab(index);
+    QCOMPARE(detached, QDir::cleanPath(dirB));
+    QCOMPARE(tabs.tabCount(), count - 1);
+    QCOMPARE(detachedSpy.count(), 1);
+    QCOMPARE(detachedSpy.first().at(0).toString(), QDir::cleanPath(dirB));
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

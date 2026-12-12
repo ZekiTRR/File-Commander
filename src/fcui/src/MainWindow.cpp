@@ -715,6 +715,12 @@ PanelTabs* MainWindow::partnerTabsOf(PanelTabs* tabs) const
 void MainWindow::connectPane(PanelTabs* pane)
 {
     connect(pane, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
+    connect(pane, &PanelTabs::detachTabRequested, this, [this](const QString& path) {
+        auto* secondary = new MainWindow(false, this);
+        secondary->setAttribute(Qt::WA_DeleteOnClose);
+        secondary->show();
+        secondary->openPath(path);
+    });
     connect(pane, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
     connect(pane, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
 }

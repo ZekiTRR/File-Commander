@@ -37,6 +37,9 @@ public:
     void refreshAll();
 
     void closeTab(int index);
+    // Removes the tab (bypassing the pinned-close guard) and returns its
+    // path for reopening elsewhere; empty when nothing was detached.
+    QString detachTab(int index);
 
     // Pinning protects a tab from closing; locking blocks navigation in
     // its panel until unlocked. Both are shown as tab icons.
@@ -56,6 +59,9 @@ signals:
     void currentPanelChanged(PanelWidget* panel);
     void panelAdded(PanelWidget* panel);
     void switchPanelRequested(PanelWidget* from);
+    // Emitted after detachTab() removed a tab; carries its path so the
+    // owner can reopen it (e.g. in a new window).
+    void detachTabRequested(const QString& path);
 
 private:
     PanelWidget* createTab(const QString& path, int index);
