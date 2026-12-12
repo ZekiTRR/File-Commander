@@ -689,6 +689,18 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_model = new FileTableModel(this);
     m_directorySizes = new DirectorySizeService(this);
     m_model->setDirectorySizeService(m_directorySizes);
+    m_directorySizes->setEnabled(
+        Settings::instance()
+            .value(QLatin1String(settingsKey::behaviorCountFolderSizes), true)
+            .toBool());
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QLatin1String(settingsKey::behaviorCountFolderSizes))
+        {
+            m_directorySizes->setEnabled(Settings::instance()
+                                              .value(QLatin1String(settingsKey::behaviorCountFolderSizes), true)
+                                              .toBool());
+        }
+    });
     m_entryInfos = new EntryInfoService(this);
     m_model->setEntryInfoService(m_entryInfos);
     auto* tableView = new FileTableView(this);

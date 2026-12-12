@@ -1,6 +1,7 @@
 #include "fcui/PreviewPane.h"
 
 #include "fcwin/ShellProperties.h"
+#include "fcwin/WicImage.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -345,7 +346,15 @@ void PreviewPane::showPath(const QString& path)
         QImageReader reader(path);
         reader.setAutoTransform(true);
         QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
-        const QImage image = reader.read();
+        QImage image = reader.read();
+        if (image.isNull())
+        {
+            QFile file(path);
+            if (file.open(QIODevice::ReadOnly))
+            {
+                image = win::decodeImageWithWic(file.readAll());
+            }
+        }
         if (!image.isNull())
         {
             QSize scaledSize = image.size();

@@ -2717,8 +2717,29 @@ void MainWindow::createActions()
     selectionMenu->addAction(selectRegexAction);
     selectionMenu->addAction(invertAction);
 
+    // Performance toggles, persisted in Settings and observed by the
+    // panels (folder sizes) and the Find dialog (file index).
+    auto* indexFilesAction = new QAction(tr("Index Files"), this);
+    indexFilesAction->setCheckable(true);
+    indexFilesAction->setChecked(
+        Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool());
+    connect(indexFilesAction, &QAction::toggled, this, [](bool checked) {
+        Settings::instance().setValue(QLatin1String(settingsKey::behaviorIndexFiles), checked);
+    });
+
+    auto* folderSizesAction = new QAction(tr("Calculate Folder Sizes"), this);
+    folderSizesAction->setCheckable(true);
+    folderSizesAction->setChecked(
+        Settings::instance().value(QLatin1String(settingsKey::behaviorCountFolderSizes), true).toBool());
+    connect(folderSizesAction, &QAction::toggled, this, [](bool checked) {
+        Settings::instance().setValue(QLatin1String(settingsKey::behaviorCountFolderSizes), checked);
+    });
+
     QMenu* toolsMenu = menuBar()->addMenu(tr("&Tools"));
     toolsMenu->addAction(commandPaletteAction);
+    toolsMenu->addSeparator();
+    toolsMenu->addAction(indexFilesAction);
+    toolsMenu->addAction(folderSizesAction);
     toolsMenu->addSeparator();
     toolsMenu->addAction(findAction);
     toolsMenu->addAction(multiRenameAction);

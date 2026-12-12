@@ -51,6 +51,7 @@ private:
     QComboBox* m_modeCombo = nullptr;
     QPushButton* m_saveButton = nullptr;
     QImage m_imageData;
+    QString m_imageError; // shown on the Image page when decoding failed
 };
 
 } // namespace fc

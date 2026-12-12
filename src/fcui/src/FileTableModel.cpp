@@ -167,6 +167,12 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
             }
         }
     });
+    connect(m_directorySizes, &DirectorySizeService::sizesCleared, this, [this] {
+        if (rowCount() > 0)
+        {
+            emit dataChanged(index(0, 0), index(rowCount() - 1, ColumnCount - 1));
+        }
+    });
 }
 
 void FileTableModel::setEntryInfoService(EntryInfoService* service)

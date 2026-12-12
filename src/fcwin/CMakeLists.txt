@@ -13,6 +13,7 @@ add_library(fcwin STATIC
     include/fcwin/SignatureVerifier.h
     include/fcwin/VfsProvider.h
     include/fcwin/WebDavProvider.h
+    include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/DirectoryReader.cpp
     src/FileMetadata.cpp
@@ -29,6 +30,7 @@ add_library(fcwin STATIC
     src/ShellShortcut.cpp
     src/SignatureVerifier.cpp
     src/VfsProvider.cpp
+    src/WicImage.cpp
     src/WebDavProvider.cpp)
 
 # FTP/MTP provider sources land from their subagents; pick them up when present.
@@ -52,7 +54,7 @@ add_subdirectory(../../third_party/libssh2 ${CMAKE_CURRENT_BINARY_DIR}/libssh2-b
 target_include_directories(fcwin PUBLIC include)
 target_link_libraries(fcwin
     PUBLIC fccore Qt6::Core Qt6::Gui
-    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32)
+    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs)
 
 if(TARGET libssh2)
     target_link_libraries(fcwin PRIVATE libssh2)

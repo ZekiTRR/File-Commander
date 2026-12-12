@@ -653,6 +653,13 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         m_indexStatusLabel->setText(success ? tr("Index updated: %1 changes").arg(changedCount)
                                             : tr("Index update failed"));
     });
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QLatin1String(settingsKey::behaviorIndexFiles))
+        {
+            applyIndexAvailability();
+        }
+    });
+    applyIndexAvailability();
     connect(m_engine, &SearchEngine::matchFound, this,
             [this](const QString& path, qint64 size, qint64 modifiedTicks) {
                 if (m_closing)
@@ -767,7 +774,8 @@ void FindDialog::startSearch()
         }
     }
 
-    if (m_useIndexCheck->isChecked() && startIndexedSearch(query))
+    if (Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool()
+        && m_useIndexCheck->isChecked() && startIndexedSearch(query))
     {
         return;
     }
@@ -809,8 +817,29 @@ bool FindDialog::ensureIndexOpen(const QString& rootPath)
     return m_index->open(cleaned);
 }
 
+void FindDialog::applyIndexAvailability()
+{
+    const bool enabled =
+        Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool();
+    m_useIndexCheck->setEnabled(enabled);
+    m_buildIndexButton->setEnabled(enabled);
+    m_updateIndexButton->setEnabled(enabled);
+    if (!enabled)
+    {
+        m_indexStatusLabel->setText(tr("Indexing disabled in Tools settings"));
+    }
+    else if (m_indexStatusLabel->text() == tr("Indexing disabled in Tools settings"))
+    {
+        m_indexStatusLabel->clear();
+    }
+}
+
 void FindDialog::rebuildIndex()
 {
+    if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+    {
+        return;
+    }
     const QString root = indexRootPath();
     if (root.isEmpty() || !ensureIndexOpen(root))
     {
@@ -830,6 +859,10 @@ void FindDialog::rebuildIndex()
 
 void FindDialog::updateIndex()
 {
+    if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+    {
+        return;
+    }
     const QString root = indexRootPath();
     if (root.isEmpty() || !ensureIndexOpen(root))
     {

@@ -1,6 +1,7 @@
 #include "fcui/ViewerWindow.h"
 
 #include "fcui/HexEditorView.h"
+#include "fcwin/WicImage.h"
 
 #include <QCloseEvent>
 #include <QComboBox>
@@ -97,11 +98,24 @@ public:
         update();
     }
 
+    void setErrorText(const QString& text)
+    {
+        m_errorText = text;
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override
     {
         if (m_image.isNull())
         {
+            if (!m_errorText.isEmpty())
+            {
+                QPainter painter(this);
+                painter.fillRect(rect(), palette().base());
+                painter.drawText(rect().adjusted(24, 24, -24, -24),
+                                 Qt::AlignCenter | Qt::TextWordWrap, m_errorText);
+            }
             return;
         }
         QPainter painter(this);
@@ -114,6 +128,7 @@ protected:
 
 private:
     QImage m_image;
+    QString m_errorText;
 };
 
 } // namespace
@@ -202,22 +217,41 @@ void ViewerWindow::applyContent(const QByteArray& content)
     m_saveButton->setEnabled(false);
 
     // Images open in Image mode: try by extension, and also by content for
-    // misnamed/extensionless files (any binary payload QImage can decode).
+    // misnamed/extensionless files. When Qt has no plugin for the format,
+    // fall back to the Windows Imaging Component decoders.
     const bool binaryContent = !looksLikeText(content);
     bool imageLoaded = false;
     if (looksLikeImage(m_path) || binaryContent)
     {
         QImage image;
-        if (image.loadFromData(content))
+        if (!image.loadFromData(content))
+        {
+            image = win::decodeImageWithWic(content);
+        }
+        if (!image.isNull())
         {
             m_imageData = image;
+            m_imageError.clear();
             // m_imagePage is the ImagePage created in the constructor.
-            static_cast<ImagePage*>(m_imagePage)->setImage(image);
+            auto* page = static_cast<ImagePage*>(m_imagePage);
+            page->setErrorText(QString{});
+            page->setImage(image);
             imageLoaded = true;
         }
     }
     if (imageLoaded)
     {
+        setMode(Mode::Image);
+        return;
+    }
+    if (looksLikeImage(m_path))
+    {
+        // The extension promises an image but no decoder accepted it: show
+        // the Image page with an explanation instead of silently landing
+        // in Hex (the bytes remain one click away in Hex mode).
+        m_imageError = tr("Could not decode this image (unsupported format or missing codec):\n%1")
+                           .arg(QDir::toNativeSeparators(m_path));
+        static_cast<ImagePage*>(m_imagePage)->setErrorText(m_imageError);
         setMode(Mode::Image);
         return;
     }
@@ -243,7 +277,10 @@ void ViewerWindow::setMode(Mode mode)
 {
     if (mode == Mode::Image && m_imageData.isNull())
     {
-        mode = Mode::Hex;
+        // Stay on the Image page and explain there instead of bouncing to
+        // Hex (which made the tab look broken).
+        static_cast<ImagePage*>(m_imagePage)->setErrorText(
+            m_imageError.isEmpty() ? tr("No decodable image data.") : m_imageError);
     }
     m_stack->setCurrentIndex(static_cast<int>(mode));
     const int comboIndex = m_modeCombo->findData(static_cast<int>(mode));

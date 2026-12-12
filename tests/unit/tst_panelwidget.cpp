@@ -1,3 +1,4 @@
+#include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
@@ -78,6 +79,7 @@ private slots:
     void panelSizesStableOnNavigate();
     void sideButtonsNavigateHistory();
     void viewerOpensImageInImageMode();
+    void folderSizeServiceToggle();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -702,6 +704,36 @@ void PanelWidgetTest::viewerOpensImageInImageMode()
     auto* stack = viewer.findChild<QStackedWidget*>();
     QVERIFY(stack != nullptr);
     QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
+}
+
+void PanelWidgetTest::folderSizeServiceToggle()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    {
+        QFile file(temp.path() + QStringLiteral("/sized.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("12345") == 5);
+    }
+
+    fc::DirectorySizeService service;
+    service.request(temp.path());
+    QVERIFY(QTest::qWaitFor([&service, &temp] { return service.cachedSize(temp.path()).has_value(); }, 5000));
+    QCOMPARE(service.cachedSize(temp.path()).value(), 5);
+
+    QSignalSpy cleared(&service, &fc::DirectorySizeService::sizesCleared);
+    service.setEnabled(false);
+    QCOMPARE(cleared.count(), 1);
+    QVERIFY(!service.cachedSize(temp.path()).has_value());
+
+    service.request(temp.path()); // no-op while disabled
+    QTest::qWait(300);
+    QVERIFY(!service.cachedSize(temp.path()).has_value());
+
+    service.setEnabled(true);
+    service.request(temp.path());
+    QVERIFY(QTest::qWaitFor([&service, &temp] { return service.cachedSize(temp.path()).has_value(); }, 5000));
+    QCOMPARE(service.cachedSize(temp.path()).value(), 5);
 }
 
 QTEST_MAIN(PanelWidgetTest)

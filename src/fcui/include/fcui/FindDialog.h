@@ -51,6 +51,7 @@ private:
     bool ensureIndexOpen(const QString& rootPath);
     void rebuildIndex();
     void updateIndex();
+    void applyIndexAvailability();
     bool startIndexedSearch(const SearchQuery& query);
     void updateRunningState(bool running);
     void updateFieldStates();

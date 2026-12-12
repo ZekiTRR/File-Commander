@@ -87,8 +87,29 @@ DirectorySizeService::~DirectorySizeService()
     m_pool.waitForDone();
 }
 
+void DirectorySizeService::setEnabled(bool enabled)
+{
+    if (m_enabled == enabled)
+    {
+        return;
+    }
+    m_enabled = enabled;
+    if (!enabled)
+    {
+        m_cache.clear();
+        m_inFlight.clear();
+        m_failed.clear();
+        m_pool.clear();
+        emit sizesCleared();
+    }
+}
+
 std::optional<std::uint64_t> DirectorySizeService::cachedSize(const QString& path) const
 {
+    if (!m_enabled)
+    {
+        return std::nullopt;
+    }
     const auto it = m_cache.constFind(path);
     if (it == m_cache.constEnd())
     {
@@ -99,7 +120,7 @@ std::optional<std::uint64_t> DirectorySizeService::cachedSize(const QString& pat
 
 void DirectorySizeService::request(const QString& path)
 {
-    if (path.isEmpty() || m_cache.contains(path) || m_inFlight.contains(path) || m_failed.contains(path))
+    if (!m_enabled || path.isEmpty() || m_cache.contains(path) || m_inFlight.contains(path) || m_failed.contains(path))
     {
         return;
     }
@@ -110,6 +131,10 @@ void DirectorySizeService::request(const QString& path)
 void DirectorySizeService::onSizeReady(const QString& path, quint64 size)
 {
     m_inFlight.remove(path);
+    if (!m_enabled)
+    {
+        return; // computed while enabled, but sizes are off now: drop it
+    }
     m_cache.insert(path, size);
     emit sizeReady(path, size);
 }
