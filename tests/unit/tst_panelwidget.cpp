@@ -12,6 +12,7 @@
 #include "fcui/PanelWidget.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/MainWindow.h"
+#include "fcui/TerminalWidget.h"
 #include "fcui/FileTags.h"
 #include "fcui/GitStatusService.h"
 #include "fcui/PlaceholderExpander.h"
@@ -21,6 +22,8 @@
 #include "fcui/ToolbarTcBar.h"
 #include "fcui/ToolbarDcBar.h"
 #include "fcui/ViewerWindow.h"
+#include "fcsearch/FileIndex.h"
+#include "fcwin/DirectoryChangeWatcher.h"
 #include "fpfs/ArchiveProvider.h"
 
 #include <QAction>
@@ -31,6 +34,7 @@
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListView>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -46,6 +50,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QPlainTextEdit>
+#include <QScopeGuard>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QPushButton>
@@ -108,6 +113,7 @@ private slots:
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
+    void tabSessionStatesRoundtrip();
     void tabDetachRemovesTab();
     void reopenClosedTabRoundtrip();
     void minimizeToTrayHidesInsteadOfClosing();
@@ -129,6 +135,8 @@ private slots:
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
     void accessibilityNamesPresent();
+    void embeddedTerminalEchoes();
+    void globalIndexWatcherUpdates();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -858,6 +866,84 @@ void PanelWidgetTest::tabPinAndLock()
     QCOMPARE(tabs.effectiveTabColor(pinnedIndex).name(), QStringLiteral("#2471a3"));
     tabs.setTabGroup(pinnedIndex, QString());
     QVERIFY(tabs.tabGroup(pinnedIndex).isEmpty());
+}
+
+void PanelWidgetTest::tabSessionStatesRoundtrip()
+{
+    // Group persistence goes through Settings (see tabPinAndLock).
+    fc::Settings::instance().initialize();
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+    const QStringList expectedPaths{QDir::cleanPath(dirA), QDir::cleanPath(dirB)};
+
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons);
+    tabs.resize(800, 500);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+
+    tabs.addTab(dirA);
+    tabs.addTab(dirB);
+    QVERIFY(QTest::qWaitFor([&tabs, &expectedPaths] { return tabs.tabPaths() == expectedPaths; }, 5000));
+    QCOMPARE(tabs.tabCount(), 2);
+
+    // Pin tab A; lock, color and group tab B.
+    const QString groupName =
+        QStringLiteral("Group") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    const fc::TabGroupDef created = fc::PanelTabs::addTabGroup(groupName, QColor(QStringLiteral("#2471a3")));
+    QCOMPARE(created.name, groupName);
+    tabs.setTabPinned(0, true);
+    tabs.setTabLocked(1, true);
+    tabs.setTabColor(1, QColor(QStringLiteral("#c0392b")));
+    tabs.setTabGroup(1, groupName);
+
+    const QList<fc::TabSessionState> states = tabs.tabSessionStates();
+    QCOMPARE(states.size(), 2);
+    QCOMPARE(states.at(0).path, expectedPaths.at(0));
+    QVERIFY(states.at(0).pinned);
+    QVERIFY(!states.at(0).locked);
+    QVERIFY(states.at(0).color.isEmpty());
+    QVERIFY(states.at(0).group.isEmpty());
+    QCOMPARE(states.at(1).path, expectedPaths.at(1));
+    QVERIFY(!states.at(1).pinned);
+    QVERIFY(states.at(1).locked);
+    QCOMPARE(states.at(1).color, QStringLiteral("#c0392b"));
+    QCOMPARE(states.at(1).group, groupName);
+
+    const QString serialized = fc::PanelTabs::serializeTabStates(states);
+    QVERIFY(!serialized.isEmpty());
+    const QList<fc::TabSessionState> deserialized = fc::PanelTabs::deserializeTabStates(serialized);
+    QCOMPARE(deserialized.size(), 2);
+    QVERIFY(deserialized.at(0).pinned);
+    QVERIFY(deserialized.at(1).locked);
+    QCOMPARE(deserialized.at(1).color, QStringLiteral("#c0392b"));
+    QCOMPARE(deserialized.at(1).group, groupName);
+
+    // A fresh PanelTabs restored with the same paths takes the state by
+    // index without navigating (the locked tab stays put).
+    fc::PanelTabs restoredTabs(&icons);
+    restoredTabs.resize(800, 500);
+    restoredTabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&restoredTabs));
+    restoredTabs.restoreTabs(expectedPaths, 1);
+    QVERIFY(QTest::qWaitFor([&restoredTabs, &expectedPaths] {
+        return restoredTabs.tabPaths() == expectedPaths;
+    }, 5000));
+    restoredTabs.applyTabSessionStates(deserialized);
+
+    QVERIFY(restoredTabs.isTabPinned(0));
+    QVERIFY(!restoredTabs.isTabPinned(1));
+    QVERIFY(!restoredTabs.isTabLocked(0));
+    QVERIFY(restoredTabs.isTabLocked(1));
+    QVERIFY(!restoredTabs.tabColor(0).isValid());
+    QCOMPARE(restoredTabs.tabColor(1).name(), QStringLiteral("#c0392b"));
+    QVERIFY(restoredTabs.tabGroup(0).isEmpty());
+    QCOMPARE(restoredTabs.tabGroup(1), groupName);
+    QCOMPARE(restoredTabs.tabPaths(), expectedPaths);
 }
 
 void PanelWidgetTest::minimizeToTrayHidesInsteadOfClosing()
@@ -1828,6 +1914,140 @@ void PanelWidgetTest::accessibilityNamesPresent()
     }
     QVERIFY(newTabButton != nullptr);
     QVERIFY(!newTabButton->accessibleName().trimmed().isEmpty());
+}
+
+void PanelWidgetTest::embeddedTerminalEchoes()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    fc::TerminalWidget terminal;
+    terminal.resize(700, 300);
+    terminal.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&terminal));
+    QVERIFY(terminal.start(temp.path()));
+
+    auto* output = terminal.findChild<QPlainTextEdit*>();
+    auto* input = terminal.findChild<QLineEdit*>();
+    QVERIFY(output != nullptr);
+    QVERIFY(input != nullptr);
+
+    QSignalSpy exitedSpy(&terminal, &fc::TerminalWidget::processExited);
+    QVERIFY(exitedSpy.isValid());
+
+    input->setText(QStringLiteral("echo hello-fc-terminal"));
+    Q_EMIT input->returnPressed();
+    QTRY_VERIFY_WITH_TIMEOUT(output->toPlainText().contains(QStringLiteral("hello-fc-terminal")), 15000);
+
+    // Re-send "exit" until the shell actually leaves: a line can be echoed
+    // by the line editor without being submitted if it lands mid-redraw.
+    for (int attempt = 0; attempt < 4 && exitedSpy.isEmpty(); ++attempt)
+    {
+        input->setText(QStringLiteral("exit"));
+        Q_EMIT input->returnPressed();
+        QTest::qWaitFor([&exitedSpy] { return exitedSpy.count() >= 1; }, 5000);
+    }
+    QVERIFY(exitedSpy.count() >= 1);
+    QVERIFY(!terminal.start(temp.path()));
+}
+
+void PanelWidgetTest::globalIndexWatcherUpdates()
+{
+    fc::Settings::instance().initialize();
+    const QVariant previousIndexFiles = fc::Settings::instance().value(
+        QLatin1String(fc::settingsKey::behaviorIndexFiles), true);
+    // Restores the setting on every exit path, including QVERIFY/QSKIP
+    // early returns (declared first, so it runs after the window below).
+    const auto restoreSettings = qScopeGuard([&previousIndexFiles] {
+        fc::Settings::instance().setValue(QLatin1String(fc::settingsKey::behaviorIndexFiles),
+                                          previousIndexFiles);
+    });
+    Q_UNUSED(restoreSettings);
+    fc::Settings::instance().setValue(QLatin1String(fc::settingsKey::behaviorIndexFiles), true);
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = QDir::cleanPath(temp.path());
+    // Declared after root/temp so it runs before them (and after the
+    // window is destroyed): drops the test root's DB from the index dir.
+    const auto removeTestIndex = qScopeGuard([&root] { fc::FileIndex::removeIndex(root); });
+    Q_UNUSED(removeTestIndex);
+
+    const auto writeFile = [&root](const QString& name) {
+        QFile file(QDir(root).filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write("data") == 4;
+    };
+    QVERIFY(writeFile(QStringLiteral("seed.txt")));
+
+    // The watcher-driven update below can only be observed where
+    // DirectoryChangeWatcher can actually watch this tree.
+    {
+        fc::win::DirectoryChangeWatcher probe;
+        if (!probe.startWatching(root))
+        {
+            QSKIP("DirectoryChangeWatcher cannot watch the temp root");
+        }
+    }
+
+    {
+        fc::FileIndex seedIndex;
+        QVERIFY(seedIndex.open(root));
+        QSignalSpy rebuiltSpy(&seedIndex, &fc::FileIndex::rebuildFinished);
+        QVERIFY(rebuiltSpy.isValid());
+        seedIndex.rebuildAsync();
+        QVERIFY(QTest::qWaitFor([&rebuiltSpy] { return !rebuiltSpy.isEmpty(); }, 15000));
+        QCOMPARE(rebuiltSpy.first().at(1).toBool(), true);
+    }
+
+    bool newFileIndexed = false;
+    {
+        fc::MainWindow window;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // openPath() targets the active panel; make sure one is active
+        // even if focus has not settled into a panel yet.
+        if (fc::PanelWidget* panel = window.findChild<fc::PanelWidget*>())
+        {
+            panel->focusView();
+        }
+
+        window.openPath(root);
+        const auto panelOnRoot = [&window, &root] {
+            for (fc::PanelWidget* panel : window.findChildren<fc::PanelWidget*>())
+            {
+                if (panel->currentPath().compare(root, Qt::CaseInsensitive) == 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        QVERIFY(QTest::qWaitFor(panelOnRoot, 15000));
+        QTest::qWait(1000); // let pathChanged start the watcher + initial update
+
+        QVERIFY(writeFile(QStringLiteral("newglobalindexfile.txt")));
+
+        // A second FileIndex instance on the same DB observes the
+        // watcher-triggered update from MainWindow's own index.
+        fc::FileIndex verifier;
+        QVERIFY(verifier.open(root));
+        const auto findsNewFile = [&verifier] {
+            fc::FileIndexQuery query;
+            query.nameContains = QStringLiteral("newglobalindexfile");
+            for (const fc::IndexedMatch& match : verifier.query(query))
+            {
+                if (QFileInfo(match.path).fileName() == QStringLiteral("newglobalindexfile.txt"))
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        newFileIndexed = QTest::qWaitFor(findsNewFile, 20000);
+    }
+
+    QVERIFY2(newFileIndexed, "live watcher did not update the index for a new file within 20s");
 }
 
 QTEST_MAIN(PanelWidgetTest)

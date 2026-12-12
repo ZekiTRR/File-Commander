@@ -57,6 +57,7 @@ add_library(fcui STATIC
     include/fcui/QuickAccessPanel.h
     include/fcui/SettingsDialog.h
     include/fcui/ThemeManager.h
+    include/fcui/TerminalWidget.h
     include/fcui/NetworkConnectDialog.h
     include/fcui/VfsCredentialsDialog.h
     include/fcui/VirtualFolders.h
@@ -118,6 +119,7 @@ add_library(fcui STATIC
     src/QuickAccessPanel.cpp
     src/SettingsDialog.cpp
     src/ThemeManager.cpp
+    src/TerminalWidget.cpp
     src/NetworkConnectDialog.cpp
     src/VfsCredentialsDialog.cpp
     src/VirtualFolders.cpp

@@ -4,6 +4,7 @@
 #include "fccore/Settings.h"
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
+#include "fcsearch/FileIndex.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/AttributesDialog.h"
 #include "fcui/ConflictDialog.h"
@@ -42,9 +43,11 @@
 #include "fcui/ProfileDialog.h"
 #include "fcui/QuickAccessPanel.h"
 #include "fcui/SettingsDialog.h"
+#include "fcui/TerminalWidget.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
+#include "fcwin/DirectoryChangeWatcher.h"
 #include "fcwin/IconLibrary.h"
 #include "fcwin/FileLocks.h"
 #include "fcwin/JumpList.h"
@@ -222,6 +225,46 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
 {
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
+    // Global live index: one long-lived index + one tree watcher, created
+    // before any panel exists so early pathChanged/setActivePanel calls
+    // during session restore already find them. Only roots that already
+    // have an index DB (built in FindDialog) are ever opened/watched.
+    m_liveIndex = new FileIndex(this);
+    m_liveIndexWatcher = new win::DirectoryChangeWatcher(this);
+    connect(m_liveIndexWatcher, &win::DirectoryChangeWatcher::changesDetected, this, [this](const QString&) {
+        if (m_liveIndex == nullptr || m_liveIndexRoot.isEmpty())
+        {
+            return;
+        }
+        if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+        {
+            stopLiveIndex();
+            return;
+        }
+        if (m_liveIndex->isBusy())
+        {
+            m_liveIndexDirtyWhileBusy = true; // retry once the running update ends
+            return;
+        }
+        m_liveIndex->updateAsync();
+    });
+    connect(m_liveIndex, &FileIndex::updateFinished, this, [this](int, bool) { handleLiveIndexFinished(); });
+    connect(m_liveIndex, &FileIndex::rebuildFinished, this, [this](int, bool) { handleLiveIndexFinished(); });
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key != QLatin1String(settingsKey::behaviorIndexFiles))
+        {
+            return;
+        }
+        if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+        {
+            stopLiveIndex();
+            return;
+        }
+        if (m_activePanel != nullptr)
+        {
+            updateLiveIndexForPath(m_activePanel->currentPath());
+        }
+    });
     // Ctrl+wheel zoom over this window's panels/Places (separate dialog
     // windows are excluded by the window() check in eventFilter).
     qApp->installEventFilter(this);
@@ -240,6 +283,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         m_queue->setQueueSnapshotPath(QString()); // secondary windows do not own the snapshot
     }
     createOperationsDock();
+    createTerminalDock();
     if (m_primary)
     {
         // After the operations dock exists, so restored operations appear in it.
@@ -514,11 +558,12 @@ void MainWindow::connectPanel(PanelWidget* panel)
     panel->model()->setShowHidden(
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
     panel->model()->setCutPaths(m_clipboardIsMove ? m_clipboardPaths : QStringList{});
-    connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int count) {
+    connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString& path, int count) {
         statusBar()->showMessage(tr("%n item(s)", nullptr, count));
         if (panel == m_activePanel)
         {
             updateWindowTitle();
+            updateLiveIndexForPath(path);
             if (m_quickAccess != nullptr)
             {
                 m_quickAccess->setActiveDirectory(panel->currentPath());
@@ -673,12 +718,62 @@ void MainWindow::connectPanel(PanelWidget* panel)
             });
 }
 
+void MainWindow::createTerminalDock()
+{
+    m_terminalDock = new QDockWidget(tr("Terminal"), this);
+    m_terminalDock->setObjectName(QStringLiteral("terminalDock"));
+    m_terminalDock->setAllowedAreas(Qt::BottomDockWidgetArea | Qt::TopDockWidgetArea);
+    m_terminalDock->hide();
+    addDockWidget(Qt::BottomDockWidgetArea, m_terminalDock);
+}
+
+void MainWindow::toggleTerminalDock()
+{
+    if (m_terminalDock != nullptr && m_terminalDock->isVisible())
+    {
+        m_terminalDock->hide();
+        return;
+    }
+    if (m_terminalWidget == nullptr)
+    {
+        m_terminalWidget = new TerminalWidget(m_terminalDock);
+        m_terminalDock->setWidget(m_terminalWidget);
+        connect(m_terminalWidget, &TerminalWidget::started, this,
+                [this] { statusBar()->showMessage(tr("Terminal started"), 2000); });
+        connect(m_terminalWidget, &TerminalWidget::processExited, this, [this](int exitCode) {
+            if (m_terminalDock != nullptr)
+            {
+                m_terminalDock->setWindowTitle(tr("Terminal (exited %1)").arg(exitCode));
+            }
+            statusBar()->showMessage(tr("Terminal exited (code %1)").arg(exitCode), 3000);
+            if (m_terminalWidget != nullptr)
+            {
+                m_terminalWidget->deleteLater();
+                m_terminalWidget = nullptr;
+            }
+        });
+        const QString directory =
+            (m_activePanel != nullptr && !m_activePanel->isArchivePath()) ? m_activePanel->currentPath()
+                                                                           : QDir::homePath();
+        m_terminalDock->show();
+        m_terminalDock->raise();
+        if (!m_terminalWidget->start(directory))
+        {
+            statusBar()->showMessage(tr("Could not start terminal"), 3000);
+        }
+        return;
+    }
+    m_terminalDock->show();
+    m_terminalDock->raise();
+}
+
 void MainWindow::setActivePanel(PanelWidget* panel)
 {
     if (panel == nullptr)
     {
         return;
     }
+    const bool panelChanged = m_activePanel.data() != panel;
     m_activePanel = panel;
     m_activeTabs = tabsForPanel(panel);
     updateWindowTitle();
@@ -686,6 +781,121 @@ void MainWindow::setActivePanel(PanelWidget* panel)
     {
         m_quickAccess->setActiveDirectory(panel->currentPath());
     }
+    if (panelChanged)
+    {
+        // Follows pane focus: the newly active panel's root becomes the
+        // live-index root (no-op for the frequent same-panel focus changes,
+        // which would otherwise re-trigger an update on every click).
+        updateLiveIndexForPath(panel->currentPath());
+    }
+}
+
+void MainWindow::updateLiveIndexForPath(const QString& path)
+{
+    if (m_liveIndex == nullptr || m_liveIndexWatcher == nullptr)
+    {
+        return;
+    }
+    if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+    {
+        stopLiveIndex();
+        return;
+    }
+    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed()));
+    // Only existing local directories that already have an index DB are
+    // maintained live; FindDialog remains the place that builds indexes.
+    if (cleaned.isEmpty() || cleaned == QStringLiteral(".") || !QFileInfo(cleaned).isDir()
+        || cleaned.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive) || win::isVfsPath(cleaned)
+        || isVirtualFolderPath(cleaned) || !QFileInfo::exists(FileIndex::databasePathForRoot(cleaned)))
+    {
+        stopLiveIndex();
+        return;
+    }
+    if (!m_liveIndexRoot.isEmpty() && cleaned.compare(m_liveIndexRoot, Qt::CaseInsensitive) == 0)
+    {
+        m_pendingLiveIndexRoot.clear();
+        if (!m_liveIndexWatcher->isWatching()
+            || m_liveIndexWatcher->watchedPath().compare(m_liveIndexRoot, Qt::CaseInsensitive) != 0)
+        {
+            if (!m_liveIndexWatcher->startWatching(m_liveIndexRoot))
+            {
+                stopLiveIndex();
+                return;
+            }
+        }
+        if (m_liveIndex->isBusy())
+        {
+            m_liveIndexDirtyWhileBusy = true;
+        }
+        else
+        {
+            m_liveIndex->updateAsync();
+        }
+        return;
+    }
+    if (m_liveIndex->isBusy())
+    {
+        // Never switch roots under a running worker (open() would cancel
+        // and wait); handleLiveIndexFinished() applies the switch.
+        m_pendingLiveIndexRoot = cleaned;
+        return;
+    }
+    m_pendingLiveIndexRoot.clear();
+    m_liveIndexDirtyWhileBusy = false;
+    if (!m_liveIndex->open(cleaned))
+    {
+        stopLiveIndex();
+        return;
+    }
+    m_liveIndexRoot = m_liveIndex->rootPath();
+    if (!m_liveIndexWatcher->startWatching(m_liveIndexRoot))
+    {
+        stopLiveIndex();
+        return;
+    }
+    m_liveIndex->updateAsync();
+}
+
+void MainWindow::stopLiveIndex()
+{
+    if (m_liveIndexWatcher != nullptr)
+    {
+        m_liveIndexWatcher->stopWatching();
+    }
+    m_liveIndexRoot.clear();
+    m_pendingLiveIndexRoot.clear();
+    m_liveIndexDirtyWhileBusy = false;
+}
+
+void MainWindow::handleLiveIndexFinished()
+{
+    if (m_liveIndex == nullptr || m_liveIndexWatcher == nullptr)
+    {
+        return;
+    }
+    if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
+    {
+        stopLiveIndex();
+        return;
+    }
+    if (!m_pendingLiveIndexRoot.isEmpty())
+    {
+        const QString pending = m_pendingLiveIndexRoot;
+        m_pendingLiveIndexRoot.clear();
+        m_liveIndexDirtyWhileBusy = false; // the pending switch supersedes the old root
+        updateLiveIndexForPath(pending);
+        return;
+    }
+    if (!m_liveIndexDirtyWhileBusy)
+    {
+        return;
+    }
+    m_liveIndexDirtyWhileBusy = false;
+    if (m_liveIndexRoot.isEmpty() || m_liveIndex->isBusy())
+    {
+        return;
+    }
+    m_liveIndex->updateAsync();
 }
 
 PanelTabs* MainWindow::tabsForPanel(PanelWidget* panel) const
@@ -2362,7 +2572,7 @@ QHash<QString, QString> toolbarActionCategories()
                  "fileColors"});
     add("Tools", {"find", "multiRename", "hashDialog", "diskAnalyzer", "compareDirs", "developerTools",
                   "diskTools", "folderIntelligence", "sync", "gitHistory", "gitPull", "gitPush", "perfMonitor", "treeExport",
-                  "compareFiles", "locking", "streams", "commandPalette", "terminal"});
+                  "compareFiles", "locking", "streams", "commandPalette", "terminal", "embeddedTerminal"});
     add("Configuration", {"settings", "profiles", "customizeToolbars", "indexFiles", "folderSizes"});
     add("Window", {"quit", "newWindow", "about", "keyboardShortcuts"});
     add("User", {"userMenu", "addToCollection", "saveWorkspace", "undo", "redo", "history", "attributes", "runas",
@@ -3793,6 +4003,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("gitHistory"), QStyle::SP_FileDialogDetailedView},
         {QStringLiteral("gitPull"), QStyle::SP_BrowserReload},
         {QStringLiteral("gitPush"), QStyle::SP_ArrowUp},
+        {QStringLiteral("embeddedTerminal"), QStyle::SP_ComputerIcon},
         {QStringLiteral("perfMonitor"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("treeExport"), QStyle::SP_FileDialogListView},
         {QStringLiteral("createSymlink"), QStyle::SP_FileDialogToParent},
@@ -4213,6 +4424,10 @@ void MainWindow::createActions()
     terminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+T")));
     connect(terminalAction, &QAction::triggered, this, &MainWindow::openTerminal);
 
+    auto* embeddedTerminalAction = new QAction(tr("Toggle Embedded Terminal"), this);
+    embeddedTerminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+`")));
+    connect(embeddedTerminalAction, &QAction::triggered, this, &MainWindow::toggleTerminalDock);
+
     // No Ctrl+Q shortcut: it toggles the viewer (see toggleViewerAction).
     auto* quitAction = new QAction(tr("Quit"), this);
     connect(quitAction, &QAction::triggered, this, [this] {
@@ -4487,6 +4702,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("copyBaseNames"), copyBaseNamesAction);
     registerToolbarAction(QStringLiteral("pastePath"), pastePathAction);
     registerToolbarAction(QStringLiteral("terminal"), terminalAction);
+    registerToolbarAction(QStringLiteral("embeddedTerminal"), embeddedTerminalAction);
     registerToolbarAction(QStringLiteral("quit"), quitAction);
     registerToolbarAction(QStringLiteral("newWindow"), newWindowAction);
     registerToolbarAction(QStringLiteral("profiles"), profilesAction);
@@ -4645,6 +4861,7 @@ void MainWindow::showKeyboardShortcuts()
         {QStringLiteral("Space"), tr("Preview current item in panel view")},
         {QStringLiteral("Alt+D / Ctrl+L"), tr("Focus address bar")},
         {QStringLiteral("Ctrl+K"), tr("Focus command line")},
+        {QStringLiteral("Ctrl+`"), tr("Toggle embedded terminal")},
         {QStringLiteral("Ctrl+Alt+T"), tr("Open terminal here")},
         {QStringLiteral("Ctrl+S"), tr("Save (in viewer/editor only)")},
     };
@@ -4789,6 +5006,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
         const QString prefix = QStringLiteral("session/pane%1").arg(index);
         settings.setValue(prefix + QStringLiteral("Tabs"), pane->tabPaths().join(u'\n'));
         settings.setValue(prefix + QStringLiteral("Active"), pane->currentIndex());
+        settings.setValue(prefix + QStringLiteral("TabStates"),
+                          PanelTabs::serializeTabStates(pane->tabSessionStates()));
     }
     settings.setValue(QStringLiteral("session/activePane"), paneIndexOf(m_activeTabs));
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCount);
@@ -4907,6 +5126,26 @@ void MainWindow::restoreSession()
         else
         {
             pane->resetTabs(paths, active);
+            // Restore pin/lock/color/group when the saved states line up
+            // with the tabs just restored; a missing key (older session)
+            // or any path mismatch keeps the plain-paths behavior.
+            const QString serializedStates =
+                settings.value(prefix + QStringLiteral("TabStates")).toString();
+            if (!serializedStates.isEmpty())
+            {
+                const QList<TabSessionState> tabStates =
+                    PanelTabs::deserializeTabStates(serializedStates);
+                QStringList statePaths;
+                statePaths.reserve(tabStates.size());
+                for (const TabSessionState& state : tabStates)
+                {
+                    statePaths.append(state.path);
+                }
+                if (statePaths == pane->tabPaths())
+                {
+                    pane->applyTabSessionStates(tabStates);
+                }
+            }
             if (smartPane)
             {
                 if (PanelWidget* panel = pane->currentPanel())

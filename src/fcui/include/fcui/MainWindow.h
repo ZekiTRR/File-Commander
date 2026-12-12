@@ -23,7 +23,9 @@ class QToolBar;
 
 namespace fc {
 
+class FileIndex;
 class IconService;
+class TerminalWidget;
 class OperationQueue;
 struct OperationRequest;
 class PanelTabs;
@@ -33,6 +35,7 @@ class ToolbarHost;
 class ViewerWindow;
 
 namespace win {
+class DirectoryChangeWatcher;
 class VolumeWatcher;
 } // namespace win
 
@@ -61,6 +64,8 @@ private:
     void createActions();
     void createViewMenu();
     void createOperationsDock();
+    void createTerminalDock();
+    void toggleTerminalDock();
     void registerToolbarAction(const QString& key, QAction* action);
     // Parameterized toolbar commands (Action buttons with parameters);
     // returns false for ids it does not handle (caller triggers the action).
@@ -92,6 +97,14 @@ private:
     void updateWindowTitle();
     void openSettings();
     void applySettings();
+    // Global live index maintenance: keeps m_liveIndex/m_liveIndexWatcher
+    // pointed at the active panel's root when that root already has an
+    // index DB and behavior/indexFiles is enabled. A root switch requested
+    // while an update is running is remembered in m_pendingLiveIndexRoot
+    // and applied from handleLiveIndexFinished().
+    void updateLiveIndexForPath(const QString& path);
+    void stopLiveIndex();
+    void handleLiveIndexFinished();
     void restoreSession();
     void toggleSplitOrientation();
     void fixMiddleSplitter();
@@ -195,9 +208,16 @@ private:
     QPointer<ViewerWindow> m_quickView; // Ctrl+Q toggle target
     QAction* m_fourPanesAction = nullptr;
     QDockWidget* m_operationsDock = nullptr;
+    QDockWidget* m_terminalDock = nullptr;
+    TerminalWidget* m_terminalWidget = nullptr;
     QDockWidget* m_stagingDock = nullptr;
     QuickAccessPanel* m_quickAccess = nullptr;
     QPointer<win::VolumeWatcher> m_volumeWatcher;
+    FileIndex* m_liveIndex = nullptr;
+    win::DirectoryChangeWatcher* m_liveIndexWatcher = nullptr;
+    QString m_liveIndexRoot; // root m_liveIndex is open on and being watched (empty = none)
+    QString m_pendingLiveIndexRoot; // switch here once the running update finishes
+    bool m_liveIndexDirtyWhileBusy = false; // changes arrived during a running update
     QTimer* m_volumeRefreshTimer = nullptr;
     QTimer* m_smartWorkspaceTimer = nullptr;
     ToolbarHost* m_toolbarHost = nullptr;

@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QList>
+#include <QStringView>
 #include <QWidget>
 
 class QColor;
@@ -17,6 +18,20 @@ struct TabGroupDef
     QString name;
     QColor color;
     bool operator==(const TabGroupDef&) const = default;
+};
+
+// Per-tab state persisted in the session (the fcTabPinned / fcTabLocked /
+// fcTabColor / fcTabGroup dynamic properties, plus the tab path so the
+// state can be matched back to a restored tab by index/order). color is a
+// hex string ("#rrggbb") or empty when unset.
+struct TabSessionState
+{
+    QString path;
+    bool pinned = false;
+    bool locked = false;
+    QString color;
+    QString group;
+    bool operator==(const TabSessionState&) const = default;
 };
 
 class IconService;
@@ -69,6 +84,15 @@ public:
     void setTabGroup(int index, const QString& groupName);
     [[nodiscard]] QString tabGroup(int index) const;
     [[nodiscard]] QColor effectiveTabColor(int index) const;
+
+    // Session persistence of pin/lock/color/group per tab. The apply is
+    // by index and is a no-op unless the state count (and every non-empty
+    // state path) matches the current tabs; it never navigates, so a
+    // restored locked tab stays on its restored path.
+    [[nodiscard]] QList<TabSessionState> tabSessionStates() const;
+    void applyTabSessionStates(const QList<TabSessionState>& states);
+    [[nodiscard]] static QString serializeTabStates(const QList<TabSessionState>& states);
+    [[nodiscard]] static QList<TabSessionState> deserializeTabStates(const QStringView& text);
 
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);

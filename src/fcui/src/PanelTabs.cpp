@@ -764,6 +764,106 @@ QColor PanelTabs::effectiveTabColor(int index) const
     return tabColor(index);
 }
 
+QList<TabSessionState> PanelTabs::tabSessionStates() const
+{
+    QList<TabSessionState> states;
+    states.reserve(tabCount());
+    for (int index = 0; index < tabCount(); ++index)
+    {
+        TabSessionState state;
+        state.path = tabPathAt(index);
+        state.pinned = isTabPinned(index);
+        state.locked = isTabLocked(index);
+        const QColor color = tabColor(index);
+        state.color = color.isValid() ? color.name() : QString();
+        state.group = tabGroup(index);
+        states.append(state);
+    }
+    return states;
+}
+
+void PanelTabs::applyTabSessionStates(const QList<TabSessionState>& states)
+{
+    if (states.size() != tabCount())
+    {
+        return;
+    }
+    // Validate every path before touching any tab, so a mismatch applies
+    // nothing instead of half-applying state to the wrong tabs.
+    for (int index = 0; index < states.size(); ++index)
+    {
+        const QString& path = states.at(index).path;
+        if (!path.isEmpty() && path != tabPathAt(index))
+        {
+            return;
+        }
+    }
+    // Property-only restore: the tabs already sit on their restored paths
+    // and locked tabs must not be navigated anywhere.
+    for (int index = 0; index < states.size(); ++index)
+    {
+        const TabSessionState& state = states.at(index);
+        setTabPinned(index, state.pinned);
+        setTabLocked(index, state.locked);
+        setTabColor(index, state.color.isEmpty() ? QColor() : QColor(state.color));
+        setTabGroup(index, state.group);
+    }
+}
+
+QString PanelTabs::serializeTabStates(const QList<TabSessionState>& states)
+{
+    QJsonArray array;
+    for (const TabSessionState& state : states)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("path"), state.path);
+        if (state.pinned)
+        {
+            object.insert(QStringLiteral("pinned"), true);
+        }
+        if (state.locked)
+        {
+            object.insert(QStringLiteral("locked"), true);
+        }
+        if (!state.color.isEmpty())
+        {
+            object.insert(QStringLiteral("color"), state.color);
+        }
+        if (!state.group.isEmpty())
+        {
+            object.insert(QStringLiteral("group"), state.group);
+        }
+        array.append(object);
+    }
+    return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
+}
+
+QList<TabSessionState> PanelTabs::deserializeTabStates(const QStringView& text)
+{
+    QList<TabSessionState> states;
+    if (text.isEmpty())
+    {
+        return states;
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(text.toString().toUtf8());
+    if (!document.isArray())
+    {
+        return states;
+    }
+    for (const QJsonValue& value : document.array())
+    {
+        const QJsonObject object = value.toObject();
+        TabSessionState state;
+        state.path = object.value(QStringLiteral("path")).toString();
+        state.pinned = object.value(QStringLiteral("pinned")).toBool();
+        state.locked = object.value(QStringLiteral("locked")).toBool();
+        state.color = object.value(QStringLiteral("color")).toString();
+        state.group = object.value(QStringLiteral("group")).toString();
+        states.append(state);
+    }
+    return states;
+}
+
 QString PanelTabs::detachTab(int index)
 {
     if (m_tabs->count() <= 1 || index < 0 || index >= m_tabs->count())
