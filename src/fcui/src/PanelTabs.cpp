@@ -14,7 +14,9 @@
 #include <QPainter>
 #include <QPen>
 #include <QPixmap>
+#include <QResizeEvent>
 #include <QSet>
+#include <QShowEvent>
 #include <QShortcut>
 #include <QTabBar>
 #include <QTabWidget>
@@ -56,7 +58,24 @@ public:
         setAcceptDrops(true);
     }
 
+    void setNewTabButton(QToolButton* button)
+    {
+        m_newTabButton = button;
+        syncNewTabButtonHeight();
+    }
+
 protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QTabBar::resizeEvent(event);
+        syncNewTabButtonHeight();
+    }
+
+    void showEvent(QShowEvent* event) override
+    {
+        QTabBar::showEvent(event);
+        syncNewTabButtonHeight();
+    }
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton)
@@ -158,7 +177,19 @@ protected:
     }
 
 private:
+    // The "+" corner button spans the full tab-bar height (instead of a
+    // short fixed 24px button anchored to the bottom edge), so it lines
+    // up with the tabs at any font/theme metrics.
+    void syncNewTabButtonHeight()
+    {
+        if (m_newTabButton != nullptr && height() > 0)
+        {
+            m_newTabButton->setFixedHeight(height());
+        }
+    }
+
     PanelTabs* m_owner = nullptr;
+    QToolButton* m_newTabButton = nullptr; // NOLINT: owned by the QTabWidget corner area
     int m_pressIndex = -1;
     QPoint m_pressPosition;
 };
@@ -193,10 +224,16 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         newTabButton->setIcon(QIcon(pixmap));
     }
     newTabButton->setIconSize(QSize(16, 16));
-    newTabButton->setFixedSize(24, 24);
+    // Width fixed; height is synced to the tab-bar height by
+    // PanelTabBar so the button is flush with the tabs top and bottom.
+    newTabButton->setFixedWidth(28);
+    newTabButton->setFixedHeight(24);
     newTabButton->setAutoRaise(false);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
     m_tabs->setCornerWidget(newTabButton, Qt::TopRightCorner);
+    // The tab bar was installed above as a PanelTabBar (no Q_OBJECT, so
+    // no qobject_cast); static_cast is exact here.
+    static_cast<PanelTabBar*>(m_tabs->tabBar())->setNewTabButton(newTabButton);
     connect(newTabButton, &QToolButton::clicked, this, [this] {
         const QString path = currentPanel() != nullptr ? currentPanel()->currentPath() : QDir::homePath();
         addTab(path);

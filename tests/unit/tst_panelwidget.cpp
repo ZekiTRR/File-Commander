@@ -5,6 +5,7 @@
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
+#include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
@@ -25,6 +26,9 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScrollBar>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QToolButton>
 #include <QImage>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -87,6 +91,7 @@ private slots:
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
     void actionIconsDistinct();
+    void newTabButtonMatchesTabBarHeight();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -846,6 +851,30 @@ void PanelWidgetTest::actionIconsDistinct()
     const QList<fc::ToolbarDef> defaults = fc::ToolbarDefinitions::defaultMainToolbar();
     QCOMPARE(defaults.size(), 1);
     QCOMPARE(defaults.first().name, QStringLiteral("Main Toolbar"));
+}
+
+void PanelWidgetTest::newTabButtonMatchesTabBarHeight()
+{
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons, nullptr);
+    tabs.addTab(QDir::tempPath());
+    tabs.resize(480, 240);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+    QCoreApplication::processEvents();
+
+    auto* tabWidget = tabs.findChild<QTabWidget*>();
+    QVERIFY(tabWidget != nullptr);
+    QTabBar* tabBar = tabWidget->tabBar();
+    QVERIFY(tabBar != nullptr);
+    auto* button = qobject_cast<QToolButton*>(tabWidget->cornerWidget(Qt::TopRightCorner));
+    QVERIFY(button != nullptr);
+
+    QVERIFY(tabBar->height() > 0);
+    // Same height as the tab bar and vertically centered on it (the "+"
+    // button used to be a short 24px button flush with the bottom edge).
+    QCOMPARE(button->height(), tabBar->height());
+    QVERIFY(qAbs((button->geometry().center().y()) - (tabBar->geometry().center().y())) <= 1);
 }
 
 QTEST_MAIN(PanelWidgetTest)
