@@ -123,6 +123,8 @@ signals:
     void contextMenuRequested(const QPoint& globalPosition, const QStringList& clickedPaths,
                               const QString& directoryPath);
     void dropRequested(const QStringList& sources, const QString& targetDirectory, bool move);
+    // Ctrl+Shift+drag (LinkAction): create shortcuts in the target folder.
+    void dropLinkRequested(const QStringList& sources, const QString& targetDirectory);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;

@@ -971,7 +971,14 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 targetDirectory = joinPath(m_currentPath, m_model->nameView(index).toString());
             }
         }
-        emit dropRequested(sources, targetDirectory, action == Qt::MoveAction);
+        if (action == Qt::LinkAction)
+        {
+            emit dropLinkRequested(sources, targetDirectory);
+        }
+        else
+        {
+            emit dropRequested(sources, targetDirectory, action == Qt::MoveAction);
+        }
     };
     tableView->setDropHandler(handleExternalDrop);
 

@@ -1029,7 +1029,12 @@ QMimeData* FileTableModel::mimeData(const QModelIndexList& indexes) const
 
 Qt::DropActions FileTableModel::supportedDragActions() const
 {
-    return Qt::CopyAction | Qt::MoveAction;
+    return Qt::CopyAction | Qt::MoveAction | Qt::LinkAction;
+}
+
+Qt::DropActions FileTableModel::supportedDropActions() const
+{
+    return Qt::CopyAction | Qt::MoveAction | Qt::LinkAction;
 }
 
 int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsIndex, int column) const noexcept

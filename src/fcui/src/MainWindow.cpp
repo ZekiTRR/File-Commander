@@ -516,6 +516,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
     connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
+    connect(panel, &PanelWidget::dropLinkRequested, this, &MainWindow::handleDropLink);
     connect(panel, &PanelWidget::contextMenuRequested, this,
             [this, panel](const QPoint& globalPosition, const QStringList& clickedPaths,
                           const QString& directoryPath) {
@@ -1557,6 +1558,57 @@ void MainWindow::handleDrop(const QStringList& sources, const QString& targetDir
         return;
     }
     enqueueCopyOrMove(effective, targetDirectory, move);
+}
+
+void MainWindow::handleDropLink(const QStringList& sources, const QString& targetDirectory)
+{
+    if (targetDirectory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("Cannot create shortcuts inside an archive"), 2500);
+        return;
+    }
+    if (isVirtualFolderPath(targetDirectory))
+    {
+        statusBar()->showMessage(tr("Use \"Add to Collection\" to put files into a virtual folder"), 2500);
+        return;
+    }
+    int created = 0;
+    QString firstError;
+    for (const QString& source : sources)
+    {
+        if (!QFileInfo::exists(source))
+        {
+            continue;
+        }
+        QString baseName = QFileInfo(source).fileName();
+        if (!baseName.endsWith(QStringLiteral(".lnk"), Qt::CaseInsensitive))
+        {
+            baseName += QStringLiteral(".lnk");
+        }
+        QString linkPath = joinPath(targetDirectory, baseName);
+        for (int counter = 2; QFileInfo::exists(linkPath); ++counter)
+        {
+            const QString stem = baseName.left(baseName.size() - 4);
+            linkPath = joinPath(targetDirectory, QStringLiteral("%1 (%2).lnk").arg(stem).arg(counter));
+        }
+        if (auto result = win::createShortcut(source, linkPath); result)
+        {
+            ++created;
+        }
+        else if (firstError.isEmpty())
+        {
+            firstError = result.error().message;
+        }
+    }
+    if (created > 0)
+    {
+        statusBar()->showMessage(tr("Created %n shortcut(s)", nullptr, created), 3000);
+        refreshAllPanes();
+    }
+    if (!firstError.isEmpty())
+    {
+        statusBar()->showMessage(tr("Could not create a shortcut: %1").arg(firstError), 4000);
+    }
 }
 
 void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move)

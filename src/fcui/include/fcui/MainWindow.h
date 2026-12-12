@@ -109,6 +109,7 @@ private:
     void selectByRegex();
     void invertSelection();
     void handleDrop(const QStringList& sources, const QString& targetDirectory, bool move);
+    void handleDropLink(const QStringList& sources, const QString& targetDirectory);
     void enqueueCopyOrMove(const QStringList& sources, const QString& targetDirectory, bool move);
     [[nodiscard]] bool prepareCopyOrMoveConflicts(OperationRequest& request);
     void duplicateSelected();
