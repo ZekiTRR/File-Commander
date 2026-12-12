@@ -192,6 +192,11 @@ void GitStatusService::request(const QString& directory)
     m_pool.start(new GitStatusRunnable(this, directory));
 }
 
+void GitStatusService::invalidate(const QString& directory)
+{
+    m_scans.remove(directory);
+}
+
 void GitStatusService::onStatusReady(const QString& directory, const QString& rootPath,
                                      const QHash<QString, QString>& byRelPath)
 {

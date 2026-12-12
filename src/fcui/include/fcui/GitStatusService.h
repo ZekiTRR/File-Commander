@@ -31,6 +31,8 @@ public:
     // (the panel directory), or nullopt when no scan has finished yet.
     [[nodiscard]] std::optional<QString> cachedStatus(const QString& directory, const QString& path) const;
     void request(const QString& directory);
+    // Drops the completed scan for a directory (next request rescans).
+    void invalidate(const QString& directory);
 
     // Internal callback from the worker; runs on the GUI thread.
     void onStatusReady(const QString& directory, const QString& rootPath,

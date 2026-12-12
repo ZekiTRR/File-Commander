@@ -150,6 +150,9 @@ private:
     void openDiskTools();
     void openSyncDialog();
     void openGitHistory();
+    void gitPull();
+    void gitPush();
+    void runGitCommand(const QStringList& arguments, const QString& title);
     void openPerfMonitor();
     void openTreeExport();
     void createLinkSelected(int kind); // 0 symlink, 1 junction, 2 hard link

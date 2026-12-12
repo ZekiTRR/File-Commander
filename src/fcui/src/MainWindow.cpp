@@ -81,6 +81,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPlainTextEdit>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QListWidget>
@@ -2177,7 +2178,7 @@ QHash<QString, QString> toolbarActionCategories()
     add("View", {"view", "toggleViewer", "zoomIn", "zoomOut", "zoomReset", "fullScreen", "compact",
                  "fileColors"});
     add("Tools", {"find", "multiRename", "hashDialog", "diskAnalyzer", "compareDirs", "developerTools",
-                  "diskTools", "folderIntelligence", "sync", "gitHistory", "perfMonitor", "treeExport",
+                  "diskTools", "folderIntelligence", "sync", "gitHistory", "gitPull", "gitPush", "perfMonitor", "treeExport",
                   "compareFiles", "locking", "streams", "commandPalette", "terminal"});
     add("Configuration", {"settings", "profiles", "customizeToolbars", "indexFiles", "folderSizes"});
     add("Window", {"quit", "newWindow", "about"});
@@ -2240,6 +2241,86 @@ void MainWindow::openGitHistory()
     auto* dialog = new GitHistoryDialog(localPanelPathOrHome(m_activePanel), this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->show();
+}
+
+void MainWindow::gitPull()
+{
+    runGitCommand({QStringLiteral("pull")}, tr("Git Pull"));
+}
+
+void MainWindow::gitPush()
+{
+    runGitCommand({QStringLiteral("push")}, tr("Git Push"));
+}
+
+void MainWindow::runGitCommand(const QStringList& arguments, const QString& title)
+{
+    if (m_activePanel == nullptr)
+    {
+        return;
+    }
+    const QString currentPath = m_activePanel->currentPath();
+    if (m_activePanel->isArchivePath() || win::isVfsPath(currentPath))
+    {
+        statusBar()->showMessage(tr("Git commands need a local folder"), 2500);
+        return;
+    }
+    const QString directory = currentPath;
+    const QString gitExecutable = QStandardPaths::findExecutable(QStringLiteral("git"));
+
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(title);
+    dialog->resize(640, 420);
+    auto* statusLabel = new QLabel(tr("Running git %1...").arg(arguments.join(u' ')), dialog);
+    auto* outputEdit = new QPlainTextEdit(dialog);
+    outputEdit->setReadOnly(true);
+    outputEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    auto* closeButton = new QPushButton(tr("Close"), dialog);
+    closeButton->setEnabled(false);
+    connect(closeButton, &QPushButton::clicked, dialog, &QDialog::close);
+    auto* layout = new QVBoxLayout(dialog);
+    layout->addWidget(statusLabel);
+    layout->addWidget(outputEdit, 1);
+    layout->addWidget(closeButton);
+    dialog->show();
+
+    if (gitExecutable.isEmpty())
+    {
+        outputEdit->setPlainText(tr("git executable not found on PATH."));
+        statusLabel->setText(tr("Git is not available"));
+        closeButton->setEnabled(true);
+        return;
+    }
+
+    auto* watcher = new QFutureWatcher<QPair<int, QString>>(dialog);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, outputEdit, statusLabel, closeButton] {
+        const QPair<int, QString> result = watcher->result();
+        watcher->deleteLater();
+        outputEdit->setPlainText(result.second.trimmed().isEmpty()
+                                     ? tr("(no output)")
+                                     : result.second.trimmed());
+        statusLabel->setText(result.first == 0 ? tr("Finished successfully")
+                                               : tr("git exited with code %1").arg(result.first));
+        closeButton->setEnabled(true);
+        if (result.first == 0)
+        {
+            refreshAllPanes();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([gitExecutable, directory, arguments]() -> QPair<int, QString> {
+        QProcess process;
+        process.setProgram(gitExecutable);
+        process.setArguments(QStringList{QStringLiteral("-C"), directory} + arguments);
+        process.setProcessChannelMode(QProcess::MergedChannels);
+        process.start();
+        if (!process.waitForFinished(120000))
+        {
+            return {-1, QStringLiteral("Timed out after 120 seconds.\n")
+                            + QString::fromUtf8(process.readAll())};
+        }
+        return {process.exitCode(), QString::fromUtf8(process.readAll())};
+    }));
 }
 
 void MainWindow::openPerfMonitor()
@@ -3520,6 +3601,8 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("folderIntelligence"), QStyle::SP_DirOpenIcon},
         {QStringLiteral("sync"), QStyle::SP_BrowserReload},
         {QStringLiteral("gitHistory"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("gitPull"), QStyle::SP_BrowserReload},
+        {QStringLiteral("gitPush"), QStyle::SP_ArrowUp},
         {QStringLiteral("perfMonitor"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("treeExport"), QStyle::SP_FileDialogListView},
         {QStringLiteral("createSymlink"), QStyle::SP_FileDialogToParent},
@@ -3808,6 +3891,12 @@ void MainWindow::createActions()
     auto* gitHistoryAction = new QAction(tr("Git History..."), this);
     connect(gitHistoryAction, &QAction::triggered, this, &MainWindow::openGitHistory);
 
+    auto* gitPullAction = new QAction(tr("Git Pull"), this);
+    connect(gitPullAction, &QAction::triggered, this, &MainWindow::gitPull);
+
+    auto* gitPushAction = new QAction(tr("Git Push"), this);
+    connect(gitPushAction, &QAction::triggered, this, &MainWindow::gitPush);
+
     auto* perfMonitorAction = new QAction(tr("Performance Monitor..."), this);
     connect(perfMonitorAction, &QAction::triggered, this, &MainWindow::openPerfMonitor);
 
@@ -4058,6 +4147,8 @@ void MainWindow::createActions()
     toolsMenu->addAction(folderIntelligenceAction);
     toolsMenu->addAction(syncAction);
     toolsMenu->addAction(gitHistoryAction);
+    toolsMenu->addAction(gitPullAction);
+    toolsMenu->addAction(gitPushAction);
     toolsMenu->addAction(perfMonitorAction);
     toolsMenu->addAction(treeExportAction);
     toolsMenu->addAction(compareAction);
@@ -4157,6 +4248,8 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("folderIntelligence"), folderIntelligenceAction);
     registerToolbarAction(QStringLiteral("sync"), syncAction);
     registerToolbarAction(QStringLiteral("gitHistory"), gitHistoryAction);
+    registerToolbarAction(QStringLiteral("gitPull"), gitPullAction);
+    registerToolbarAction(QStringLiteral("gitPush"), gitPushAction);
     registerToolbarAction(QStringLiteral("perfMonitor"), perfMonitorAction);
     registerToolbarAction(QStringLiteral("treeExport"), treeExportAction);
     registerToolbarAction(QStringLiteral("createSymlink"), createSymlinkAction);

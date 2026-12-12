@@ -2033,6 +2033,10 @@ void PanelWidget::refresh()
 {
     if (!m_currentPath.isEmpty())
     {
+        if (m_gitStatuses != nullptr)
+        {
+            m_gitStatuses->invalidate(m_currentPath);
+        }
         loadDirectory(m_currentPath);
     }
 }

@@ -956,6 +956,15 @@ void PanelWidgetTest::gitStatusColumnReflectsRepo()
     service.request(plain.path());
     QVERIFY(QTest::qWaitFor([&readySpy] { return readySpy.count() >= 2; }, 15000));
     QCOMPARE(service.cachedStatus(plain.path(), plain.path()).value_or(QStringLiteral("<none>")), QStringLiteral(""));
+
+    // invalidate() drops the cached scan so the next request rescans.
+    QVERIFY(writeText(repo + QStringLiteral("/clean.txt"), "changed"));
+    service.invalidate(repo);
+    QVERIFY(!service.cachedStatus(repo, repo + QStringLiteral("/clean.txt")).has_value());
+    service.request(repo);
+    QVERIFY(QTest::qWaitFor([&readySpy] { return readySpy.count() >= 3; }, 15000));
+    QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/clean.txt")).value_or(QStringLiteral("<none>")),
+             QStringLiteral("M"));
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()
