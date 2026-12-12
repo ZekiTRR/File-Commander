@@ -28,6 +28,7 @@ add_library(fpfs STATIC
     src/IsoBackend.cpp
     src/LibarchiveBackend.cpp
     src/RarBackend.cpp
+    src/SevenZipBackend.cpp
     src/TarBackend.cpp
     src/TarWriter.cpp
     src/ZipBackend.cpp

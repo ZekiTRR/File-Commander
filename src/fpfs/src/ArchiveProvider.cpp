@@ -102,11 +102,13 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
     // Content sniffing for misnamed archives (e.g. a real 7z payload saved
     // under a ".zip" name): magic bytes win over the suffix.
     QString sniffed;
+    bool sevenZipMagic = false;
     {
         QFile probe(toWin32Path(absolutePath));
         if (probe.open(QIODevice::ReadOnly)) {
             const QByteArray head = probe.read(8);
-            if (head.startsWith(QByteArray("\x37\x7A\xBC\xAF\x27\x1C", 6))      // 7z
+            sevenZipMagic = head.startsWith(QByteArray("\x37\x7A\xBC\xAF\x27\x1C", 6));
+            if (sevenZipMagic
                 || head.startsWith(QByteArray("\xFD" "7zXZ" "\x00", 6))          // xz
                 || head.startsWith(QByteArrayLiteral("BZh"))) {                // bzip2
                 sniffed = QStringLiteral("libarchive");
@@ -116,8 +118,16 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
         }
     }
 
+    // Encrypted 7z content cannot be decrypted by libarchive; route it
+    // through 7z.exe when available.
+    const bool preferExternalSevenZip =
+        !password.isEmpty() && (suffix == QStringLiteral("7z") || sevenZipMagic)
+        && !detail::findSevenZipExecutable().isEmpty();
+
     std::expected<detail::OpenedArchive, QString> opened =
-        sniffed == QStringLiteral("libarchive")
+        preferExternalSevenZip
+            ? detail::openSevenZipArchive(absolutePath, password)
+        : sniffed == QStringLiteral("libarchive")
             ? detail::openLibarchiveArchive(absolutePath, password)
         : sniffed == QStringLiteral("rar")
             ? detail::openRarArchive(absolutePath, password)
@@ -469,6 +479,10 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
         return detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
                                         options.recursive);
     case CreateArchiveOptions::Format::SevenZip:
+        if (!options.password.isEmpty())
+        {
+            return detail::createSevenZipArchive(archivePath, sourcePaths, options);
+        }
         return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
     }
     return std::unexpected(QStringLiteral("Unsupported archive creation format"));

@@ -296,18 +296,39 @@ void FpfsTest::encryptedSevenZip()
         && (*locked)->readFile((*locked)->entries().front().path).has_value();
     QVERIFY2(!readableWithoutPassword, "encrypted 7z must not be readable without the password");
 
-    // Known libarchive limitation: its 7zip reader rejects AES-encrypted
-    // folders outright ("currently not supported"), even with the correct
-    // passphrase. Assert the content is NOT readable so a future backend
-    // upgrade that enables decryption fails this test loudly.
+    // With 7z.exe available, encrypted content is read through the
+    // external backend (libarchive cannot decrypt AES-encrypted folders).
     auto unlocked = ArchiveProvider::open(archivePath, QStringLiteral("secret42"));
-    if (unlocked.has_value())
-    {
-        QVERIFY(!(*unlocked)->entries().empty());
-        const auto data = (*unlocked)->readFile((*unlocked)->entries().front().path);
-        QVERIFY2(!data.has_value(),
-                 "libarchive cannot decrypt 7z content yet; update this test when it can");
-    }
+    QVERIFY(unlocked.has_value());
+    QVERIFY(!(*unlocked)->entries().empty());
+    const auto data = (*unlocked)->readFile((*unlocked)->entries().front().path);
+    QVERIFY2(data.has_value(),
+             qPrintable(data ? QString{} : data.error()));
+    QCOMPARE(*data, QByteArrayLiteral("classified"));
+
+    // Creating an encrypted 7z through the provider (7z.exe, header
+    // encrypted) round-trips the same way and stays unreadable without
+    // the password.
+    const QString createdPath = temp.path() + QStringLiteral("/created.7z");
+    CreateArchiveOptions encOptions;
+    encOptions.format = CreateArchiveOptions::Format::SevenZip;
+    encOptions.password = QStringLiteral("secret42");
+    const auto created = ArchiveProvider::createArchive(createdPath, {textPath}, encOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+
+    auto lockedCreated = ArchiveProvider::open(createdPath);
+    const bool createdReadableWithoutPassword =
+        lockedCreated.has_value() && !(*lockedCreated)->entries().empty()
+        && (*lockedCreated)->readFile((*lockedCreated)->entries().front().path).has_value();
+    QVERIFY2(!createdReadableWithoutPassword, "header-encrypted 7z must not be readable without the password");
+
+    auto unlockedCreated = ArchiveProvider::open(createdPath, QStringLiteral("secret42"));
+    QVERIFY(unlockedCreated.has_value());
+    const ArchiveEntry* entry = findEntry(**unlockedCreated, QStringLiteral("hidden.txt"));
+    QVERIFY(entry != nullptr);
+    const auto createdData = (*unlockedCreated)->readFile(entry->path);
+    QVERIFY(createdData.has_value());
+    QCOMPARE(*createdData, QByteArrayLiteral("classified"));
 }
 
 void FpfsTest::multiMemberGzip()

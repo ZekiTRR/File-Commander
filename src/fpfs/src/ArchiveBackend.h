@@ -66,6 +66,16 @@ struct OpenedArchive
 [[nodiscard]] std::expected<OpenedArchive, QString> openCabArchive(const QString& archivePath);
 [[nodiscard]] std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath, const QString& password);
 // 7Z/XZ/BZIP2/LZMA reading and encrypted-ZIP reading via vendored libarchive.
+// External 7-Zip (7z.exe) backend: needed for AES-encrypted 7z content,
+// which libarchive cannot decrypt. Empty when no executable is found.
+[[nodiscard]] QString findSevenZipExecutable();
+[[nodiscard]] std::expected<OpenedArchive, QString> openSevenZipArchive(const QString& archivePath,
+                                                                        const QString& password);
+// Encrypted 7Z creation through 7z.exe (requires options.password).
+[[nodiscard]] std::expected<void, QString> createSevenZipArchive(const QString& archivePath,
+                                                                 const QStringList& sourcePaths,
+                                                                 const CreateArchiveOptions& options);
+
 [[nodiscard]] std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archivePath,
                                                                           const QString& password);
 

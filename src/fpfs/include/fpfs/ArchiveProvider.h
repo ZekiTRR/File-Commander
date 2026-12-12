@@ -55,8 +55,11 @@ struct CreateArchiveOptions
 // library itself; GZIP is inflated with miniz; ISO9660 is parsed directly; CAB
 // uses the Windows FDI API; RAR requires unrar64.dll/unrar.dll next to the
 // executable or on PATH (or a configured path); 7Z is read through vendored
-// libarchive; XZ/BZIP2 are single-stream decompressors (liblzma/bzip2).
-// ZIP and TAR/TAR.GZ can be written (see createArchive); 7Z is read-only.
+// libarchive, except AES-encrypted content which needs 7z.exe (when found
+// on PATH or in the usual install locations); XZ/BZIP2 are single-stream
+// decompressors (liblzma/bzip2). ZIP, TAR and TAR.GZ can be written (see
+// createArchive); 7Z creation goes through libarchive, or 7z.exe when a
+// password is set.
 //
 // Thread safety: an ArchiveProvider instance is not thread-safe; use it from
 // one thread at a time. Separate instances may be used in parallel from
