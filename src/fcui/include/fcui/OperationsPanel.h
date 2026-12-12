@@ -22,6 +22,8 @@ signals:
     // The user asked to undo the most recent undoable operation. Whoever
     // connects this is responsible for building and enqueueing the inverse.
     void undoRequested();
+    // The user asked to redo the most recently undone operation.
+    void redoRequested();
 
 private:
     void updateUndoButton();
@@ -30,6 +32,7 @@ private:
     OperationsModel* m_model = nullptr;
     QTableView* m_view = nullptr;
     QPushButton* m_undoButton = nullptr;
+    QPushButton* m_redoButton = nullptr;
 };
 
 } // namespace fc

@@ -124,6 +124,7 @@ private:
     void openDeveloperTools();
     void compareFiles();
     void undoLastOperation();
+    void redoLastOperation();
     void wipeSelected();
     void splitSelected();
     void combineSelected();

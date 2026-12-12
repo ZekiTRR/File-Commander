@@ -608,6 +608,11 @@ OperationQueue::~OperationQueue()
 
 Operation* OperationQueue::enqueue(OperationRequest request)
 {
+    if (!request.isUndo && !m_redoStack.isEmpty())
+    {
+        m_redoStack.clear();
+        emit redoStackChanged();
+    }
     return enqueueInternal(std::move(request));
 }
 
@@ -671,6 +676,34 @@ Operation* OperationQueue::lastUndoable() const
         }
     }
     return nullptr;
+}
+
+void OperationQueue::pushRedo(OperationRequest request)
+{
+    m_redoStack.append(std::move(request));
+    while (m_redoStack.size() > maxFinishedOperations)
+    {
+        m_redoStack.removeFirst();
+    }
+    emit redoStackChanged();
+}
+
+bool OperationQueue::canRedo() const
+{
+    return !m_redoStack.isEmpty();
+}
+
+Operation* OperationQueue::redoLastOperation()
+{
+    if (m_redoStack.isEmpty())
+    {
+        return nullptr;
+    }
+    OperationRequest request = m_redoStack.takeLast();
+    request.isUndo = false; // a redone operation is itself undoable again
+    Operation* operation = enqueueInternal(std::move(request));
+    emit redoStackChanged();
+    return operation;
 }
 
 void OperationQueue::clearFinished()

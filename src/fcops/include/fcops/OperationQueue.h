@@ -33,6 +33,12 @@ public:
     // Most recent finished operation whose undo journal is not empty.
     [[nodiscard]] Operation* lastUndoable() const;
 
+    // Redo stack: original requests of operations that were undone.
+    // Enqueueing a fresh (non-undo) operation clears it, like editors do.
+    void pushRedo(OperationRequest request);
+    [[nodiscard]] bool canRedo() const;
+    Operation* redoLastOperation();
+
     void clearFinished();
 
     // Parallelism for the pool, from operations/maxParallel (default 2, 1..16).
@@ -70,6 +76,7 @@ signals:
     // Emitted when finished operations are removed from the queue (explicit
     // clear or automatic pruning); holders must drop their Operation pointers.
     void operationsCleared();
+    void redoStackChanged();
 
 private:
     Operation* enqueueInternal(OperationRequest request,
@@ -84,6 +91,7 @@ private:
 
     QThreadPool m_pool;
     QList<Operation*> m_operations;
+    QList<OperationRequest> m_redoStack;
     // Operations handed to the pool (already Running/Paused, or dispatched but
     // not yet scheduled by a pool thread). Guards the concurrency limit.
     QSet<Operation*> m_dispatched;

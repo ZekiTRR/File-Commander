@@ -79,6 +79,7 @@ private slots:
     void retryFailedOperation();
     void historyRecordIncludesRequest();
     void setAttributesAppliesAndJournals();
+    void redoStackLifecycle();
 };
 
 void OperationQueueTest::maxParallelClamps()
@@ -511,6 +512,62 @@ void OperationQueueTest::setAttributesAppliesAndJournals()
     operation.markUndoConsumed();
     QVERIFY(operation.undoConsumed());
     QVERIFY(!operation.canUndo());
+}
+
+void OperationQueueTest::redoStackLifecycle()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("redo-source.txt"));
+    writeFile(source, "redo payload");
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(targetDir));
+    const QString target = targetDir + QStringLiteral("/redo-source.txt");
+
+    fc::OperationQueue queue;
+    queue.setQueueSnapshotPath(dir.filePath(QStringLiteral("snapshot.json")));
+    queue.setHistoryFilePath(dir.filePath(QStringLiteral("history.jsonl")));
+    QSignalSpy finishedSpy(&queue, &fc::OperationQueue::operationFinished);
+    QVERIFY(finishedSpy.isValid());
+
+    QVERIFY(!queue.canRedo());
+    QVERIFY(queue.redoLastOperation() == nullptr);
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {source};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    fc::Operation* operation = queue.enqueue(std::move(request));
+    QVERIFY(operation != nullptr);
+    QVERIFY(waitForFinishedCount(finishedSpy, 1));
+    QCOMPARE(operation->status(), fc::OperationStatus::Succeeded);
+    QVERIFY(QFileInfo::exists(target));
+
+    // Simulate the undo consuming the operation, then redo the copy.
+    queue.pushRedo(operation->request());
+    QVERIFY(queue.canRedo());
+    QVERIFY(QFile::remove(target));
+
+    fc::Operation* redone = queue.redoLastOperation();
+    QVERIFY(redone != nullptr);
+    QVERIFY(!redone->request().isUndo);
+    QVERIFY(!queue.canRedo());
+    QVERIFY(waitForFinishedCount(finishedSpy, 2));
+    QCOMPARE(redone->status(), fc::OperationStatus::Succeeded);
+    QVERIFY(QFileInfo::exists(target));
+
+    // A fresh non-undo enqueue branches and clears the redo stack.
+    queue.pushRedo(redone->request());
+    QVERIFY(queue.canRedo());
+    fc::OperationRequest branch;
+    branch.type = fc::OperationType::Copy;
+    branch.sources = {source};
+    branch.targetDirectory = targetDir;
+    branch.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    QVERIFY(queue.enqueue(std::move(branch)) != nullptr);
+    QVERIFY(!queue.canRedo());
+    QVERIFY(waitForFinishedCount(finishedSpy, 3));
 }
 
 QTEST_GUILESS_MAIN(OperationQueueTest)

@@ -340,6 +340,7 @@ void MainWindow::createOperationsDock()
     dock->setObjectName(QStringLiteral("operationsDock"));
     auto* operationsPanel = new OperationsPanel(m_queue, dock);
     connect(operationsPanel, &OperationsPanel::undoRequested, this, &MainWindow::undoLastOperation);
+    connect(operationsPanel, &OperationsPanel::redoRequested, this, &MainWindow::redoLastOperation);
     dock->setWidget(operationsPanel);
     addDockWidget(Qt::BottomDockWidgetArea, dock);
     m_operationsDock = dock;
@@ -1909,7 +1910,7 @@ QHash<QString, QString> toolbarActionCategories()
                   "compareFiles", "locking", "streams", "commandPalette", "terminal"});
     add("Configuration", {"settings", "profiles", "customizeToolbars", "indexFiles", "folderSizes"});
     add("Window", {"quit", "newWindow", "about"});
-    add("User", {"userMenu", "addToCollection", "saveWorkspace", "undo", "history", "attributes", "runas",
+    add("User", {"userMenu", "addToCollection", "saveWorkspace", "undo", "redo", "history", "attributes", "runas",
                  "shortcut", "createSymlink", "createJunction", "createHardLink", "openWith", "properties"});
     return categories;
 }
@@ -2203,7 +2204,10 @@ void MainWindow::undoLastOperation()
     const QStringList createdDirectories = operation->undoCreatedDirectories();
     const QList<UndoRecycleRecord> recycleRecords = operation->undoRecycleRecords();
     const QList<UndoAttributeRecord> attributeRecords = operation->undoAttributeRecords();
+    const OperationRequest originalRequest = operation->request();
     operation->markUndoConsumed();
+    // The original request stays redoable until a fresh operation branches.
+    m_queue->pushRedo(originalRequest);
 
     bool queuedInverse = false;
 
@@ -2362,6 +2366,17 @@ void MainWindow::undoLastOperation()
     {
         statusBar()->showMessage(tr("Undo queued"), 2500);
     }
+    refreshAllPanes();
+}
+
+void MainWindow::redoLastOperation()
+{
+    if (m_queue->redoLastOperation() == nullptr)
+    {
+        statusBar()->showMessage(tr("Nothing to redo"), 2000);
+        return;
+    }
+    statusBar()->showMessage(tr("Redo queued"), 2500);
     refreshAllPanes();
 }
 
@@ -3181,6 +3196,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("locking"), QStyle::SP_DialogCloseButton},
         {QStringLiteral("compareFiles"), QStyle::SP_FileDialogDetailedView},
         {QStringLiteral("undo"), QStyle::SP_ArrowBack},
+        {QStringLiteral("redo"), QStyle::SP_ArrowForward},
         {QStringLiteral("history"), QStyle::SP_FileDialogListView},
         {QStringLiteral("wipe"), QStyle::SP_TrashIcon},
         {QStringLiteral("split"), QStyle::SP_DialogDiscardButton},
@@ -3482,6 +3498,13 @@ void MainWindow::createActions()
     undoAction->setShortcut(QKeySequence::Undo);
     connect(undoAction, &QAction::triggered, this, &MainWindow::undoLastOperation);
 
+    auto* redoAction = new QAction(tr("Redo Last Operation"), this);
+    redoAction->setShortcut(QKeySequence::Redo);
+    redoAction->setEnabled(m_queue->canRedo());
+    connect(redoAction, &QAction::triggered, this, &MainWindow::redoLastOperation);
+    connect(m_queue, &OperationQueue::redoStackChanged, redoAction,
+            [this, redoAction] { redoAction->setEnabled(m_queue->canRedo()); });
+
     auto* historyAction = new QAction(tr("Operation History..."), this);
     connect(historyAction, &QAction::triggered, this, [this] {
         auto* dialog = new OperationHistoryDialog(this);
@@ -3587,6 +3610,7 @@ void MainWindow::createActions()
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
     fileMenu->addAction(undoAction);
+    fileMenu->addAction(redoAction);
     fileMenu->addSeparator();
     fileMenu->addAction(viewAction);
     fileMenu->addAction(toggleViewerAction);
@@ -3801,6 +3825,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("locking"), lockingAction);
     registerToolbarAction(QStringLiteral("compareFiles"), compareFilesAction);
     registerToolbarAction(QStringLiteral("undo"), undoAction);
+    registerToolbarAction(QStringLiteral("redo"), redoAction);
     registerToolbarAction(QStringLiteral("history"), historyAction);
     registerToolbarAction(QStringLiteral("wipe"), wipeAction);
     registerToolbarAction(QStringLiteral("split"), splitAction);

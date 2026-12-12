@@ -70,6 +70,11 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     connect(queue, &OperationQueue::operationFinished, this, &OperationsPanel::updateUndoButton);
     connect(queue, &OperationQueue::operationsCleared, this, &OperationsPanel::updateUndoButton);
 
+    m_redoButton = new QPushButton(tr("Redo Last"), this);
+    m_redoButton->setEnabled(false);
+    connect(m_redoButton, &QPushButton::clicked, this, &OperationsPanel::redoRequested);
+    connect(queue, &OperationQueue::redoStackChanged, this, &OperationsPanel::updateUndoButton);
+
     auto* clearButton = new QPushButton(tr("Clear finished"), this);
     connect(clearButton, &QPushButton::clicked, m_model, &OperationsModel::clearFinished);
 
@@ -140,6 +145,7 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
     auto* toolbar = new QHBoxLayout();
     toolbar->setContentsMargins(0, 0, 0, 0);
     toolbar->addWidget(m_undoButton);
+    toolbar->addWidget(m_redoButton);
     toolbar->addWidget(pauseButton);
     toolbar->addWidget(resumeButton);
     toolbar->addWidget(pauseAllButton);
@@ -178,6 +184,7 @@ OperationsPanel::OperationsPanel(OperationQueue* queue, QWidget* parent)
 void OperationsPanel::updateUndoButton()
 {
     m_undoButton->setEnabled(m_queue->lastUndoable() != nullptr);
+    m_redoButton->setEnabled(m_queue->canRedo());
 }
 
 } // namespace fc
