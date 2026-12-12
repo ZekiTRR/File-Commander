@@ -68,9 +68,18 @@ std::uint64_t treeSize(const QString& path)
     return static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
 }
 
+QStringList effectiveTargetDirectories(const OperationRequest& request)
+{
+    if (request.type == OperationType::Copy && !request.targetDirectories.isEmpty())
+    {
+        return request.targetDirectories;
+    }
+    return {request.targetDirectory};
+}
+
 QString statusToTarget(const OperationRequest& request)
 {
-    return request.targetDirectory;
+    return effectiveTargetDirectories(request).value(0);
 }
 
 // Whole-file VFS transfers cap a single file in memory at the same bound
@@ -168,6 +177,10 @@ QString Operation::title() const
     switch (m_request.type)
     {
     case OperationType::Copy:
+        if (effectiveTargetDirectories(m_request).size() > 1)
+        {
+            return tr("Copy %1 item(s) to %2 targets").arg(m_request.sources.size()).arg(effectiveTargetDirectories(m_request).size());
+        }
         return tr("Copy %1 item(s) to %2").arg(m_request.sources.size()).arg(QDir::toNativeSeparators(statusToTarget(m_request)));
     case OperationType::Move:
         return tr("Move %1 item(s) to %2").arg(m_request.sources.size()).arg(QDir::toNativeSeparators(statusToTarget(m_request)));
@@ -666,16 +679,21 @@ std::uint64_t Operation::computeTotalSize() const
         }
         total += treeSize(source);
     }
+    if (m_request.type == OperationType::Copy && !involvesVfs())
+    {
+        total *= static_cast<std::uint64_t>(qMax(1, effectiveTargetDirectories(m_request).size()));
+    }
     return total;
 }
 
-QString Operation::resolveTarget(const QString& source, const QFileInfo& info) const
+QString Operation::resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const
 {
-    const QString candidate = joinPath(m_request.targetDirectory, info.fileName());
-    return resolveTargetForCandidate(source, info, candidate);
+    const QString candidate = joinPath(targetDirectory, info.fileName());
+    return resolveTargetForCandidate(source, info, candidate, targetDirectory);
 }
 
-QString Operation::resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate) const
+QString Operation::resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
+                                             const QString& fallbackDirectory) const
 {
     const bool hasPerSource = m_request.perSourcePolicies.contains(source);
     const ConflictPolicy policy = hasPerSource ? m_request.perSourcePolicies.value(source) : m_request.conflictPolicy;
@@ -685,7 +703,7 @@ QString Operation::resolveTargetForCandidate(const QString& source, const QFileI
         QString directory = candidateInfo.absolutePath();
         if (directory.isEmpty())
         {
-            directory = m_request.targetDirectory;
+            directory = fallbackDirectory;
         }
         QString base = info.completeBaseName();
         QString suffix = info.suffix();
@@ -911,7 +929,7 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             // Inner files go through the same conflict resolution as top-level
             // ones (keyed by their own source path) instead of silently
             // overwriting whatever is already at the target.
-            const QString resolved = resolveTargetForCandidate(sourcePath, info, targetPath);
+            const QString resolved = resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
             if (resolved.isEmpty())
             {
                 continue; // skipped by conflict policy
@@ -933,6 +951,13 @@ bool Operation::involvesVfs() const
     if (win::isVfsPath(m_request.targetDirectory))
     {
         return true;
+    }
+    for (const QString& target : m_request.targetDirectories)
+    {
+        if (win::isVfsPath(target))
+        {
+            return true;
+        }
     }
     for (const QString& source : m_request.sources)
     {
@@ -1496,11 +1521,12 @@ void Operation::runCopyOrMove()
             addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found"), 2, 1});
             continue;
         }
-        const QString target = resolveTarget(source, info);
+        for (const QString& targetDirectory : effectiveTargetDirectories(m_request))
+        {
+        const QString target = resolveTarget(source, info, targetDirectory);
         if (target.isEmpty())
         {
-            recordCompletedSource(source); // skipped by policy: nothing left to do
-            continue;
+            continue; // skipped by policy for this target
         }
 
         if (info.isDir() && !info.isSymLink())
@@ -1572,6 +1598,7 @@ void Operation::runCopyOrMove()
         {
             copyOneFile(source, target);
         }
+        } // effective targets
 
         if (!m_cancel.load(std::memory_order_relaxed) && errorCount() == errorsBefore)
         {
@@ -2045,26 +2072,32 @@ void Operation::run()
     // Free-space preflight for the operations that create new bytes on the
     // target volume. Moves only need room when crossing volumes; extraction
     // sizes are not known upfront and are skipped.
-    std::uint64_t neededBytes = 0;
-    QString neededDirectory;
+    QList<QPair<QString, std::uint64_t>> spaceChecks;
     switch (m_request.type)
     {
-    case OperationType::Copy:
-        neededBytes = total;
-        neededDirectory = m_request.targetDirectory;
+    case OperationType::Copy: {
+        const QStringList targets = effectiveTargetDirectories(m_request);
+        const std::uint64_t perTargetBytes =
+            targets.isEmpty() ? total : total / static_cast<std::uint64_t>(qMax(1, targets.size()));
+        for (const QString& target : targets)
+        {
+            if (!target.isEmpty())
+            {
+                spaceChecks.append({target, perTargetBytes});
+            }
+        }
         break;
+    }
     case OperationType::Split:
-        neededBytes = total;
         if (!m_request.sources.isEmpty())
         {
-            neededDirectory = QFileInfo(m_request.sources.constFirst()).absolutePath();
+            spaceChecks.append({QFileInfo(m_request.sources.constFirst()).absolutePath(), total});
         }
         break;
     case OperationType::Combine:
-        neededBytes = total;
         if (!m_request.sources.isEmpty())
         {
-            neededDirectory = QFileInfo(m_request.sources.constFirst()).absolutePath();
+            spaceChecks.append({QFileInfo(m_request.sources.constFirst()).absolutePath(), total});
         }
         break;
     case OperationType::Move:
@@ -2087,8 +2120,7 @@ void Operation::run()
             }
             if (crossVolume)
             {
-                neededBytes = total;
-                neededDirectory = m_request.targetDirectory;
+                spaceChecks.append({m_request.targetDirectory, total});
             }
         }
         break;
@@ -2096,19 +2128,24 @@ void Operation::run()
         break;
     }
 
-    if (!involvesVfs() && neededBytes > 0 && !neededDirectory.isEmpty()
-        && !hasEnoughFreeSpace(neededBytes, neededDirectory))
+    if (!involvesVfs())
     {
-        addStructuredError(OperationErrorInfo{neededDirectory,
-                                              QStringLiteral("Not enough free space on target drive: %1 needs %2 bytes")
-                                                  .arg(neededDirectory)
-                                                  .arg(neededBytes),
-                                              0, 1});
-        noteRunFinished();
-        setStatus(OperationStatus::Failed);
-        emit progressChanged();
-        emit finished();
-        return;
+        for (const auto& [neededDirectory, neededBytes] : spaceChecks)
+        {
+            if (neededBytes > 0 && !neededDirectory.isEmpty() && !hasEnoughFreeSpace(neededBytes, neededDirectory))
+            {
+                addStructuredError(OperationErrorInfo{neededDirectory,
+                                                      QStringLiteral("Not enough free space on target drive: %1 needs %2 bytes")
+                                                          .arg(neededDirectory)
+                                                          .arg(neededBytes),
+                                                      0, 1});
+                noteRunFinished();
+                setStatus(OperationStatus::Failed);
+                emit progressChanged();
+                emit finished();
+                return;
+            }
+        }
     }
 
     if (involvesVfs() && m_request.type != OperationType::Copy && m_request.type != OperationType::Move

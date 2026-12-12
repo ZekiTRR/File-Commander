@@ -225,6 +225,10 @@ QJsonObject requestToJson(const OperationRequest& request)
     object.insert(QStringLiteral("type"), operationTypeName(request.type));
     object.insert(QStringLiteral("sources"), jsonStringArray(request.sources));
     object.insert(QStringLiteral("targetDirectory"), request.targetDirectory);
+    if (!request.targetDirectories.isEmpty())
+    {
+        object.insert(QStringLiteral("targetDirectories"), jsonStringArray(request.targetDirectories));
+    }
     object.insert(QStringLiteral("conflictPolicy"), conflictPolicyName(request.conflictPolicy));
 
     QJsonObject perSource;
@@ -280,6 +284,7 @@ bool requestFromJson(const QJsonObject& object, OperationRequest& request)
 
     request.sources = stringListFromJson(object.value(QStringLiteral("sources")));
     request.targetDirectory = object.value(QStringLiteral("targetDirectory")).toString();
+    request.targetDirectories = stringListFromJson(object.value(QStringLiteral("targetDirectories")));
     if (const auto policy = conflictPolicyFromName(object.value(QStringLiteral("conflictPolicy")).toString()))
     {
         request.conflictPolicy = *policy;

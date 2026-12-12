@@ -32,6 +32,7 @@ private slots:
     void streamedCopyResumesAfterCancel();
     void streamedCopyCopiesAcl();
     void copiesDirectoryTree();
+    void multiTargetCopy();
     void movesFile();
     void deletesRecursively();
     void deleteDoesNotFollowJunction();
@@ -199,6 +200,43 @@ void FileOperationsTest::copiesDirectoryTree()
     QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
     QVERIFY(QFile::exists(targetDir + QStringLiteral("/tree/a.txt")));
     QVERIFY(QFile::exists(targetDir + QStringLiteral("/tree/sub/b.txt")));
+}
+
+void FileOperationsTest::multiTargetCopy()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceFile = dir.filePath(QStringLiteral("multi.txt"));
+    writeFile(sourceFile, "multi-target");
+    const QString sourceTree = dir.filePath(QStringLiteral("mtree"));
+    QVERIFY(QDir().mkpath(sourceTree + QStringLiteral("/inner")));
+    writeFile(sourceTree + QStringLiteral("/inner/data.txt"), "tree-data");
+
+    const QString target1 = dir.filePath(QStringLiteral("t1"));
+    const QString target2 = dir.filePath(QStringLiteral("t2"));
+    QVERIFY(QDir().mkpath(target1));
+    QVERIFY(QDir().mkpath(target2));
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {sourceFile, sourceTree};
+    request.targetDirectories = {target1, target2};
+    request.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QCOMPARE(operation.totalBytes(), std::uint64_t{(12 + 9) * 2});
+    for (const QString& target : {target1, target2}) {
+        QVERIFY(QFile::exists(target + QStringLiteral("/multi.txt")));
+        QFile copied(target + QStringLiteral("/multi.txt"));
+        QVERIFY(copied.open(QIODevice::ReadOnly));
+        QCOMPARE(copied.readAll(), QByteArray("multi-target"));
+        QVERIFY(QFile::exists(target + QStringLiteral("/mtree/inner/data.txt")));
+        QFile treeCopy(target + QStringLiteral("/mtree/inner/data.txt"));
+        QVERIFY(treeCopy.open(QIODevice::ReadOnly));
+        QCOMPARE(treeCopy.readAll(), QByteArray("tree-data"));
+    }
 }
 
 void FileOperationsTest::movesFile()

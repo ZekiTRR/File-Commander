@@ -84,6 +84,9 @@ struct OperationRequest
     OperationType type = OperationType::Copy;
     QStringList sources; // absolute paths (for CreateDirectory: the directories to create)
     QString targetDirectory; // destination for Copy/Move
+    // Copy only: when non-empty, every source is copied to each of these
+    // directories (targetDirectory is then ignored by the local engine).
+    QStringList targetDirectories;
     ConflictPolicy conflictPolicy = ConflictPolicy::AutoRename;
     std::uint64_t option = 0; // operation-specific numeric option (Split: part size in bytes)
     int priority = 0; // higher runs first among queued operations
@@ -187,8 +190,9 @@ private:
     void endPauseInterval();
 
     std::uint64_t computeTotalSize() const;
-    QString resolveTarget(const QString& source, const QFileInfo& info) const;
-    QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate) const;
+    QString resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
+    QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
+                                      const QString& fallbackDirectory) const;
     void copyOneFile(const QString& source, const QString& target, bool topLevel = true);
     void copyTree(const QString& sourceDirectory, const QString& targetDirectory);
     void verifyCopy(const QString& source, const QString& target);
