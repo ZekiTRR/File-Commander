@@ -228,4 +228,13 @@ bool Settings::isPortableMode()
     return QFileInfo::exists(portableSettingsPath());
 }
 
+QString Settings::dataDirectory()
+{
+    if (isPortableMode())
+    {
+        return QCoreApplication::applicationDirPath();
+    }
+    return configDirectory();
+}
+
 } // namespace fc

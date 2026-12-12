@@ -7,6 +7,7 @@
 #include "fcwin/FileMetadata.h"
 #include "fcwin/ShellProperties.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -18,7 +19,6 @@
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlQuery>
-#include <QStandardPaths>
 #include <QThreadPool>
 #include <QUuid>
 #include <QVariant>
@@ -672,12 +672,11 @@ void FileIndex::removeIndex(const QString& rootPath)
 
 QString FileIndex::indexDirectory()
 {
-    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (base.isEmpty())
-    {
-        return QStringLiteral("index");
-    }
-    return QDir::cleanPath(QDir(base).filePath(QStringLiteral("index")));
+    // Indexes live next to the executable (portable layout), not in the
+    // per-user AppLocalData folder: all FileCommander data stays in the
+    // application folder.
+    return QDir::cleanPath(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("index")));
 }
 
 QString FileIndex::databasePathForRoot(const QString& rootPath)

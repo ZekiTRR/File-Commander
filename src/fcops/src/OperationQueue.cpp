@@ -11,7 +11,6 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QSaveFile>
-#include <QStandardPaths>
 #include <QTimeZone>
 
 #include <algorithm>
@@ -748,8 +747,7 @@ Operation* OperationQueue::retryOperation(Operation* operation)
 
 QString OperationQueue::historyFilePath()
 {
-    const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return QDir(directory).filePath(QStringLiteral("operations-history.jsonl"));
+    return QDir(Settings::dataDirectory()).filePath(QStringLiteral("operations-history.jsonl"));
 }
 
 void OperationQueue::setHistoryFilePath(QString path)
@@ -772,8 +770,7 @@ QString OperationQueue::effectiveHistoryFilePath() const
 
 QString OperationQueue::queueSnapshotPath()
 {
-    const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return QDir(directory).filePath(QStringLiteral("operations-queue.json"));
+    return QDir(Settings::dataDirectory()).filePath(QStringLiteral("operations-queue.json"));
 }
 
 void OperationQueue::setQueueSnapshotPath(QString path)

@@ -70,6 +70,11 @@ public:
     // active profile name.
     [[nodiscard]] static QString profileBootstrapPath();
 
+    // Directory holding mutable per-user data files (operation history and
+    // queue snapshots): the executable folder in portable mode, otherwise
+    // AppConfigLocation next to the profile INI files.
+    [[nodiscard]] static QString dataDirectory();
+
     // Profile names are used in file names. Letters, digits, spaces, '-' and
     // '_' are kept; every other character is replaced with '_'. An empty name
     // becomes "Default".
