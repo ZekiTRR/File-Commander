@@ -61,6 +61,13 @@ struct FileIndexQuery
 // a live search for those. The recursive directory reader's safety cap
 // (250k entries, directories included) bounds one rebuild/update.
 //
+// updateAsync() first tries an incremental USN-journal pass: the last
+// journal USN and a directory file-reference -> path map are kept in the DB
+// (index_meta/dirs tables). Records since the watermark are mapped to
+// affected directories, whose subtrees are then rescanned individually.
+// Any doubt (no/disabled/recreated journal, unattributable record, I/O or
+// SQL failure) falls back to the full reconcile walk.
+//
 // The object must live on the GUI thread: rebuild/update signals are queued
 // there. At most one rebuild/update runs at a time; calls made while
 // isBusy() is true are ignored (check isBusy() or wait for the finished

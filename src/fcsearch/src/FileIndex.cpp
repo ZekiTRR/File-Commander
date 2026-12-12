@@ -6,6 +6,7 @@
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/FileMetadata.h"
 #include "fcwin/ShellProperties.h"
+#include "fcwin/UsnJournal.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -24,9 +25,11 @@
 #include <QVariant>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace fc {
 namespace {
@@ -113,6 +116,9 @@ bool ensureSchema(QSqlDatabase& database)
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(mtime)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_entries_size ON entries(size)"),
         QStringLiteral("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(path, name, tokenize='trigram')"),
+        QStringLiteral("CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT)"),
+        QStringLiteral("CREATE TABLE IF NOT EXISTS dirs(ref TEXT PRIMARY KEY, path TEXT)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS idx_dirs_path ON dirs(path)"),
     };
     for (const QString& statement : statements)
     {
@@ -177,6 +183,246 @@ bool loadExistingEntries(QSqlDatabase& database, QHash<QString, ExistingEntry>& 
         }
     }
     return true;
+}
+
+// ---- USN-journal hint state (index_meta / dirs tables) ----
+
+constexpr quint32 kFileAttributeDirectory = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+constexpr quint32 kFileAttributeReparsePoint = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+
+QString metaKeyLastUsn()
+{
+    return QStringLiteral("lastUsn");
+}
+QString metaKeyJournalId()
+{
+    return QStringLiteral("usnJournalId");
+}
+QString metaKeyVolumeSerial()
+{
+    return QStringLiteral("rootVolumeSerial");
+}
+
+bool getMetaValue(QSqlDatabase& database, const QString& key, QString& value)
+{
+    QSqlQuery query(database);
+    if (!query.prepare(QStringLiteral("SELECT value FROM index_meta WHERE key = ?")))
+    {
+        return false;
+    }
+    query.bindValue(0, key);
+    if (!query.exec() || !query.next())
+    {
+        return false;
+    }
+    value = query.value(0).toString();
+    return true;
+}
+
+bool setMetaValue(QSqlDatabase& database, const QString& key, const QString& value)
+{
+    QSqlQuery query(database);
+    if (!query.prepare(QStringLiteral("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)")))
+    {
+        return false;
+    }
+    query.bindValue(0, key);
+    query.bindValue(1, value);
+    return query.exec();
+}
+
+bool clearUsnMeta(QSqlDatabase& database)
+{
+    return execStatement(database,
+                         QStringLiteral("DELETE FROM index_meta WHERE key IN "
+                                        "('lastUsn', 'usnJournalId', 'rootVolumeSerial')"));
+}
+
+// Case-insensitive (Windows paths): path equals dir or lies under it.
+bool isPathInsideOrEqual(const QString& path, const QString& dir)
+{
+    const QString p = path.toLower();
+    const QString d = dir.toLower();
+    if (p == d)
+    {
+        return true;
+    }
+    const QString prefix = d.endsWith(u'/') ? d : d + u'/';
+    return p.startsWith(prefix);
+}
+
+// dir with a trailing separator, for prefix checks against paths exactly
+// as stored by the walk that produced dir.
+QString childPrefixOf(const QString& dir)
+{
+    return dir.endsWith(u'/') ? dir : dir + u'/';
+}
+
+// LIKE pattern (with ESCAPE '\') matching dir's children: the escaped
+// child prefix plus '%'. Character-based, unlike substr() length math,
+// which would miscount astral-plane characters in dir.
+QString likePrefixPattern(const QString& dir)
+{
+    QString escaped;
+    escaped.reserve(dir.size() + 4);
+    for (const QChar ch : childPrefixOf(dir))
+    {
+        if (ch == u'\\' || ch == u'%' || ch == u'_')
+        {
+            escaped.append(u'\\');
+        }
+        escaped.append(ch);
+    }
+    escaped.append(u'%');
+    return escaped;
+}
+
+struct JournalCapture
+{
+    bool ok = false;
+    quint64 nextUsn = 0;
+    quint64 journalId = 0;
+    quint32 volumeSerial = 0;
+};
+
+// Queries the journal of the root's volume and cross-checks it against the
+// root directory's own volume serial. The serial check rejects roots that
+// live on a mounted volume under rootPathOf()'s host volume (journal and
+// file references would then belong to different volumes). Must be called
+// BEFORE the tree walk: the captured nextUsn is the watermark from which
+// the next update replays, so changes made during the walk are not lost.
+JournalCapture captureJournal(const QString& rootPath)
+{
+    const win::UsnQueryResult query = win::queryUsnJournal(rootPathOf(rootPath));
+    if (!query.ok)
+    {
+        return {};
+    }
+    const auto rootRef = win::volumeFileReferenceOf(rootPath);
+    if (!rootRef || rootRef->volumeSerial != query.volumeSerial)
+    {
+        return {};
+    }
+    return JournalCapture{true, query.nextUsn, query.journalId, query.volumeSerial};
+}
+
+bool storeJournalMeta(QSqlDatabase& database, const JournalCapture& capture)
+{
+    if (!capture.ok)
+    {
+        return clearUsnMeta(database);
+    }
+    return setMetaValue(database, metaKeyLastUsn(), QString::number(capture.nextUsn))
+        && setMetaValue(database, metaKeyJournalId(), QString::number(capture.journalId))
+        && setMetaValue(database, metaKeyVolumeSerial(), QString::number(capture.volumeSerial));
+}
+
+// One dirs row: ref key ("<volumeSerial>:<index>") and absolute path.
+using DirRow = std::pair<QString, QString>;
+
+// Collects VolumeFileRef -> path rows for the snapshot root itself plus
+// every non-reparse directory in the snapshot. requiredSerial == 0 records
+// every volume; otherwise only directories on that volume are recorded
+// (junction/mount subtrees are not descended into by the reader anyway).
+// The caller checks cancellation; collection simply stops early then.
+QList<DirRow> collectDirRows(const std::atomic<bool>* cancelled,
+                             const QString& snapshotRoot,
+                             const DirectorySnapshot& snapshot,
+                             quint32 requiredSerial)
+{
+    QList<DirRow> rows;
+    const auto addRef = [&rows, requiredSerial](const QString& path) {
+        const auto ref = win::volumeFileReferenceOf(path);
+        if (ref && (requiredSerial == 0 || ref->volumeSerial == requiredSerial))
+        {
+            rows.append(DirRow{ref->toKey(), path});
+        }
+    };
+
+    addRef(snapshotRoot);
+    for (const Entry& entry : snapshot.entries())
+    {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+        {
+            break;
+        }
+        if (entry.kind != EntryKind::Directory
+            || (entry.attributes & kFileAttributeReparsePoint) != 0)
+        {
+            continue;
+        }
+        const QString relativeName = snapshot.name(entry).toString();
+        if (!relativeName.isEmpty())
+        {
+            addRef(joinPath(snapshotRoot, relativeName));
+        }
+    }
+    return rows;
+}
+
+bool replaceDirsTable(QSqlDatabase& database, const QList<DirRow>& rows,
+                      const std::atomic<bool>* cancelled)
+{
+    if (!execStatement(database, QStringLiteral("DELETE FROM dirs")))
+    {
+        return false;
+    }
+    QSqlQuery query(database);
+    if (!query.prepare(QStringLiteral("INSERT OR REPLACE INTO dirs(ref, path) VALUES (?, ?)")))
+    {
+        return false;
+    }
+    for (const DirRow& row : rows)
+    {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        query.bindValue(0, row.first);
+        query.bindValue(1, row.second);
+        if (!query.exec())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Drops directories nested inside another kept directory, shallowest first.
+QList<QString> shallowestDirs(const QSet<QString>& dirs)
+{
+    QList<QString> sorted(dirs.begin(), dirs.end());
+    std::sort(sorted.begin(), sorted.end(), [](const QString& a, const QString& b) {
+        const qsizetype depthA = a.count(u'/');
+        const qsizetype depthB = b.count(u'/');
+        if (depthA != depthB)
+        {
+            return depthA < depthB;
+        }
+        if (a.size() != b.size())
+        {
+            return a.size() < b.size();
+        }
+        return a.compare(b, Qt::CaseInsensitive) < 0;
+    });
+    QList<QString> kept;
+    for (const QString& dir : sorted)
+    {
+        bool covered = false;
+        for (const QString& ancestor : kept)
+        {
+            if (isPathInsideOrEqual(dir, ancestor))
+            {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered)
+        {
+            kept.append(dir);
+        }
+    }
+    return kept;
 }
 
 // One filesystem file, fully resolved for one entries row.
@@ -352,15 +598,448 @@ constexpr const char* kEntryColumns =
     "img_width, img_height, audio_title, audio_artist, audio_album, audio_year, "
     "version_company, version_product) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-// The rebuild/update worker body. Returns the entry count (rebuild) or the
+struct UsnAttemptResult
+{
+    bool handled = false; // false: caller must fall back to the full walk
+    IndexWorkResult result;
+};
+
+// Incremental update from the USN journal. Reads the stored watermark and
+// journal identity, replays records since the watermark, maps them to
+// affected directories via the dirs table, and rescans only those subtrees
+// (delete entries under each, then re-index). Returns handled == false --
+// before anything is mutated, or after rolling back -- whenever the journal
+// is unavailable/changed, a record cannot be attributed to a directory
+// inside the root, or any I/O/SQL step fails; the caller then runs the
+// unchanged full-walk update. Cancellation returns handled with failure.
+UsnAttemptResult tryUsnIndexUpdate(const IndexWorkParams& params)
+{
+    if (isCancelled(params))
+    {
+        return UsnAttemptResult{true, {}};
+    }
+
+    SqlConnectionGuard connection(params.databasePath);
+    if (!connection.open() || !ensureSchema(connection.database()))
+    {
+        return {};
+    }
+    QSqlDatabase& database = connection.database();
+
+    QString lastUsnText;
+    QString journalIdText;
+    QString volumeSerialText;
+    if (!getMetaValue(database, metaKeyLastUsn(), lastUsnText) || lastUsnText.isEmpty()
+        || !getMetaValue(database, metaKeyJournalId(), journalIdText) || journalIdText.isEmpty()
+        || !getMetaValue(database, metaKeyVolumeSerial(), volumeSerialText)
+        || volumeSerialText.isEmpty())
+    {
+        return {}; // no watermark (index predates USN hints, or no journal then)
+    }
+    bool parseOk = false;
+    const quint64 lastUsn = lastUsnText.toULongLong(&parseOk);
+    if (!parseOk)
+    {
+        return {};
+    }
+    const quint64 storedJournalId = journalIdText.toULongLong(&parseOk);
+    if (!parseOk)
+    {
+        return {};
+    }
+    const quint32 storedVolumeSerial = volumeSerialText.toUInt(&parseOk);
+    if (!parseOk)
+    {
+        return {};
+    }
+
+    const auto rootRef = win::volumeFileReferenceOf(params.rootPath);
+    if (!rootRef || rootRef->volumeSerial != storedVolumeSerial)
+    {
+        return {};
+    }
+    const QString volumeRoot = rootPathOf(params.rootPath);
+    const win::UsnQueryResult journalNow = win::queryUsnJournal(volumeRoot);
+    if (!journalNow.ok || journalNow.journalId != storedJournalId
+        || journalNow.volumeSerial != storedVolumeSerial || journalNow.nextUsn < lastUsn)
+    {
+        return {}; // journal missing, recreated, or wrapped past the watermark
+    }
+    const win::UsnQueryResult readResult = win::readUsnSince(volumeRoot, lastUsn);
+    if (!readResult.ok || readResult.journalId != storedJournalId
+        || readResult.volumeSerial != storedVolumeSerial || readResult.nextUsn < lastUsn)
+    {
+        return {};
+    }
+
+    if (readResult.records.empty())
+    {
+        if (isCancelled(params))
+        {
+            return UsnAttemptResult{true, {}};
+        }
+        if (!database.transaction())
+        {
+            return {};
+        }
+        if (!setMetaValue(database, metaKeyLastUsn(),
+                          QString::number(static_cast<qulonglong>(readResult.nextUsn))))
+        {
+            database.rollback();
+            return {};
+        }
+        if (!database.commit())
+        {
+            database.rollback();
+            return {};
+        }
+        return UsnAttemptResult{true, IndexWorkResult{0, true}};
+    }
+
+    // Known directories by file-reference index (one volume: the serial was
+    // validated above, so the index alone is a sufficient key here).
+    QHash<quint64, QString> dirPathByRef;
+    {
+        QSqlQuery query(database);
+        if (!query.prepare(QStringLiteral("SELECT ref, path FROM dirs")) || !query.exec())
+        {
+            return {};
+        }
+        while (query.next())
+        {
+            const QString key = query.value(0).toString();
+            const QString path = query.value(1).toString();
+            const qsizetype colon = key.lastIndexOf(u':');
+            if (colon < 0 || path.isEmpty() || !isPathInsideOrEqual(path, params.rootPath))
+            {
+                continue;
+            }
+            bool refOk = false;
+            const quint32 rowSerial = key.left(colon).toUInt(&refOk);
+            if (!refOk || rowSerial != storedVolumeSerial)
+            {
+                continue; // foreign-volume row: cannot attribute safely
+            }
+            const quint64 index = key.mid(colon + 1).toULongLong(&refOk);
+            if (refOk)
+            {
+                dirPathByRef.insert(index, path);
+            }
+        }
+    }
+    if (dirPathByRef.isEmpty())
+    {
+        return {};
+    }
+
+    // Attribute every record to its parent directory. Records are in
+    // journal order, so a directory created in this window is known by the
+    // time records inside it appear; the extra passes also resolve any
+    // out-of-order chains (e.g. a rename landing after a child record).
+    // Anything still unattributed might belong inside the root through a
+    // directory we failed to record, so the whole update falls back.
+    QVector<char> attributed(readResult.records.size(), 0);
+    QSet<QString> affectedSet;
+    qsizetype remaining = static_cast<qsizetype>(readResult.records.size());
+    while (remaining > 0)
+    {
+        bool progress = false;
+        for (qsizetype i = 0; i < static_cast<qsizetype>(readResult.records.size()); ++i)
+        {
+            if (attributed.at(i) != 0)
+            {
+                continue;
+            }
+            const win::UsnRecord& record = readResult.records[static_cast<std::size_t>(i)];
+            const auto parentIt = dirPathByRef.constFind(record.parentRef);
+            if (parentIt == dirPathByRef.constEnd())
+            {
+                continue;
+            }
+            attributed[i] = 1;
+            --remaining;
+            progress = true;
+            const QString parentPath = parentIt.value();
+            affectedSet.insert(parentPath);
+            if ((record.attributes & kFileAttributeDirectory) != 0 && !record.name.isEmpty())
+            {
+                dirPathByRef.insert(record.fileRef, joinPath(parentPath, record.name));
+            }
+        }
+        if (!progress)
+        {
+            break;
+        }
+    }
+    if (remaining > 0)
+    {
+        return {}; // unattributable record in the window: play safe
+    }
+
+    // An affected directory may itself have been deleted (its contents'
+    // records name it as parent); climb to the nearest surviving ancestor
+    // so its parent subtree rescan (and dirs refresh) covers the deletion.
+    QSet<QString> expandedSet;
+    for (const QString& dir : affectedSet)
+    {
+        QString current = dir;
+        while (!QFileInfo::exists(current))
+        {
+            if (current == params.rootPath)
+            {
+                break;
+            }
+            const QString parent = parentDirectory(current);
+            if (parent.isEmpty() || parent == current)
+            {
+                current.clear();
+                break;
+            }
+            current = parent;
+        }
+        if (current.isEmpty() || !isPathInsideOrEqual(current, params.rootPath))
+        {
+            return {};
+        }
+        expandedSet.insert(current);
+    }
+    const QList<QString> affectedDirs = shallowestDirs(expandedSet);
+    if (affectedDirs.isEmpty())
+    {
+        return {};
+    }
+
+    // Snapshot every affected subtree before mutating anything, so a read
+    // failure here still falls back cleanly.
+    struct SubtreePlan
+    {
+        QString dir;
+        DirectorySnapshotPtr snapshot;
+        QList<DirRow> dirRows;
+    };
+    QList<SubtreePlan> plans;
+    for (const QString& dir : affectedDirs)
+    {
+        if (isCancelled(params))
+        {
+            return UsnAttemptResult{true, {}};
+        }
+        const auto snapshotResult = win::readDirectoryRecursive(dir);
+        if (!snapshotResult)
+        {
+            return {};
+        }
+        SubtreePlan plan;
+        plan.dir = dir;
+        plan.snapshot = *snapshotResult;
+        plan.dirRows = collectDirRows(params.cancelled, dir, *plan.snapshot, storedVolumeSerial);
+        if (isCancelled(params))
+        {
+            return UsnAttemptResult{true, {}};
+        }
+        plans.append(std::move(plan));
+    }
+
+    if (!database.transaction())
+    {
+        return {};
+    }
+    const auto rollbackFallback = [&database]() {
+        database.rollback();
+        return UsnAttemptResult{};
+    };
+    const auto rollbackFailure = [&database]() {
+        database.rollback();
+        return UsnAttemptResult{true, {}};
+    };
+
+    QSqlQuery entryInsertQuery(database);
+    if (!entryInsertQuery.prepare(QStringLiteral("INSERT OR REPLACE INTO entries")
+                                  + QString::fromLatin1(kEntryColumns)))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery ftsInsertQuery(database);
+    if (!ftsInsertQuery.prepare(QStringLiteral("INSERT INTO entries_fts(path, name) VALUES (?, ?)")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery ftsDeleteQuery(database);
+    if (!ftsDeleteQuery.prepare(QStringLiteral("DELETE FROM entries_fts WHERE path = ?")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery entryDeleteQuery(database);
+    if (!entryDeleteQuery.prepare(QStringLiteral("DELETE FROM entries WHERE path = ?")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery dirsDeleteQuery(database);
+    if (!dirsDeleteQuery.prepare(
+            QStringLiteral("DELETE FROM dirs WHERE path = ? OR path LIKE ? ESCAPE '\\'")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery dirsInsertQuery(database);
+    if (!dirsInsertQuery.prepare(
+            QStringLiteral("INSERT OR REPLACE INTO dirs(ref, path) VALUES (?, ?)")))
+    {
+        return rollbackFallback();
+    }
+
+    int changedCount = 0;
+
+    // Delete everything currently indexed under each affected directory.
+    // The FTS rows go by exact path (FTS5 restricts DELETE expressions).
+    for (const SubtreePlan& plan : plans)
+    {
+        if (isCancelled(params))
+        {
+            return rollbackFailure();
+        }
+        const QString prefixPattern = likePrefixPattern(plan.dir);
+        QStringList doomedPaths;
+        {
+            QSqlQuery selectQuery(database);
+            if (!selectQuery.prepare(
+                    QStringLiteral("SELECT path FROM entries WHERE path = ? "
+                                   "OR path LIKE ? ESCAPE '\\'")))
+            {
+                return rollbackFallback();
+            }
+            selectQuery.bindValue(0, plan.dir);
+            selectQuery.bindValue(1, prefixPattern);
+            if (!selectQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            while (selectQuery.next())
+            {
+                doomedPaths.append(selectQuery.value(0).toString());
+            }
+        }
+        for (const QString& doomed : doomedPaths)
+        {
+            entryDeleteQuery.bindValue(0, doomed);
+            if (!entryDeleteQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ftsDeleteQuery.bindValue(0, doomed);
+            if (!ftsDeleteQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ++changedCount;
+        }
+        dirsDeleteQuery.bindValue(0, plan.dir);
+        dirsDeleteQuery.bindValue(1, prefixPattern);
+        if (!dirsDeleteQuery.exec())
+        {
+            return rollbackFallback();
+        }
+    }
+
+    // Re-index each affected subtree from its snapshot.
+    for (const SubtreePlan& plan : plans)
+    {
+        for (const Entry& entry : plan.snapshot->entries())
+        {
+            if (isCancelled(params))
+            {
+                return rollbackFailure();
+            }
+            if (entry.kind != EntryKind::File && entry.kind != EntryKind::Symlink)
+            {
+                continue;
+            }
+            const QString relativeName = plan.snapshot->name(entry).toString();
+            if (relativeName.isEmpty())
+            {
+                continue;
+            }
+            const QString fullPath = joinPath(plan.dir, relativeName);
+
+            IndexRecord record;
+            record.path = fullPath;
+            const qsizetype slash = relativeName.lastIndexOf(u'/');
+            record.name = slash >= 0 ? relativeName.mid(slash + 1) : relativeName;
+            record.ext = QFileInfo(fullPath).suffix().toLower();
+            record.size = static_cast<qint64>(entry.size);
+            record.mtime = entry.times.modified;
+            record.attrs = entry.attributes;
+            extractMetadata(record);
+
+            bindRecord(entryInsertQuery, record);
+            if (!entryInsertQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ftsInsertQuery.bindValue(0, fullPath);
+            ftsInsertQuery.bindValue(1, record.name);
+            if (!ftsInsertQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ++changedCount;
+        }
+    }
+
+    // Refresh dirs rows for the rescanned subtrees, then advance the
+    // watermark. Watermark advancement and the subtree changes commit (or
+    // roll back) together, so a crash cannot lose journal records.
+    for (const SubtreePlan& plan : plans)
+    {
+        for (const DirRow& row : plan.dirRows)
+        {
+            if (isCancelled(params))
+            {
+                return rollbackFailure();
+            }
+            dirsInsertQuery.bindValue(0, row.first);
+            dirsInsertQuery.bindValue(1, row.second);
+            if (!dirsInsertQuery.exec())
+            {
+                return rollbackFallback();
+            }
+        }
+    }
+    if (isCancelled(params))
+    {
+        return rollbackFailure();
+    }
+    if (!setMetaValue(database, metaKeyLastUsn(),
+                      QString::number(static_cast<qulonglong>(readResult.nextUsn)))
+        || !setMetaValue(database, metaKeyJournalId(),
+                         QString::number(static_cast<qulonglong>(storedJournalId)))
+        || !setMetaValue(database, metaKeyVolumeSerial(), QString::number(storedVolumeSerial)))
+    {
+        return rollbackFallback();
+    }
+    if (!database.commit())
+    {
+        database.rollback();
+        return {};
+    }
+    return UsnAttemptResult{true, IndexWorkResult{changedCount, true}};
+}
+
+// The full-walk rebuild/update worker body (the fallback for updates, and
+// the only path for rebuilds). Returns the entry count (rebuild) or the
 // changed count -- inserted + updated + deleted (update) -- plus success.
-IndexWorkResult runIndexWork(const IndexWorkParams& params)
+IndexWorkResult runFullIndexWork(const IndexWorkParams& params)
 {
     if (params.rootPath.isEmpty() || params.databasePath.isEmpty() || params.cancelled == nullptr
         || isCancelled(params))
     {
         return {};
     }
+
+    // Capture the journal watermark before the walk (see captureJournal):
+    // changes made during the walk then have USNs >= this value and are
+    // replayed by the next update, instead of being silently incorporated
+    // into the snapshot under a stale watermark.
+    const JournalCapture journalCapture = captureJournal(params.rootPath);
 
     // Exactly one recursive snapshot per rebuild/update. Names are paths
     // relative to the root with '/' separators. A failed root read aborts
@@ -400,6 +1079,15 @@ IndexWorkResult runIndexWork(const IndexWorkParams& params)
         return {};
     }
 
+    // Directory file-references for the USN hint, resolved from the same
+    // snapshot (outside the transaction, so handle opens do not extend it).
+    const QList<DirRow> dirRows = collectDirRows(params.cancelled, params.rootPath, *snapshot,
+                                                 journalCapture.ok ? journalCapture.volumeSerial : 0);
+    if (isCancelled(params))
+    {
+        return {};
+    }
+
     if (!database.transaction())
     {
         return {};
@@ -433,6 +1121,15 @@ IndexWorkResult runIndexWork(const IndexWorkParams& params)
     QSqlQuery entryDeleteQuery(database);
     if (!params.rebuild
         && !entryDeleteQuery.prepare(QStringLiteral("DELETE FROM entries WHERE path = ?")))
+    {
+        return rollback();
+    }
+
+    // Replace the whole dirs map from this walk and store the pre-walk
+    // journal watermark (or clear stale USN state when no journal could be
+    // captured). Both commit atomically with the entries below.
+    if (!replaceDirsTable(database, dirRows, params.cancelled)
+        || !storeJournalMeta(database, journalCapture))
     {
         return rollback();
     }
@@ -539,6 +1236,26 @@ IndexWorkResult runIndexWork(const IndexWorkParams& params)
         return {};
     }
     return IndexWorkResult{resultCount, true};
+}
+
+// Worker entry point: updates try the USN-journal hint first and fall back
+// to the full walk on any doubt; rebuilds always take the full walk (which
+// also refreshes the dirs map and journal watermark).
+IndexWorkResult runIndexWork(const IndexWorkParams& params)
+{
+    if (!params.rebuild && params.cancelled != nullptr && !isCancelled(params))
+    {
+        const UsnAttemptResult attempt = tryUsnIndexUpdate(params);
+        if (attempt.handled)
+        {
+            return attempt.result;
+        }
+        if (isCancelled(params))
+        {
+            return {};
+        }
+    }
+    return runFullIndexWork(params);
 }
 
 // Trigram substring MATCH: the whole term as one quoted phrase (embedded

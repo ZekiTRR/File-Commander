@@ -18,6 +18,7 @@ add_library(fcwin STATIC
     include/fcwin/ShellProperties.h
     include/fcwin/ShellShortcut.h
     include/fcwin/SignatureVerifier.h
+    include/fcwin/UsnJournal.h
     include/fcwin/VfsProvider.h
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
@@ -44,6 +45,7 @@ add_library(fcwin STATIC
     src/ShellProperties.cpp
     src/ShellShortcut.cpp
     src/SignatureVerifier.cpp
+    src/UsnJournal.cpp
     src/VfsProvider.cpp
     src/VolumeWatcher.cpp
     src/WicImage.cpp
