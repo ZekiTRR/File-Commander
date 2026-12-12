@@ -140,7 +140,7 @@ void FileTableModelTest::columnLayout()
     // full name including the extension, folder sizes live in Size. The
     // original five columns keep their indices; Owner/Version/Manufacturer/
     // Hash/Count were appended after them.
-    QCOMPARE(fc::FileTableModel::ColumnCount, 10);
+    QCOMPARE(fc::FileTableModel::ColumnCount, 11);
     QCOMPARE(fc::FileTableModel::OwnerColumn, 5);
     QCOMPARE(fc::FileTableModel::CountColumn, 9);
     QCOMPARE(fc::FileTableModel::NameColumn, 0);
@@ -178,7 +178,7 @@ void FileTableModelTest::migratesLegacyColumnSettings()
     QCOMPARE(fc::migratedSortColumnV2(99), fc::FileTableModel::AttributesColumn);
 
     const QStringList appendedDefaults = {QStringLiteral("120"), QStringLiteral("110"), QStringLiteral("140"),
-                                          QStringLiteral("110"), QStringLiteral("90")};
+                                          QStringLiteral("110"), QStringLiteral("90"), QStringLiteral("60")};
     const QStringList originalWidths = {QStringLiteral("260"), QStringLiteral("80"), QStringLiteral("110"),
                                         QStringLiteral("140"), QStringLiteral("150"), QStringLiteral("110"),
                                         QStringLiteral("100")};

@@ -7,6 +7,7 @@
 #include "fcui/DirectorySizeService.h"
 #include "fcui/EntryInfoService.h"
 #include "fcui/FileTags.h"
+#include "fcui/GitStatusService.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -216,6 +217,37 @@ void FileTableModel::setEntryInfoService(EntryInfoService* service)
             m_dirtyHashRows.insert(row);
             scheduleChangeFlush();
         }
+    });
+}
+
+void FileTableModel::setGitStatusService(GitStatusService* service)
+{
+    if (m_gitStatuses == service)
+    {
+        return;
+    }
+    if (m_gitStatuses != nullptr)
+    {
+        disconnect(m_gitStatuses, nullptr, this, nullptr);
+    }
+    m_gitStatuses = service;
+    if (m_gitStatuses == nullptr)
+    {
+        return;
+    }
+    connect(m_gitStatuses, &GitStatusService::statusReady, this, [this](const QString& directory) {
+        if (directory != m_directory)
+        {
+            return;
+        }
+        for (int row = 0; row < rowCount(); ++row)
+        {
+            if (!m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
+            {
+                m_dirtyGitRows.insert(row);
+            }
+        }
+        scheduleChangeFlush();
     });
 }
 
@@ -533,6 +565,7 @@ void FileTableModel::buildDisplayRows()
     m_dirtySizeRows.clear();
     m_dirtyInfoRows.clear();
     m_dirtyHashRows.clear();
+    m_dirtyGitRows.clear();
     if (m_changeFlushTimer != nullptr)
     {
         m_changeFlushTimer->stop();
@@ -606,6 +639,7 @@ void FileTableModel::flushPendingChanges()
     emitRanges(m_dirtySizeRows, SizeColumn, SizeColumn);
     emitRanges(m_dirtyInfoRows, OwnerColumn, CountColumn);
     emitRanges(m_dirtyHashRows, HashColumn, HashColumn);
+    emitRanges(m_dirtyGitRows, GitColumn, GitColumn);
 }
 
 int FileTableModel::groupBucketFor(std::uint32_t entryIndex) const
@@ -850,6 +884,20 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             m_entryInfos->requestHash(path); // filled asynchronously, then dataChanged
             return {};
         }
+        case GitColumn:
+        {
+            if (m_gitStatuses == nullptr)
+            {
+                return {};
+            }
+            const QString path = joinPath(m_directory, name.toString());
+            if (const auto status = m_gitStatuses->cachedStatus(m_directory, path))
+            {
+                return *status;
+            }
+            m_gitStatuses->request(m_directory); // filled asynchronously, then dataChanged
+            return {};
+        }
         default:
             return {};
         }
@@ -932,6 +980,8 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         return tr("Hash (SHA-256)");
     case CountColumn:
         return tr("Items");
+    case GitColumn:
+        return tr("Git");
     default:
         return {};
     }
@@ -1070,6 +1120,18 @@ int FileTableModel::compareEntries(std::uint32_t lhsIndex, std::uint32_t rhsInde
         const quint64 rhsCount = countOf(rhs, rhsName);
         return lhsCount < rhsCount ? -1 : (lhsCount > rhsCount ? 1 : 0);
     }
+    case GitColumn:
+    {
+        const auto statusOf = [this](const QStringView entryName) -> QString {
+            if (m_gitStatuses == nullptr)
+            {
+                return {};
+            }
+            return m_gitStatuses->cachedStatus(m_directory, joinPath(m_directory, entryName.toString()))
+                .value_or(QString{});
+        };
+        return statusOf(lhsName).compare(statusOf(rhsName));
+    }
     default:
         return 0;
     }
@@ -1154,10 +1216,10 @@ int migratedSortColumnV2(int oldSortColumn)
 QStringList migratedColumnWidths(const QStringList& oldWidths)
 {
     // Default widths of the appended columns (Owner, Version, Manufacturer,
-    // Hash, Count), matching PanelWidget's defaults.
+    // Hash, Count, Git), matching PanelWidget's defaults.
     static const QStringList appendedDefaults = {QStringLiteral("120"), QStringLiteral("110"),
                                                  QStringLiteral("140"), QStringLiteral("110"),
-                                                 QStringLiteral("90")};
+                                                 QStringLiteral("90"), QStringLiteral("60")};
     if (static_cast<int>(oldWidths.size()) == FileTableModel::ColumnCount)
     {
         return oldWidths; // already in the current numbering
@@ -1171,6 +1233,12 @@ QStringList migratedColumnWidths(const QStringList& oldWidths)
     else if (oldWidths.size() == 6)
     {
         migrated = oldWidths.mid(0, 5); // V2 list: drop the trailing Folder Size width
+    }
+    else if (oldWidths.size() == FileTableModel::ColumnCount - 1)
+    {
+        migrated = oldWidths; // pre-Git current list; only the Git width is appended below
+        migrated.append(appendedDefaults.last());
+        return migrated;
     }
     else if (oldWidths.size() == 7)
     {

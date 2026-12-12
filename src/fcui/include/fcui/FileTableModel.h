@@ -41,6 +41,7 @@ public:
         ManufacturerColumn,
         HashColumn,
         CountColumn,
+        GitColumn,
         ColumnCount
     };
 
@@ -81,6 +82,7 @@ public:
     [[nodiscard]] QString directory() const;
     void setDirectorySizeService(class DirectorySizeService* service);
     void setEntryInfoService(class EntryInfoService* service);
+    void setGitStatusService(class GitStatusService* service);
 
     // Paths currently cut to the clipboard (shown gray), cleaned absolute.
     void setCutPaths(const QStringList& paths);
@@ -152,12 +154,14 @@ private:
     DirectorySizeService* m_directorySizes = nullptr;
     QSet<QString> m_cutPaths; // lowercased cleaned absolute paths
     class EntryInfoService* m_entryInfos = nullptr;
+    class GitStatusService* m_gitStatuses = nullptr;
     std::vector<std::uint32_t> m_order; // filtered+sorted entry indices (no group rows)
     QList<DisplayRow> m_displayRows; // m_order expanded with group header rows when grouping
     QHash<QString, int> m_rowByPath; // joined absolute path -> display row (async result lookup)
     QSet<int> m_dirtySizeRows;
     QSet<int> m_dirtyInfoRows;
     QSet<int> m_dirtyHashRows;
+    QSet<int> m_dirtyGitRows;
     QTimer* m_changeFlushTimer = nullptr; // NOLINT: Qt-parented timer
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)

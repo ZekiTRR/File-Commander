@@ -12,6 +12,7 @@
 #include "fcui/DirectoryTree.h"
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/EntryInfoService.h"
+#include "fcui/GitStatusService.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/FileColorsDialog.h"
 #include "fcui/FileItemDelegate.h"
@@ -473,8 +474,8 @@ struct ColumnProfile
 QList<ColumnProfile> builtinColumnProfiles()
 {
     return {
-        {QStringLiteral("Default"), {5, 6, 7, 8, 9}, {}, true},
-        {QStringLiteral("Explorer"), {5, 8, 9}, {}, true},
+        {QStringLiteral("Default"), {5, 6, 7, 8, 9, 10}, {}, true},
+        {QStringLiteral("Explorer"), {5, 8, 9, 10}, {}, true},
         {QStringLiteral("Developer"), {}, {}, true},
     };
 }
@@ -714,6 +715,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     });
     m_entryInfos = new EntryInfoService(this);
     m_model->setEntryInfoService(m_entryInfos);
+    m_gitStatuses = new GitStatusService(this);
+    m_model->setGitStatusService(m_gitStatuses);
     auto* tableView = new FileTableView(this);
     m_view = tableView;
     tableView->setHorizontalHeader(new FlatHeaderView(Qt::Horizontal, tableView));
@@ -757,6 +760,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {FileTableModel::ManufacturerColumn, 140},
         {FileTableModel::HashColumn, 110},
         {FileTableModel::CountColumn, 90},
+        {FileTableModel::GitColumn, 60},
     };
     for (const auto& entry : fixedColumns)
     {
@@ -764,10 +768,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     }
 
     const Settings& settings = Settings::instance();
-    // V4 key: header states saved before the metadata columns were appended
+    // V5 key: header states saved before the Git column was appended
     // cannot be mapped reliably (Qt state is opaque), so they are not
     // restored; explicit column widths below still migrate.
-    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV4")).toByteArray();
+    const QByteArray columnState = settings.value(QStringLiteral("view/columnsV5")).toByteArray();
     if (!columnState.isEmpty())
     {
         // Restores column order/visibility (and legacy widths/modes).
@@ -1751,7 +1755,7 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
-    settings.setValue(QStringLiteral("view/columnsV4"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/columnsV5"), m_view->horizontalHeader()->saveState());
     // Explicit per-column widths (logical order). The header state above also
     // carries sizes, but its legacy values may be squeezed by a narrow pane;
     // the loader clamps these and prefers this key when present.

@@ -13,6 +13,7 @@
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/MainWindow.h"
 #include "fcui/FileTags.h"
+#include "fcui/GitStatusService.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
@@ -43,7 +44,10 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QPushButton>
+#include <QUuid>
 #include <QTextBrowser>
 #include <QTimer>
 #include <QWheelEvent>
@@ -104,6 +108,7 @@ private slots:
     void tabPinAndLock();
     void minimizeToTrayHidesInsteadOfClosing();
     void fileTagsRoundtrip();
+    void gitStatusColumnReflectsRepo();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
     void folderSizeServiceToggle();
@@ -886,14 +891,71 @@ void PanelWidgetTest::fileTagsRoundtrip()
     fc::FileTags::setTagsForPath(pathA.toUpper(), {QStringLiteral("Work")});
     QCOMPARE(fc::FileTags::tagsForPath(pathA), QStringList{QStringLiteral("Work")});
     const int definitionCount = fc::FileTags::definitions().size();
+    const QString uniqueTag = QStringLiteral("ZebraTag") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
     const fc::TagDefinition created =
-        fc::FileTags::addDefinition(QStringLiteral("ZebraTag"), QColor(QStringLiteral("#123456")));
-    QCOMPARE(created.name, QStringLiteral("ZebraTag"));
-    QCOMPARE(fc::FileTags::addDefinition(QStringLiteral("zebratag"), QColor(QStringLiteral("#654321"))).color.name(),
+        fc::FileTags::addDefinition(uniqueTag, QColor(QStringLiteral("#123456")));
+    QCOMPARE(created.name, uniqueTag);
+    QCOMPARE(fc::FileTags::addDefinition(uniqueTag.toLower(), QColor(QStringLiteral("#654321"))).color.name(),
              QStringLiteral("#123456"));
     QCOMPARE(fc::FileTags::definitions().size(), definitionCount + 1);
 
     fc::FileTags::setTagsForPath(pathA, {});
+}
+
+void PanelWidgetTest::gitStatusColumnReflectsRepo()
+{
+    const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
+    if (git.isEmpty())
+    {
+        QSKIP("git executable not available");
+    }
+    const auto runGit = [&git](const QString& dir, const QStringList& args) {
+        QProcess process;
+        process.setProgram(git);
+        process.setArguments(QStringList{QStringLiteral("-C"), dir} + args);
+        process.start();
+        const bool finished = process.waitForFinished(30000);
+        return finished && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    };
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString repo = temp.path();
+    QVERIFY(runGit(repo, {QStringLiteral("init")}));
+    const auto writeText = [](const QString& path, const char* content) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(content) == static_cast<qint64>(qstrlen(content));
+    };
+    QVERIFY(QDir().mkpath(repo + QStringLiteral("/sub")));
+    QVERIFY(writeText(repo + QStringLiteral("/clean.txt"), "clean"));
+    QVERIFY(writeText(repo + QStringLiteral("/sub/modified.txt"), "before"));
+    QVERIFY(runGit(repo, {QStringLiteral("add"), QStringLiteral("-A")}));
+    QVERIFY(runGit(repo, {QStringLiteral("-c"), QStringLiteral("user.name=Test"),
+                          QStringLiteral("-c"), QStringLiteral("user.email=test@example.com"),
+                          QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("init")}));
+    QVERIFY(writeText(repo + QStringLiteral("/sub/modified.txt"), "after"));
+    QVERIFY(writeText(repo + QStringLiteral("/untracked.txt"), "new"));
+
+    fc::GitStatusService service;
+    QSignalSpy readySpy(&service, &fc::GitStatusService::statusReady);
+    service.request(repo);
+    QVERIFY(QTest::qWaitFor([&readySpy] { return !readySpy.isEmpty(); }, 15000));
+
+    QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/sub/modified.txt")).value_or(QStringLiteral("<none>")),
+             QStringLiteral("M"));
+    QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/untracked.txt")).value_or(QStringLiteral("<none>")),
+             QStringLiteral("??"));
+    QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/clean.txt")).value_or(QStringLiteral("<none>")),
+             QStringLiteral(""));
+    QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/sub")).value_or(QStringLiteral("<none>")),
+             QStringLiteral("*"));
+
+    // Non-repository directories report a known-empty status once scanned.
+    QTemporaryDir plain;
+    QVERIFY(plain.isValid());
+    service.request(plain.path());
+    QVERIFY(QTest::qWaitFor([&readySpy] { return readySpy.count() >= 2; }, 15000));
+    QCOMPARE(service.cachedStatus(plain.path(), plain.path()).value_or(QStringLiteral("<none>")), QStringLiteral(""));
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

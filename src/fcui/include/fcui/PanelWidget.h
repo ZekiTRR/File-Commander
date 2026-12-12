@@ -41,6 +41,7 @@ class DirectorySizeService;
 class DirectoryTree;
 class DirectoryTreeListModel;
 class EntryInfoService;
+class GitStatusService;
 class FileTableModel;
 class IconService;
 class PreviewPane;
@@ -208,6 +209,7 @@ private:
     QComboBox* m_driveCombo = nullptr;
     DirectorySizeService* m_directorySizes = nullptr;
     EntryInfoService* m_entryInfos = nullptr;
+    GitStatusService* m_gitStatuses = nullptr;
     QToolButton* m_filterButton = nullptr;
     bool m_flatActive = false;
     QString m_flatRoot;
