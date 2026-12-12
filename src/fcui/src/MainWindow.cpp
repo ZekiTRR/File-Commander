@@ -7,6 +7,7 @@
 #include "fcui/ActionIcons.h"
 #include "fcui/AttributesDialog.h"
 #include "fcui/ConflictDialog.h"
+#include "fcui/ContextMenuItems.h"
 #include "fcui/CreateShortcutDialog.h"
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
@@ -40,6 +41,7 @@
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
+#include "fcwin/IconLibrary.h"
 #include "fcwin/FileLocks.h"
 #include "fcwin/LinkCreator.h"
 #include "fcwin/SendToItems.h"
@@ -389,13 +391,69 @@ void MainWindow::connectPanel(PanelWidget* panel)
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
     connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
-    connect(panel, &PanelWidget::contextMenuRequested, this, [this, panel](const QPoint& globalPosition) {
-        win::showShellContextMenu(reinterpret_cast<void*>(winId()),
-                                  globalPosition,
-                                  panel->selectedPaths(),
-                                  panel->currentPath());
-        panel->refresh(); // the menu may have renamed, moved or deleted files
-    });
+    connect(panel, &PanelWidget::contextMenuRequested, this,
+            [this, panel](const QPoint& globalPosition, const QStringList& clickedPaths,
+                          const QString& directoryPath) {
+                // Native Explorer menu with the user's own items inserted
+                // into the same popup; falls back to a Qt menu with only
+                // the custom items where no shell menu exists (archives,
+                // virtual folders).
+                const QList<ContextMenuCustomItem> matching =
+                    matchingContextMenuItems(loadContextMenuCustomItems(), clickedPaths, directoryPath);
+                QList<win::ShellContextMenuCustomItem> shellItems;
+                shellItems.reserve(matching.size());
+                for (const ContextMenuCustomItem& item : matching)
+                {
+                    shellItems.append(win::ShellContextMenuCustomItem{item.name, item.separatorBefore});
+                }
+                const bool insertAtTop =
+                    Settings::instance().value(QStringLiteral("contextMenu/customPosition"),
+                                               QStringLiteral("top"))
+                        .toString()
+                    != QStringLiteral("bottom");
+                const win::ShellContextMenuOutcome outcome = win::showShellContextMenuWithCustomItems(
+                    reinterpret_cast<void*>(winId()), globalPosition, clickedPaths, directoryPath, shellItems,
+                    insertAtTop);
+
+                int chosen = outcome.customIndex;
+                if (!outcome.menuShown && !matching.isEmpty())
+                {
+                    QMenu fallbackMenu(this);
+                    for (int i = 0; i < matching.size(); ++i)
+                    {
+                        const ContextMenuCustomItem& item = matching.at(i);
+                        if (item.separatorBefore)
+                        {
+                            fallbackMenu.addSeparator();
+                        }
+                        QAction* action = fallbackMenu.addAction(item.name);
+                        action->setData(i);
+                        if (!item.iconPath.isEmpty())
+                        {
+                            const QIcon icon = win::loadLibraryIcon(item.iconPath, item.iconIndex, 16);
+                            if (!icon.isNull())
+                            {
+                                action->setIcon(icon);
+                            }
+                        }
+                    }
+                    if (QAction* picked = fallbackMenu.exec(globalPosition))
+                    {
+                        chosen = picked->data().toInt();
+                    }
+                }
+
+                if (chosen >= 0 && chosen < matching.size())
+                {
+                    PanelTabs* partner = partnerTabsOf(tabsForPanel(panel));
+                    PanelWidget* const otherPanelWidget = partner != nullptr ? partner->currentPanel() : nullptr;
+                    const QString otherDirectory =
+                        otherPanelWidget != nullptr ? otherPanelWidget->currentPath() : QString();
+                    runContextMenuCustomItem(matching.at(chosen), panel->currentPath(), otherDirectory,
+                                             clickedPaths, directoryPath);
+                }
+                panel->refresh(); // the menu may have renamed, moved or deleted files
+            });
 }
 
 void MainWindow::setActivePanel(PanelWidget* panel)

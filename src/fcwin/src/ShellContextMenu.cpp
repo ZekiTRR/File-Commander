@@ -18,6 +18,9 @@ namespace {
 thread_local Microsoft::WRL::ComPtr<IContextMenu2> activeMenu2;
 thread_local Microsoft::WRL::ComPtr<IContextMenu3> activeMenu3;
 
+// Command ids for our own inserted items; shell commands occupy 1..0x7FFF.
+constexpr UINT customIdBase = 40000;
+
 class PidlHolder
 {
 public:
@@ -33,16 +36,21 @@ public:
             CoTaskMemFree(m_pidl);
         }
     }
-    PidlHolder(const PidlHolder&) = delete;
-    PidlHolder& operator=(const PidlHolder&) = delete;
     PidlHolder(PidlHolder&& other) noexcept
         : m_pidl(other.m_pidl)
     {
         other.m_pidl = nullptr;
     }
+    PidlHolder(const PidlHolder&) = delete;
+    PidlHolder& operator=(const PidlHolder&) = delete;
     PidlHolder& operator=(PidlHolder&& other) noexcept
     {
-        std::swap(m_pidl, other.m_pidl);
+        if (m_pidl != nullptr)
+        {
+            CoTaskMemFree(m_pidl);
+        }
+        m_pidl = other.m_pidl;
+        other.m_pidl = nullptr;
         return *this;
     }
 
@@ -75,14 +83,11 @@ public:
     }
 
 private:
-    HRESULT m_result;
+    HRESULT m_result = E_FAIL;
 };
 
-int trackAndInvoke(HWND owner, HMENU menu, const QPoint& position, IContextMenu* contextMenu)
+int trackPopup(HWND owner, HMENU menu, const QPoint& position, IContextMenu* contextMenu)
 {
-    constexpr UINT firstCommand = 1;
-    constexpr UINT lastCommand = 0x7FFF;
-
     activeMenu3 = nullptr;
     activeMenu2 = nullptr;
     contextMenu->QueryInterface(IID_PPV_ARGS(activeMenu3.GetAddressOf()));
@@ -91,47 +96,36 @@ int trackAndInvoke(HWND owner, HMENU menu, const QPoint& position, IContextMenu*
         contextMenu->QueryInterface(IID_PPV_ARGS(activeMenu2.GetAddressOf()));
     }
 
-    const int command = TrackPopupMenuEx(menu,
-                                         TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                         position.x(),
-                                         position.y(),
-                                         owner,
-                                         nullptr);
+    const int command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, position.x(),
+                                         position.y(), owner, nullptr);
 
     activeMenu3 = nullptr;
     activeMenu2 = nullptr;
-
-    if (command >= static_cast<int>(firstCommand) && command <= static_cast<int>(lastCommand))
-    {
-        const auto verb = static_cast<WORD>(command - firstCommand);
-        CMINVOKECOMMANDINFOEX info{};
-        info.cbSize = sizeof(info);
-        info.hwnd = owner;
-        info.lpVerb = MAKEINTRESOURCEA(verb);
-        info.lpVerbW = MAKEINTRESOURCEW(verb);
-        info.nShow = SW_SHOWNORMAL;
-        info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_ASYNCOK;
-        contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
-    }
     return command;
 }
 
-} // namespace
-
-void showShellContextMenu(void* hwndOwner,
-                          const QPoint& screenPosition,
-                          const QStringList& paths,
-                          const QString& directory)
+void invokeShellCommand(HWND owner, IContextMenu* contextMenu, int command)
 {
-    auto* owner = static_cast<HWND>(hwndOwner);
-    ComApartment com;
-    if (FAILED(com.result()) && com.result() != RPC_E_CHANGED_MODE)
+    constexpr int firstCommand = 1;
+    constexpr int lastCommand = 0x7FFF;
+    if (command < firstCommand || command > lastCommand)
     {
         return;
     }
+    const auto verb = static_cast<WORD>(command - firstCommand);
+    CMINVOKECOMMANDINFOEX info{};
+    info.cbSize = sizeof(info);
+    info.hwnd = owner;
+    info.lpVerb = MAKEINTRESOURCEA(verb);
+    info.lpVerbW = MAKEINTRESOURCEW(verb);
+    info.nShow = SW_SHOWNORMAL;
+    info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_ASYNCOK;
+    contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+}
 
-    Microsoft::WRL::ComPtr<IContextMenu> contextMenu;
-
+bool createShellContextMenu(HWND owner, const QStringList& paths, const QString& directory,
+                            Microsoft::WRL::ComPtr<IContextMenu>& contextMenu)
+{
     if (!paths.isEmpty())
     {
         Microsoft::WRL::ComPtr<IShellFolder> parentFolder;
@@ -142,8 +136,7 @@ void showShellContextMenu(void* hwndOwner,
         {
             PIDLIST_ABSOLUTE full = nullptr;
             SFGAOF attributes = 0;
-            if (FAILED(SHParseDisplayName(
-                    reinterpret_cast<PCWSTR>(path.utf16()), nullptr, &full, 0, &attributes)))
+            if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(path.utf16()), nullptr, &full, 0, &attributes)))
             {
                 continue;
             }
@@ -158,53 +151,109 @@ void showShellContextMenu(void* hwndOwner,
 
         if (parentFolder == nullptr || childPidls.empty())
         {
-            return;
+            return false;
         }
-        if (FAILED(parentFolder->GetUIObjectOf(owner,
-                                              static_cast<UINT>(childPidls.size()),
-                                              childPidls.data(),
-                                              IID_IContextMenu,
-                                              nullptr,
-                                              &contextMenu)))
-        {
-            return;
-        }
+        return SUCCEEDED(parentFolder->GetUIObjectOf(owner, static_cast<UINT>(childPidls.size()),
+                                                     childPidls.data(), IID_IContextMenu, nullptr,
+                                                     &contextMenu));
     }
-    else if (!directory.isEmpty())
+    if (!directory.isEmpty())
     {
         PIDLIST_ABSOLUTE folderPidl = nullptr;
         SFGAOF attributes = 0;
-        if (FAILED(SHParseDisplayName(
-                reinterpret_cast<PCWSTR>(directory.utf16()), nullptr, &folderPidl, 0, &attributes)))
+        if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(directory.utf16()), nullptr, &folderPidl, 0,
+                                      &attributes)))
         {
-            return;
+            return false;
         }
         const PidlHolder holder(folderPidl);
         Microsoft::WRL::ComPtr<IShellFolder> folder;
         if (FAILED(SHBindToObject(nullptr, folderPidl, nullptr, IID_PPV_ARGS(&folder))))
         {
-            return;
+            return false;
         }
-        if (FAILED(folder->CreateViewObject(owner, IID_IContextMenu, &contextMenu)))
-        {
-            return;
-        }
+        return SUCCEEDED(folder->CreateViewObject(owner, IID_IContextMenu, &contextMenu));
     }
-    else
+    return false;
+}
+
+} // namespace
+
+ShellContextMenuOutcome showShellContextMenuWithCustomItems(
+    void* hwndOwner, const QPoint& screenPosition, const QStringList& paths, const QString& directory,
+    const QList<ShellContextMenuCustomItem>& customItems, bool insertCustomAtTop)
+{
+    ShellContextMenuOutcome outcome;
+
+    auto* owner = static_cast<HWND>(hwndOwner);
+    ComApartment com;
+    if (FAILED(com.result()) && com.result() != RPC_E_CHANGED_MODE)
     {
-        return;
+        return outcome;
+    }
+
+    Microsoft::WRL::ComPtr<IContextMenu> contextMenu;
+    if (!createShellContextMenu(owner, paths, directory, contextMenu))
+    {
+        return outcome;
     }
 
     HMENU menu = CreatePopupMenu();
     if (menu == nullptr)
     {
-        return;
+        return outcome;
     }
-    if (SUCCEEDED(contextMenu->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE)))
+    if (FAILED(contextMenu->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE)))
     {
-        trackAndInvoke(owner, menu, screenPosition, contextMenu.Get());
+        DestroyMenu(menu);
+        return outcome;
     }
+
+    if (!customItems.isEmpty())
+    {
+        const int count = GetMenuItemCount(menu);
+        int position = insertCustomAtTop ? 0 : count;
+        if (!insertCustomAtTop && count > 0)
+        {
+            InsertMenuW(menu, static_cast<UINT>(position++), MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+        }
+        for (int i = 0; i < customItems.size(); ++i)
+        {
+            const ShellContextMenuCustomItem& item = customItems.at(i);
+            if (item.separatorBefore && position > 0)
+            {
+                InsertMenuW(menu, static_cast<UINT>(position++), MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+            }
+            InsertMenuW(menu, static_cast<UINT>(position++), MF_BYPOSITION | MF_STRING,
+                        customIdBase + static_cast<UINT>(i),
+                        reinterpret_cast<PCWSTR>(item.label.utf16()));
+        }
+        if (insertCustomAtTop && position < GetMenuItemCount(menu))
+        {
+            InsertMenuW(menu, static_cast<UINT>(position), MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+        }
+    }
+
+    const int command = trackPopup(owner, menu, screenPosition, contextMenu.Get());
     DestroyMenu(menu);
+    outcome.menuShown = true;
+
+    if (command >= static_cast<int>(customIdBase)
+        && command < static_cast<int>(customIdBase) + customItems.size())
+    {
+        outcome.customIndex = command - static_cast<int>(customIdBase);
+    }
+    else
+    {
+        invokeShellCommand(owner, contextMenu.Get(), command);
+    }
+    return outcome;
+}
+
+void showShellContextMenu(void* hwndOwner, const QPoint& screenPosition, const QStringList& paths,
+                          const QString& directory)
+{
+    (void)showShellContextMenuWithCustomItems(hwndOwner, screenPosition, paths, directory, {}, true);
 }
 
 bool handleShellMenuMessage(void* message, long long* result)

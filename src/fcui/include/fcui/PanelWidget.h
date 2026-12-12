@@ -106,7 +106,10 @@ public slots:
 signals:
     void pathChanged(const QString& path, int itemCount);
     void switchPanelRequested();
-    void contextMenuRequested(const QPoint& globalPosition);
+    // clickedPaths is empty for a click on the directory background (no
+    // item under the cursor); directoryPath is the panel's current path.
+    void contextMenuRequested(const QPoint& globalPosition, const QStringList& clickedPaths,
+                              const QString& directoryPath);
     void dropRequested(const QStringList& sources, const QString& targetDirectory, bool move);
 
 protected:

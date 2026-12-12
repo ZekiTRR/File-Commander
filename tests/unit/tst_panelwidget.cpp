@@ -1,4 +1,5 @@
 #include "fcui/ActionIcons.h"
+#include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/GitGraphLayout.h"
 #include "fcui/SmartWorkspace.h"
@@ -92,6 +93,7 @@ private slots:
     void gitGraphLanesBasic();
     void actionIconsDistinct();
     void newTabButtonMatchesTabBarHeight();
+    void contextMenuCustomItemsMatchAndExpand();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -912,6 +914,62 @@ void PanelWidgetTest::newTabButtonMatchesTabBarHeight()
             .arg(tabBar->y())
             .arg(tabBar->height());
     QVERIFY2(qAbs(buttonCenter.y() - tabBarCenter.y()) <= 1, qPrintable(geometryInfo));
+}
+
+void PanelWidgetTest::contextMenuCustomItemsMatchAndExpand()
+{
+    auto makeItem = [](const QString& name, const QString& appliesTo, bool enabled = true) {
+        fc::ContextMenuCustomItem item;
+        item.name = name;
+        item.command = QStringLiteral("tool.exe");
+        item.appliesTo = appliesTo;
+        item.enabled = enabled;
+        return item;
+    };
+    const QList<fc::ContextMenuCustomItem> items = {
+        makeItem(QStringLiteral("Any"), QStringLiteral("any")),
+        makeItem(QStringLiteral("Files"), QStringLiteral("files")),
+        makeItem(QStringLiteral("Folders"), QStringLiteral("folders")),
+        makeItem(QStringLiteral("Background"), QStringLiteral("background")),
+        makeItem(QStringLiteral("Disabled"), QStringLiteral("any"), false),
+    };
+    const QString dir = QDir::tempPath();
+    const QString file = dir + QStringLiteral("/fc_cm_test_file.txt");
+    {
+        QFile created(file);
+        QVERIFY(created.open(QIODevice::WriteOnly));
+    }
+
+    const auto namesOf = [](const QList<fc::ContextMenuCustomItem>& list) {
+        QStringList names;
+        for (const fc::ContextMenuCustomItem& item : list)
+        {
+            names.append(item.name);
+        }
+        return names;
+    };
+
+    QCOMPARE(namesOf(fc::matchingContextMenuItems(items, {file}, dir)),
+             QStringList({QStringLiteral("Any"), QStringLiteral("Files")}));
+    QCOMPARE(namesOf(fc::matchingContextMenuItems(items, {dir}, dir)),
+             QStringList({QStringLiteral("Any"), QStringLiteral("Folders")}));
+    QCOMPARE(namesOf(fc::matchingContextMenuItems(items, {}, dir)),
+             QStringList({QStringLiteral("Any"), QStringLiteral("Background")}));
+    QCOMPARE(namesOf(fc::matchingContextMenuItems(items, {file, dir}, dir)),
+             QStringList({QStringLiteral("Any"), QStringLiteral("Files"), QStringLiteral("Folders")}));
+    QFile::remove(file);
+
+    // Placeholder expansion (single pass; unknown tokens pass through).
+    const QString expanded = fc::expandContextMenuPlaceholders(
+        QStringLiteral("%p|%t|%d|%f|%n|%%|%x"), QStringLiteral("C:/active"), QStringLiteral("D:/other"),
+        {QStringLiteral("C:/active/a.txt"), QStringLiteral("C:/active/b.txt")}, QStringLiteral("C:/active"));
+    QCOMPARE(expanded,
+             QStringLiteral("C:/active|D:/other|C:/active|C:/active/a.txt|"
+                            "\"C:/active/a.txt\" \"C:/active/b.txt\"|%|%x"));
+    // Background clicks substitute the directory for %f/%n.
+    const QString background = fc::expandContextMenuPlaceholders(
+        QStringLiteral("%f|%n"), QStringLiteral("C:/active"), QString(), {}, QStringLiteral("C:/active"));
+    QCOMPARE(background, QStringLiteral("C:/active|\"C:/active\""));
 }
 
 QTEST_MAIN(PanelWidgetTest)

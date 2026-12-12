@@ -2199,12 +2199,33 @@ void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewpor
     // The tree-in-list model uses parented indexes; the row-selection fixup
     // below is only meaningful for the flat table/list models.
     const bool isTreeModel = qobject_cast<DirectoryTreeListModel*>(view->model()) != nullptr;
-    if (!isTreeModel && index.isValid() && !view->selectionModel()->isRowSelected(index.row(), {}))
+    QStringList clickedPaths;
+    if (isTreeModel)
     {
-        view->setCurrentIndex(index);
-        view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        if (index.isValid())
+        {
+            const QString path = QDir::cleanPath(m_treeListModel->pathForIndex(index));
+            if (!path.isEmpty())
+            {
+                const QStringList selected = selectedPaths();
+                clickedPaths = selected.contains(path) ? selected : QStringList{path};
+            }
+        }
     }
-    emit contextMenuRequested(view->viewport()->mapToGlobal(viewportPosition));
+    else if (index.isValid())
+    {
+        if (!view->selectionModel()->isRowSelected(index.row(), {}))
+        {
+            view->setCurrentIndex(index);
+            view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        }
+        // Group header rows have no entry: treat them as background.
+        if (!m_model->nameView(index).isEmpty())
+        {
+            clickedPaths = selectedPaths();
+        }
+    }
+    emit contextMenuRequested(view->viewport()->mapToGlobal(viewportPosition), clickedPaths, m_currentPath);
 }
 
 void PanelWidget::applyListMetrics(int mode)

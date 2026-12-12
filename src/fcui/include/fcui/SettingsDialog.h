@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fcui/ContextMenuItems.h"
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QDialog>
@@ -61,6 +62,15 @@ private:
     void applyIconPackToSelectedToolbar();
     void clearIconsInSelectedToolbar();
     void updateSettingsButtonActions();
+
+    // Context Menu page helpers (user-defined items merged into the
+    // native shell menu; in-memory until save()).
+    void refreshContextMenuList();
+    bool editContextMenuItem(ContextMenuCustomItem& item);
+    void addContextMenuItem();
+    void editSelectedContextMenuItem();
+    void deleteSelectedContextMenuItem();
+    void moveSelectedContextMenuItem(int direction);
 
     struct ShortcutRow
     {
@@ -132,6 +142,15 @@ private:
     QPushButton* m_clearSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
     QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
+
+    // Context Menu page state.
+    QList<ContextMenuCustomItem> m_contextMenuItems;
+    QListWidget* m_contextMenuList = nullptr;       // NOLINT: Qt-parented widget
+    QComboBox* m_contextMenuPositionCombo = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_editContextMenuButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_deleteContextMenuButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_moveContextUpButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_moveContextDownButton = nullptr; // NOLINT: Qt-parented widget
 
     // Set after a successful config import: the imported INI replaces the
     // profile file on disk, but the in-memory QSettings still holds the old

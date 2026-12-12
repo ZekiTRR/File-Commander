@@ -30,6 +30,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
@@ -659,10 +660,69 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         m_iconPackCountLabel->setText(count > 0 ? tr("%n icon(s)", nullptr, count) : tr("No icons"));
     });
 
+    // Context Menu page: user-defined items merged into the native
+    // Windows shell context menu on right-click.
+    m_contextMenuList = new QListWidget(this);
+    m_contextMenuPositionCombo = new QComboBox(this);
+    m_contextMenuPositionCombo->addItem(tr("At top"), QStringLiteral("top"));
+    m_contextMenuPositionCombo->addItem(tr("At bottom"), QStringLiteral("bottom"));
+    auto* addContextMenuButton = new QPushButton(tr("Add Item..."), this);
+    m_editContextMenuButton = new QPushButton(tr("Edit..."), this);
+    m_deleteContextMenuButton = new QPushButton(tr("Delete"), this);
+    m_moveContextUpButton = new QPushButton(tr("Move Up"), this);
+    m_moveContextDownButton = new QPushButton(tr("Move Down"), this);
+    auto* contextButtonsRow = new QHBoxLayout();
+    contextButtonsRow->addWidget(addContextMenuButton);
+    contextButtonsRow->addWidget(m_editContextMenuButton);
+    contextButtonsRow->addWidget(m_deleteContextMenuButton);
+    contextButtonsRow->addWidget(m_moveContextUpButton);
+    contextButtonsRow->addWidget(m_moveContextDownButton);
+    contextButtonsRow->addStretch(1);
+    auto* contextMenuPage = new QWidget(this);
+    auto* contextMenuLayout = new QVBoxLayout(contextMenuPage);
+    contextMenuLayout->addWidget(new QLabel(
+        tr("Your items are added to the native Windows context menu on right-click:"), this));
+    contextMenuLayout->addWidget(m_contextMenuList, 1);
+    contextMenuLayout->addLayout(contextButtonsRow);
+    auto* contextPositionRow = new QHBoxLayout();
+    contextPositionRow->addWidget(new QLabel(tr("Insert custom items:"), this));
+    contextPositionRow->addWidget(m_contextMenuPositionCombo);
+    contextPositionRow->addStretch(1);
+    contextMenuLayout->addLayout(contextPositionRow);
+    auto* contextHint = new QLabel(
+        tr("Placeholders in command/arguments: %p active panel, %t other panel, %d clicked folder, "
+           "%f first clicked item, %n all clicked items (quoted)."),
+        this);
+    contextHint->setWordWrap(true);
+    contextMenuLayout->addWidget(contextHint);
+
+    connect(addContextMenuButton, &QPushButton::clicked, this, &SettingsDialog::addContextMenuItem);
+    connect(m_editContextMenuButton, &QPushButton::clicked, this, &SettingsDialog::editSelectedContextMenuItem);
+    connect(m_deleteContextMenuButton, &QPushButton::clicked, this, &SettingsDialog::deleteSelectedContextMenuItem);
+    connect(m_moveContextUpButton, &QPushButton::clicked, this, [this] { moveSelectedContextMenuItem(-1); });
+    connect(m_moveContextDownButton, &QPushButton::clicked, this, [this] { moveSelectedContextMenuItem(1); });
+    connect(m_contextMenuList, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem*) { editSelectedContextMenuItem(); });
+    connect(m_contextMenuList, &QListWidget::currentRowChanged, this, [this](int row) {
+        const bool hasSelection = row >= 0 && row < m_contextMenuItems.size();
+        m_editContextMenuButton->setEnabled(hasSelection);
+        m_deleteContextMenuButton->setEnabled(hasSelection);
+        m_moveContextUpButton->setEnabled(hasSelection && row > 0);
+        m_moveContextDownButton->setEnabled(hasSelection && row + 1 < m_contextMenuItems.size());
+    });
+    connect(m_contextMenuList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
+        const int row = m_contextMenuList->row(item);
+        if (row >= 0 && row < m_contextMenuItems.size())
+        {
+            m_contextMenuItems[row].enabled = item->checkState() == Qt::Checked;
+        }
+    });
+
     auto* tabs = new QTabWidget(this);
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(panelsPage, tr("Panels"));
     tabs->addTab(toolbarsPage, tr("Toolbars & Icons"));
+    tabs->addTab(contextMenuPage, tr("Context Menu"));
     tabs->addTab(searchPage, tr("Search"));
     tabs->addTab(previewPage, tr("Preview"));
     tabs->addTab(operationsPage, tr("Operations"));
@@ -682,6 +742,230 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     load();
     resize(880, 640);
+}
+
+void SettingsDialog::refreshContextMenuList()
+{
+    const int currentRow = m_contextMenuList->currentRow();
+    m_contextMenuList->clear();
+    for (const ContextMenuCustomItem& item : m_contextMenuItems)
+    {
+        QString suffix;
+        if (item.appliesTo == QStringLiteral("files"))
+        {
+            suffix = tr(" (files only)");
+        }
+        else if (item.appliesTo == QStringLiteral("folders"))
+        {
+            suffix = tr(" (folders only)");
+        }
+        else if (item.appliesTo == QStringLiteral("background"))
+        {
+            suffix = tr(" (background only)");
+        }
+        auto* listItem = new QListWidgetItem(item.name + suffix, m_contextMenuList);
+        listItem->setFlags(listItem->flags() | Qt::ItemIsUserCheckable);
+        listItem->setCheckState(item.enabled ? Qt::Checked : Qt::Unchecked);
+        if (!item.iconPath.isEmpty())
+        {
+            const QIcon icon = win::loadLibraryIcon(item.iconPath, item.iconIndex, 32);
+            if (!icon.isNull())
+            {
+                listItem->setIcon(icon);
+            }
+        }
+    }
+    const int row = !m_contextMenuItems.isEmpty()
+                        ? qBound(0, currentRow, m_contextMenuItems.size() - 1)
+                        : -1;
+    m_contextMenuList->setCurrentRow(row);
+    const bool hasSelection = row >= 0;
+    m_editContextMenuButton->setEnabled(hasSelection);
+    m_deleteContextMenuButton->setEnabled(hasSelection);
+    m_moveContextUpButton->setEnabled(hasSelection && row > 0);
+    m_moveContextDownButton->setEnabled(hasSelection && row + 1 < m_contextMenuItems.size());
+}
+
+bool SettingsDialog::editContextMenuItem(ContextMenuCustomItem& item)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Context Menu Item"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* nameEdit = new QLineEdit(item.name, &dialog);
+    auto* commandEdit = new QLineEdit(item.command, &dialog);
+    auto* browseCommandButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* commandRow = new QWidget(&dialog);
+    auto* commandRowLayout = new QHBoxLayout(commandRow);
+    commandRowLayout->setContentsMargins(0, 0, 0, 0);
+    commandRowLayout->addWidget(commandEdit, 1);
+    commandRowLayout->addWidget(browseCommandButton);
+    connect(browseCommandButton, &QPushButton::clicked, &dialog, [this, commandEdit] {
+        const QString path =
+            QFileDialog::getOpenFileName(this, tr("Select Program"), QFileInfo(commandEdit->text()).absolutePath(),
+                                         tr("Programs (*.exe *.bat *.cmd *.com);;All Files (*.*)"));
+        if (!path.isEmpty())
+        {
+            commandEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+
+    auto* argumentsEdit = new QPlainTextEdit(&dialog);
+    argumentsEdit->setPlaceholderText(
+        tr("One argument per line. Placeholders: %p %t %d %f %n"));
+    argumentsEdit->setPlainText(item.arguments.join(u'\n'));
+
+    auto* appliesCombo = new QComboBox(&dialog);
+    appliesCombo->addItem(tr("Anywhere"), QStringLiteral("any"));
+    appliesCombo->addItem(tr("Files only"), QStringLiteral("files"));
+    appliesCombo->addItem(tr("Folders only"), QStringLiteral("folders"));
+    appliesCombo->addItem(tr("Background only"), QStringLiteral("background"));
+    setComboBoxData(appliesCombo, item.appliesTo);
+
+    auto* enabledCheck = new QCheckBox(tr("Enabled"), &dialog);
+    enabledCheck->setChecked(item.enabled);
+    auto* separatorCheck = new QCheckBox(tr("Separator before the item"), &dialog);
+    separatorCheck->setChecked(item.separatorBefore);
+
+    auto* iconEdit = new QLineEdit(item.iconPath, &dialog);
+    iconEdit->setPlaceholderText(tr("Blank = no icon"));
+    auto* iconIndexSpin = new QSpinBox(&dialog);
+    iconIndexSpin->setRange(0, 100000);
+    iconIndexSpin->setValue(item.iconIndex);
+    iconIndexSpin->setToolTip(tr("Zero-based icon index for icon libraries (.icl/.dll/.exe/.ico)"));
+    auto* iconPreview = new QLabel(&dialog);
+    iconPreview->setFixedSize(32, 32);
+    auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
+        const QString path = iconEdit->text().trimmed();
+        const int count = win::iconLibraryCount(path);
+        if (count > 0)
+        {
+            iconIndexSpin->setMaximum(count - 1);
+        }
+        const QIcon icon = win::loadLibraryIcon(path, iconIndexSpin->value(), 32);
+        iconPreview->setPixmap(icon.isNull() ? QPixmap{} : icon.pixmap(32, 32));
+    };
+    connect(iconEdit, &QLineEdit::textChanged, &dialog, refreshIconPreview);
+    connect(iconIndexSpin, &QSpinBox::valueChanged, &dialog, refreshIconPreview);
+    refreshIconPreview();
+    auto* pickIconButton = new QPushButton(tr("Pick Icon..."), &dialog);
+    auto* iconRow = new QWidget(&dialog);
+    auto* iconRowLayout = new QHBoxLayout(iconRow);
+    iconRowLayout->setContentsMargins(0, 0, 0, 0);
+    iconRowLayout->addWidget(iconEdit, 1);
+    iconRowLayout->addWidget(iconIndexSpin);
+    iconRowLayout->addWidget(iconPreview);
+    iconRowLayout->addWidget(pickIconButton);
+    connect(pickIconButton, &QPushButton::clicked, &dialog, [this, iconEdit, iconIndexSpin] {
+        IconPickerDialog picker(this);
+        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        if (picker.exec() == QDialog::Accepted)
+        {
+            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconIndexSpin->setValue(picker.iconIndex());
+        }
+    });
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Name:"), nameEdit);
+    form->addRow(tr("Command:"), commandRow);
+    form->addRow(tr("Arguments:"), argumentsEdit);
+    form->addRow(tr("Show for:"), appliesCombo);
+    form->addRow(tr("Icon:"), iconRow);
+    form->addRow(enabledCheck);
+    form->addRow(separatorCheck);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, nameEdit, commandEdit] {
+        if (nameEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Context Menu Item"), tr("A name is required."));
+            return;
+        }
+        if (commandEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Context Menu Item"), tr("A command is required."));
+            return;
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    item.name = nameEdit->text().trimmed();
+    item.command = commandEdit->text().trimmed();
+    item.arguments.clear();
+    for (const QString& line : argumentsEdit->toPlainText().split(u'\n', Qt::SkipEmptyParts))
+    {
+        const QString trimmed = line.trimmed();
+        if (!trimmed.isEmpty())
+        {
+            item.arguments.append(trimmed);
+        }
+    }
+    item.appliesTo = appliesCombo->currentData().toString();
+    item.enabled = enabledCheck->isChecked();
+    item.separatorBefore = separatorCheck->isChecked();
+    item.iconPath = iconEdit->text().trimmed();
+    item.iconIndex = iconIndexSpin->value();
+    return true;
+}
+
+void SettingsDialog::addContextMenuItem()
+{
+    ContextMenuCustomItem item;
+    if (editContextMenuItem(item))
+    {
+        m_contextMenuItems.append(item);
+        refreshContextMenuList();
+        m_contextMenuList->setCurrentRow(m_contextMenuItems.size() - 1);
+    }
+}
+
+void SettingsDialog::editSelectedContextMenuItem()
+{
+    const int row = m_contextMenuList->currentRow();
+    if (row < 0 || row >= m_contextMenuItems.size())
+    {
+        return;
+    }
+    if (editContextMenuItem(m_contextMenuItems[row]))
+    {
+        refreshContextMenuList();
+        m_contextMenuList->setCurrentRow(row);
+    }
+}
+
+void SettingsDialog::deleteSelectedContextMenuItem()
+{
+    const int row = m_contextMenuList->currentRow();
+    if (row < 0 || row >= m_contextMenuItems.size())
+    {
+        return;
+    }
+    m_contextMenuItems.removeAt(row);
+    refreshContextMenuList();
+    if (!m_contextMenuItems.isEmpty())
+    {
+        m_contextMenuList->setCurrentRow(qMin(row, m_contextMenuItems.size() - 1));
+    }
+}
+
+void SettingsDialog::moveSelectedContextMenuItem(int direction)
+{
+    const int row = m_contextMenuList->currentRow();
+    const int target = row + direction;
+    if (row < 0 || row >= m_contextMenuItems.size() || target < 0 || target >= m_contextMenuItems.size())
+    {
+        return;
+    }
+    m_contextMenuItems.swapItemsAt(row, target);
+    refreshContextMenuList();
+    m_contextMenuList->setCurrentRow(target);
 }
 
 void SettingsDialog::load()
@@ -724,6 +1008,11 @@ void SettingsDialog::load()
                     settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
 
     m_searchUseIndexCheck->setChecked(settings.value(QStringLiteral("search/useIndex"), false).toBool());
+
+    m_contextMenuItems = loadContextMenuCustomItems();
+    refreshContextMenuList();
+    setComboBoxData(m_contextMenuPositionCombo,
+                    settings.value(QStringLiteral("contextMenu/customPosition"), QStringLiteral("top")).toString());
 
     m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
     m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
@@ -1141,6 +1430,8 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
+    saveContextMenuCustomItems(m_contextMenuItems);
+    settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());
     settings.setValue(QStringLiteral("search/useIndex"), m_searchUseIndexCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());

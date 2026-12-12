@@ -16,6 +16,7 @@ add_library(fcui STATIC
     include/fcui/SmartWorkspace.h
     include/fcui/SyncDialog.h
     include/fcui/ActionIcons.h
+    include/fcui/ContextMenuItems.h
     include/fcui/IconPickerDialog.h
     include/fcui/ToolbarDefinitions.h
     include/fcui/ToolbarEditorDialog.h
@@ -71,6 +72,7 @@ add_library(fcui STATIC
     src/SmartWorkspace.cpp
     src/SyncDialog.cpp
     src/ActionIcons.cpp
+    src/ContextMenuItems.cpp
     src/IconPickerDialog.cpp
     src/ToolbarDefinitions.cpp
     src/ToolbarEditorDialog.cpp
