@@ -105,6 +105,12 @@ public:
     [[nodiscard]] std::uint32_t attributeForbidden() const;
 
     void setFileColorRules(const QList<FileColorRule>& rules);
+
+    // Highlight items created within the last maxAgeHours hours in red
+    // (view/highlightNewItems + view/highlightNewMaxAgeHours). Drawn
+    // below the cut-to-clipboard gray, above the file color rules and
+    // tags (see data() ForegroundRole precedence).
+    void setHighlightNewItems(bool enabled, int maxAgeHours);
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);
@@ -177,6 +183,8 @@ private:
         QBrush brush;
     };
     QList<CompiledColorRule> m_compiledColorRules;
+    bool m_highlightNewItems = false;
+    std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
 };
 
 // Migrations for view settings written before the Extension and Folder Size

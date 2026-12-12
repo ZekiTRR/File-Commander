@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QPoint>
+#include <QStorageInfo>
+#include <QStringList>
 #include <QWidget>
 
 class QLabel;
@@ -8,6 +10,7 @@ class QPushButton;
 class QShowEvent;
 class QSplitter;
 class QStackedWidget;
+class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
 class QVBoxLayout;
@@ -83,6 +86,13 @@ private:
     QVBoxLayout* m_treePageLayout = nullptr;   // NOLINT: Qt-owned layout
     QString m_activeDirectory;
     int m_zoomPercent = 100;
+    QString m_appliedMode;
+    bool m_placesDirty = true;
+    QTimer* m_iconRefreshTimer = nullptr; // NOLINT: Qt-parented timer
+    QList<QStorageInfo> m_volumesCache;
+    bool m_volumesCacheValid = false;
+    QStringList m_mtpNamesCache;
+    bool m_mtpCacheValid = false;
 };
 
 } // namespace fc

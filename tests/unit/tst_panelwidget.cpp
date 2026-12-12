@@ -1,4 +1,5 @@
 #include "fccore/Settings.h"
+#include "fccore/TimeUtils.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
@@ -6,6 +7,10 @@
 #include "fcui/HexEditorView.h"
 #include "fcui/SmartWorkspace.h"
 #include "fcui/DirectoryTreeListModel.h"
+#include "fcui/DirectoryTreeModel.h"
+#include "fcui/ImageDecodeService.h"
+#include "fcui/ImageViewerWidget.h"
+#include "fcui/QuickAccessPanel.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
 #include "fcui/PanelTabs.h"
@@ -54,6 +59,9 @@
 #include <QPixmap>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStorageInfo>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <QPlainTextEdit>
 #include <QScopeGuard>
 #include <QProcess>
@@ -123,11 +131,17 @@ private slots:
     void reopenClosedTabRoundtrip();
     void minimizeToTrayHidesInsteadOfClosing();
     void fileTagsRoundtrip();
+    void highlightNewItemsColorsRecentEntries();
+    void directoryTreeKeepsRootsAndHighlightsNew();
+    void quickAccessModeSwitchDoesNotRebuild();
     void gitStatusColumnReflectsRepo();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
     void viewerImageEditingRoundtrip();
-    void viewerPdfDelegatesToExternal();
+    void viewerOpensPdfAsRawBytes();
+    void imageViewerWidgetZoomAndTransform();
+    void imageDecodeServiceLoadsAndCaches();
+    void viewerNavigatesFolderImages();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
@@ -1020,6 +1034,232 @@ void PanelWidgetTest::fileTagsRoundtrip()
     fc::FileTags::setTagsForPath(pathA, {});
 }
 
+void PanelWidgetTest::highlightNewItemsColorsRecentEntries()
+{
+    // Snapshot with controlled creation times: a fresh folder (30 min
+    // old), a 2h file, a 48h file and a file without creation time.
+    const std::int64_t nowTicks =
+        fc::dateTimeToFileTime(QDateTime::currentDateTimeUtc());
+    const auto ticksAgo = [nowTicks](qint64 seconds) {
+        return nowTicks - seconds * 10000000LL;
+    };
+    struct ItemSpec
+    {
+        const char* name;
+        bool isDirectory;
+        std::int64_t creation;
+    };
+    const QList<ItemSpec> specs = {
+        {"fresh-dir", true, ticksAgo(30 * 60)},
+        {"recent2h.txt", false, ticksAgo(2 * 3600)},
+        {"old-file.txt", false, ticksAgo(48 * 3600)},
+        {"no-time.txt", false, 0},
+    };
+    std::vector<fc::Entry> entries;
+    std::vector<char16_t> arena;
+    for (const ItemSpec& spec : specs)
+    {
+        fc::Entry entry;
+        entry.kind = spec.isDirectory ? fc::EntryKind::Directory : fc::EntryKind::File;
+        entry.times.creation = spec.creation;
+        entry.times.modified = spec.creation;
+        const QString name = QString::fromLatin1(spec.name);
+        entry.nameOffset = static_cast<std::uint32_t>(arena.size());
+        entry.nameLength = static_cast<std::uint16_t>(name.size());
+        for (int i = 0; i < name.size(); ++i)
+        {
+            arena.push_back(name.at(i).unicode());
+        }
+        entries.push_back(entry);
+    }
+    auto snapshot = std::make_shared<const fc::DirectorySnapshot>(std::move(entries), std::move(arena));
+
+    fc::FileTableModel model;
+    model.setDirectory(QDir::tempPath());
+    model.setSnapshot(snapshot);
+
+    const auto rowOf = [&model](const QString& name) {
+        for (int row = 0; row < model.rowCount(); ++row)
+        {
+            if (model.data(model.index(row, fc::FileTableModel::NameColumn), Qt::DisplayRole).toString() == name)
+            {
+                return row;
+            }
+        }
+        return -1;
+    };
+    const auto foregroundOf = [&model, &rowOf](const QString& name) {
+        const int row = rowOf(name);
+        if (row < 0)
+        {
+            return QColor();
+        }
+        const QVariant foreground =
+            model.data(model.index(row, fc::FileTableModel::NameColumn), Qt::ForegroundRole);
+        // QBrush().color() is valid black even for a NoBrush brush, so
+        // validity must be judged on the QVariant/brush style, not the color.
+        return foreground.isValid() && foreground.value<QBrush>().style() != Qt::NoBrush
+            ? foreground.value<QBrush>().color()
+            : QColor();
+    };
+
+    // Off by default: nothing is red.
+    QVERIFY(!foregroundOf(QStringLiteral("fresh-dir")).isValid()
+            || foregroundOf(QStringLiteral("fresh-dir")) != QColor(255, 0, 0));
+
+    // 24h window: fresh + 2h items are red, older/no-time are not.
+    model.setHighlightNewItems(true, 24);
+    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
+    QCOMPARE(foregroundOf(QStringLiteral("recent2h.txt")), QColor(255, 0, 0));
+    QVERIFY(!foregroundOf(QStringLiteral("old-file.txt")).isValid());
+    QVERIFY(!foregroundOf(QStringLiteral("no-time.txt")).isValid());
+
+    // 1h window: only the fresh folder stays red.
+    model.setHighlightNewItems(true, 1);
+    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
+    QVERIFY(!foregroundOf(QStringLiteral("recent2h.txt")).isValid());
+
+    // Precedence: new-red wins over a matching file color rule, but
+    // the cut-to-clipboard gray wins over new-red.
+    model.setHighlightNewItems(true, 24);
+    model.setFileColorRules({{QStringLiteral("*"), QColor(0, 0, 255)}});
+    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
+    model.setCutPaths({QDir::cleanPath(QDir::tempPath() + QStringLiteral("/fresh-dir"))});
+    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(128, 128, 128));
+
+    // Disabled again: no red anywhere (cut gray cleared first).
+    model.setCutPaths({});
+    model.setFileColorRules({});
+    model.setHighlightNewItems(false, 24);
+    QVERIFY(!foregroundOf(QStringLiteral("fresh-dir")).isValid());
+}
+
+void PanelWidgetTest::directoryTreeKeepsRootsAndHighlightsNew()
+{
+    fc::Settings::instance().initialize();
+    fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), true);
+    const auto resetHighlight = qScopeGuard([] {
+        fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
+    });
+
+    // Need two mounted drives to exercise cross-drive root retention.
+    QStringList roots;
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (storage.isValid() && storage.isReady() && !storage.rootPath().isEmpty())
+        {
+            const QString root = QDir::toNativeSeparators(storage.rootPath());
+            if (!roots.contains(root))
+            {
+                roots.append(root);
+            }
+        }
+    }
+    if (roots.size() < 2)
+    {
+        QSKIP("test needs at least two mounted drives");
+    }
+    QTemporaryDir dirA(QDir(roots.at(0)).filePath(QStringLiteral("fc-tree-a-XXXXXX")));
+    QTemporaryDir dirB(QDir(roots.at(1)).filePath(QStringLiteral("fc-tree-b-XXXXXX")));
+    QVERIFY(dirA.isValid());
+    QVERIFY(dirB.isValid());
+    const QString deepA = QDir::toNativeSeparators(dirA.path()) + QStringLiteral("/sub/newfolder");
+    const QString deepB = QDir::toNativeSeparators(dirB.path()) + QStringLiteral("/sub");
+    QVERIFY(QDir().mkpath(deepA));
+    QVERIFY(QDir().mkpath(deepB));
+
+    fc::DirectoryTreeModel model;
+    const auto resolve = [&model](const QString& path) {
+        QModelIndex result;
+        const bool ok = QTest::qWaitFor([&model, &path, &result] {
+            result = model.indexForPath(path);
+            return result.isValid();
+        }, 15000);
+        return ok ? result : QModelIndex{};
+    };
+
+    model.ensureRootForPath(deepA);
+    const QModelIndex indexA = resolve(deepA);
+    QVERIFY(indexA.isValid());
+    QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(model.data(indexA, Qt::UserRole).toString())),
+             QDir::cleanPath(QDir::fromNativeSeparators(deepA)));
+
+    // The just-created folder is highlighted red while the setting is on.
+    QCOMPARE(model.data(indexA, Qt::ForegroundRole).value<QBrush>().color(), QColor(255, 0, 0));
+
+    // Switching to the other drive adds its root without resetting the
+    // model: the first drive's subtree stays resolved from cache.
+    model.ensureRootForPath(deepB);
+    const QModelIndex indexB = resolve(deepB);
+    QVERIFY(indexB.isValid());
+    QVERIFY(model.rowCount({}) >= 2);
+    QVERIFY(model.indexForPath(deepA).isValid());
+
+    // Turning the setting off removes the highlight via the model's
+    // Settings listener (no refetch involved).
+    fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
+    const QVariant foregroundAfterOff = model.data(indexA, Qt::ForegroundRole);
+    QVERIFY(!foregroundAfterOff.isValid() || foregroundAfterOff.value<QBrush>().style() == Qt::NoBrush);
+}
+
+void PanelWidgetTest::quickAccessModeSwitchDoesNotRebuild()
+{
+    fc::Settings::instance().initialize();
+    const auto restoreMode = qScopeGuard([] {
+        fc::Settings::instance().setValue(QStringLiteral("places/mode"), QStringLiteral("places"));
+    });
+
+    for (const auto* section : {"quickAccess", "custom", "pinned", "drives", "recent", "system",
+                                "remote", "smart", "collections"})
+    {
+        fc::Settings::instance().setValue(QStringLiteral("places/sections/%1").arg(QLatin1String(section)),
+                                          true);
+    }
+    fc::IconService icons;
+    fc::QuickAccessPanel panel(&icons);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+
+    auto* tree = panel.findChild<QTreeWidget*>(QStringLiteral("quickAccessTree"));
+    QVERIFY(tree != nullptr);
+    QVERIFY(tree->topLevelItemCount() > 0);
+    auto* stack = panel.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+
+    // Marker on a live item object: a rebuild (clear + repopulate)
+    // would delete it and the marker would be gone from the new item
+    // at the same path.
+    constexpr int markerRole = Qt::UserRole + 100;
+    QTreeWidgetItem* firstGroup = tree->topLevelItem(0);
+    firstGroup->setData(0, markerRole, QStringLiteral("marker"));
+    QTreeWidgetItem* childItem = firstGroup->childCount() > 0 ? firstGroup->child(0) : nullptr;
+    if (childItem != nullptr)
+    {
+        childItem->setData(0, markerRole, QStringLiteral("marker"));
+        tree->setCurrentItem(childItem);
+    }
+
+    // Switching modes only re-parents/shows already-built pages; the
+    // Places model must not be cleared or rebuilt.
+    fc::Settings::instance().setValue(QStringLiteral("places/mode"), QStringLiteral("tree"));
+    QCoreApplication::processEvents();
+    QCOMPARE(stack->currentIndex(), 1);
+    fc::Settings::instance().setValue(QStringLiteral("places/mode"), QStringLiteral("both"));
+    QCoreApplication::processEvents();
+    QCOMPARE(stack->currentIndex(), 2);
+    fc::Settings::instance().setValue(QStringLiteral("places/mode"), QStringLiteral("places"));
+    QCoreApplication::processEvents();
+    QCOMPARE(stack->currentIndex(), 0);
+    QCOMPARE(tree->topLevelItem(0), firstGroup);
+    QCOMPARE(tree->topLevelItem(0)->data(0, markerRole).toString(), QStringLiteral("marker"));
+    if (childItem != nullptr)
+    {
+        QCOMPARE(tree->currentItem(), childItem);
+    }
+}
+
 void PanelWidgetTest::gitStatusColumnReflectsRepo()
 {
     const QString git = QStandardPaths::findExecutable(QStringLiteral("git"));
@@ -1313,12 +1553,11 @@ void PanelWidgetTest::viewerImageEditingRoundtrip()
     QCOMPARE(QColor(rotated.pixel(3, 0)), QColor(Qt::blue));
 }
 
-void PanelWidgetTest::viewerPdfDelegatesToExternal()
+void PanelWidgetTest::viewerOpensPdfAsRawBytes()
 {
-    // PDFs open on the Pdf page (stack index 4, appended after
-    // Text=0/Hex=1/Image=2/PE=3), which delegates rendering to the
-    // external previewer. The page must render even when no previewer is
-    // installed or configured, so this test needs no qlite/QuickLook.
+    // There is no dedicated Pdf page anymore: PDFs open as raw bytes
+    // on the Text/Hex pages (read-only), with exactly four modes in
+    // the combo (Text=0/Hex=1/Image=2/PE=3).
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString path = temp.path() + QStringLiteral("/document.pdf");
@@ -1334,19 +1573,139 @@ void PanelWidgetTest::viewerPdfDelegatesToExternal()
 
     auto* stack = viewer.findChild<QStackedWidget*>();
     QVERIFY(stack != nullptr);
-    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 4; }, 5000));
+    QCOMPARE(stack->count(), 4);
+    auto* combo = viewer.findChild<QComboBox*>();
+    QVERIFY(combo != nullptr);
+    QCOMPARE(combo->count(), 4);
+    // The stub PDF content is text-like, so it lands read-only on Text.
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 0; }, 5000));
+    auto* textEdit = qobject_cast<QPlainTextEdit*>(stack->widget(0));
+    QVERIFY(textEdit != nullptr);
+    QVERIFY(textEdit->isReadOnly());
+    QVERIFY(textEdit->toPlainText().contains(QStringLiteral("%PDF-")));
+}
 
-    QWidget* pdfPage = stack->widget(4);
-    QVERIFY(pdfPage != nullptr);
-    bool hasExternalPreviewerButton = false;
-    for (QPushButton* button : pdfPage->findChildren<QPushButton*>())
+void PanelWidgetTest::imageViewerWidgetZoomAndTransform()
+{
+    fc::ImageViewerWidget widget;
+    widget.resize(200, 200);
+    widget.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&widget));
+
+    QImage image(100, 50, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    image.setPixel(0, 0, QColor(Qt::blue).rgb());
+    image.setPixel(99, 0, QColor(Qt::green).rgb());
+    widget.setImage(image);
+    QVERIFY(widget.hasImage());
+    QVERIFY(!widget.isModified());
+    // Fit: min(200/100, 200/50) = 2; Fill: max = 4; Actual: 1.
+    // (Tolerance: the shown top-level size may differ by frame pixels.)
+    QVERIFY(qAbs(widget.zoomFactor() - 2.0) < 0.05);
+    widget.setZoomMode(fc::ImageViewerWidget::ZoomMode::Fill);
+    QVERIFY(qAbs(widget.zoomFactor() - 4.0) < 0.05);
+    widget.zoomActual();
+    QCOMPARE(widget.zoomFactor(), 1.0);
+    widget.zoomStep(true);
+    QVERIFY(widget.zoomFactor() > 1.0);
+    QCOMPARE(widget.zoomMode(), fc::ImageViewerWidget::ZoomMode::Custom);
+    widget.zoomFit();
+    QVERIFY(qAbs(widget.zoomFactor() - 2.0) < 0.05);
+
+    // Rotate CW swaps dimensions and marks the preview modified.
+    widget.rotateClockwise();
+    QVERIFY(widget.isModified());
+    QCOMPARE(widget.transformedImage().size(), QSize(50, 100));
+    // Top-left blue pixel moves to top-right under CW rotation.
+    QCOMPARE(QColor(widget.transformedImage().pixel(49, 0)), QColor(Qt::blue));
+
+    widget.resetTransform();
+    QVERIFY(!widget.isModified());
+    QCOMPARE(widget.transformedImage().size(), QSize(100, 50));
+
+    // Flip horizontal mirrors the blue pixel to the right edge.
+    widget.flipHorizontal();
+    QVERIFY(widget.isModified());
+    QCOMPARE(QColor(widget.transformedImage().pixel(99, 0)), QColor(Qt::blue));
+    widget.flipHorizontal();
+    QVERIFY(!widget.isModified());
+}
+
+void PanelWidgetTest::imageDecodeServiceLoadsAndCaches()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.path() + QStringLiteral("/sample.png");
     {
-        if (button->text().contains(QStringLiteral("External Previewer")))
-        {
-            hasExternalPreviewerButton = true;
-        }
+        QImage image(24, 12, QImage::Format_RGB32);
+        image.fill(Qt::green);
+        QVERIFY(image.save(path, "PNG"));
     }
-    QVERIFY(hasExternalPreviewerButton);
+
+    fc::ImageDecodeService service;
+    bool delivered = false;
+    fc::ImageDecodeResult result;
+    service.load(path, QSize(), 0, [&delivered, &result](const fc::ImageDecodeResult& r) {
+        delivered = true;
+        result = r;
+    });
+    QVERIFY(QTest::qWaitFor([&delivered] { return delivered; }, 5000));
+    QVERIFY(result.ok);
+    QCOMPARE(result.image.size(), QSize(24, 12));
+    QCOMPARE(result.sourceSize, QSize(24, 12));
+    QCOMPARE(result.format, QStringLiteral("png"));
+
+    // Prefetch then load again: the cache hit delivers (possibly
+    // synchronously) with the same pixels.
+    service.prefetch(path, QSize(256, 256));
+    QCoreApplication::processEvents();
+    bool deliveredHit = false;
+    fc::ImageDecodeResult hitResult;
+    service.load(path, QSize(256, 256), 0, [&deliveredHit, &hitResult](const fc::ImageDecodeResult& r) {
+        deliveredHit = true;
+        hitResult = r;
+    });
+    QVERIFY(QTest::qWaitFor([&deliveredHit] { return deliveredHit; }, 5000));
+    QVERIFY(hitResult.ok);
+    QCOMPARE(hitResult.image.size(), QSize(24, 12));
+}
+
+void PanelWidgetTest::viewerNavigatesFolderImages()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QStringList paths;
+    for (const auto* name : {"a.png", "b.png", "c.png"})
+    {
+        const QString path = temp.path() + QLatin1Char('/') + QString::fromLatin1(name);
+        QImage image(8, 8, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(path, "PNG"));
+        paths.append(path);
+    }
+
+    fc::ViewerWindow viewer(paths.at(0));
+    viewer.setNavigationContext(paths, 0);
+    viewer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&viewer));
+    auto* stack = viewer.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
+
+    viewer.navigateNext();
+    QVERIFY(QTest::qWaitFor([&viewer] { return viewer.windowTitle().contains(QStringLiteral("b.png")); }, 5000));
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
+
+    viewer.navigateNext();
+    QVERIFY(QTest::qWaitFor([&viewer] { return viewer.windowTitle().contains(QStringLiteral("c.png")); }, 5000));
+
+    // Manual navigation clamps at the end (no wrap).
+    viewer.navigateNext();
+    QCoreApplication::processEvents();
+    QVERIFY(viewer.windowTitle().contains(QStringLiteral("c.png")));
+
+    viewer.navigatePrevious();
+    QVERIFY(QTest::qWaitFor([&viewer] { return viewer.windowTitle().contains(QStringLiteral("b.png")); }, 5000));
 }
 
 void PanelWidgetTest::folderSizeServiceToggle()

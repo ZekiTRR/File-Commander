@@ -39,6 +39,8 @@ add_library(fcui STATIC
     include/fcui/HexEditorView.h
     include/fcui/HexView.h
     include/fcui/IconService.h
+    include/fcui/ImageDecodeService.h
+    include/fcui/ImageViewerWidget.h
     include/fcui/MainWindow.h
     include/fcui/MultiRenameDialog.h
     include/fcui/MultiRenameEngine.h
@@ -102,6 +104,8 @@ add_library(fcui STATIC
     src/HexEditorView.cpp
     src/HexView.cpp
     src/IconService.cpp
+    src/ImageDecodeService.cpp
+    src/ImageViewerWidget.cpp
     src/MultiRenameDialog.cpp
     src/MultiRenameEngine.cpp
     src/ArchiveDialog.cpp

@@ -605,6 +605,12 @@ void MainWindow::showFileTagsMenu(const QPoint& position, const QStringList& pat
     delete menu;
 }
 
+namespace {
+
+QStringList imageNavigationPaths(PanelWidget* panel, const QString& selectedPath, int* indexOut);
+
+} // namespace
+
 void MainWindow::connectPanel(PanelWidget* panel)
 {
     panel->model()->setShowHidden(
@@ -627,6 +633,16 @@ void MainWindow::connectPanel(PanelWidget* panel)
         {
             m_quickAccess->setActiveDirectory(path);
         }
+    });
+    // Ctrl+Q quick view follows the cursor in the active panel.
+    connect(panel, &PanelWidget::currentFileChanged, this, [this, panel](const QString& path) {
+        if (panel != m_activePanel || m_quickView == nullptr)
+        {
+            return;
+        }
+        int navIndex = -1;
+        m_quickView->setNavigationContext(imageNavigationPaths(panel, path, &navIndex), navIndex);
+        m_quickView->setPath(path);
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
     connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
@@ -1290,6 +1306,47 @@ void MainWindow::moveSelected()
     enqueueCopyOrMove(sources, target->currentPath(), true);
 }
 
+namespace {
+
+// Image files of the panel in display order (for viewer folder
+// navigation); indexOut receives selectedPath's position, or -1.
+QStringList imageNavigationPaths(PanelWidget* panel, const QString& selectedPath, int* indexOut)
+{
+    QStringList paths;
+    int index = -1;
+    if (panel != nullptr && panel->model() != nullptr)
+    {
+        FileTableModel* model = panel->model();
+        const QString directory = panel->currentPath();
+        for (int row = 0; row < model->rowCount(); ++row)
+        {
+            const QModelIndex idx = model->index(row, FileTableModel::NameColumn);
+            const Entry* entry = model->entryAt(idx);
+            if (entry == nullptr || entry->isDirectory())
+            {
+                continue;
+            }
+            const QString path = joinPath(directory, model->nameView(idx).toString());
+            if (!ViewerWindow::isImagePath(path))
+            {
+                continue;
+            }
+            if (path.compare(selectedPath, Qt::CaseInsensitive) == 0)
+            {
+                index = paths.size();
+            }
+            paths.append(path);
+        }
+    }
+    if (indexOut != nullptr)
+    {
+        *indexOut = index;
+    }
+    return paths;
+}
+
+} // namespace
+
 void MainWindow::viewSelected()
 {
     if (!m_activePanel)
@@ -1308,6 +1365,8 @@ void MainWindow::viewSelected()
         return;
     }
     auto* viewer = new ViewerWindow(paths.first(), this);
+    int navIndex = -1;
+    viewer->setNavigationContext(imageNavigationPaths(m_activePanel.data(), paths.first(), &navIndex), navIndex);
     viewer->show();
 }
 
@@ -1344,6 +1403,9 @@ void MainWindow::toggleViewer()
         return;
     }
     m_quickView = new ViewerWindow(paths.first(), this);
+    int navIndex = -1;
+    m_quickView->setNavigationContext(
+        imageNavigationPaths(m_activePanel.data(), paths.first(), &navIndex), navIndex);
     m_quickView->setAttribute(Qt::WA_DeleteOnClose);
     m_quickView->show();
 }

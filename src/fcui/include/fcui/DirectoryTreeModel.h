@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QAbstractItemModel>
+#include <QIcon>
 #include <QString>
 
+#include <cstdint>
 #include <memory>
 
 namespace fc {
@@ -21,7 +23,11 @@ public:
     DirectoryTreeModel(const DirectoryTreeModel&) = delete;
     DirectoryTreeModel& operator=(const DirectoryTreeModel&) = delete;
 
-    void setRootPath(const QString& path);
+    // Adds the drive/UNC root for `path` as a new top-level child of the
+    // dummy root if it is not present yet. Existing roots (and their loaded
+    // subtrees) are kept, so switching drives never resets the model.
+    void ensureRootForPath(const QString& path);
+    // First drive root added to the tree, or empty when there is none.
     [[nodiscard]] QString rootPath() const;
     [[nodiscard]] QModelIndex indexForPath(const QString& path);
 
@@ -39,10 +45,23 @@ private:
 
     [[nodiscard]] Node* nodeFor(const QModelIndex& index) const;
     [[nodiscard]] QModelIndex indexForNode(const Node* node) const;
-    [[nodiscard]] Node* findNode(const QString& path) const;
+    void reloadHighlightSettings();
 
+    // Dummy parent of the drive roots; never exposed as an index itself.
     std::unique_ptr<Node> m_root;
     quint64 m_generation = 0;
+
+    mutable QIcon m_folderIcon;
+    mutable bool m_folderIconLoaded = false;
+
+    bool m_highlightNewItems = false;
+    std::int64_t m_highlightThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
+
+    // Deepest prefix resolved by the last indexForPath() walk. Nodes are
+    // never removed individually and roots are only appended, so the cached
+    // node stays valid for the model's lifetime.
+    QString m_walkCachePath;
+    Node* m_walkCacheNode = nullptr;
 };
 
 } // namespace fc

@@ -15,17 +15,22 @@ class QComboBox;
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
+class QShortcut;
 class QStackedWidget;
 class QTabWidget;
+class QTimer;
 
 namespace fc {
 
 class HexEditorView;
+class ImageDecodeService;
+class ImageViewerWidget;
+struct ImageDecodeResult;
 
-// Internal viewer for text, hex, images, PE details (with file info on
-// the PE page's final "Info" sub-tab) and PDFs (delegated to the external
-// previewer, e.g. qlite/QuickLook; the raw bytes stay reachable via the
-// Text/Hex pages). Fully loaded text files open editable (encoding and
+// Internal viewer for text, hex, images and PE details (with file info
+// on the PE page's final "Info" sub-tab). PDFs are not rendered here;
+// they open as raw bytes on the Text/Hex pages. Fully loaded text
+// files open editable (encoding and
 // CRLF style round-trip on save); truncated views stay read-only. Files
 // are read (and analysed for the PE page) asynchronously on a worker;
 // nothing blocks the UI thread.
@@ -35,6 +40,23 @@ class ViewerWindow final : public QMainWindow
 
 public:
     explicit ViewerWindow(const QString& path, QWidget* parent = nullptr);
+
+    // Extension-based image classification (also used by MainWindow to
+    // build folder navigation lists). Content-sniffed images are
+    // attempted too, but only these extensions open straight in Image
+    // mode on failure.
+    [[nodiscard]] static bool isImagePath(const QString& path);
+
+    // Folder navigation context for image files (panel display order).
+    // index is the position of the currently shown file (-1 = none).
+    void setNavigationContext(const QStringList& imagePaths, int index);
+    // Switches the viewer to another file (quick-view follow). Ignored
+    // while the image has unsaved preview transforms.
+    void setPath(const QString& path);
+
+public slots:
+    void navigateNext();
+    void navigatePrevious();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -48,12 +70,27 @@ private:
         Hex = 1,
         Image = 2,
         Pe = 3,
-        Pdf = 4,
     };
 
     void load();
     void applyContent(const QByteArray& content, const QList<QPair<QString, QString>>& peSections,
-                      const QString& infoReport);
+                      const QString& infoReport, bool analysisSkipped);
+    // Image pipeline: async decode via ImageDecodeService (off the UI
+    // thread), then display + info update in onImageDecoded().
+    void startImageDecode(bool keepViewState);
+    void onImageDecoded(const ImageDecodeResult& result, const QByteArray& fallbackContent, bool fallbackIsPdf,
+                        bool fallbackTruncated);
+    void updateImageInfo(const ImageDecodeResult& result);
+    void applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated);
+    void saveImageAs();
+    void setSlideshow(bool enabled);
+    void toggleFullscreen(bool enabled);
+    void prefetchNeighbors();
+    void navigateToIndex(int index);
+    [[nodiscard]] bool confirmDiscardChanges();
+    // Fills the PE tabs lazily (skipped at load time for images/PDFs so
+    // hashing never gates the first paint).
+    void ensurePeAnalysis();
     // Fills the PE sub-tab editors from titled sections (in the order
     // returned by peReportSections(), matched by title; missing sections
     // stay empty) and the final Info sub-tab from infoReport.
@@ -72,15 +109,6 @@ private:
     void transformImage(int kind);
     [[nodiscard]] std::optional<QString> saveImageBuffer();
     void refreshImageEditState();
-    // PDF page: explains the external-preview delegation and, when a
-    // previewer is configured/available, switches the running external
-    // preview to this file (a no-op when nothing is previewing).
-    // enterPdfMode() also selects the Pdf page;
-    // openPdfInExternalPreviewer() is the page button's show/preview
-    // action and updates the page status label.
-    void enterPdfMode();
-    void openPdfInExternalPreviewer();
-
     enum class TextEncoding
     {
         Utf8,
@@ -94,17 +122,35 @@ private:
     QStackedWidget* m_stack = nullptr;
     QPlainTextEdit* m_text = nullptr;
     HexEditorView* m_hexEditor = nullptr;
-    QWidget* m_imagePage = nullptr;
-    QWidget* m_pdfPage = nullptr;
-    QLabel* m_pdfStatusLabel = nullptr;
+    QWidget* m_imagePage = nullptr; // container holding m_imageView + info label
+    ImageViewerWidget* m_imageView = nullptr;
+    ImageDecodeService* m_imageService = nullptr;
+    QLabel* m_imageInfoLabel = nullptr;
     QWidget* m_pePage = nullptr;
     QTabWidget* m_peTabs = nullptr;
     QList<QPlainTextEdit*> m_peSectionEditors;
     QPlainTextEdit* m_infoEditor = nullptr;
     QComboBox* m_modeCombo = nullptr;
     QPushButton* m_saveButton = nullptr;
-    QImage m_imageData;
     QString m_imageError; // shown on the Image page when decoding failed
+    QStringList m_navigationPaths;
+    int m_navigationIndex = -1;
+    int m_currentFrame = 0;
+    int m_frameCount = 1;
+    quint64 m_loadGeneration = 0;
+    bool m_peAnalysisDone = false;
+    QTimer* m_slideshowTimer = nullptr;
+    QAction* m_slideshowAction = nullptr;
+    QAction* m_saveAsImageAction = nullptr;
+    QList<QAction*> m_imageViewActions;
+    QList<QShortcut*> m_navigationShortcuts;
+    bool m_fullscreen = false;
+    // Content fallback for a deferred image-decode failure (the
+    // Text/Hex decision needs the bytes applyContent was called with).
+    QByteArray m_pendingContent;
+    bool m_pendingIsPdf = false;
+    bool m_pendingTruncated = false;
+    bool m_imageKeepViewState = false;
     TextEncoding m_textEncoding = TextEncoding::Utf8;
     QString m_savedText; // text buffer as loaded/last saved
     bool m_textEditable = false;

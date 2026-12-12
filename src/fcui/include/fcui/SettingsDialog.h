@@ -131,11 +131,15 @@ private:
     QComboBox* m_viewModeCombo = nullptr;
     QComboBox* m_orientationCombo = nullptr;
     QComboBox* m_paneCountCombo = nullptr;
+    QCheckBox* m_highlightNewItemsCheck = nullptr;
+    QSpinBox* m_highlightNewMaxAgeSpin = nullptr;
 
     QCheckBox* m_searchUseIndexCheck = nullptr;
 
     QLineEdit* m_previewCommandEdit = nullptr;
     QLineEdit* m_unrarPathEdit = nullptr;
+    QSpinBox* m_viewerCacheSpin = nullptr;
+    QSpinBox* m_slideshowIntervalSpin = nullptr;
     QComboBox* m_profileCombo = nullptr;
     QSpinBox* m_maxParallelSpin = nullptr;
     QSpinBox* m_retryCountSpin = nullptr;

@@ -25,7 +25,6 @@ private:
 
     DirectoryTreeModel* m_model = nullptr;
     QString m_pendingPath;
-    QString m_root;
 };
 
 } // namespace fc

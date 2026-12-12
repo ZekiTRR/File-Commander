@@ -376,6 +376,23 @@ void FileTableModel::setFileColorRules(const QList<FileColorRule>& rules)
     }
 }
 
+void FileTableModel::setHighlightNewItems(bool enabled, int maxAgeHours)
+{
+    const int hours = std::clamp(maxAgeHours, 1, 8760);
+    const std::int64_t threshold =
+        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
+    if (enabled == m_highlightNewItems && threshold == m_newItemThresholdTicks)
+    {
+        return;
+    }
+    m_highlightNewItems = enabled;
+    m_newItemThresholdTicks = threshold;
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
+    }
+}
+
 void FileTableModel::setFilter(const QString& filter)
 {
     if (m_filter == filter)
@@ -907,6 +924,11 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         if (m_cutPaths.contains(QDir::cleanPath(joinPath(m_directory, nameText)).toLower()))
         {
             return QBrush(QColor(128, 128, 128));
+        }
+        if (m_highlightNewItems && entry.times.creation > 0
+            && entry.times.creation >= m_newItemThresholdTicks)
+        {
+            return QBrush(QColor(255, 0, 0));
         }
         for (const CompiledColorRule& rule : m_compiledColorRules)
         {

@@ -2,8 +2,9 @@
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
-#include "fcui/ExternalPreviewer.h"
 #include "fcui/HexEditorView.h"
+#include "fcui/ImageDecodeService.h"
+#include "fcui/ImageViewerWidget.h"
 #include "fcui/PeReport.h"
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/Hash.h"
@@ -15,6 +16,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
@@ -23,14 +25,14 @@
 #include <QLabel>
 #include <QMap>
 #include <QMessageBox>
-#include <QPainter>
 #include <QPlainTextEdit>
-#include <QTransform>
 #include <QPushButton>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QStatusBar>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -48,6 +50,7 @@ struct LoadedFile
     QByteArray content;
     QList<QPair<QString, QString>> peSections;
     QString infoReport;
+    bool analysisSkipped = false; // images/PDFs: PE analysis deferred (lazy)
 };
 
 using LoadResult = std::expected<LoadedFile, QString>;
@@ -59,7 +62,15 @@ bool looksLikeImage(const QString& path)
 {
     static const QStringList extensions = {QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
                                           QStringLiteral("bmp"), QStringLiteral("gif"), QStringLiteral("webp"),
-                                          QStringLiteral("ico"), QStringLiteral("tif"), QStringLiteral("tiff")};
+                                          QStringLiteral("ico"), QStringLiteral("tif"), QStringLiteral("tiff"), QStringLiteral("svg"),
+                                           QStringLiteral("apng"), QStringLiteral("avif"), QStringLiteral("heic"),
+                                           QStringLiteral("heif"), QStringLiteral("jxl"), QStringLiteral("cur"),
+                                           QStringLiteral("tga"), QStringLiteral("dds"), QStringLiteral("exr"),
+                                           QStringLiteral("hdr"), QStringLiteral("raw"), QStringLiteral("cr2"),
+                                           QStringLiteral("nef"), QStringLiteral("arw"), QStringLiteral("dng"),
+                                           QStringLiteral("orf"), QStringLiteral("rw2"), QStringLiteral("pef"),
+                                           QStringLiteral("srw"), QStringLiteral("mrw"), QStringLiteral("raf"),
+                                           QStringLiteral("x3f")};
     return extensions.contains(QFileInfo(path).suffix().toLower());
 }
 
@@ -70,20 +81,6 @@ bool looksLikePdf(const QString& path, const QByteArray& data)
 {
     return QFileInfo(path).suffix().compare(QStringLiteral("pdf"), Qt::CaseInsensitive) == 0 ||
            data.startsWith("%PDF-");
-}
-
-// True when an external previewer can be reached: a preview command is
-// configured in settings, or one is installed (detectCommand()). Mirrors
-// the gating PanelWidget applies before following the selection in the
-// external previewer (Settings previewCommand non-empty) — see the
-// currentChanged handler in PanelWidget.cpp.
-bool externalPreviewerAvailable()
-{
-    const QString configured = Settings::instance()
-                                   .value(QLatin1String(settingsKey::previewCommand), QString())
-                                   .toString()
-                                   .trimmed();
-    return !configured.isEmpty() || !ExternalPreviewer::detectCommand().isEmpty();
 }
 
 bool looksLikeText(const QByteArray& data)
@@ -208,55 +205,12 @@ LoadedFile analyzeFile(const QString& path, QByteArray content)
     return loaded;
 }
 
-// Draws the image centered and aspect-preserving; repaints on resize.
-class ImagePage final : public QWidget
-{
-public:
-    explicit ImagePage(QWidget* parent = nullptr)
-        : QWidget(parent)
-    {
-    }
-
-    void setImage(const QImage& image)
-    {
-        m_image = image;
-        update();
-    }
-
-    void setErrorText(const QString& text)
-    {
-        m_errorText = text;
-        update();
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override
-    {
-        if (m_image.isNull())
-        {
-            if (!m_errorText.isEmpty())
-            {
-                QPainter painter(this);
-                painter.fillRect(rect(), palette().base());
-                painter.drawText(rect().adjusted(24, 24, -24, -24),
-                                 Qt::AlignCenter | Qt::TextWordWrap, m_errorText);
-            }
-            return;
-        }
-        QPainter painter(this);
-        painter.fillRect(rect(), palette().base());
-        const QSize scaled = m_image.size().scaled(size(), Qt::KeepAspectRatio);
-        const QRect target(QPoint((width() - scaled.width()) / 2, (height() - scaled.height()) / 2), scaled);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        painter.drawImage(target, m_image);
-    }
-
-private:
-    QImage m_image;
-    QString m_errorText;
-};
-
 } // namespace
+
+bool ViewerWindow::isImagePath(const QString& path)
+{
+    return looksLikeImage(path);
+}
 
 ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     : QMainWindow(parent)
@@ -271,7 +225,6 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_modeCombo->addItem(tr("Hex"), static_cast<int>(Mode::Hex));
     m_modeCombo->addItem(tr("Image"), static_cast<int>(Mode::Image));
     m_modeCombo->addItem(tr("PE"), static_cast<int>(Mode::Pe));
-    m_modeCombo->addItem(tr("PDF"), static_cast<int>(Mode::Pdf));
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
@@ -301,6 +254,27 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     connect(m_saveImageAction, &QAction::triggered, this, [this] { saveWithConfirmation(); });
     m_saveImageAction->setEnabled(false);
     toolbar->addAction(m_saveImageAction);
+
+    toolbar->addSeparator();
+    const auto addViewAction = [this, toolbar](const QString& text) {
+        auto* action = new QAction(text, this);
+        action->setEnabled(false);
+        toolbar->addAction(action);
+        m_imageViewActions.append(action);
+        return action;
+    };
+    auto* fitAction = addViewAction(tr("Fit to Window"));
+    connect(fitAction, &QAction::triggered, this, [this] { m_imageView->zoomFit(); });
+    auto* actualAction = addViewAction(tr("Actual Size"));
+    connect(actualAction, &QAction::triggered, this, [this] { m_imageView->zoomActual(); });
+    m_slideshowAction = addViewAction(tr("Slideshow"));
+    m_slideshowAction->setCheckable(true);
+    connect(m_slideshowAction, &QAction::toggled, this, [this](bool checked) { setSlideshow(checked); });
+    auto* fullscreenAction = addViewAction(tr("Fullscreen"));
+    fullscreenAction->setCheckable(true);
+    connect(fullscreenAction, &QAction::toggled, this, [this](bool checked) { toggleFullscreen(checked); });
+    m_saveAsImageAction = addViewAction(tr("Save As..."));
+    connect(m_saveAsImageAction, &QAction::triggered, this, [this] { saveImageAs(); });
 
     m_text = new QPlainTextEdit(this);
     m_text->setReadOnly(true);
@@ -358,39 +332,73 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_hexEditor = new HexEditorView(this);
     connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool) { refreshSaveState(); });
     connect(m_hexEditor, &HexEditorView::saveRequested, this, [this] { saveWithConfirmation(); });
-    m_imagePage = new ImagePage(this);
 
-    // PDF page (added last, so Mode::Pdf == 4): PDFs are rendered by the
-    // external previewer, not here. The page always renders (even with no
-    // previewer installed); the button stays enabled and reports the
-    // problem on the status label when no previewer can be reached. The
-    // raw bytes remain reachable via the Text/Hex pages.
-    m_pdfPage = new QWidget(this);
-    auto* pdfLayout = new QVBoxLayout(m_pdfPage);
-    auto* pdfLabel = new QLabel(
-        tr("This file is a PDF. PDFs are rendered by the external previewer (qlite/QuickLook), "
-           "not by the built-in viewer. Use the button below to open it there, or pick Text or Hex "
-           "above to inspect the raw bytes."),
-        m_pdfPage);
-    pdfLabel->setAlignment(Qt::AlignCenter);
-    pdfLabel->setWordWrap(true);
-    pdfLayout->addStretch(1);
-    pdfLayout->addWidget(pdfLabel);
-    auto* pdfOpenButton = new QPushButton(tr("Open in External Previewer"), m_pdfPage);
-    connect(pdfOpenButton, &QPushButton::clicked, this, [this] { openPdfInExternalPreviewer(); });
-    pdfLayout->addWidget(pdfOpenButton, 0, Qt::AlignHCenter);
-    m_pdfStatusLabel = new QLabel(m_pdfPage);
-    m_pdfStatusLabel->setAlignment(Qt::AlignCenter);
-    m_pdfStatusLabel->setWordWrap(true);
-    pdfLayout->addWidget(m_pdfStatusLabel);
-    pdfLayout->addStretch(1);
+    m_imagePage = new QWidget(this);
+    auto* imageLayout = new QVBoxLayout(m_imagePage);
+    imageLayout->setContentsMargins(0, 0, 0, 0);
+    imageLayout->setSpacing(0);
+    m_imageView = new ImageViewerWidget(m_imagePage);
+    imageLayout->addWidget(m_imageView, 1);
+    m_imageInfoLabel = new QLabel(m_imagePage);
+    m_imageInfoLabel->setWordWrap(true);
+    m_imageInfoLabel->setContentsMargins(6, 2, 6, 2);
+    imageLayout->addWidget(m_imageInfoLabel);
+
+    m_imageService = new ImageDecodeService(this);
+    m_imageService->setCacheBudgetMb(
+        Settings::instance().value(QStringLiteral("viewer/cacheMb"), 256).toInt());
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("viewer/cacheMb"))
+        {
+            m_imageService->setCacheBudgetMb(
+                Settings::instance().value(key, 256).toInt());
+        }
+    });
+    connect(m_imageView, &ImageViewerWidget::transformModifiedChanged, this, [this](bool modified) {
+        m_imageModified = modified;
+        refreshImageEditState();
+        refreshSaveState();
+    });
+    connect(m_imageView, &ImageViewerWidget::frameStepRequested, this, [this](int delta) {
+        const int nextFrame = std::clamp(m_currentFrame + delta, 0, qMax(0, m_frameCount - 1));
+        if (nextFrame != m_currentFrame)
+        {
+            m_currentFrame = nextFrame;
+            startImageDecode(true);
+        }
+    });
+    connect(m_imageView, &ImageViewerWidget::pixelPicked, this,
+            [this](const QColor& color, const QPointF& position) {
+                statusBar()->showMessage(
+                    tr("RGB %1 %2 %3 at %4,%5")
+                        .arg(color.red())
+                        .arg(color.green())
+                        .arg(color.blue())
+                        .arg(qRound(position.x()))
+                        .arg(qRound(position.y())),
+                    5000);
+            });
+
+    m_slideshowTimer = new QTimer(this);
+    m_slideshowTimer->setInterval(
+        qMax(1, Settings::instance().value(QStringLiteral("viewer/slideshowIntervalSec"), 3).toInt()) * 1000);
+    connect(m_slideshowTimer, &QTimer::timeout, this, [this] {
+        if (m_imageModified)
+        {
+            setSlideshow(false);
+            return;
+        }
+        if (!m_navigationPaths.isEmpty())
+        {
+            navigateToIndex((m_navigationIndex + 1) % m_navigationPaths.size());
+        }
+    });
 
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(m_text);
     m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
     m_stack->addWidget(m_pePage);
-    m_stack->addWidget(m_pdfPage);
     setCentralWidget(m_stack);
 
     // F3 / Ctrl+Q close this viewer itself (closeEvent() still guards any
@@ -403,24 +411,89 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     closeOnF3->setContext(Qt::WidgetWithChildrenShortcut);
     connect(closeOnF3, &QShortcut::activated, this, [this] { close(); });
 
+    // Folder navigation in Image mode (enabled by setMode()). Space is
+    // intentionally not bound: it is the panel-side preview toggle.
+    const auto addNavigationShortcut = [this](const QKeySequence& sequence, auto&& slot) {
+        auto* shortcut = new QShortcut(sequence, this);
+        shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        shortcut->setEnabled(false);
+        connect(shortcut, &QShortcut::activated, this, slot);
+        m_navigationShortcuts.append(shortcut);
+        return shortcut;
+    };
+    addNavigationShortcut(QKeySequence(Qt::Key_Right), [this] { navigateNext(); });
+    addNavigationShortcut(QKeySequence(Qt::Key_PageDown), [this] { navigateNext(); });
+    addNavigationShortcut(QKeySequence(Qt::Key_Left), [this] { navigatePrevious(); });
+    addNavigationShortcut(QKeySequence(Qt::Key_PageUp), [this] { navigatePrevious(); });
+    addNavigationShortcut(QKeySequence(Qt::Key_Home), [this] { navigateToIndex(0); });
+    addNavigationShortcut(QKeySequence(Qt::Key_End), [this] {
+        navigateToIndex(static_cast<int>(m_navigationPaths.size()) - 1);
+    });
+
     load();
 }
 
 void ViewerWindow::load()
 {
+    const quint64 generation = ++m_loadGeneration;
+    m_peAnalysisDone = false;
     auto* watcher = new QFutureWatcher<LoadResult>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
         const LoadResult result = watcher->result();
         watcher->deleteLater();
+        if (generation != m_loadGeneration)
+        {
+            return; // superseded by a newer load()/navigation
+        }
         if (!result)
         {
             m_text->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
             applyPeSections({{QStringLiteral("Headers"), tr("Not a PE file.")}},
                             tr("Could not read file:\n%1").arg(result.error()));
+            m_peAnalysisDone = true;
             setMode(Mode::Text);
             return;
         }
-        applyContent(result->content, result->peSections, result->infoReport);
+        applyContent(result->content, result->peSections, result->infoReport, result->analysisSkipped);
+    });
+    watcher->setFuture(QtConcurrent::run([path = m_path]() -> LoadResult {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+        {
+            return std::unexpected(file.errorString());
+        }
+        QByteArray content = file.read(maxFileBytes);
+        // Images and PDFs display without waiting for the PE analysis
+        // (signature + four full-file hash passes); the PE page fills
+        // lazily via ensurePeAnalysis() when the user opens it.
+        if (looksLikeImage(path) || looksLikePdf(path, content))
+        {
+            LoadedFile loaded;
+            loaded.content = std::move(content);
+            loaded.analysisSkipped = true;
+            return loaded;
+        }
+        return analyzeFile(path, std::move(content));
+    }));
+}
+
+void ViewerWindow::ensurePeAnalysis()
+{
+    if (m_peAnalysisDone)
+    {
+        return;
+    }
+    m_peAnalysisDone = true; // prevents duplicate triggers; filled below
+    const quint64 generation = m_loadGeneration;
+    auto* watcher = new QFutureWatcher<LoadResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+        const LoadResult result = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_loadGeneration || !result)
+        {
+            return;
+        }
+        applyPeSections(result->peSections, result->infoReport);
     });
     watcher->setFuture(QtConcurrent::run([path = m_path]() -> LoadResult {
         QFile file(path);
@@ -473,17 +546,32 @@ void ViewerWindow::applyPeSections(const QList<QPair<QString, QString>>& peSecti
 }
 
 void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QString, QString>>& peSections,
-                                const QString& infoReport)
+                                const QString& infoReport, bool analysisSkipped)
 {
-    // Fill the PE page (including its Info sub-tab) unconditionally (before
-    // the mode decisions below, which may return early for images). The
-    // current mode is not forced: the automatic Text/Hex/Image choice below
-    // still decides, and PE is reached by selecting it in the combo.
-    applyPeSections(peSections, infoReport);
+    // Fill the PE page (including its Info sub-tab) when analysis ran;
+    // for images/PDFs it was skipped at load time and fills lazily via
+    // ensurePeAnalysis() when the user opens the PE page.
+    m_peAnalysisDone = !analysisSkipped;
+    if (analysisSkipped)
+    {
+        applyPeSections({}, tr("Loading..."));
+    }
+    else
+    {
+        applyPeSections(peSections, infoReport);
+    }
 
-    m_imageData = QImage();
+    if (m_imageView != nullptr)
+    {
+        m_imageView->clearImage();
+    }
+    m_imageError.clear();
     m_imageModified = false;
     refreshImageEditState();
+    if (m_imageInfoLabel != nullptr)
+    {
+        m_imageInfoLabel->clear();
+    }
 
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated
@@ -492,53 +580,31 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     m_hexEditor->setReadOnly(truncated);
     m_saveButton->setEnabled(false);
 
-    // PDFs delegate to the external previewer. Detect them before the
-    // image/text decisions below (extension or "%PDF-" magic); the hex
-    // data above (and the text buffer below) is still filled so the raw
-    // bytes stay inspectable via the combo.
+    // PDFs are not rendered internally: they skip the image attempt
+    // and fall through to the raw Text/Hex views below (read-only).
     const bool isPdf = looksLikePdf(m_path, content);
 
-    // Images open in Image mode: try by extension, and also by content for
-    // misnamed/extensionless files. When Qt has no plugin for the format,
-    // fall back to the Windows Imaging Component decoders.
+    // Images decode asynchronously off the UI thread (ImageDecodeService:
+    // QImageReader scaled decode -> WIC -> shell thumbnail). The mode
+    // decision lands in onImageDecoded(): success shows Image, failure
+    // for a known image extension shows the error page, failure for a
+    // merely binary-looking file falls through to Text/Hex below.
     const bool binaryContent = !looksLikeText(content);
-    bool imageLoaded = false;
     if (!isPdf && (looksLikeImage(m_path) || binaryContent))
     {
-        QImage image;
-        if (!image.loadFromData(content))
-        {
-            image = win::decodeImageWithWic(content);
-        }
-        if (!image.isNull())
-        {
-            m_imageData = image;
-            m_imageError.clear();
-            // m_imagePage is the ImagePage created in the constructor.
-            auto* page = static_cast<ImagePage*>(m_imagePage);
-            page->setErrorText(QString{});
-            page->setImage(image);
-            imageLoaded = true;
-            refreshImageEditState();
-        }
-    }
-    if (imageLoaded)
-    {
-        setMode(Mode::Image);
-        return;
-    }
-    if (!isPdf && looksLikeImage(m_path))
-    {
-        // The extension promises an image but no decoder accepted it: show
-        // the Image page with an explanation instead of silently landing
-        // in Hex (the bytes remain one click away in Hex mode).
-        m_imageError = tr("Could not decode this image (unsupported format or missing codec):\n%1")
-                           .arg(QDir::toNativeSeparators(m_path));
-        static_cast<ImagePage*>(m_imagePage)->setErrorText(m_imageError);
-        setMode(Mode::Image);
+        m_pendingContent = content;
+        m_pendingIsPdf = isPdf;
+        m_pendingTruncated = truncated;
+        m_currentFrame = 0;
+        startImageDecode(false);
         return;
     }
 
+    applyTextOrHex(content, isPdf, truncated);
+}
+
+void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated)
+{
     if (looksLikeText(content))
     {
         const QByteArray textData = content.size() > maxTextBytes ? content.first(maxTextBytes) : content;
@@ -563,18 +629,7 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
         m_textEditable = !isPdf && !truncated && content.size() <= maxTextBytes;
         m_text->setReadOnly(!m_textEditable);
         refreshSaveState();
-        if (isPdf)
-        {
-            enterPdfMode();
-        }
-        else
-        {
-            setMode(Mode::Text);
-        }
-    }
-    else if (isPdf)
-    {
-        enterPdfMode();
+        setMode(Mode::Text);
     }
     else
     {
@@ -582,14 +637,242 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     }
 }
 
+void ViewerWindow::startImageDecode(bool keepViewState)
+{
+    m_imageKeepViewState = keepViewState;
+    if (m_imageView != nullptr && !m_imageView->hasImage())
+    {
+        m_imageView->setErrorText(tr("Loading image..."));
+    }
+    QSize hint(4096, 4096);
+    if (m_imageView != nullptr && m_imageView->width() > 0 && m_imageView->height() > 0)
+    {
+        const qreal dpr = m_imageView->devicePixelRatioF();
+        hint = QSize(qBound(1024, qRound(m_imageView->width() * 2 * dpr), 8192),
+                     qBound(1024, qRound(m_imageView->height() * 2 * dpr), 8192));
+    }
+    m_imageService->load(m_path, hint, m_currentFrame, [this](const ImageDecodeResult& result) {
+        onImageDecoded(result, m_pendingContent, m_pendingIsPdf, m_pendingTruncated);
+    });
+}
+
+void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteArray& fallbackContent,
+                                  bool fallbackIsPdf, bool fallbackTruncated)
+{
+    if (!result.ok)
+    {
+        m_imageError = tr("Could not decode this image (unsupported format or missing codec):\n%1")
+                           .arg(QDir::toNativeSeparators(m_path));
+        if (looksLikeImage(m_path))
+        {
+            // The extension promises an image but no decoder accepted it:
+            // show the Image page with an explanation instead of silently
+            // landing in Hex (the bytes remain one click away in Hex).
+            if (m_imageView != nullptr)
+            {
+                m_imageView->setErrorText(m_imageError);
+            }
+            refreshImageEditState();
+            setMode(Mode::Image);
+            return;
+        }
+        applyTextOrHex(fallbackContent, fallbackIsPdf, fallbackTruncated);
+        return;
+    }
+
+    bool animated = false;
+    if (m_currentFrame == 0 && result.frameCount > 1 && !result.fromShellThumbnail)
+    {
+        animated = m_imageView->setAnimatedFile(m_path);
+    }
+    if (!animated)
+    {
+        m_imageView->setImage(result.image, m_imageKeepViewState);
+    }
+    m_frameCount = animated ? m_imageView->frameCount() : qMax(1, result.frameCount);
+    m_imageError.clear();
+    updateImageInfo(result);
+    refreshImageEditState();
+    setMode(Mode::Image);
+    prefetchNeighbors();
+}
+
+void ViewerWindow::updateImageInfo(const ImageDecodeResult& result)
+{
+    if (m_imageInfoLabel == nullptr)
+    {
+        return;
+    }
+    const QSize shownSize = result.sourceSize.isValid() ? result.sourceSize : result.image.size();
+    QStringList parts;
+    parts.append(tr("%1 × %2").arg(shownSize.width()).arg(shownSize.height()));
+    if (!result.format.isEmpty())
+    {
+        parts.append(result.format.toUpper());
+    }
+    if (result.fromShellThumbnail)
+    {
+        parts.append(tr("thumbnail preview"));
+    }
+    const qint64 fileBytes = QFileInfo(m_path).size();
+    if (fileBytes > 0)
+    {
+        parts.append(tr("%1").arg(QLocale().formattedDataSize(fileBytes)));
+    }
+    if (m_frameCount > 1)
+    {
+        parts.append(tr("Frame %1/%2").arg(m_currentFrame + 1).arg(m_frameCount));
+    }
+    m_imageInfoLabel->setText(parts.join(QStringLiteral(" · ")));
+}
+
+void ViewerWindow::prefetchNeighbors()
+{
+    if (m_navigationPaths.isEmpty() || m_imageService == nullptr)
+    {
+        return;
+    }
+    const QSize hint(4096, 4096);
+    if (m_navigationIndex > 0)
+    {
+        m_imageService->prefetch(m_navigationPaths.at(m_navigationIndex - 1), hint);
+    }
+    if (m_navigationIndex >= 0 && m_navigationIndex + 1 < m_navigationPaths.size())
+    {
+        m_imageService->prefetch(m_navigationPaths.at(m_navigationIndex + 1), hint);
+    }
+}
+
+void ViewerWindow::setNavigationContext(const QStringList& imagePaths, int index)
+{
+    m_navigationPaths = imagePaths;
+    m_navigationIndex = index;
+    if (m_navigationIndex < 0)
+    {
+        m_navigationIndex = m_navigationPaths.indexOf(m_path);
+    }
+}
+
+void ViewerWindow::setPath(const QString& path)
+{
+    if (path.isEmpty() || path == m_path || m_imageModified)
+    {
+        return;
+    }
+    m_path = path;
+    m_navigationIndex = m_navigationPaths.indexOf(path);
+    m_currentFrame = 0;
+    setWindowTitle(QDir::toNativeSeparators(m_path));
+    load();
+}
+
+void ViewerWindow::navigateNext()
+{
+    navigateToIndex(m_navigationIndex + 1);
+}
+
+void ViewerWindow::navigatePrevious()
+{
+    navigateToIndex(m_navigationIndex - 1);
+}
+
+void ViewerWindow::navigateToIndex(int index)
+{
+    if (index < 0 || index >= m_navigationPaths.size() || index == m_navigationIndex)
+    {
+        return;
+    }
+    if (!confirmDiscardChanges())
+    {
+        return;
+    }
+    m_navigationIndex = index;
+    m_path = m_navigationPaths.at(index);
+    m_currentFrame = 0;
+    setWindowTitle(QDir::toNativeSeparators(m_path));
+    load();
+}
+
+bool ViewerWindow::confirmDiscardChanges()
+{
+    const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly();
+    if (!hexModified && !isTextModified() && !m_imageModified)
+    {
+        return true;
+    }
+    return QMessageBox::question(this, tr("Discard changes"),
+                                 tr("Unsaved changes will be lost. Continue?"),
+                                 QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel)
+           == QMessageBox::Discard;
+}
+
+void ViewerWindow::setSlideshow(bool enabled)
+{
+    if (m_slideshowAction != nullptr && m_slideshowAction->isChecked() != enabled)
+    {
+        m_slideshowAction->setChecked(enabled);
+    }
+    if (enabled)
+    {
+        m_slideshowTimer->start();
+    }
+    else
+    {
+        m_slideshowTimer->stop();
+    }
+}
+
+void ViewerWindow::toggleFullscreen(bool enabled)
+{
+    m_fullscreen = enabled;
+    if (enabled)
+    {
+        showFullScreen();
+    }
+    else
+    {
+        showNormal();
+    }
+}
+
+void ViewerWindow::saveImageAs()
+{
+    if (m_imageView == nullptr || !m_imageView->hasImage())
+    {
+        return;
+    }
+    const QString selected = QFileDialog::getSaveFileName(
+        this, tr("Save Image As"), QFileInfo(m_path).absolutePath() + QStringLiteral("/") +
+                                       QFileInfo(m_path).completeBaseName(),
+        tr("PNG Image (*.png);;JPEG Image (*.jpg);;BMP Image (*.bmp);;WebP Image (*.webp);;TIFF Image "
+           "(*.tiff)"));
+    if (selected.isEmpty())
+    {
+        return;
+    }
+    if (!m_imageView->transformedImage().save(selected))
+    {
+        QMessageBox::warning(this, tr("Save Image As"),
+                             tr("Could not write %1 (unsupported format or write failure).")
+                                 .arg(QDir::toNativeSeparators(selected)));
+    }
+}
+
 void ViewerWindow::setMode(Mode mode)
 {
-    if (mode == Mode::Image && m_imageData.isNull())
+    if (mode == Mode::Image && (m_imageView == nullptr || !m_imageView->hasImage()))
     {
         // Stay on the Image page and explain there instead of bouncing to
         // Hex (which made the tab look broken).
-        static_cast<ImagePage*>(m_imagePage)->setErrorText(
-            m_imageError.isEmpty() ? tr("No decodable image data.") : m_imageError);
+        if (m_imageView != nullptr)
+        {
+            m_imageView->setErrorText(
+                m_imageError.isEmpty() ? tr("No decodable image data.") : m_imageError);
+        }
+    }
+    if (mode == Mode::Pe)
+    {
+        ensurePeAnalysis();
     }
     m_stack->setCurrentIndex(static_cast<int>(mode));
     const int comboIndex = m_modeCombo->findData(static_cast<int>(mode));
@@ -598,39 +881,14 @@ void ViewerWindow::setMode(Mode mode)
         const QSignalBlocker blocker(m_modeCombo);
         m_modeCombo->setCurrentIndex(comboIndex);
     }
-}
-
-void ViewerWindow::enterPdfMode()
-{
-    const bool available = externalPreviewerAvailable();
-    if (m_pdfStatusLabel != nullptr)
+    const bool navigationEnabled = mode == Mode::Image && !m_navigationPaths.isEmpty();
+    for (QShortcut* shortcut : m_navigationShortcuts)
     {
-        m_pdfStatusLabel->setText(available ? QString{}
-                                            : tr("No external previewer found (install qlite/QuickLook or set "
-                                                 "the preview command)"));
+        shortcut->setEnabled(navigationEnabled);
     }
-    if (available)
+    if (mode != Mode::Image && m_slideshowTimer != nullptr && m_slideshowTimer->isActive())
     {
-        // Follow the file in an already-open external preview (the Switch
-        // message is a no-op for the receiver when nothing is previewing),
-        // mirroring PanelWidget's selection-following behaviour.
-        ExternalPreviewer::switchViaRunningInstance(QDir::cleanPath(m_path));
-    }
-    setMode(Mode::Pdf);
-}
-
-void ViewerWindow::openPdfInExternalPreviewer()
-{
-    // Same show API as PanelWidget::previewCurrent(): preview() asks the
-    // running qlite/QuickLook instance first and otherwise launches the
-    // configured previewer. The button stays enabled when nothing is
-    // available; the status label then explains what to install/set.
-    const bool shown = externalPreviewerAvailable() && ExternalPreviewer::preview(QDir::cleanPath(m_path));
-    if (m_pdfStatusLabel != nullptr)
-    {
-        m_pdfStatusLabel->setText(shown ? QString{}
-                                        : tr("No external previewer found (install qlite/QuickLook or set the "
-                                             "preview command)"));
+        setSlideshow(false);
     }
 }
 
@@ -707,8 +965,12 @@ std::optional<QString> ViewerWindow::saveTextBuffer()
 
 void ViewerWindow::refreshImageEditState()
 {
-    const bool hasImage = !m_imageData.isNull();
+    const bool hasImage = m_imageView != nullptr && m_imageView->hasImage();
     for (QAction* action : m_imageTransformActions)
+    {
+        action->setEnabled(hasImage);
+    }
+    for (QAction* action : m_imageViewActions)
     {
         action->setEnabled(hasImage);
     }
@@ -720,44 +982,35 @@ void ViewerWindow::refreshImageEditState()
 
 void ViewerWindow::transformImage(int kind)
 {
-    if (m_imageData.isNull())
+    if (m_imageView == nullptr || !m_imageView->hasImage())
     {
         return;
     }
-    QImage transformed;
     switch (kind)
     {
     case 0:
-        transformed = m_imageData.transformed(QTransform().rotate(90));
+        m_imageView->rotateClockwise();
         break;
     case 1:
-        transformed = m_imageData.transformed(QTransform().rotate(270));
+        m_imageView->rotateCounterClockwise();
         break;
     case 2:
-        transformed = m_imageData.mirrored(true, false);
+        m_imageView->flipHorizontal();
         break;
     default:
-        transformed = m_imageData.mirrored(false, true);
+        m_imageView->flipVertical();
         break;
     }
-    if (transformed.isNull())
-    {
-        return;
-    }
-    m_imageData = transformed;
-    m_imageModified = true;
-    static_cast<ImagePage*>(m_imagePage)->setImage(m_imageData);
-    refreshImageEditState();
-    refreshSaveState();
+    // transformModifiedChanged drives m_imageModified/refresh states.
 }
 
 std::optional<QString> ViewerWindow::saveImageBuffer()
 {
-    if (m_imageData.isNull())
+    if (m_imageView == nullptr || !m_imageView->hasImage())
     {
         return tr("No image to save.");
     }
-    if (!m_imageData.save(toWin32Path(m_path)))
+    if (!m_imageView->transformedImage().save(toWin32Path(m_path)))
     {
         return tr("Could not write %1 (unsupported format or write failure).").arg(QDir::toNativeSeparators(m_path));
     }
@@ -771,7 +1024,7 @@ bool ViewerWindow::saveWithConfirmation()
 {
     const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified();
     const bool textModified = isTextModified();
-    const bool imageModified = m_imageModified && !m_imageData.isNull();
+    const bool imageModified = m_imageModified && m_imageView != nullptr && m_imageView->hasImage();
     if (!hexModified && !textModified && !imageModified)
     {
         return true;

@@ -34,12 +34,14 @@
 #include <QLocale>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QShowEvent>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QStyle>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -47,6 +49,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 namespace fc {
 namespace {
@@ -241,6 +244,23 @@ bool pinnedContains(const QStringList& pinned, const QString& path)
     });
 }
 
+QTreeWidgetItem* findItemByPath(QTreeWidgetItem* parent, const QString& path)
+{
+    for (int i = 0; i < parent->childCount(); ++i)
+    {
+        QTreeWidgetItem* child = parent->child(i);
+        if (child->data(0, pathRole).toString() == path)
+        {
+            return child;
+        }
+        if (QTreeWidgetItem* found = findItemByPath(child, path))
+        {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
@@ -274,7 +294,6 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
         header->addWidget(button);
         connect(button, &QPushButton::clicked, this, [this, mode] {
             Settings::instance().setValue(QStringLiteral("places/mode"), QString::fromLatin1(mode));
-            applyMode();
         });
         return button;
     };
@@ -359,28 +378,45 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     });
     connect(m_tree, &QTreeWidget::customContextMenuRequested, this,
             &QuickAccessPanel::showContextMenu);
+    m_iconRefreshTimer = new QTimer(this);
+    m_iconRefreshTimer->setSingleShot(true);
+    m_iconRefreshTimer->setInterval(30);
+    connect(m_iconRefreshTimer, &QTimer::timeout, this, &QuickAccessPanel::refreshIcons);
     if (m_icons != nullptr)
     {
-        connect(m_icons, &IconService::iconReady, this, [this] { refreshIcons(); });
+        connect(m_icons, &IconService::iconReady, this, [this] {
+            if (m_iconRefreshTimer != nullptr)
+            {
+                m_iconRefreshTimer->start();
+            }
+        });
     }
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
-        if (key == QLatin1String(settingsKey::navigationBookmarks)
-            || key == QLatin1String(pinnedFilesKey)
-            || key == QStringLiteral("virtual/smartFolders") || key == QStringLiteral("virtual/collections")
-            || key == QStringLiteral("network/connections"))
+        if (key == QStringLiteral("places/mode"))
         {
-            refresh();
+            applyMode();
+        }
+        else if (key == QStringLiteral("places/density") || key == QStringLiteral("places/indentation"))
+        {
+            applyDensity();
         }
         else if (key == QStringLiteral("view/placesFontZoom"))
         {
             const QVariant stored = Settings::instance().value(key);
             setZoomPercent(stored.isValid() ? stored.toInt() : 100);
         }
-        else if (key.startsWith(QStringLiteral("places/")))
+        else if (key == QLatin1String(settingsKey::navigationBookmarks)
+                 || key == QLatin1String(pinnedFilesKey)
+                 || key == QStringLiteral("virtual/smartFolders")
+                 || key == QStringLiteral("virtual/collections")
+                 || key == QStringLiteral("network/connections")
+                 || key.startsWith(QStringLiteral("places/")))
         {
-            applyDensity();
-            applyMode();
-            refresh();
+            m_placesDirty = true;
+            if (isVisible())
+            {
+                refresh();
+            }
         }
     });
 
@@ -428,6 +464,11 @@ void QuickAccessPanel::applyMode()
     }
     const QString mode =
         Settings::instance().value(QStringLiteral("places/mode"), QStringLiteral("places")).toString();
+    if (mode == m_appliedMode)
+    {
+        return;
+    }
+    m_appliedMode = mode;
     const bool both = mode == QStringLiteral("both");
     const bool treeOnly = mode == QStringLiteral("tree");
 
@@ -472,6 +513,21 @@ void QuickAccessPanel::applyDensity()
     }
     m_tree->setIndentation(indentation);
     m_tree->setUniformRowHeights(density == QStringLiteral("comfortable"));
+    // Row size hints are baked per item at populate time; refresh them
+    // in place so a density change applies without a full rebuild.
+    const int rowHeight = densityRowHeight();
+    const QSize hint = rowHeight > 0 ? QSize(0, rowHeight) : QSize();
+    const std::function<void(QTreeWidgetItem*)> applyHint = [&applyHint, &hint](QTreeWidgetItem* item) {
+        item->setSizeHint(0, hint);
+        for (int i = 0; i < item->childCount(); ++i)
+        {
+            applyHint(item->child(i));
+        }
+    };
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
+    {
+        applyHint(m_tree->topLevelItem(i));
+    }
 }
 
 void QuickAccessPanel::setActiveDirectory(const QString& path)
@@ -512,10 +568,19 @@ void QuickAccessPanel::refreshIcons()
             const QFileInfo info(path);
             const QPixmap pixmap =
                 m_icons->iconFor(info.dir().path(), info.fileName(), info.isDir(), px, dpr);
-            if (!pixmap.isNull())
+            if (pixmap.isNull())
             {
-                item->setIcon(0, QIcon(pixmap));
+                continue; // shell icon not loaded yet; the standard icon stays
             }
+            // Skip only when the item already shows this exact pixmap.
+            // Freshly rebuilt items carry a standard style icon, so a
+            // plain "icon already set" test would keep them from ever
+            // being upgraded to the shell icon.
+            if (item->icon(0).pixmap(QSize(px, px), dpr).handle() == pixmap.handle())
+            {
+                continue;
+            }
+            item->setIcon(0, QIcon(pixmap));
         }
     }
 }
@@ -523,16 +588,34 @@ void QuickAccessPanel::refreshIcons()
 void QuickAccessPanel::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
-    refresh();
+    if (m_placesDirty)
+    {
+        refresh();
+    }
 }
 
 void QuickAccessPanel::refreshPlaces()
 {
+    m_volumesCacheValid = false;
+    m_mtpCacheValid = false;
+    m_placesDirty = true;
     refresh();
 }
 
 void QuickAccessPanel::refresh()
 {
+    m_placesDirty = false;
+    QString selectedPath;
+    int scrollValue = 0;
+    if (m_tree->currentItem() != nullptr)
+    {
+        selectedPath = m_tree->currentItem()->data(0, pathRole).toString();
+    }
+    if (m_tree->verticalScrollBar() != nullptr)
+    {
+        scrollValue = m_tree->verticalScrollBar()->value();
+    }
+    m_tree->setUpdatesEnabled(false);
     m_tree->clear();
     if (sectionVisible("quickAccess"))
     {
@@ -576,6 +659,32 @@ void QuickAccessPanel::refresh()
         }
     }
     m_tree->expandAll();
+    QTreeWidgetItem* restored = nullptr;
+    if (!selectedPath.isEmpty())
+    {
+        for (int i = 0; i < m_tree->topLevelItemCount() && restored == nullptr; ++i)
+        {
+            QTreeWidgetItem* topLevel = m_tree->topLevelItem(i);
+            if (topLevel->data(0, pathRole).toString() == selectedPath)
+            {
+                restored = topLevel;
+            }
+            else
+            {
+                restored = findItemByPath(topLevel, selectedPath);
+            }
+        }
+    }
+    if (restored != nullptr)
+    {
+        m_tree->setCurrentItem(restored);
+        m_tree->scrollToItem(restored, QAbstractItemView::EnsureVisible);
+    }
+    else if (m_tree->verticalScrollBar() != nullptr)
+    {
+        m_tree->verticalScrollBar()->setValue(scrollValue);
+    }
+    m_tree->setUpdatesEnabled(true);
     refreshIcons();
 }
 
@@ -624,13 +733,17 @@ void QuickAccessPanel::populateDrives()
     QTreeWidgetItem* group = addGroup(m_tree, tr("Drives"));
     const QIcon icon = style()->standardIcon(QStyle::SP_DriveHDIcon);
 
-    QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
-    std::sort(volumes.begin(), volumes.end(),
-              [](const QStorageInfo& left, const QStorageInfo& right) {
-                  return left.rootPath().compare(right.rootPath(), Qt::CaseInsensitive) < 0;
-              });
+    if (!m_volumesCacheValid)
+    {
+        m_volumesCache = QStorageInfo::mountedVolumes();
+        std::sort(m_volumesCache.begin(), m_volumesCache.end(),
+                  [](const QStorageInfo& left, const QStorageInfo& right) {
+                      return left.rootPath().compare(right.rootPath(), Qt::CaseInsensitive) < 0;
+                  });
+        m_volumesCacheValid = true;
+    }
 
-    for (const QStorageInfo& storage : volumes)
+    for (const QStorageInfo& storage : m_volumesCache)
     {
         if (!storage.isValid() || !storage.isReady())
         {
@@ -714,10 +827,14 @@ void QuickAccessPanel::populateRemote()
         addPathItem(group, path, labelForPath(path), networkIcon, ItemKind::Remote);
     }
 
-    const QStringList devices = win::mtpDeviceNames();
-    for (qsizetype index = 0; index < devices.size(); ++index)
+    if (!m_mtpCacheValid)
     {
-        addPathItem(group, QStringLiteral("mtp://%1/").arg(index), devices.at(index), networkIcon,
+        m_mtpNamesCache = win::mtpDeviceNames();
+        m_mtpCacheValid = true;
+    }
+    for (qsizetype index = 0; index < m_mtpNamesCache.size(); ++index)
+    {
+        addPathItem(group, QStringLiteral("mtp://%1/").arg(index), m_mtpNamesCache.at(index), networkIcon,
                     ItemKind::Remote);
     }
 

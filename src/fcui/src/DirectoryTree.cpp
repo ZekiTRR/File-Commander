@@ -1,6 +1,5 @@
 #include "fcui/DirectoryTree.h"
 
-#include "fccore/PathUtils.h"
 #include "fcui/DirectoryTreeModel.h"
 
 #include <QHeaderView>
@@ -42,12 +41,9 @@ void DirectoryTree::syncToPendingPath()
     {
         return;
     }
-    const QString root = rootPathOf(m_pendingPath);
-    if (m_root != root)
-    {
-        m_root = root;
-        m_model->setRootPath(root);
-    }
+    // Keeps every drive root and its loaded subtree; only a drive that has
+    // not been visited yet gets a new top-level root.
+    m_model->ensureRootForPath(m_pendingPath);
 
     const QModelIndex index = m_model->indexForPath(m_pendingPath);
     if (!index.isValid())

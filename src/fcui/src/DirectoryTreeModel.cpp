@@ -2,9 +2,14 @@
 
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
+#include "fccore/TimeUtils.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QApplication>
+#include <QBrush>
+#include <QColor>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -12,6 +17,7 @@
 #include <QtConcurrentRun>
 
 #include <algorithm>
+#include <cstdint>
 #include <expected>
 #include <vector>
 
@@ -25,6 +31,7 @@ struct DirectoryTreeModel::Node
     std::vector<std::unique_ptr<Node>> children;
     bool populated = false;
     bool loading = false;
+    std::int64_t creation = 0; // FILETIME ticks; 0 = unknown (drive roots)
 };
 
 namespace {
@@ -37,6 +44,54 @@ DirectoryTreeModel::DirectoryTreeModel(QObject* parent)
     : QAbstractItemModel(parent)
     , m_root(std::make_unique<Node>())
 {
+    reloadHighlightSettings();
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("view/highlightNewItems")
+            || key == QStringLiteral("view/highlightNewMaxAgeHours"))
+        {
+            reloadHighlightSettings();
+        }
+    });
+}
+
+void DirectoryTreeModel::reloadHighlightSettings()
+{
+    const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), false).toBool();
+    const int hours = std::clamp(
+        Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760);
+    const std::int64_t threshold =
+        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
+    if (enabled == m_highlightNewItems && threshold == m_highlightThresholdTicks)
+    {
+        return;
+    }
+    m_highlightNewItems = enabled;
+    m_highlightThresholdTicks = threshold;
+
+    // Rare user action: repaint every node so ForegroundRole picks the new
+    // setting up immediately.
+    std::vector<Node*> stack{m_root.get()};
+    while (!stack.empty())
+    {
+        Node* node = stack.back();
+        stack.pop_back();
+        if (node == nullptr)
+        {
+            continue;
+        }
+        if (node != m_root.get())
+        {
+            const QModelIndex nodeIndex = indexForNode(node);
+            if (nodeIndex.isValid())
+            {
+                emit dataChanged(nodeIndex, nodeIndex);
+            }
+        }
+        for (const auto& child : node->children)
+        {
+            stack.push_back(child.get());
+        }
+    }
 }
 
 DirectoryTreeModel::~DirectoryTreeModel()
@@ -44,24 +99,37 @@ DirectoryTreeModel::~DirectoryTreeModel()
     ++m_generation; // pending watchers become stale
 }
 
-void DirectoryTreeModel::setRootPath(const QString& path)
+void DirectoryTreeModel::ensureRootForPath(const QString& path)
 {
-    beginResetModel();
-    ++m_generation;
-    m_root = std::make_unique<Node>();
-    m_root->path = path;
-    m_root->name = path;
+    if (path.isEmpty())
+    {
+        return;
+    }
+    const QString rootPath = rootPathOf(path);
+    // Drive roots are never removed (only appended), so an existing root
+    // keeps its loaded subtree and the walk cache stays valid.
+    for (const auto& child : m_root->children)
+    {
+        if (QString::compare(child->path, rootPath, Qt::CaseInsensitive) == 0)
+        {
+            return;
+        }
+    }
 
     auto child = std::make_unique<Node>();
-    child->path = path;
-    child->name = QFileInfo(path).fileName();
+    child->path = rootPath;
+    child->name = QFileInfo(rootPath).fileName();
     if (child->name.isEmpty())
     {
-        child->name = QDir::toNativeSeparators(path);
+        child->name = QDir::toNativeSeparators(rootPath);
     }
     child->parent = m_root.get();
+    child->creation = 0;
+
+    const int row = static_cast<int>(m_root->children.size());
+    beginInsertRows({}, row, row);
     m_root->children.push_back(std::move(child));
-    endResetModel();
+    endInsertRows();
 }
 
 QString DirectoryTreeModel::rootPath() const
@@ -145,7 +213,21 @@ QVariant DirectoryTreeModel::data(const QModelIndex& index, int role) const
     case Qt::DisplayRole:
         return node->name;
     case Qt::DecorationRole:
-        return QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+        if (!m_folderIconLoaded)
+        {
+            m_folderIconLoaded = true;
+            if (QApplication::style() != nullptr)
+            {
+                m_folderIcon = QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+            }
+        }
+        return m_folderIcon;
+    case Qt::ForegroundRole:
+        if (m_highlightNewItems && node->creation > 0 && node->creation >= m_highlightThresholdTicks)
+        {
+            return QBrush(QColor(255, 0, 0));
+        }
+        return {};
     case Qt::UserRole:
         return node->path;
     default:
@@ -155,6 +237,10 @@ QVariant DirectoryTreeModel::data(const QModelIndex& index, int role) const
 
 bool DirectoryTreeModel::hasChildren(const QModelIndex& parent) const
 {
+    if (!parent.isValid())
+    {
+        return !m_root->children.empty();
+    }
     const Node* node = nodeFor(parent);
     if (!node->populated)
     {
@@ -165,12 +251,23 @@ bool DirectoryTreeModel::hasChildren(const QModelIndex& parent) const
 
 bool DirectoryTreeModel::canFetchMore(const QModelIndex& parent) const
 {
+    // The dummy root is never fetched: its children are the drive
+    // roots, added by ensureRootForPath(). Fetching it would replace
+    // them (deleting live root nodes other watchers point at).
+    if (!parent.isValid())
+    {
+        return false;
+    }
     const Node* node = nodeFor(parent);
     return !node->populated && !node->loading;
 }
 
 void DirectoryTreeModel::fetchMore(const QModelIndex& parent)
 {
+    if (!parent.isValid())
+    {
+        return;
+    }
     Node* node = nodeFor(parent);
     if (node == nullptr || node->populated || node->loading)
     {
@@ -181,17 +278,18 @@ void DirectoryTreeModel::fetchMore(const QModelIndex& parent)
     const quint64 generation = m_generation;
 
     auto* watcher = new QFutureWatcher<DirectoryResult>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path, generation] {
+    // Invariant: Node objects are heap-stable (owned via unique_ptr in the
+    // parent's children vector), are never removed individually and drive
+    // roots are only appended, and the model is never reset. So while the
+    // generation is unchanged the captured pointer stays valid; the
+    // generation check must run before it is dereferenced.
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, node, generation] {
         watcher->deleteLater();
         if (generation != m_generation)
         {
             return;
         }
-        Node* target = findNode(path);
-        if (target == nullptr)
-        {
-            return;
-        }
+        Node* target = node;
         target->loading = false;
         target->populated = true;
 
@@ -213,6 +311,7 @@ void DirectoryTreeModel::fetchMore(const QModelIndex& parent)
             child->name = (*result)->name(entry).toString();
             child->path = joinPath(target->path, child->name);
             child->parent = target;
+            child->creation = entry.times.creation;
             children.push_back(std::move(child));
         }
         std::ranges::sort(children, [](const auto& lhs, const auto& rhs) {
@@ -234,52 +333,71 @@ void DirectoryTreeModel::fetchMore(const QModelIndex& parent)
     watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
 }
 
-DirectoryTreeModel::Node* DirectoryTreeModel::findNode(const QString& path) const
-{
-    std::vector<Node*> stack{m_root.get()};
-    while (!stack.empty())
-    {
-        Node* node = stack.back();
-        stack.pop_back();
-        if (QString::compare(node->path, path, Qt::CaseInsensitive) == 0)
-        {
-            return node;
-        }
-        for (const auto& child : node->children)
-        {
-            stack.push_back(child.get());
-        }
-    }
-    return nullptr;
-}
-
 QModelIndex DirectoryTreeModel::indexForPath(const QString& path)
 {
-    if (m_root == nullptr || m_root->children.empty())
+    if (m_root == nullptr || m_root->children.empty() || path.isEmpty())
     {
         return {};
     }
     const QString normalized = QDir::cleanPath(QDir::fromNativeSeparators(path));
-    const QString root = m_root->children.front()->path;
-    if (!normalized.startsWith(root, Qt::CaseInsensitive))
+    const QString rootPath = rootPathOf(normalized);
+
+    int rootRow = -1;
+    for (int i = 0; i < static_cast<int>(m_root->children.size()); ++i)
+    {
+        if (QString::compare(m_root->children[static_cast<std::size_t>(i)]->path, rootPath, Qt::CaseInsensitive) == 0)
+        {
+            rootRow = i;
+            break;
+        }
+    }
+    if (rootRow < 0)
     {
         return {};
     }
 
-    QModelIndex current = index(0, 0, {});
-    const QStringList parts = normalized.mid(root.size()).split(u'/', Qt::SkipEmptyParts);
+    QModelIndex current = index(rootRow, 0, {});
+    QString remaining = normalized.size() >= rootPath.size() ? normalized.mid(rootPath.size()) : QString{};
+
+    // Continuation cache: when the previous walk resolved a prefix of this
+    // path, resume at that node instead of re-walking from the drive root on
+    // every rowsInserted retry. Separator-aware so "C:/foo" is not treated
+    // as a prefix of "C:/foobar".
+    if (m_walkCacheNode != nullptr && !m_walkCachePath.isEmpty() && normalized.size() >= m_walkCachePath.size()
+        && QString::compare(normalized.left(m_walkCachePath.size()), m_walkCachePath, Qt::CaseInsensitive) == 0
+        && (normalized.size() == m_walkCachePath.size() || m_walkCachePath.endsWith(u'/')
+            || normalized[m_walkCachePath.size()] == u'/'))
+    {
+        const QModelIndex cachedIndex = indexForNode(m_walkCacheNode);
+        if (cachedIndex.isValid())
+        {
+            current = cachedIndex;
+            remaining = normalized.mid(m_walkCachePath.size());
+        }
+        else
+        {
+            m_walkCacheNode = nullptr;
+            m_walkCachePath.clear();
+        }
+    }
+
+    const QStringList parts = remaining.split(u'/', Qt::SkipEmptyParts);
     for (const QString& part : parts)
     {
         if (!current.isValid())
         {
             return {};
         }
+        Node* node = nodeFor(current);
         if (canFetchMore(current))
         {
+            // Cache the deepest fetched prefix so the rowsInserted retry
+            // resumes here instead of starting over.
+            m_walkCachePath = node->path;
+            m_walkCacheNode = node;
             fetchMore(current); // asynchronous: the caller retries on rowsInserted
             return {};
         }
-        const Node* node = nodeFor(current);
         int row = -1;
         for (int i = 0; i < static_cast<int>(node->children.size()); ++i)
         {
@@ -291,9 +409,14 @@ QModelIndex DirectoryTreeModel::indexForPath(const QString& path)
         }
         if (row < 0)
         {
+            m_walkCachePath = node->path;
+            m_walkCacheNode = node;
             return {};
         }
         current = index(row, 0, current);
+        Node* childNode = nodeFor(current);
+        m_walkCachePath = childNode->path;
+        m_walkCacheNode = childNode;
     }
     return current;
 }

@@ -115,6 +115,8 @@ public slots:
 
 signals:
     void pathChanged(const QString& path, int itemCount);
+    // Emitted when the current row moves to another file (quick-view follow).
+    void currentFileChanged(const QString& path);
     // Emitted synchronously in navigate() before the async load finishes.
     void navigationStarted(const QString& path);
     void switchPanelRequested();

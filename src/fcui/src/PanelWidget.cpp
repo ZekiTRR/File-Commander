@@ -960,10 +960,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
     }
     m_model->setFileColorRules(FileColorsDialog::loadFromSettings());
-    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+    const auto applyHighlightNewItems = [this]() {
+        m_model->setHighlightNewItems(
+            Settings::instance().value(QStringLiteral("view/highlightNewItems"), false).toBool(),
+            Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt());
+    };
+    applyHighlightNewItems();
+    connect(&Settings::instance(), &Settings::changed, this, [this, applyHighlightNewItems](const QString& key) {
         if (key == QStringLiteral("view/fileColorsV1"))
         {
             m_model->setFileColorRules(FileColorsDialog::loadFromSettings());
+        }
+        else if (key == QStringLiteral("view/highlightNewItems")
+                 || key == QStringLiteral("view/highlightNewMaxAgeHours"))
+        {
+            applyHighlightNewItems();
         }
     });
 
@@ -1133,6 +1144,11 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     // Preview pane follows the current row in Preview mode.
     connect(m_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) {
+                if (const Entry* entry = current.isValid() ? m_model->entryAt(current) : nullptr;
+                    entry != nullptr && !entry->isDirectory())
+                {
+                    emit currentFileChanged(joinPath(m_currentPath, m_model->nameView(current).toString()));
+                }
                 if (m_currentViewMode == PreviewMode)
                 {
                     updatePreviewForIndex(current);

@@ -270,6 +270,19 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_paneCountCombo->addItem(tr("2 panels"), 2);
     m_paneCountCombo->addItem(tr("4 panels"), 4);
 
+    m_highlightNewItemsCheck =
+        new QCheckBox(tr("Highlight new items in red (panels and Places tree)"), this);
+    m_highlightNewItemsCheck->setToolTip(
+        tr("Items created within the period below are drawn in red"));
+    m_highlightNewMaxAgeSpin = new QSpinBox(this);
+    m_highlightNewMaxAgeSpin->setRange(1, 8760);
+    m_highlightNewMaxAgeSpin->setSuffix(tr(" h"));
+    m_highlightNewMaxAgeSpin->setToolTip(
+        tr("Items created within this many hours are highlighted as new"));
+    connect(m_highlightNewItemsCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_highlightNewMaxAgeSpin->setEnabled(checked);
+    });
+
     auto* panelsPage = new QWidget(this);
     auto* panelsForm = new QFormLayout(panelsPage);
     panelsForm->addRow(m_showHiddenCheck);
@@ -287,6 +300,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(tr("Panel icon size:"), m_iconSizeSpin);
     panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
     panelsForm->addRow(tr("Panel count:"), m_paneCountCombo);
+    panelsForm->addRow(m_highlightNewItemsCheck);
+    panelsForm->addRow(tr("New items max age:"), m_highlightNewMaxAgeSpin);
 
     m_searchUseIndexCheck = new QCheckBox(tr("Use file index by default"), this);
     auto* searchPage = new QWidget(this);
@@ -299,6 +314,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     m_previewCommandEdit = new QLineEdit(this);
     m_previewCommandEdit->setPlaceholderText(tr("e.g. C:\\Program Files\\QuickLook\\QuickLook.exe"));
+    m_viewerCacheSpin = new QSpinBox(this);
+    m_viewerCacheSpin->setRange(16, 2048);
+    m_viewerCacheSpin->setSuffix(tr(" MiB"));
+    m_viewerCacheSpin->setToolTip(tr("Memory budget for the image viewer decode cache"));
+    m_slideshowIntervalSpin = new QSpinBox(this);
+    m_slideshowIntervalSpin->setRange(1, 3600);
+    m_slideshowIntervalSpin->setSuffix(tr(" s"));
+    m_slideshowIntervalSpin->setToolTip(tr("Seconds between images in the viewer slideshow"));
     auto* browsePreviewButton = new QPushButton(tr("Browse..."), this);
     auto* detectPreviewButton = new QPushButton(tr("Detect"), this);
     auto* previewRow = new QHBoxLayout();
@@ -369,6 +392,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     previewForm->addRow(tr("The selected file is appended as one argument (Space previews)."), new QWidget(this));
     previewForm->addRow(tr("UnRAR executable:"), unrarRow);
     previewForm->addRow(tr("Used to open RAR archives when the built-in reader cannot."), new QWidget(this));
+    previewForm->addRow(tr("Image viewer cache:"), m_viewerCacheSpin);
+    previewForm->addRow(tr("Slideshow interval:"), m_slideshowIntervalSpin);
 
     connect(browsePreviewButton, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, tr("Select Previewer"), QString(),
@@ -1225,6 +1250,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     connectCombo(m_orientationCombo, QStringLiteral("layout/orientation"));
     connectCombo(m_paneCountCombo, QStringLiteral("layout/paneCount"));
+    connectCheck(m_highlightNewItemsCheck, QStringLiteral("view/highlightNewItems"));
+    connectSpin(m_highlightNewMaxAgeSpin, QStringLiteral("view/highlightNewMaxAgeHours"));
     connectCheck(m_searchUseIndexCheck, QStringLiteral("search/useIndex"));
     connect(m_previewCommandEdit, &QLineEdit::editingFinished, this, [this] {
         previewSetValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
@@ -1232,6 +1259,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_unrarPathEdit, &QLineEdit::editingFinished, this, [this] {
         previewSetValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     });
+    connectSpin(m_viewerCacheSpin, QStringLiteral("viewer/cacheMb"));
+    connectSpin(m_slideshowIntervalSpin, QStringLiteral("viewer/slideshowIntervalSec"));
     connectSpin(m_maxParallelSpin, QStringLiteral("operations/maxParallel"));
     connectSpin(m_retryCountSpin, QStringLiteral("operations/retryCount"));
     connectSpin(m_retryDelaySpin, QStringLiteral("operations/retryDelayMs"));
@@ -1633,7 +1662,9 @@ void SettingsDialog::load()
         QStringLiteral("places/density"), QStringLiteral("places/indentation"),
         QStringLiteral("places/recentCount"), QStringLiteral("places/showIcons"),
         QStringLiteral("places/mode"), QStringLiteral("places/customPlaces"),
-        QStringLiteral("view/placesFontZoom"),
+        QStringLiteral("view/placesFontZoom"), QStringLiteral("view/highlightNewItems"),
+        QStringLiteral("view/highlightNewMaxAgeHours"), QStringLiteral("viewer/cacheMb"),
+        QStringLiteral("viewer/slideshowIntervalSec"),
     };
     for (const QString& key : snapshotKeys)
     {
@@ -1694,6 +1725,11 @@ void SettingsDialog::load()
                     settings.value(QStringLiteral("layout/orientation"), static_cast<int>(Qt::Horizontal)).toInt());
     setComboBoxData(m_paneCountCombo,
                     settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
+    m_highlightNewItemsCheck->setChecked(
+        settings.value(QStringLiteral("view/highlightNewItems"), false).toBool());
+    m_highlightNewMaxAgeSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760));
+    m_highlightNewMaxAgeSpin->setEnabled(m_highlightNewItemsCheck->isChecked());
 
     m_searchUseIndexCheck->setChecked(settings.value(QStringLiteral("search/useIndex"), false).toBool());
 
@@ -1706,6 +1742,10 @@ void SettingsDialog::load()
 
     m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
     m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
+    m_viewerCacheSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("viewer/cacheMb"), 256).toInt(), 16, 2048));
+    m_slideshowIntervalSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("viewer/slideshowIntervalSec"), 3).toInt(), 1, 3600));
     setComboBoxData(m_driveBarCombo,
                     settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
     setComboBoxData(m_hotPathsBarCombo,
@@ -2403,6 +2443,8 @@ void SettingsDialog::save()
     }
     settings.setValue(QStringLiteral("layout/orientation"), m_orientationCombo->currentData().toInt());
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
+    settings.setValue(QStringLiteral("view/highlightNewItems"), m_highlightNewItemsCheck->isChecked());
+    settings.setValue(QStringLiteral("view/highlightNewMaxAgeHours"), m_highlightNewMaxAgeSpin->value());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbars/driveBar"), m_driveBarCombo->currentData().toString());
@@ -2413,6 +2455,8 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());
     settings.setValue(QStringLiteral("search/useIndex"), m_searchUseIndexCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
+    settings.setValue(QStringLiteral("viewer/cacheMb"), m_viewerCacheSpin->value());
+    settings.setValue(QStringLiteral("viewer/slideshowIntervalSec"), m_slideshowIntervalSpin->value());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());
     settings.setValue(QStringLiteral("operations/retryCount"), m_retryCountSpin->value());
     settings.setValue(QStringLiteral("operations/retryDelayMs"), m_retryDelaySpin->value());
