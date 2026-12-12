@@ -2,6 +2,8 @@
 
 #include "fccore/PathUtils.h"
 
+#include <QDebug>
+
 #include <array>
 #include <memory>
 
@@ -174,13 +176,17 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QStri
             names.insert(names.end(), relativeName.utf16(), relativeName.utf16() + relativeName.size());
             entries.push_back(entry);
 
-            if (entry.kind == EntryKind::Directory)
+            // FILE_ATTRIBUTE_REPARSE_POINT (0x400): listed but not descended
+            // into (matches the header contract; also prevents cycles).
+            if (entry.kind == EntryKind::Directory && (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
             {
                 pending.emplace_back(joinPath(currentPath, leaf), relativeName + u'/');
             }
         }
         if (entries.size() >= maxTotalEntries)
         {
+            qWarning() << "readDirectoryRecursive: entry cap reached for" << directory
+                       << "- snapshot is truncated";
             break;
         }
     }

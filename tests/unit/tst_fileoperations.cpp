@@ -3,8 +3,13 @@
 
 #include <QDir>
 #include <QFile>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QTest>
+
+#include <windows.h>
+
+#undef CreateDirectory // windows.h macro would break OperationType::CreateDirectory below
 
 namespace {
 
@@ -26,6 +31,8 @@ private slots:
     void copiesDirectoryTree();
     void movesFile();
     void deletesRecursively();
+    void deleteDoesNotFollowJunction();
+    void deleteHonoursCancel();
     void createsDirectory();
     void splitsAndCombines();
     void wipesFile();
@@ -120,6 +127,48 @@ void FileOperationsTest::deletesRecursively()
 
     QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
     QVERIFY(!QFile::exists(victim));
+}
+
+void FileOperationsTest::deleteDoesNotFollowJunction()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString target = dir.filePath(QStringLiteral("target"));
+    const QString victim = dir.filePath(QStringLiteral("victim"));
+    QVERIFY(QDir().mkpath(target));
+    QVERIFY(QDir().mkpath(victim));
+    writeFile(target + QStringLiteral("/sentinel.txt"), "keep-me");
+    writeFile(victim + QStringLiteral("/own.txt"), "x");
+
+    const QString junction = victim + QStringLiteral("/link");
+    // mklink /J creates a junction without SeCreateSymbolicLinkPrivilege.
+    QCOMPARE(QProcess::execute(QStringLiteral("cmd"),
+                               {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                                QDir::toNativeSeparators(junction), QDir::toNativeSeparators(target)}),
+             0);
+
+    const auto result = fc::win::deletePath(victim, [](std::uint64_t, std::uint64_t) { return true; });
+    QVERIFY(result.has_value());
+    QVERIFY(!QFile::exists(victim));
+    // The junction target and its contents must survive untouched.
+    QVERIFY(QFile::exists(target + QStringLiteral("/sentinel.txt")));
+}
+
+void FileOperationsTest::deleteHonoursCancel()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString victim = dir.filePath(QStringLiteral("victim"));
+    QVERIFY(QDir().mkpath(victim));
+    for (int i = 0; i < 5; ++i)
+    {
+        writeFile(victim + QStringLiteral("/file%1.txt").arg(i), "x");
+    }
+
+    const auto result = fc::win::deletePath(victim, [](std::uint64_t, std::uint64_t) { return false; });
+    QVERIFY(!result.has_value());
+    QVERIFY(QDir(victim).entryList(QDir::Files).size() < 5);
+    QVERIFY(QDir(victim).entryList(QDir::Files).size() >= 3);
 }
 
 void FileOperationsTest::createsDirectory()

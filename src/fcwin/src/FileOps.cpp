@@ -112,6 +112,24 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
     }
 
+    // Reparse points (junctions/symlinks): remove the link itself only,
+    // never recurse through it into the target tree.
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    {
+        const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool removed = isDirectory ? RemoveDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0
+                                         : DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0;
+        if (!removed)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+        }
+        if (!progress(deleted, 0))
+        {
+            return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
+        }
+        return {};
+    }
+
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
     {
         const auto size = [&path]() -> std::uint64_t {
@@ -132,14 +150,20 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
                 if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0)
                 {
                     deleted += size;
-                    (void)progress(deleted, 0);
+                    if (!progress(deleted, 0))
+                    {
+                        return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
+                    }
                     return {};
                 }
             }
             return std::unexpected(makeFileOpError(static_cast<long>(error), path));
         }
         deleted += size;
-        (void)progress(deleted, 0);
+        if (!progress(deleted, 0))
+        {
+            return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
+        }
         return {};
     }
 
@@ -169,6 +193,10 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
     if (RemoveDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    if (!progress(deleted, 0))
+    {
+        return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
     }
     return {};
 }

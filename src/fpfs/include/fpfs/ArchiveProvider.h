@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fccore/CancelToken.h"
+
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
@@ -90,7 +92,7 @@ public:
     [[nodiscard]] ArchiveInfo info() const;
     // Reads every file entry fully to validate CRCs/checksums where the
     // format provides them. Returns the first failure encountered.
-    [[nodiscard]] std::expected<void, QString> verify() const;
+    [[nodiscard]] std::expected<void, QString> verify(const CancelToken& cancel = {}) const;
 
     // Creates a new ZIP archive containing sourcePaths, stored relative to each
     // source's parent directory. Directories are recursed into when recursive
@@ -111,7 +113,8 @@ public:
     [[nodiscard]] std::vector<ArchiveEntry> list(const QString& innerDirectory) const;
     [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& innerPath) const;
     // Extracts a file, or a whole subtree for a directory, preserving relative structure.
-    std::expected<void, QString> extract(const QString& innerPath, const QString& targetDirectory) const;
+    std::expected<void, QString> extract(const QString& innerPath, const QString& targetDirectory,
+                                         const CancelToken& cancel = {}) const;
 
 private:
     class Impl;

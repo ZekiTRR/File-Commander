@@ -76,6 +76,7 @@ Settings::~Settings() = default;
 
 void Settings::initialize()
 {
+    const std::lock_guard lock(m_mutex);
     if (m_settings != nullptr)
     {
         return;
@@ -86,21 +87,40 @@ void Settings::initialize()
 
 QVariant Settings::value(const QString& key, const QVariant& defaultValue) const
 {
+    const std::lock_guard lock(m_mutex);
     return m_settings != nullptr ? m_settings->value(key, defaultValue) : defaultValue;
 }
 
 void Settings::setValue(const QString& key, const QVariant& value)
 {
-    if (m_settings == nullptr)
     {
-        return;
+        const std::lock_guard lock(m_mutex);
+        if (m_settings == nullptr)
+        {
+            return;
+        }
+        m_settings->setValue(key, value);
     }
-    m_settings->setValue(key, value);
+    // Emit after unlocking: slots may re-enter value()/setValue().
+    emit changed(key);
+}
+
+void Settings::remove(const QString& key)
+{
+    {
+        const std::lock_guard lock(m_mutex);
+        if (m_settings == nullptr)
+        {
+            return;
+        }
+        m_settings->remove(key);
+    }
     emit changed(key);
 }
 
 QStringList Settings::keys(const QString& group) const
 {
+    const std::lock_guard lock(m_mutex);
     if (m_settings == nullptr)
     {
         return {};
@@ -113,6 +133,7 @@ QStringList Settings::keys(const QString& group) const
 
 void Settings::sync()
 {
+    const std::lock_guard lock(m_mutex);
     if (m_settings != nullptr)
     {
         m_settings->sync();
@@ -121,6 +142,7 @@ void Settings::sync()
 
 QString Settings::activeProfile() const
 {
+    const std::lock_guard lock(m_mutex);
     return m_activeProfile.isEmpty() ? resolvedActiveProfile() : m_activeProfile;
 }
 
@@ -164,6 +186,7 @@ QStringList Settings::availableProfiles() const
 
 void Settings::setActiveProfile(const QString& name)
 {
+    const std::lock_guard lock(m_mutex);
     const QString profile = sanitizeProfileName(name);
     const QString path = profileBootstrapPath();
     QDir().mkpath(QFileInfo(path).absolutePath());

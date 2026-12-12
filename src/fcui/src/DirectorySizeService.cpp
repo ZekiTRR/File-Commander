@@ -27,7 +27,9 @@ std::uint64_t computeDirectorySize(const QString& path)
         }
         for (const Entry& entry : (*result)->entries())
         {
-            if (entry.kind == EntryKind::Directory)
+            // FILE_ATTRIBUTE_REPARSE_POINT (0x400): never descend into
+            // junctions/symlinks (cycles would loop forever).
+            if (entry.kind == EntryKind::Directory && (entry.attributes & 0x00000400U) == 0)
             {
                 pending.push_back(joinPath(current, (*result)->name(entry).toString()));
             }

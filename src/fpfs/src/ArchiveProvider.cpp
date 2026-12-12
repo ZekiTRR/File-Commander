@@ -268,7 +268,8 @@ std::expected<QByteArray, QString> ArchiveProvider::readFile(const QString& inne
     return data;
 }
 
-std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, const QString& targetDirectory) const
+std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, const QString& targetDirectory,
+                                                      const CancelToken& cancel) const
 {
     if (targetDirectory.trimmed().isEmpty()) {
         return std::unexpected(QStringLiteral("Target directory is empty"));
@@ -325,6 +326,9 @@ std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, 
 
     if (path.isEmpty()) {
         for (const ArchiveEntry& entry : m_impl->entries) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Extraction cancelled"));
+            }
             const std::expected<void, QString> result =
                 entry.isDirectory ? createDirectory(entry.path) : extractFile(entry, entry.path);
             if (!result) {
@@ -347,6 +351,9 @@ std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, 
 
     const QString subtreePrefix = path + u'/';
     for (const ArchiveEntry& entry : m_impl->entries) {
+        if (cancel.isCancelled()) {
+            return std::unexpected(QStringLiteral("Extraction cancelled"));
+        }
         if (entry.path != path && !entry.path.startsWith(subtreePrefix)) {
             continue;
         }
@@ -405,9 +412,12 @@ ArchiveInfo ArchiveProvider::info() const
     return info;
 }
 
-std::expected<void, QString> ArchiveProvider::verify() const
+std::expected<void, QString> ArchiveProvider::verify(const CancelToken& cancel) const
 {
     for (const ArchiveEntry& entry : m_impl->entries) {
+        if (cancel.isCancelled()) {
+            return std::unexpected(QStringLiteral("Verification cancelled"));
+        }
         if (entry.isDirectory) {
             continue;
         }

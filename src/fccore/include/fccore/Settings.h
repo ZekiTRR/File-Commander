@@ -5,6 +5,8 @@
 #include <QStringList>
 #include <QVariant>
 
+#include <mutex>
+
 #include <memory>
 
 class QSettings;
@@ -53,6 +55,7 @@ public:
     void initialize();
     [[nodiscard]] QVariant value(const QString& key, const QVariant& defaultValue = {}) const;
     void setValue(const QString& key, const QVariant& value);
+    void remove(const QString& key);
     [[nodiscard]] QStringList keys(const QString& group) const;
     void sync();
 
@@ -97,6 +100,10 @@ private:
 
     std::unique_ptr<QSettings> m_settings;
     QString m_activeProfile;
+    // Guards m_settings/m_activeProfile: value() is called from worker
+    // threads (e.g. RarBackend) while the GUI thread writes constantly.
+    // Recursive because changed() slots may re-enter value()/setValue().
+    mutable std::recursive_mutex m_mutex;
 };
 
 } // namespace fc

@@ -431,6 +431,7 @@ bool Operation::isCompletedSource(const QString& source) const
 void Operation::requestCancel()
 {
     m_cancel.store(true, std::memory_order_relaxed);
+    m_cancelSource.cancel();
     {
         const std::lock_guard lock(m_pauseMutex);
     }
@@ -838,6 +839,8 @@ void Operation::verifyCopy(const QString& source, const QString& target)
     const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
     if (!sourceHash || !targetHash || *sourceHash != *targetHash)
     {
+        // Never leave a known-bad copy behind masquerading as a good one.
+        QFile::remove(target);
         addStructuredError(OperationErrorInfo{target, QStringLiteral("Verification failed: %1").arg(target), 0, 1});
     }
 }
@@ -861,7 +864,12 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         if (info.isDir() && !info.isSymLink())
         {
             const bool existed = QFileInfo::exists(targetPath);
-            QDir().mkpath(targetPath);
+            if (!QDir().mkpath(targetPath))
+            {
+                addStructuredError(
+                    OperationErrorInfo{targetPath, QStringLiteral("Cannot create directory: %1").arg(targetPath), 0, 1});
+                continue;
+            }
             if (!existed && m_request.type == OperationType::Copy)
             {
                 recordCreatedTarget(targetPath);
@@ -877,7 +885,13 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             {
                 continue; // skipped by conflict policy
             }
-            QDir().mkpath(QFileInfo(resolved).absolutePath());
+            if (!QDir().mkpath(QFileInfo(resolved).absolutePath()))
+            {
+                addStructuredError(OperationErrorInfo{resolved,
+                                                      QStringLiteral("Cannot create directory for: %1").arg(resolved),
+                                                      0, 1});
+                continue;
+            }
             copyOneFile(sourcePath, resolved, false);
         }
     }
@@ -1480,7 +1494,13 @@ void Operation::runCopyOrMove()
                     }
                     // Cross-volume directory moves are not handled by the Win32 API;
                     // fall back to copy + delete.
-                    QDir().mkpath(target);
+                    if (!QDir().mkpath(target))
+                    {
+                        addStructuredError(OperationErrorInfo{target,
+                                                              QStringLiteral("Cannot create directory: %1").arg(target),
+                                                              0, 1});
+                        continue;
+                    }
                     copyTree(source, target);
                     const auto deleted = win::deletePath(source, [this](std::uint64_t, std::uint64_t) {
                         waitPauseAware();
@@ -1896,7 +1916,7 @@ void Operation::runExtract()
             continue;
         }
         setCurrentFile(source);
-        if (auto result = provider->extract(location.inner, m_request.targetDirectory); !result)
+        if (auto result = provider->extract(location.inner, m_request.targetDirectory, m_cancelSource.token()); !result)
         {
             addError(result.error());
         }

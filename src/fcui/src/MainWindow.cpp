@@ -785,6 +785,23 @@ void MainWindow::deleteSelected(bool permanent)
         statusBar()->showMessage(tr("Nothing selected"), 2000);
         return;
     }
+    const bool anyRemote = std::any_of(sources.cbegin(), sources.cend(),
+                                       [](const QString& path) { return win::isVfsPath(path); });
+    if (!permanent && anyRemote)
+    {
+        // Remote panels have no Recycle Bin: this "recycle" would delete
+        // permanently, so it needs the same explicit confirmation.
+        const auto answer = QMessageBox::question(
+            this,
+            tr("Remote Files Cannot Be Recycled"),
+            tr("Remote files cannot be moved to the Recycle Bin and will be deleted permanently. Continue?"),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
     if (permanent)
     {
         const bool confirm =
@@ -1690,10 +1707,11 @@ void MainWindow::testSelectedArchive()
         QMessageBox::warning(this, tr("Test Archive"), tr("Could not open the archive."));
         return;
     }
-    auto* progress = new QProgressDialog(tr("Testing archive..."), {}, 0, 0, this);
+    auto* progress = new QProgressDialog(tr("Testing archive..."), tr("Cancel"), 0, 0, this);
     progress->setWindowModality(Qt::WindowModal);
     progress->setMinimumDuration(0);
-    progress->setCancelButton(nullptr);
+    auto cancelSource = std::make_shared<CancelSource>();
+    connect(progress, &QProgressDialog::canceled, this, [cancelSource] { cancelSource->cancel(); });
     progress->show();
 
     auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
@@ -1709,7 +1727,7 @@ void MainWindow::testSelectedArchive()
         QMessageBox::information(this, tr("Test Archive"),
                                  tr("Archive is intact (%1 entries).").arg(provider->info().entryCount));
     });
-    watcher->setFuture(QtConcurrent::run([provider] { return provider->verify(); }));
+    watcher->setFuture(QtConcurrent::run([provider, token = cancelSource->token()] { return provider->verify(token); }));
 }
 
 void MainWindow::showArchiveProperties()

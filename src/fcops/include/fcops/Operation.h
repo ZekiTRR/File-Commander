@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fccore/CancelToken.h"
 #include "fcwin/FileOps.h"
 
 #include <QHash>
@@ -223,6 +224,7 @@ private:
     std::atomic<int> m_currentFileIndex{0};
     std::atomic<qint64> m_sequenceNumber{0};
     std::atomic<bool> m_cancel{false};
+    CancelSource m_cancelSource;
     std::atomic<bool> m_pause{false};
     std::atomic<bool> m_undoConsumedValue{false};
     mutable std::mutex m_textMutex;

@@ -190,6 +190,11 @@ std::expected<void, QString> SftpProvider::ensureConnected()
         {
             continue;
         }
+        // Bound every blocking operation so a stalled server cannot wedge
+        // a worker thread forever.
+        DWORD timeoutMs = 30000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
         if (connect(sock, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0)
         {
             break;
@@ -219,6 +224,7 @@ std::expected<void, QString> SftpProvider::ensureConnected()
     }
     session_ = session;
     libssh2_session_set_blocking(session, 1);
+    libssh2_session_set_timeout(session, 30000);
 
     int result = libssh2_session_handshake(session, sock);
     if (result != 0)
