@@ -59,6 +59,10 @@ QList<ContextMenuCustomItem> loadContextMenuCustomItems()
         item.separatorBefore = object.value(QStringLiteral("separatorBefore")).toBool(false);
         item.iconPath = object.value(QStringLiteral("icon")).toString();
         item.iconIndex = object.value(QStringLiteral("iconIndex")).toInt(0);
+        item.workingDirectory = object.value(QStringLiteral("workDir")).toString();
+        item.runMode = object.value(QStringLiteral("runMode")).toInt(0);
+        item.throughShell = object.value(QStringLiteral("throughShell")).toBool(false);
+        item.closeShell = object.value(QStringLiteral("closeShell")).toBool(true);
         if (!item.name.isEmpty())
         {
             items.append(item);
@@ -86,6 +90,10 @@ void saveContextMenuCustomItems(const QList<ContextMenuCustomItem>& items)
         object.insert(QStringLiteral("separatorBefore"), item.separatorBefore);
         object.insert(QStringLiteral("icon"), item.iconPath);
         object.insert(QStringLiteral("iconIndex"), item.iconIndex);
+        object.insert(QStringLiteral("workDir"), item.workingDirectory);
+        object.insert(QStringLiteral("runMode"), item.runMode);
+        object.insert(QStringLiteral("throughShell"), item.throughShell);
+        object.insert(QStringLiteral("closeShell"), item.closeShell);
         array.append(object);
     }
     const QString text = QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));

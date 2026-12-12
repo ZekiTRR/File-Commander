@@ -573,10 +573,17 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
         }
     });
 
+    auto* parametersEdit = new QPlainTextEdit(&dialog);
+    parametersEdit->setPlaceholderText(
+        tr("One parameter per line (placeholders %p %t %f %n expanded at click). "
+           "Leave empty for plain actions."));
+    parametersEdit->setPlainText(def.parameters.join(u'\n'));
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Action id:"), idCombo);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Icon:"), iconRow);
+    form->addRow(tr("Parameters:"), parametersEdit);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -598,6 +605,7 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
     def.label = labelEdit->text().trimmed();
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
+    def.parameters = trimmedLines(parametersEdit->toPlainText());
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
@@ -673,10 +681,45 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     });
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
 
+    auto* workingDirEdit = new QLineEdit(def.workingDirectory, &dialog);
+    workingDirEdit->setPlaceholderText(tr("Blank = active panel folder"));
+    auto* browseWorkingDirButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* workingDirRow = new QWidget(&dialog);
+    auto* workingDirRowLayout = new QHBoxLayout(workingDirRow);
+    workingDirRowLayout->setContentsMargins(0, 0, 0, 0);
+    workingDirRowLayout->addWidget(workingDirEdit, 1);
+    workingDirRowLayout->addWidget(browseWorkingDirButton);
+    connect(browseWorkingDirButton, &QPushButton::clicked, &dialog, [workingDirEdit, parent] {
+        const QString dir = QFileDialog::getExistingDirectory(parent, tr("Select Working Directory"),
+                                                              QFileInfo(workingDirEdit->text()).absolutePath());
+        if (!dir.isEmpty())
+        {
+            workingDirEdit->setText(QDir::toNativeSeparators(dir));
+        }
+    });
+    auto* runModeCombo = new QComboBox(&dialog);
+    runModeCombo->addItem(tr("Normal"), 0);
+    runModeCombo->addItem(tr("Terminal (stay open)"), 1);
+    runModeCombo->addItem(tr("Terminal (close after)"), 2);
+    runModeCombo->addItem(tr("Hidden"), 3);
+    runModeCombo->addItem(tr("As administrator"), 4);
+    runModeCombo->setCurrentIndex(qBound(0, def.runMode, 4));
+    auto* waitCheck = new QCheckBox(tr("Wait for exit"), &dialog);
+    waitCheck->setChecked(def.waitForExit);
+    auto* throughShellCheck = new QCheckBox(tr("Through shell (.bat, one call per file)"), &dialog);
+    throughShellCheck->setChecked(def.throughShell);
+    auto* closeShellCheck = new QCheckBox(tr("Close shell window after the run"), &dialog);
+    closeShellCheck->setChecked(def.closeShell);
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Command:"), commandRow);
     form->addRow(tr("Arguments:"), argumentsEdit);
+    form->addRow(tr("Working directory:"), workingDirRow);
+    form->addRow(tr("Run mode:"), runModeCombo);
+    form->addRow(waitCheck);
+    form->addRow(throughShellCheck);
+    form->addRow(closeShellCheck);
     form->addRow(tr("Icon:"), iconRow);
     form->addRow(tr("Tooltip:"), tooltipEdit);
 
@@ -698,6 +741,11 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     def.label = labelEdit->text().trimmed();
     def.command = commandEdit->text().trimmed();
     def.arguments = trimmedLines(argumentsEdit->toPlainText());
+    def.workingDirectory = workingDirEdit->text().trimmed();
+    def.runMode = runModeCombo->currentData().toInt();
+    def.waitForExit = waitCheck->isChecked();
+    def.throughShell = throughShellCheck->isChecked();
+    def.closeShell = closeShellCheck->isChecked();
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
     def.tooltip = tooltipEdit->text().trimmed();

@@ -91,10 +91,45 @@ std::optional<ToolbarButtonDef> parseButton(QXmlStreamReader& reader, int depth 
     def.iconIndex = parseIntAttribute(reader, "iconIndex", 0);
     def.tooltip = attribute(reader, "tooltip");
     def.separatorStyle = parseSeparatorStyle(reader);
+    def.workingDirectory = attribute(reader, "workDir");
+    def.runMode = qBound(0, parseIntAttribute(reader, "runMode", 0), 4);
+    def.waitForExit = parseBoolAttribute(reader, "wait");
+    def.throughShell = parseBoolAttribute(reader, "throughShell");
+    def.closeShell = reader.attributes().hasAttribute(QStringLiteral("closeShell"))
+                         ? parseBoolAttribute(reader, "closeShell")
+                         : true;
 
     if (def.type == ToolbarButtonType::Action) {
         def.id = attribute(reader, "id");
-        reader.skipCurrentElement();
+        // Optional <params><param>..</param></params> for parameterized commands.
+        while (reader.readNext() != QXmlStreamReader::EndDocument) {
+            if (reader.isEndElement()) {
+                break;
+            }
+            if (reader.isStartElement()
+                && (reader.name() == QStringLiteral("params") || reader.name() == QStringLiteral("param"))) {
+                const bool wrapper = reader.name() == QStringLiteral("params");
+                if (wrapper) {
+                    while (reader.readNext() != QXmlStreamReader::EndDocument) {
+                        if (reader.isEndElement() && reader.name() == QStringLiteral("params")) {
+                            break;
+                        }
+                        if (reader.isStartElement() && reader.name() == QStringLiteral("param")) {
+                            def.parameters.append(reader.readElementText());
+                        } else if (reader.isStartElement()) {
+                            reader.skipCurrentElement();
+                        }
+                    }
+                } else {
+                    def.parameters.append(reader.readElementText());
+                }
+            } else if (reader.isStartElement()) {
+                reader.skipCurrentElement();
+            }
+            if (reader.hasError()) {
+                break;
+            }
+        }
         if (def.id.isEmpty()) {
             return std::nullopt;
         }
@@ -247,11 +282,35 @@ void writeButton(QXmlStreamWriter& writer, const ToolbarButtonDef& def)
                                                             : QStringLiteral("line");
         writer.writeAttribute(QStringLiteral("style"), styleName);
     }
+    if (def.type == ToolbarButtonType::Program) {
+        if (!def.workingDirectory.isEmpty()) {
+            writer.writeAttribute(QStringLiteral("workDir"), def.workingDirectory);
+        }
+        if (def.runMode != 0) {
+            writer.writeAttribute(QStringLiteral("runMode"), QString::number(qBound(0, def.runMode, 4)));
+        }
+        if (def.waitForExit) {
+            writer.writeAttribute(QStringLiteral("wait"), QStringLiteral("true"));
+        }
+        if (def.throughShell) {
+            writer.writeAttribute(QStringLiteral("throughShell"), QStringLiteral("true"));
+            if (!def.closeShell) {
+                writer.writeAttribute(QStringLiteral("closeShell"), QStringLiteral("false"));
+            }
+        }
+    }
 
     if (def.type == ToolbarButtonType::Program && !def.arguments.isEmpty()) {
         writer.writeStartElement(QStringLiteral("args"));
         for (const QString& argument : def.arguments) {
             writer.writeTextElement(QStringLiteral("arg"), argument);
+        }
+        writer.writeEndElement();
+    }
+    if (def.type == ToolbarButtonType::Action && !def.parameters.isEmpty()) {
+        writer.writeStartElement(QStringLiteral("params"));
+        for (const QString& parameter : def.parameters) {
+            writer.writeTextElement(QStringLiteral("param"), parameter);
         }
         writer.writeEndElement();
     }

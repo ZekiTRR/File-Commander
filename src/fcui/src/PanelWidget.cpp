@@ -1215,6 +1215,33 @@ QStringList PanelWidget::selectedPaths() const
     return paths;
 }
 
+QString PanelWidget::currentItemPath() const
+{
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        const QModelIndex index = m_treeListView->currentIndex();
+        return index.isValid() ? QDir::cleanPath(m_treeListModel->pathForIndex(index)) : QString();
+    }
+    if (m_view == nullptr || m_model == nullptr)
+    {
+        return {};
+    }
+    const QModelIndex index = m_view->currentIndex();
+    if (!index.isValid())
+    {
+        return {};
+    }
+    const QStringView name = m_model->nameView(index);
+    if (name.isEmpty())
+    {
+        return {};
+    }
+    const QString joined = joinPath(m_currentPath, name.toString());
+    return isVirtualFolderPath() ? name.toString()
+                                  : (win::isVfsPath(m_currentPath) || isArchivePath() ? joined
+                                                                                       : QDir::cleanPath(joined));
+}
+
 void PanelWidget::focusView()
 {
     m_view->setFocus(Qt::OtherFocusReason);

@@ -20,6 +20,10 @@ struct ContextMenuCustomItem
     bool separatorBefore = false; // Insert a separator above this item
     QString iconPath;             // Optional icon (pack or own image)
     int iconIndex = 0;
+    QString workingDirectory;     // Optional start directory (placeholders allowed)
+    int runMode = 0;              // 0 normal, 1 terminal stay, 2 terminal close, 3 hidden, 4 elevated
+    bool throughShell = false;    // Run via generated .bat (one call per invocation)
+    bool closeShell = true;       // throughShell: /C (close) vs /K (stay open)
 };
 
 [[nodiscard]] QList<ContextMenuCustomItem> loadContextMenuCustomItems();

@@ -25,6 +25,13 @@ struct ToolbarButtonDef
     int iconIndex = 0;      // Zero-based index into an icon library (icl/dll/exe/ico)
     QString tooltip;
     int separatorStyle = 0; // Separator only: 0 line, 1 space (divider), 2 line break (new row)
+    QStringList parameters;   // Action: parameters for parameterized internal commands
+    // Program launch options (placeholders expand in workingDirectory):
+    QString workingDirectory;
+    int runMode = 0;          // 0 normal, 1 terminal stay, 2 terminal close, 3 hidden, 4 elevated
+    bool waitForExit = false;
+    bool throughShell = false; // run via a generated .bat (one call per invocation)
+    bool closeShell = true;    // throughShell: /C (close) vs /K (stay open)
     QList<ToolbarButtonDef> children;  // Submenu: nested buttons
 };
 

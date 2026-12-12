@@ -56,6 +56,8 @@ public:
     [[nodiscard]] QString currentPath() const;
     [[nodiscard]] FileTableModel* model() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
+    // Path of the current (cursor) item, or empty when there is none.
+    [[nodiscard]] QString currentItemPath() const;
     [[nodiscard]] bool isArchivePath() const;
     [[nodiscard]] bool isVfsPath() const;
     [[nodiscard]] bool isVirtualFolderPath() const;

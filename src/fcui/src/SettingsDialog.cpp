@@ -1058,12 +1058,30 @@ bool SettingsDialog::editContextMenuItem(ContextMenuCustomItem& item)
         }
     });
 
+    auto* workingDirEdit = new QLineEdit(item.workingDirectory, &dialog);
+    workingDirEdit->setPlaceholderText(tr("Blank = clicked folder"));
+    auto* runModeCombo = new QComboBox(&dialog);
+    runModeCombo->addItem(tr("Normal"), 0);
+    runModeCombo->addItem(tr("Terminal (stay open)"), 1);
+    runModeCombo->addItem(tr("Terminal (close after)"), 2);
+    runModeCombo->addItem(tr("Hidden"), 3);
+    runModeCombo->addItem(tr("As administrator"), 4);
+    runModeCombo->setCurrentIndex(qBound(0, item.runMode, 4));
+    auto* throughShellCheck = new QCheckBox(tr("Through shell (.bat, one call per file)"), &dialog);
+    throughShellCheck->setChecked(item.throughShell);
+    auto* closeShellCheck = new QCheckBox(tr("Close shell window after the run"), &dialog);
+    closeShellCheck->setChecked(item.closeShell);
+
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Name:"), nameEdit);
     form->addRow(tr("Command:"), commandRow);
     form->addRow(tr("Arguments:"), argumentsEdit);
+    form->addRow(tr("Working directory:"), workingDirEdit);
+    form->addRow(tr("Run mode:"), runModeCombo);
     form->addRow(tr("Show for:"), appliesCombo);
     form->addRow(tr("Icon:"), iconRow);
+    form->addRow(throughShellCheck);
+    form->addRow(closeShellCheck);
     form->addRow(enabledCheck);
     form->addRow(separatorCheck);
 
@@ -1104,6 +1122,10 @@ bool SettingsDialog::editContextMenuItem(ContextMenuCustomItem& item)
     item.separatorBefore = separatorCheck->isChecked();
     item.iconPath = iconEdit->text().trimmed();
     item.iconIndex = iconIndexSpin->value();
+    item.workingDirectory = workingDirEdit->text().trimmed();
+    item.runMode = runModeCombo->currentData().toInt();
+    item.throughShell = throughShellCheck->isChecked();
+    item.closeShell = closeShellCheck->isChecked();
     return true;
 }
 
