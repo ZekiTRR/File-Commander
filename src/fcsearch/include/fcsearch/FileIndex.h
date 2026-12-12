@@ -24,9 +24,9 @@ struct IndexedMatch
 
 // Filter for FileIndex::query(). Zero / empty fields disable that filter.
 //
-// - nameContains: FTS5 prefix search on path/name tokens when the sanitized
-//   term is non-empty (it is not an arbitrary substring there); otherwise a
-//   LIKE substring match on the file name.
+// - nameContains: true substring search over path/name via the FTS5
+//   trigram tokenizer for terms of at least three characters; shorter
+//   terms fall back to a LIKE substring match on the file name.
 // - extensions: lowercase, without the dot; empty matches every extension.
 //   A leading dot is tolerated and stripped.
 // - minSize / maxSize: inclusive byte range; 0 means unlimited.

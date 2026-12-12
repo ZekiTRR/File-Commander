@@ -112,13 +112,37 @@ bool ensureSchema(QSqlDatabase& database)
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_entries_ext ON entries(ext)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(mtime)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_entries_size ON entries(size)"),
-        QStringLiteral("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(path, name)"),
+        QStringLiteral("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(path, name, tokenize='trigram')"),
     };
     for (const QString& statement : statements)
     {
         if (!execStatement(database, statement))
         {
             return false;
+        }
+    }
+
+    // Migrate pre-trigram databases: an entries_fts created with the
+    // default unicode61 tokenizer cannot answer substring queries, so
+    // recreate it with trigram and repopulate from entries.
+    {
+        QSqlQuery check(database);
+        if (!check.prepare(QStringLiteral("SELECT sql FROM sqlite_master WHERE name = 'entries_fts'"))
+            || !check.exec() || !check.next())
+        {
+            return false;
+        }
+        if (!check.value(0).toString().contains(QStringLiteral("trigram"), Qt::CaseInsensitive))
+        {
+            if (!execStatement(database, QStringLiteral("DROP TABLE IF EXISTS entries_fts"))
+                || !execStatement(database,
+                                  QStringLiteral("CREATE VIRTUAL TABLE entries_fts USING fts5(path, name, "
+                                                 "tokenize='trigram')"))
+                || !execStatement(database,
+                                  QStringLiteral("INSERT INTO entries_fts(path, name) SELECT path, name FROM entries")))
+            {
+                return false;
+            }
         }
     }
     return true;
@@ -517,38 +541,14 @@ IndexWorkResult runIndexWork(const IndexWorkParams& params)
     return IndexWorkResult{resultCount, true};
 }
 
-// FTS term sanitization: keep alphanumeric/underscore tokens (any other
-// character separates tokens), joined with single spaces so a multi-word
-// term becomes an FTS5 phrase. Empty means no usable token.
-QString sanitizeFtsTerm(const QString& term)
+// Trigram substring MATCH: the whole term as one quoted phrase (embedded
+// quotes doubled per FTS5 syntax). The trigram tokenizer turns this into
+// a true substring search over path/name.
+QString ftsMatchExpression(const QString& term)
 {
-    QStringList tokens;
-    QString current;
-    current.reserve(term.size());
-    for (const QChar ch : term)
-    {
-        if (ch.isLetterOrNumber() || ch == u'_')
-        {
-            current.append(ch);
-        }
-        else if (!current.isEmpty())
-        {
-            tokens.append(current);
-            current.clear();
-        }
-    }
-    if (!current.isEmpty())
-    {
-        tokens.append(current);
-    }
-    return tokens.join(u' ');
-}
-
-QString ftsMatchExpression(const QString& sanitizedTerm)
-{
-    QString escaped = sanitizedTerm;
+    QString escaped = term;
     escaped.replace(u'"', QStringLiteral("\"\""));
-    return QStringLiteral("\"") + escaped + QStringLiteral("\"*\"");
+    return QStringLiteral("\"") + escaped + QStringLiteral("\"");
 }
 
 // "%value%" with LIKE wildcards escaped; pairs with ESCAPE '\'.
@@ -802,8 +802,9 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
     }
 
     const QString trimmedName = query.nameContains.trimmed();
-    const QString ftsTerm = ftsAvailable ? sanitizeFtsTerm(trimmedName) : QString{};
-    const bool useFts = !ftsTerm.isEmpty();
+    // The trigram tokenizer needs at least three characters to form a
+    // trigram; shorter terms keep the LIKE substring fallback below.
+    const bool useFts = ftsAvailable && trimmedName.size() >= 3;
 
     QString sql = QStringLiteral("SELECT entries.path, entries.size, entries.mtime FROM entries");
     if (useFts)
@@ -887,7 +888,7 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
     if (useFts)
     {
         sql += QStringLiteral(" AND entries_fts MATCH ?");
-        parameters.append(ftsMatchExpression(ftsTerm));
+        parameters.append(ftsMatchExpression(trimmedName));
     }
     else if (!trimmedName.isEmpty())
     {
