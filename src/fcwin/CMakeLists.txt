@@ -22,6 +22,7 @@ add_library(fcwin STATIC
     include/fcwin/VfsProvider.h
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
+    include/fcwin/WdxHost.h
     include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
@@ -49,7 +50,8 @@ add_library(fcwin STATIC
     src/VfsProvider.cpp
     src/VolumeWatcher.cpp
     src/WicImage.cpp
-    src/WebDavProvider.cpp)
+    src/WebDavProvider.cpp
+    src/WdxHost.cpp)
 
 # FTP/MTP provider sources land from their subagents; pick them up when present.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/FtpProvider.cpp)

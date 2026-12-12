@@ -9,8 +9,10 @@
 #include "fcwin/ShellIcons.h"
 #include "fcwin/ShellShortcut.h"
 #include "fcwin/SignatureVerifier.h"
+#include "fcwin/WdxHost.h"
 
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QRandomGenerator>
 #include <QGuiApplication>
@@ -89,6 +91,7 @@ private slots:
     void iconLibraryFormats();
     void directoryWatcherReportsChanges();
     void jumpListUpdateIsSafe();
+    void wdxHostLoadsStubPlugin();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -693,6 +696,56 @@ void FcwinTest::jumpListUpdateIsSafe()
     (void)cleared;
     const bool republished = fc::win::updateJumpList({temp.path()});
     (void)republished;
+}
+
+void FcwinTest::wdxHostLoadsStubPlugin()
+{
+    const QString stubPath =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("wdx_stub.dll"));
+
+    // A missing DLL must fail cleanly with an error, and an unloaded host
+    // must report no fields and no values.
+    fc::win::WdxPluginHost missingHost;
+    QString error;
+    const QString missingPath =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("wdx_stub_missing.dll"));
+    QVERIFY(!missingHost.load(missingPath, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!missingHost.isLoaded());
+    QVERIFY(missingHost.supportedFields().isEmpty());
+    QVERIFY(!missingHost.valueForFile(stubPath, 0).has_value());
+
+    QVERIFY2(QFileInfo::exists(stubPath),
+             qPrintable(QStringLiteral("wdx stub plugin not found at '%1'").arg(stubPath)));
+
+    fc::win::WdxPluginHost host;
+    QVERIFY2(host.load(stubPath, &error), qPrintable(error));
+    QVERIFY(host.isLoaded());
+    QVERIFY(host.usesWideApi());
+
+    const QList<fc::win::WdxField> fields = host.supportedFields();
+    QCOMPARE(fields.size(), static_cast<qsizetype>(2));
+    QCOMPARE(fields.at(0).name, QStringLiteral("Author"));
+    QCOMPARE(fields.at(0).units, QStringLiteral(""));
+    QCOMPARE(fields.at(1).name, QStringLiteral("Size"));
+    QCOMPARE(fields.at(1).units, QStringLiteral("bytes"));
+
+    const auto author = host.valueForFile(stubPath, 0);
+    if (!author)
+    {
+        QFAIL(qPrintable(QStringLiteral("valueForFile(field 0) failed: %1").arg(author.error())));
+    }
+    QCOMPARE(author->toString(), QStringLiteral("Stub Author"));
+
+    const auto size = host.valueForFile(stubPath, 1);
+    if (!size)
+    {
+        QFAIL(qPrintable(QStringLiteral("valueForFile(field 1) failed: %1").arg(size.error())));
+    }
+    QCOMPARE(size->toLongLong(), 4242LL);
+
+    // The stub reports FT_NOSUCHFIELD for unknown indices.
+    QVERIFY(!host.valueForFile(stubPath, 99).has_value());
 }
 
 QTEST_MAIN(FcwinTest)
