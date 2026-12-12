@@ -34,8 +34,13 @@ void openPaths(fc::MainWindow& window, const QStringList& paths)
 
 int main(int argc, char* argv[])
 {
-    QApplication app(argc, argv);
+    // Must run before QApplication: Qt's platform integration creates
+    // windows/window classes during QApplication construction, and the
+    // explicit AUMID has to be in place before any window exists so the
+    // shell associates our windows (and the jump list) with this identity.
+    // Plain WinAPI call, safe before any Qt object exists.
     fc::win::setExplicitAppUserModelId();
+    QApplication app(argc, argv);
     // Dialogs and secondary windows must never quit the application when
     // they close; only the primary window closing quits (connected below).
     app.setQuitOnLastWindowClosed(false);

@@ -28,6 +28,9 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QBoxLayout>
+#include <QMainWindow>
+#include <QToolBar>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -46,7 +49,9 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QToolButton>
+#include <QIcon>
 #include <QImage>
+#include <QPixmap>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QPlainTextEdit>
@@ -122,6 +127,7 @@ private slots:
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
     void viewerImageEditingRoundtrip();
+    void viewerPdfDelegatesToExternal();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
@@ -132,11 +138,13 @@ private slots:
     void tcBarImportExportRoundtrip();
     void dcBarImportExportRoundtrip();
     void toolbarRelativePathsResolve();
+    void middleBarHostShowsButtons();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
     void accessibilityNamesPresent();
     void embeddedTerminalEchoes();
     void globalIndexWatcherUpdates();
+    void taskbarIconAssociates();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -1300,6 +1308,42 @@ void PanelWidgetTest::viewerImageEditingRoundtrip()
     QCOMPARE(QColor(rotated.pixel(3, 0)), QColor(Qt::blue));
 }
 
+void PanelWidgetTest::viewerPdfDelegatesToExternal()
+{
+    // PDFs open on the Pdf page (stack index 4, appended after
+    // Text=0/Hex=1/Image=2/PE=3), which delegates rendering to the
+    // external previewer. The page must render even when no previewer is
+    // installed or configured, so this test needs no qlite/QuickLook.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.path() + QStringLiteral("/document.pdf");
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n") > 0);
+    }
+
+    fc::ViewerWindow viewer(path);
+    viewer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&viewer));
+
+    auto* stack = viewer.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 4; }, 5000));
+
+    QWidget* pdfPage = stack->widget(4);
+    QVERIFY(pdfPage != nullptr);
+    bool hasExternalPreviewerButton = false;
+    for (QPushButton* button : pdfPage->findChildren<QPushButton*>())
+    {
+        if (button->text().contains(QStringLiteral("External Previewer")))
+        {
+            hasExternalPreviewerButton = true;
+        }
+    }
+    QVERIFY(hasExternalPreviewerButton);
+}
+
 void PanelWidgetTest::folderSizeServiceToggle()
 {
     QTemporaryDir temp;
@@ -1714,6 +1758,51 @@ void PanelWidgetTest::toolbarRelativePathsResolve()
     QDir(relDir).removeRecursively();
 }
 
+void PanelWidgetTest::middleBarHostShowsButtons()
+{
+    // Mirror MainWindow's wiring: a middle host widget + box layout handed
+    // to ToolbarHost via setMiddleBarHost().
+    QMainWindow window;
+    auto* middleHost = new QWidget(&window);
+    middleHost->setObjectName(QStringLiteral("middleHost"));
+    auto* middleLayout = new QBoxLayout(QBoxLayout::LeftToRight, middleHost);
+    window.setCentralWidget(middleHost);
+
+    QAction original(QStringLiteral("Middle Test Action"), &window);
+    bool triggered = false;
+    connect(&original, &QAction::triggered, &window, [&triggered] { triggered = true; });
+    QSignalSpy spy(&original, &QAction::triggered);
+    QVERIFY(spy.isValid());
+
+    fc::ToolbarHost host(&window);
+    host.setActions({{QStringLiteral("testMiddleAction"), &original}});
+    host.setMiddleBarHost(middleHost, middleLayout);
+    host.setMiddleBarHorizontal(false);
+
+    fc::ToolbarDef def;
+    def.name = QStringLiteral("Middle Test");
+    def.position = QStringLiteral("middle");
+    fc::ToolbarButtonDef button;
+    button.type = fc::ToolbarButtonType::Action;
+    button.id = QStringLiteral("testMiddleAction");
+    def.buttons.append(button);
+
+    host.rebuild(&window, QList<fc::ToolbarDef>{def}, 24);
+    window.resize(800, 600);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QVERIFY(middleHost->isVisible());
+
+    QToolBar* toolbar = middleHost->findChild<QToolBar*>();
+    QVERIFY(toolbar != nullptr);
+    QCOMPARE(toolbar->actions().size(), 1);
+    QWidget* widget = toolbar->widgetForAction(toolbar->actions().first());
+    QVERIFY(widget != nullptr);
+    QTest::mouseClick(widget, Qt::LeftButton);
+    QVERIFY(triggered);
+    QCOMPARE(spy.count(), 1);
+}
+
 void PanelWidgetTest::placeholderExpanderCore()
 {
     const QString dir = QDir::cleanPath(QDir::tempPath());
@@ -2048,6 +2137,17 @@ void PanelWidgetTest::globalIndexWatcherUpdates()
     }
 
     QVERIFY2(newFileIndexed, "live watcher did not update the index for a new file within 20s");
+}
+
+void PanelWidgetTest::taskbarIconAssociates()
+{
+    // The taskbar button icon comes from the window's own icon
+    // (WM_SETICON on Windows); the MainWindow ctor must set it explicitly
+    // rather than relying on the QApplication icon inheritance, which
+    // does not reach the HWND and left the generic icon in the taskbar.
+    fc::MainWindow window;
+    QVERIFY(!window.windowIcon().isNull());
+    QVERIFY(!window.windowIcon().pixmap(32, 32).isNull());
 }
 
 QTEST_MAIN(PanelWidgetTest)

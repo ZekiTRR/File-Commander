@@ -80,6 +80,7 @@
 #include <QHash>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QColorDialog>
 #include <QInputDialog>
 #include <QPainter>
@@ -103,6 +104,7 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QResource>
 #include <QShortcut>
 #include <QWheelEvent>
 #include <QScreen>
@@ -113,6 +115,9 @@
 #include <QSystemTrayIcon>
 #include <QTableWidget>
 #include <QToolBar>
+#include <QToolButton>
+#include <QFileIconProvider>
+#include <QFrame>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -223,6 +228,14 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     : QMainWindow(parent)
     , m_primary(primary)
 {
+    // Explicit per-window icon: the taskbar button takes its icon from the
+    // window itself (WM_SETICON), and the QApplication icon alone is not
+    // transferred to the HWND (the shared Qt window class keeps the
+    // default icon), leaving the taskbar with the generic icon.
+    // Q_INIT_RESOURCE keeps the fcui rcc object linked in from the static
+    // library (nothing else references its symbols).
+    Q_INIT_RESOURCE(resources);
+    setWindowIcon(QIcon(QStringLiteral(":/resources/file_commander.png")));
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
     // Global live index: one long-lived index + one tree watcher, created
@@ -308,6 +321,12 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_middleLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_middleHost);
     m_middleLayout->setContentsMargins(0, 0, 0, 0);
     m_middleLayout->setSpacing(0);
+    m_middleHost->setObjectName(QStringLiteral("middleBarHost"));
+    m_middleHost->setMinimumWidth(36);
+    m_middleHost->setMinimumHeight(36);
+    m_middleHost->setStyleSheet(
+        QStringLiteral("QWidget#middleBarHost { border-left: 1px solid palette(mid);"
+                       " border-right: 1px solid palette(mid); }"));
     m_middleHost->setVisible(false);
 
     m_outerSplitter->addWidget(m_leftColumn);
@@ -344,6 +363,17 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
 
     createActions();
 
+    // Between-panels strip: the showMiddleBar toggle and bookmark changes
+    // re-evaluate visibility/generated content (toolbar rebuilds call
+    // refreshMiddleBar() with the defs they just built).
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("behavior/showMiddleBar")
+            || key == QLatin1String(settingsKey::navigationBookmarks))
+        {
+            refreshMiddleBar(ToolbarDefinitions::load());
+        }
+    });
+
     // Removable-drive arrival/removal refreshes drive lists and Places.
     m_volumeWatcher = new win::VolumeWatcher(this);
     m_volumeRefreshTimer = new QTimer(this);
@@ -362,6 +392,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             m_quickAccess->refreshPlaces();
         }
         refreshAllPanes();
+        refreshMiddleBar(ToolbarDefinitions::load()); // refresh drive buttons in the strip
     });
     connect(m_volumeWatcher, &win::VolumeWatcher::volumesChanged, this, [this] {
         m_volumeRefreshTimer->start();
@@ -1595,8 +1626,10 @@ void MainWindow::setFontZoomAll(int percent)
         QTimer::singleShot(0, this, [this] {
             if (m_toolbarHost != nullptr)
             {
-                m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+                m_toolbarHost->rebuild(this, defs,
                                        m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+                refreshMiddleBar(defs);
             }
         });
     }
@@ -1642,7 +1675,9 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
                 if (m_toolbarHost != nullptr)
                 {
                     const int px = targetGuard ? std::clamp(targetGuard->iconPixelSize(), 16, 48) : 24;
-                    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(), px);
+                    const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+                    m_toolbarHost->rebuild(this, defs, px);
+                    refreshMiddleBar(defs);
                 }
             });
         }
@@ -2590,8 +2625,10 @@ void MainWindow::customizeToolbars()
     connect(&dialog, &ToolbarEditorDialog::changed, this, [this] {
         if (m_toolbarHost != nullptr)
         {
-            m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+            const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+            m_toolbarHost->rebuild(this, defs,
                                    m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+            refreshMiddleBar(defs);
         }
     });
     connect(&dialog, &ToolbarEditorDialog::previewChanged, this,
@@ -2602,6 +2639,7 @@ void MainWindow::customizeToolbars()
                         m_toolbarHost->rebuild(this, defs,
                                                m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
                                                              : 24);
+                        refreshMiddleBar(defs);
                         fixMiddleSplitter();
                     }
                 });
@@ -2609,8 +2647,10 @@ void MainWindow::customizeToolbars()
     if (dialog.exec() != QDialog::Accepted && m_toolbarHost != nullptr)
     {
         // Cancelled: revert the live preview from the saved file.
-        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+        const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+        m_toolbarHost->rebuild(this, defs,
                                m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        refreshMiddleBar(defs);
         fixMiddleSplitter();
     }
 }
@@ -3636,6 +3676,7 @@ void MainWindow::createViewMenu()
                             m_toolbarHost->rebuild(this, current,
                                                    m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
                                                                  : 24);
+                            refreshMiddleBar(current);
                         }
                     }
                 });
@@ -4054,8 +4095,10 @@ void MainWindow::rebuildToolbar()
     {
         ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
     }
-    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+    const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+    m_toolbarHost->rebuild(this, defs,
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+    refreshMiddleBar(defs);
     fixMiddleSplitter();
 }
 
@@ -5242,6 +5285,155 @@ void MainWindow::toggleSplitOrientation()
     rebuildToolbar();
 }
 
+void MainWindow::refreshMiddleBar(const QList<ToolbarDef>& defs)
+{
+    if (m_middleHost == nullptr || m_middleLayout == nullptr)
+    {
+        return;
+    }
+    // Mirror ToolbarHost: a visible "middle" def with at least one
+    // non-line-break button produces a bar in the middle host.
+    bool hasUserMiddleBar = false;
+    for (const ToolbarDef& def : defs)
+    {
+        if (!def.visible || def.position != QStringLiteral("middle"))
+        {
+            continue;
+        }
+        for (const ToolbarButtonDef& button : def.buttons)
+        {
+            if (!(button.type == ToolbarButtonType::Separator && button.separatorStyle == 2))
+            {
+                hasUserMiddleBar = true;
+                break;
+            }
+        }
+        if (hasUserMiddleBar)
+        {
+            break;
+        }
+    }
+    m_hasUserMiddleBar = hasUserMiddleBar;
+    const bool showMiddleBar =
+        Settings::instance().value(QStringLiteral("behavior/showMiddleBar"), false).toBool();
+    if (hasUserMiddleBar)
+    {
+        clearMiddleBookmarks();
+        m_middleHost->setVisible(true);
+    }
+    else if (showMiddleBar)
+    {
+        rebuildMiddleBookmarks();
+        m_middleHost->setVisible(true);
+    }
+    else
+    {
+        clearMiddleBookmarks();
+        m_middleHost->setVisible(false);
+    }
+    fixMiddleSplitter();
+}
+
+void MainWindow::clearMiddleBookmarks()
+{
+    if (m_middleBookmarks != nullptr)
+    {
+        if (m_middleLayout != nullptr)
+        {
+            m_middleLayout->removeWidget(m_middleBookmarks);
+        }
+        delete m_middleBookmarks;
+        m_middleBookmarks = nullptr;
+    }
+}
+
+void MainWindow::rebuildMiddleBookmarks()
+{
+    clearMiddleBookmarks();
+    if (m_middleHost == nullptr || m_middleLayout == nullptr)
+    {
+        return;
+    }
+    // Panels stacked vertically -> horizontal strip; side by side -> vertical.
+    const bool horizontal =
+        m_outerSplitter != nullptr && m_outerSplitter->orientation() == Qt::Vertical;
+    auto* strip = new QWidget(m_middleHost);
+    strip->setObjectName(QStringLiteral("middleBookmarks"));
+    QBoxLayout* stripLayout = horizontal ? static_cast<QBoxLayout*>(new QHBoxLayout(strip))
+                                         : static_cast<QBoxLayout*>(new QVBoxLayout(strip));
+    stripLayout->setContentsMargins(2, 2, 2, 2);
+    stripLayout->setSpacing(2);
+
+    const QFileIconProvider iconProvider;
+    const auto addNavButton = [this, strip, stripLayout](const QString& path, const QString& label,
+                                                         const QIcon& icon, const QString& tooltip,
+                                                         QStyle::StandardPixmap fallback) {
+        auto* button = new QToolButton(strip);
+        button->setIcon(icon.isNull() ? style()->standardIcon(fallback) : icon);
+        button->setIconSize(QSize(24, 24));
+        button->setToolTip(tooltip);
+        button->setAccessibleName(label);
+        button->setMinimumSize(36, 36);
+        button->setAutoRaise(true);
+        connect(button, &QToolButton::clicked, this, [this, path] { openPath(path); });
+        stripLayout->addWidget(button);
+    };
+
+    // Same source as the panel bookmarks menu / BookmarksDialog.
+    const QStringList bookmarks =
+        Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    QStringList seen;
+    bool addedBookmark = false;
+    for (const QString& path : bookmarks)
+    {
+        if (path.isEmpty() || seen.contains(path))
+        {
+            continue;
+        }
+        seen.append(path);
+        QString label = QFileInfo(path).fileName();
+        if (label.isEmpty())
+        {
+            label = path;
+        }
+        addNavButton(path, label, iconProvider.icon(QFileInfo(path)), QDir::toNativeSeparators(path),
+                     QStyle::SP_DirIcon);
+        addedBookmark = true;
+    }
+
+    // Drive quick buttons, mirroring ToolbarHost::addDriveBar's source.
+    QStringList driveRoots;
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (!storage.isValid() || storage.rootPath().isEmpty())
+        {
+            continue;
+        }
+        driveRoots.append(QDir::toNativeSeparators(storage.rootPath()));
+    }
+    if (!driveRoots.isEmpty())
+    {
+        if (addedBookmark)
+        {
+            auto* separator = new QFrame(strip);
+            separator->setFrameShape(horizontal ? QFrame::VLine : QFrame::HLine);
+            separator->setFrameShadow(QFrame::Sunken);
+            stripLayout->addWidget(separator);
+        }
+        for (const QString& root : driveRoots)
+        {
+            const QStorageInfo storage(root);
+            const QString tooltip = tr("%1 (%2)").arg(root, storage.displayName());
+            addNavButton(root, root.left(2), iconProvider.icon(QFileInfo(root)), tooltip,
+                         QStyle::SP_DriveHDIcon);
+        }
+    }
+
+    stripLayout->addStretch(1);
+    m_middleLayout->addWidget(strip);
+    m_middleBookmarks = strip;
+}
+
 void MainWindow::fixMiddleSplitter()
 {
     if (m_middleHost == nullptr || m_outerSplitter == nullptr || !m_middleHost->isVisible())
@@ -5291,6 +5483,7 @@ void MainWindow::openSettings()
                         m_toolbarHost->rebuild(this, defs,
                                                m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
                                                              : 24);
+                        refreshMiddleBar(defs);
                         fixMiddleSplitter();
                     }
                 });
@@ -5411,8 +5604,10 @@ void MainWindow::applySettings()
     if (m_toolbarHost != nullptr)
     {
         m_toolbarHost->setMiddleBarHorizontal(orientation == Qt::Vertical);
-        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+        const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+        m_toolbarHost->rebuild(this, defs,
                                m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        refreshMiddleBar(defs);
         fixMiddleSplitter();
     }
 }

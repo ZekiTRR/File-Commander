@@ -22,11 +22,13 @@ namespace fc {
 
 class HexEditorView;
 
-// Internal viewer for text, hex, images and PE details (with file info on
-// the PE page's final "Info" sub-tab). Fully loaded text files open
-// editable (encoding and CRLF style round-trip on save); truncated views
-// stay read-only. Files are read (and analysed for the PE page)
-// asynchronously on a worker; nothing blocks the UI thread.
+// Internal viewer for text, hex, images, PE details (with file info on
+// the PE page's final "Info" sub-tab) and PDFs (delegated to the external
+// previewer, e.g. qlite/QuickLook; the raw bytes stay reachable via the
+// Text/Hex pages). Fully loaded text files open editable (encoding and
+// CRLF style round-trip on save); truncated views stay read-only. Files
+// are read (and analysed for the PE page) asynchronously on a worker;
+// nothing blocks the UI thread.
 class ViewerWindow final : public QMainWindow
 {
     Q_OBJECT
@@ -46,6 +48,7 @@ private:
         Hex = 1,
         Image = 2,
         Pe = 3,
+        Pdf = 4,
     };
 
     void load();
@@ -69,6 +72,14 @@ private:
     void transformImage(int kind);
     [[nodiscard]] std::optional<QString> saveImageBuffer();
     void refreshImageEditState();
+    // PDF page: explains the external-preview delegation and, when a
+    // previewer is configured/available, switches the running external
+    // preview to this file (a no-op when nothing is previewing).
+    // enterPdfMode() also selects the Pdf page;
+    // openPdfInExternalPreviewer() is the page button's show/preview
+    // action and updates the page status label.
+    void enterPdfMode();
+    void openPdfInExternalPreviewer();
 
     enum class TextEncoding
     {
@@ -84,6 +95,8 @@ private:
     QPlainTextEdit* m_text = nullptr;
     HexEditorView* m_hexEditor = nullptr;
     QWidget* m_imagePage = nullptr;
+    QWidget* m_pdfPage = nullptr;
+    QLabel* m_pdfStatusLabel = nullptr;
     QWidget* m_pePage = nullptr;
     QTabWidget* m_peTabs = nullptr;
     QList<QPlainTextEdit*> m_peSectionEditors;

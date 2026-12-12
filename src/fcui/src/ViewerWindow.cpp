@@ -1,6 +1,8 @@
 #include "fcui/ViewerWindow.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
+#include "fcui/ExternalPreviewer.h"
 #include "fcui/HexEditorView.h"
 #include "fcui/PeReport.h"
 #include "fcwin/FileSecurityInfo.h"
@@ -18,6 +20,7 @@
 #include <QFutureWatcher>
 #include <QInputDialog>
 #include <QKeySequence>
+#include <QLabel>
 #include <QMap>
 #include <QMessageBox>
 #include <QPainter>
@@ -58,6 +61,29 @@ bool looksLikeImage(const QString& path)
                                           QStringLiteral("bmp"), QStringLiteral("gif"), QStringLiteral("webp"),
                                           QStringLiteral("ico"), QStringLiteral("tif"), QStringLiteral("tiff")};
     return extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
+// PDF by extension (.pdf, case-insensitive) or by the "%PDF-" magic at
+// offset 0 of the content (content is capped at maxFileBytes, which is
+// plenty for the magic check), so misnamed PDFs are caught too.
+bool looksLikePdf(const QString& path, const QByteArray& data)
+{
+    return QFileInfo(path).suffix().compare(QStringLiteral("pdf"), Qt::CaseInsensitive) == 0 ||
+           data.startsWith("%PDF-");
+}
+
+// True when an external previewer can be reached: a preview command is
+// configured in settings, or one is installed (detectCommand()). Mirrors
+// the gating PanelWidget applies before following the selection in the
+// external previewer (Settings previewCommand non-empty) — see the
+// currentChanged handler in PanelWidget.cpp.
+bool externalPreviewerAvailable()
+{
+    const QString configured = Settings::instance()
+                                   .value(QLatin1String(settingsKey::previewCommand), QString())
+                                   .toString()
+                                   .trimmed();
+    return !configured.isEmpty() || !ExternalPreviewer::detectCommand().isEmpty();
 }
 
 bool looksLikeText(const QByteArray& data)
@@ -245,6 +271,7 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_modeCombo->addItem(tr("Hex"), static_cast<int>(Mode::Hex));
     m_modeCombo->addItem(tr("Image"), static_cast<int>(Mode::Image));
     m_modeCombo->addItem(tr("PE"), static_cast<int>(Mode::Pe));
+    m_modeCombo->addItem(tr("PDF"), static_cast<int>(Mode::Pdf));
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
@@ -333,11 +360,37 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     connect(m_hexEditor, &HexEditorView::saveRequested, this, [this] { saveWithConfirmation(); });
     m_imagePage = new ImagePage(this);
 
+    // PDF page (added last, so Mode::Pdf == 4): PDFs are rendered by the
+    // external previewer, not here. The page always renders (even with no
+    // previewer installed); the button stays enabled and reports the
+    // problem on the status label when no previewer can be reached. The
+    // raw bytes remain reachable via the Text/Hex pages.
+    m_pdfPage = new QWidget(this);
+    auto* pdfLayout = new QVBoxLayout(m_pdfPage);
+    auto* pdfLabel = new QLabel(
+        tr("This file is a PDF. PDFs are rendered by the external previewer (qlite/QuickLook), "
+           "not by the built-in viewer. Use the button below to open it there, or pick Text or Hex "
+           "above to inspect the raw bytes."),
+        m_pdfPage);
+    pdfLabel->setAlignment(Qt::AlignCenter);
+    pdfLabel->setWordWrap(true);
+    pdfLayout->addStretch(1);
+    pdfLayout->addWidget(pdfLabel);
+    auto* pdfOpenButton = new QPushButton(tr("Open in External Previewer"), m_pdfPage);
+    connect(pdfOpenButton, &QPushButton::clicked, this, [this] { openPdfInExternalPreviewer(); });
+    pdfLayout->addWidget(pdfOpenButton, 0, Qt::AlignHCenter);
+    m_pdfStatusLabel = new QLabel(m_pdfPage);
+    m_pdfStatusLabel->setAlignment(Qt::AlignCenter);
+    m_pdfStatusLabel->setWordWrap(true);
+    pdfLayout->addWidget(m_pdfStatusLabel);
+    pdfLayout->addStretch(1);
+
     m_stack = new QStackedWidget(this);
     m_stack->addWidget(m_text);
     m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
     m_stack->addWidget(m_pePage);
+    m_stack->addWidget(m_pdfPage);
     setCentralWidget(m_stack);
 
     // F3 / Ctrl+Q close this viewer itself (closeEvent() still guards any
@@ -439,12 +492,18 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     m_hexEditor->setReadOnly(truncated);
     m_saveButton->setEnabled(false);
 
+    // PDFs delegate to the external previewer. Detect them before the
+    // image/text decisions below (extension or "%PDF-" magic); the hex
+    // data above (and the text buffer below) is still filled so the raw
+    // bytes stay inspectable via the combo.
+    const bool isPdf = looksLikePdf(m_path, content);
+
     // Images open in Image mode: try by extension, and also by content for
     // misnamed/extensionless files. When Qt has no plugin for the format,
     // fall back to the Windows Imaging Component decoders.
     const bool binaryContent = !looksLikeText(content);
     bool imageLoaded = false;
-    if (looksLikeImage(m_path) || binaryContent)
+    if (!isPdf && (looksLikeImage(m_path) || binaryContent))
     {
         QImage image;
         if (!image.loadFromData(content))
@@ -468,7 +527,7 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
         setMode(Mode::Image);
         return;
     }
-    if (looksLikeImage(m_path))
+    if (!isPdf && looksLikeImage(m_path))
     {
         // The extension promises an image but no decoder accepted it: show
         // the Image page with an explanation instead of silently landing
@@ -498,11 +557,24 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
             m_savedText = m_text->toPlainText();
         }
         // Editing (and saving back) is only offered for the fully loaded
-        // text: a truncated view must never overwrite the real file.
-        m_textEditable = !truncated && content.size() <= maxTextBytes;
+        // text: a truncated view must never overwrite the real file. A PDF
+        // that merely looks text-like stays read-only here too (the Text
+        // page remains available for inspection; Hex is the byte editor).
+        m_textEditable = !isPdf && !truncated && content.size() <= maxTextBytes;
         m_text->setReadOnly(!m_textEditable);
         refreshSaveState();
-        setMode(Mode::Text);
+        if (isPdf)
+        {
+            enterPdfMode();
+        }
+        else
+        {
+            setMode(Mode::Text);
+        }
+    }
+    else if (isPdf)
+    {
+        enterPdfMode();
     }
     else
     {
@@ -525,6 +597,40 @@ void ViewerWindow::setMode(Mode mode)
     {
         const QSignalBlocker blocker(m_modeCombo);
         m_modeCombo->setCurrentIndex(comboIndex);
+    }
+}
+
+void ViewerWindow::enterPdfMode()
+{
+    const bool available = externalPreviewerAvailable();
+    if (m_pdfStatusLabel != nullptr)
+    {
+        m_pdfStatusLabel->setText(available ? QString{}
+                                            : tr("No external previewer found (install qlite/QuickLook or set "
+                                                 "the preview command)"));
+    }
+    if (available)
+    {
+        // Follow the file in an already-open external preview (the Switch
+        // message is a no-op for the receiver when nothing is previewing),
+        // mirroring PanelWidget's selection-following behaviour.
+        ExternalPreviewer::switchViaRunningInstance(QDir::cleanPath(m_path));
+    }
+    setMode(Mode::Pdf);
+}
+
+void ViewerWindow::openPdfInExternalPreviewer()
+{
+    // Same show API as PanelWidget::previewCurrent(): preview() asks the
+    // running qlite/QuickLook instance first and otherwise launches the
+    // configured previewer. The button stays enabled when nothing is
+    // available; the status label then explains what to install/set.
+    const bool shown = externalPreviewerAvailable() && ExternalPreviewer::preview(QDir::cleanPath(m_path));
+    if (m_pdfStatusLabel != nullptr)
+    {
+        m_pdfStatusLabel->setText(shown ? QString{}
+                                        : tr("No external previewer found (install qlite/QuickLook or set the "
+                                             "preview command)"));
     }
 }
 

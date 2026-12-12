@@ -3,6 +3,7 @@
 #include "fcui/PlaceholderExpander.h"
 
 #include <QHash>
+#include <QList>
 #include <QMainWindow>
 #include <QPointer>
 #include <QStringList>
@@ -31,6 +32,7 @@ struct OperationRequest;
 class PanelTabs;
 class PanelWidget;
 class QuickAccessPanel;
+struct ToolbarDef;
 class ToolbarHost;
 class ViewerWindow;
 
@@ -108,6 +110,12 @@ private:
     void restoreSession();
     void toggleSplitOrientation();
     void fixMiddleSplitter();
+    // Re-evaluates the between-panels host after a ToolbarHost rebuild with
+    // the given defs: visible when a user "middle" bar exists or when the
+    // behavior/showMiddleBar toggle is on (generated bookmarks strip then).
+    void refreshMiddleBar(const QList<ToolbarDef>& defs);
+    void rebuildMiddleBookmarks();
+    void clearMiddleBookmarks();
     [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
@@ -201,6 +209,8 @@ private:
     QSplitter* m_rightColumn = nullptr;
     QWidget* m_middleHost = nullptr;     // between-panels toolbar host
     QBoxLayout* m_middleLayout = nullptr; // NOLINT: Qt-parented layout
+    QWidget* m_middleBookmarks = nullptr; // generated bookmark/drive strip in m_middleHost
+    bool m_hasUserMiddleBar = false;      // last rebuild had a visible user "middle" bar
     std::array<PanelTabs*, 4> m_panes{}; // 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
     int m_paneCount = 2;
     PanelTabs* m_activeTabs = nullptr;
