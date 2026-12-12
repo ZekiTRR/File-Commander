@@ -947,8 +947,15 @@ void MainWindow::setFontZoomAll(int percent)
     }
     if (m_toolbarHost != nullptr && m_activePanel != nullptr)
     {
-        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
-                               std::clamp(m_activePanel->iconPixelSize(), 16, 48));
+        // Deferred: rebuilding toolbars synchronously while the dock layout
+        // is being restored/zoomed corrupts it (crash at first show()).
+        QTimer::singleShot(0, this, [this] {
+            if (m_toolbarHost != nullptr)
+            {
+                m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                                       m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+            }
+        });
     }
 }
 
@@ -969,8 +976,14 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
         target->setIconPixelSize(next);
         if (m_toolbarHost != nullptr)
         {
-            m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
-                                   std::clamp(target->iconPixelSize(), 16, 48));
+            const QPointer<PanelWidget> targetGuard(target);
+            QTimer::singleShot(0, this, [this, targetGuard] {
+                if (m_toolbarHost != nullptr)
+                {
+                    const int px = targetGuard ? std::clamp(targetGuard->iconPixelSize(), 16, 48) : 24;
+                    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(), px);
+                }
+            });
         }
         return;
     }
@@ -3493,9 +3506,22 @@ void MainWindow::restoreSession()
 
     if (smartSnapshot)
     {
-        setFontZoomAll(smartSnapshot->fontZoom);
+        // Apply the snapshot zoom per panel only. A full setFontZoomAll()
+        // cascade here (window font + toolbar rebuild) runs while the
+        // pre-restore panels are still pending deferred deletion and
+        // corrupted the layout at show() time. Panels already start at
+        // the ini global zoom, so this is normally a no-op.
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                if (PanelWidget* panel = pane->currentPanel())
+                {
+                    panel->setFontZoomPercent(smartSnapshot->fontZoom);
+                }
+            }
+        }
     }
-
     // Per-pane font zoom overrides (independent panel scaling).
     for (int index = 0; index < m_paneCount; ++index)
     {
