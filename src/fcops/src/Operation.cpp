@@ -28,6 +28,7 @@ constexpr char retryCountKey[] = "operations/retryCount";
 constexpr char retryDelayMsKey[] = "operations/retryDelayMs";
 constexpr char speedLimitKey[] = "operations/speedLimitBytesPerSecond";
 constexpr char resumeCopiesKey[] = "operations/resumeCopies";
+constexpr char copyAclKey[] = "operations/copyAcl";
 constexpr char verificationAlgorithm[] = "SHA256";
 
 int settingInt(const char* key, int fallback, int low, int high)
@@ -152,6 +153,7 @@ Operation::Operation(OperationRequest request, QObject* parent)
 {
     m_speedLimitBytesPerSecond = settingSpeedLimitBytesPerSecond();
     m_resumeCopies = Settings::instance().value(QLatin1String(resumeCopiesKey), true).toBool();
+    m_copyAcl = Settings::instance().value(QLatin1String(copyAclKey), false).toBool();
     m_retryDelayMs = settingInt(retryDelayMsKey, 500, 0, 60000);
     m_maxRetries = m_request.maxRetries < 0 ? settingInt(retryCountKey, 2, 0, 10) : m_request.maxRetries;
 }
@@ -805,7 +807,8 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
             result = win::copyFileStreamed(source,
                                            target,
                                            progress,
-                                           win::StreamedCopyOptions{m_speedLimitBytesPerSecond, m_resumeCopies});
+                                           win::StreamedCopyOptions{m_speedLimitBytesPerSecond, m_resumeCopies,
+                                                                    m_copyAcl});
         }
         else
         {

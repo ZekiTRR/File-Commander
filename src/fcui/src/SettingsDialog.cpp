@@ -320,6 +320,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_resumeCopiesCheck = new QCheckBox(tr("Resume interrupted file copies"), this);
     m_resumeCopiesCheck->setToolTip(
         tr("Keep a .fcpartial/.fcjournal pair for an interrupted copy so a later run can continue it"));
+    m_copyAclCheck = new QCheckBox(tr("Copy ACLs (owner/group/permissions) with streamed copies"), this);
+    m_copyAclCheck->setToolTip(
+        tr("Apply the source file's security descriptor to the copied file instead of inheriting the target folder's"));
 
     auto* operationsPage = new QWidget(this);
     auto* operationsForm = new QFormLayout(operationsPage);
@@ -330,6 +333,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     operationsForm->addRow(m_verifyAfterCopyCheck);
     operationsForm->addRow(tr("Copy speed limit:"), m_speedLimitSpin);
     operationsForm->addRow(m_resumeCopiesCheck);
+    operationsForm->addRow(m_copyAclCheck);
 
     m_unrarPathEdit = new QLineEdit(this);
     m_unrarPathEdit->setPlaceholderText(tr("Auto-detected when empty (UnRAR.exe)"));
@@ -1161,6 +1165,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
                         static_cast<qlonglong>(mibPerSecond) * 1024 * 1024);
     });
     connectCheck(m_resumeCopiesCheck, QStringLiteral("operations/resumeCopies"));
+    connectCheck(m_copyAclCheck, QStringLiteral("operations/copyAcl"));
     connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
@@ -1540,7 +1545,8 @@ void SettingsDialog::load()
         QStringLiteral("operations/maxParallel"), QStringLiteral("operations/retryCount"),
         QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
         QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
-        QStringLiteral("operations/resumeCopies"), QStringLiteral("toolbars/driveBar"),
+        QStringLiteral("operations/resumeCopies"), QStringLiteral("operations/copyAcl"),
+        QStringLiteral("toolbars/driveBar"),
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
         QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
@@ -1688,6 +1694,7 @@ void SettingsDialog::load()
         m_speedLimitSpin->setValue(static_cast<int>(mibPerSecond));
     }
     m_resumeCopiesCheck->setChecked(settings.value(QStringLiteral("operations/resumeCopies"), true).toBool());
+    m_copyAclCheck->setChecked(settings.value(QStringLiteral("operations/copyAcl"), false).toBool());
 
     for (ShortcutRow& row : m_shortcutRows) {
         if (row.edit == nullptr) {
@@ -2327,6 +2334,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("operations/speedLimitBytesPerSecond"),
                       static_cast<qlonglong>(m_speedLimitSpin->value()) * 1024 * 1024);
     settings.setValue(QStringLiteral("operations/resumeCopies"), m_resumeCopiesCheck->isChecked());
+    settings.setValue(QStringLiteral("operations/copyAcl"), m_copyAclCheck->isChecked());
 
     for (const ShortcutRow& row : m_shortcutRows) {
         if (row.edit != nullptr) {

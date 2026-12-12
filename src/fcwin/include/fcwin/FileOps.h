@@ -30,6 +30,7 @@ struct StreamedCopyOptions
 {
     std::uint64_t bytesPerSecond = 0; // 0 = unlimited (process-wide shared bucket)
     bool resume = true;               // resume from a <target>.fcpartial + journal after interruption
+    bool copyAcl = false;             // apply the source security descriptor (owner/group/DACL) to the target, best effort
 };
 
 // Copies one file in chunks to "<target>.fcpartial" (rate-limited when

@@ -19,6 +19,7 @@
 #include <wrl/client.h>
 
 #include <windows.h>
+#include <aclapi.h>
 #include <knownfolders.h>
 #include <propidl.h>
 #include <shellapi.h>
@@ -673,6 +674,26 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         {
             SetFileTime(targetHandle.get(), &sourceData.ftCreationTime, &sourceData.ftLastAccessTime,
                         &sourceData.ftLastWriteTime);
+        }
+    }
+
+    if (options.copyAcl) {
+        // Best effort: the copy itself already succeeded, so an ACL that
+        // cannot be read/applied (foreign owner, missing privilege) must
+        // not turn the whole operation into a failure.
+        PSECURITY_DESCRIPTOR sourceDescriptor = nullptr;
+        const DWORD getResult = GetNamedSecurityInfoW(
+            reinterpret_cast<LPCWSTR>(sourceWin.utf16()), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr, nullptr,
+            nullptr, nullptr, &sourceDescriptor);
+        if (getResult == ERROR_SUCCESS && sourceDescriptor != nullptr) {
+            const DWORD length = GetSecurityDescriptorLength(sourceDescriptor);
+            const QByteArray descriptorBytes(reinterpret_cast<const char*>(sourceDescriptor),
+                                             static_cast<qsizetype>(length));
+            LocalFree(sourceDescriptor);
+            SetFileSecurityW(reinterpret_cast<LPCWSTR>(targetWin.utf16()),
+                             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                             reinterpret_cast<PSECURITY_DESCRIPTOR>(const_cast<char*>(descriptorBytes.constData())));
         }
     }
     return {};

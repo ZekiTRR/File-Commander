@@ -8,6 +8,7 @@
 #include <QTest>
 
 #include <windows.h>
+#include <aclapi.h>
 
 #undef CreateDirectory // windows.h macro would break OperationType::CreateDirectory below
 
@@ -29,6 +30,7 @@ class FileOperationsTest final : public QObject
 private slots:
     void copiesFile();
     void streamedCopyResumesAfterCancel();
+    void streamedCopyCopiesAcl();
     void copiesDirectoryTree();
     void movesFile();
     void deletesRecursively();
@@ -106,6 +108,72 @@ void FileOperationsTest::streamedCopyResumesAfterCancel()
     QCOMPARE(copied.readAll(), content);
     QVERIFY(!QFile::exists(target + QStringLiteral(".fcpartial")));
     QVERIFY(!QFile::exists(target + QStringLiteral(".fcjournal")));
+}
+
+void FileOperationsTest::streamedCopyCopiesAcl()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("acl-source.txt"));
+    const QString target = dir.filePath(QStringLiteral("acl-target.txt"));
+    writeFile(source, "acl payload");
+
+    const auto daclBytesOf = [](const QString& path) -> QByteArray {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        PACL acl = nullptr;
+        const DWORD result = GetNamedSecurityInfoW(reinterpret_cast<LPCWSTR>(path.utf16()), SE_FILE_OBJECT,
+                                                   DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr,
+                                                   &descriptor);
+        if (result != ERROR_SUCCESS || acl == nullptr) {
+            if (descriptor != nullptr) {
+                LocalFree(descriptor);
+            }
+            return {};
+        }
+        QByteArray bytes(reinterpret_cast<const char*>(acl), static_cast<qsizetype>(acl->AclSize));
+        LocalFree(descriptor);
+        return bytes;
+    };
+
+    // Restrict the source to a protected DACL with a single owner-full-control
+    // ACE, so the result cannot be a side effect of folder inheritance.
+    PSECURITY_DESCRIPTOR ownerDescriptor = nullptr;
+    PSID ownerSid = nullptr;
+    QCOMPARE(GetNamedSecurityInfoW(reinterpret_cast<LPCWSTR>(source.utf16()), SE_FILE_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &ownerSid, nullptr, nullptr, nullptr,
+                                   &ownerDescriptor),
+             DWORD{ERROR_SUCCESS});
+    QVERIFY(ownerSid != nullptr);
+    const DWORD sidLength = GetLengthSid(ownerSid);
+    QByteArray ownerBytes(sidLength, Qt::Uninitialized);
+    QVERIFY(CopySid(sidLength, reinterpret_cast<PSID>(ownerBytes.data()), ownerSid) != 0);
+    LocalFree(ownerDescriptor);
+
+    SECURITY_DESCRIPTOR descriptor{};
+    QVERIFY(InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) != 0);
+    PACL acl = static_cast<PACL>(LocalAlloc(LPTR, sizeof(ACL) + 256));
+    QVERIFY(acl != nullptr);
+    QVERIFY(InitializeAcl(acl, sizeof(ACL) + 256, ACL_REVISION) != 0);
+    QVERIFY(AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL,
+                                reinterpret_cast<PSID>(ownerBytes.data()))
+            != 0);
+    QVERIFY(SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) != 0);
+    std::wstring sourceWide = QDir::toNativeSeparators(source).toStdWString();
+    QCOMPARE(SetNamedSecurityInfoW(sourceWide.data(), SE_FILE_OBJECT,
+                                   DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                   nullptr, acl, nullptr),
+             DWORD{ERROR_SUCCESS});
+    const QByteArray sourceDacl = daclBytesOf(source);
+    QVERIFY(!sourceDacl.isEmpty());
+
+    fc::win::StreamedCopyOptions options;
+    options.copyAcl = true;
+    const auto result = fc::win::copyFileStreamed(
+        source, target, [](std::uint64_t, std::uint64_t) { return true; }, options);
+    QVERIFY2(result.has_value(), qPrintable(result ? QString() : result.error().message));
+
+    QCOMPARE(daclBytesOf(target), sourceDacl);
+    LocalFree(acl);
 }
 
 void FileOperationsTest::copiesDirectoryTree()

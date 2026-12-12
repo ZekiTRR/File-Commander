@@ -140,6 +140,7 @@ private:
     QCheckBox* m_verifyAfterCopyCheck = nullptr;
     QSpinBox* m_speedLimitSpin = nullptr; // MiB/s; 0 = unlimited
     QCheckBox* m_resumeCopiesCheck = nullptr;
+    QCheckBox* m_copyAclCheck = nullptr;
 
     QTableWidget* m_shortcutTable = nullptr;
     std::vector<ShortcutRow> m_shortcutRows;
