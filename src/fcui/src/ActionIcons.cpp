@@ -75,16 +75,67 @@ void drawDoc(QPainter& painter, const QRectF& rect, bool filled)
         painter.restore();
     }
     painter.drawRoundedRect(rect, 2.5, 2.5);
-    // Folded corner (top-right) and two text lines.
+    // Folded corner (top-right) only: text lines are illegible at 16px.
     const QPointF foldTop(rect.right() - 6, rect.top());
     const QPointF foldBottom(rect.right(), rect.top() + 6);
     painter.drawLine(foldTop, foldBottom);
     painter.drawLine(foldTop, QPointF(rect.right() - 6, rect.top() + 6));
-    const qreal textX = rect.left() + 4;
-    const qreal textRight = rect.right() - 4;
-    painter.drawLine(QPointF(textX, rect.top() + rect.height() * 0.45), QPointF(textRight, rect.top() + rect.height() * 0.45));
-    painter.drawLine(QPointF(textX, rect.top() + rect.height() * 0.62),
-                     QPointF(textRight - 4, rect.top() + rect.height() * 0.62));
+}
+
+void drawFolder(QPainter& painter, const QRectF& rect)
+{
+    const qreal tabWidth = rect.width() * 0.45;
+    const qreal tabHeight = rect.height() * 0.24;
+    QPainterPath path;
+    path.moveTo(rect.left(), rect.bottom());
+    path.lineTo(rect.left(), rect.top());
+    path.lineTo(rect.left() + tabWidth, rect.top());
+    path.lineTo(rect.left() + tabWidth + tabHeight * 0.7, rect.top() + tabHeight);
+    path.lineTo(rect.right(), rect.top() + tabHeight);
+    path.lineTo(rect.right(), rect.bottom());
+    path.closeSubpath();
+    painter.drawPath(path);
+}
+
+// Thick accent arrow with a bold head, for the secondary/directional element.
+void drawAccentArrow(QPainter& painter, const QPointF& from, const QPointF& tip, const QPointF& wing1,
+                     const QPointF& wing2, qreal width = 3.3)
+{
+    painter.save();
+    painter.setPen(QPen(accentColor(), width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawLine(from, tip);
+    drawArrowHead(painter, tip, wing1, wing2);
+    painter.restore();
+}
+
+// Small circled plus overlapping a corner (new/duplicate badge). The base
+// fill masks whatever outline runs underneath the badge.
+void drawPlusBadge(QPainter& painter, const QPointF& center, qreal radius)
+{
+    painter.save();
+    painter.setBrush(baseColor());
+    painter.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawEllipse(center, radius, radius);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    const qreal arm = radius * 0.55;
+    painter.drawLine(center - QPointF(arm, 0), center + QPointF(arm, 0));
+    painter.drawLine(center - QPointF(0, arm), center + QPointF(0, arm));
+    painter.restore();
+}
+
+// Magnifier handle + lens (lens centre 20,20, radius 11); callers draw the
+// +/-/0 glyph inside the lens.
+void drawMagnifierLens(QPainter& painter)
+{
+    painter.save();
+    painter.setPen(QPen(inkColor(), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawLine(QPointF(27.8, 27.8), QPointF(38, 38));
+    painter.restore();
+    painter.save();
+    painter.setPen(QPen(inkColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawEllipse(QPointF(20, 20), 11, 11);
+    painter.restore();
 }
 
 } // namespace
@@ -93,198 +144,257 @@ QIcon iconForActionId(const QString& id)
 {
     if (id == QStringLiteral("back"))
     {
+        // Bold left arrow leaving an open tray (inbox/door outline).
         return makeIcon([](QPainter& p) {
-            p.drawLine(QPointF(37, 24), QPointF(14, 24));
-            drawArrowHead(p, QPointF(13, 24), QPointF(24, 13), QPointF(24, 35));
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath tray;
+            tray.moveTo(8, 21);
+            tray.lineTo(15, 37);
+            tray.lineTo(33, 37);
+            tray.lineTo(40, 21);
+            p.drawPath(tray);
+            p.restore();
+            drawAccentArrow(p, QPointF(31, 24), QPointF(10.5, 24), QPointF(19, 13), QPointF(19, 35), 3.4);
         });
     }
     if (id == QStringLiteral("forward"))
     {
+        // Bold right arrow entering an open tray (inbox/door outline).
         return makeIcon([](QPainter& p) {
-            p.drawLine(QPointF(11, 24), QPointF(34, 24));
-            drawArrowHead(p, QPointF(35, 24), QPointF(24, 13), QPointF(24, 35));
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath tray;
+            tray.moveTo(8, 21);
+            tray.lineTo(15, 37);
+            tray.lineTo(33, 37);
+            tray.lineTo(40, 21);
+            p.drawPath(tray);
+            p.restore();
+            drawAccentArrow(p, QPointF(17, 24), QPointF(37.5, 24), QPointF(29, 13), QPointF(29, 35), 3.4);
         });
     }
     if (id == QStringLiteral("up"))
     {
+        // Folder with a bold up arrow inside it (go to parent folder).
         return makeIcon([](QPainter& p) {
-            p.drawLine(QPointF(24, 37), QPointF(24, 14));
-            drawArrowHead(p, QPointF(24, 13), QPointF(13, 24), QPointF(35, 24));
+            drawFolder(p, QRectF(9, 13, 30, 25));
+            drawAccentArrow(p, QPointF(24, 34), QPointF(24, 19), QPointF(17, 26), QPointF(31, 26), 3.3);
         });
     }
     if (id == QStringLiteral("refresh"))
     {
+        // Circular arrow: thick arc with a bold accent arrowhead at the top.
         return makeIcon([](QPainter& p) {
-            p.drawArc(QRectF(13, 13, 22, 22), 55 * 16, 275 * 16);
-            drawArrowHead(p, QPointF(31, 13), QPointF(22, 9), QPointF(27, 22));
+            p.save();
+            p.setPen(QPen(inkColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawArc(QRectF(10, 10, 28, 28), 55 * 16, 275 * 16);
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            drawArrowHead(p, QPointF(32, 11), QPointF(23, 9), QPointF(28, 20));
+            p.restore();
         });
     }
     if (id == QStringLiteral("copy"))
     {
-        // Copy to the other panel: document, right arrow, second document.
+        // Copy to the other panel: document, bold right arrow, second document.
         return makeIcon([](QPainter& p) {
-            drawDoc(p, QRectF(7, 13, 17, 24), false);
-            drawDoc(p, QRectF(29, 11, 13, 26), true);
-            p.save();
-            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(QPointF(15, 31), QPointF(33, 31));
-            drawArrowHead(p, QPointF(34, 31), QPointF(27, 25), QPointF(27, 37));
-            p.restore();
+            drawDoc(p, QRectF(6, 13, 16, 27), false);
+            drawDoc(p, QRectF(27, 9, 16, 27), true);
+            drawAccentArrow(p, QPointF(15, 25), QPointF(37, 25), QPointF(30, 18), QPointF(30, 32), 3.2);
         });
     }
     if (id == QStringLiteral("copyMultiple"))
     {
         // One document fanning out to two documents with arrows.
         return makeIcon([](QPainter& p) {
-            drawDoc(p, QRectF(5, 15, 15, 22), false);
-            drawDoc(p, QRectF(31, 7, 12, 16), true);
-            drawDoc(p, QRectF(31, 27, 12, 16), true);
+            drawDoc(p, QRectF(5, 14, 16, 24), false);
+            drawDoc(p, QRectF(30, 6, 13, 18), true);
+            drawDoc(p, QRectF(30, 26, 13, 18), true);
             p.save();
-            p.setPen(QPen(accentColor(), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(QPointF(21, 22), QPointF(29, 15));
-            drawArrowHead(p, QPointF(30, 14), QPointF(25, 14), QPointF(29, 19));
-            p.drawLine(QPointF(21, 30), QPointF(29, 34));
-            drawArrowHead(p, QPointF(30, 35), QPointF(25, 31), QPointF(29, 39));
+            p.setPen(QPen(accentColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(21, 21), QPointF(28, 15));
+            drawArrowHead(p, QPointF(29, 14), QPointF(24, 14), QPointF(28, 19));
+            p.drawLine(QPointF(21, 32), QPointF(28, 36));
+            drawArrowHead(p, QPointF(29, 37), QPointF(24, 33), QPointF(28, 42));
             p.restore();
         });
     }
     if (id == QStringLiteral("move"))
     {
+        // Document in front of a folder, bold arrow carrying it into the folder.
         return makeIcon([](QPainter& p) {
-            QPainterPath folder;
-            folder.moveTo(8, 15);
-            folder.lineTo(19, 15);
-            folder.lineTo(23, 20);
-            folder.lineTo(40, 20);
-            folder.lineTo(40, 37);
-            folder.lineTo(8, 37);
-            folder.closeSubpath();
-            p.drawPath(folder);
-            p.save();
-            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(QPointF(15, 29), QPointF(33, 29));
-            drawArrowHead(p, QPointF(34, 29), QPointF(27, 23), QPointF(27, 35));
-            p.restore();
+            drawFolder(p, QRectF(18, 13, 24, 25));
+            drawDoc(p, QRectF(6, 15, 13, 19), true);
+            drawAccentArrow(p, QPointF(13, 27), QPointF(34, 27), QPointF(27, 20), QPointF(27, 34), 3.2);
         });
     }
     if (id == QStringLiteral("delete"))
     {
+        // Trash can: lid with handle, tapered body, three ribs.
         return makeIcon([](QPainter& p) {
-            p.drawLine(QPointF(11, 16), QPointF(37, 16));
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(9, 15), QPointF(39, 15));
             QPainterPath handle;
-            handle.moveTo(20, 16);
-            handle.lineTo(20, 11);
-            handle.lineTo(28, 11);
-            handle.lineTo(28, 16);
+            handle.moveTo(20, 15);
+            handle.lineTo(20, 9.5);
+            handle.lineTo(28, 9.5);
+            handle.lineTo(28, 15);
             p.drawPath(handle);
             QPainterPath bin;
-            bin.moveTo(15, 19);
-            bin.lineTo(33, 19);
-            bin.lineTo(31, 39);
-            bin.lineTo(17, 39);
+            bin.moveTo(13.5, 19);
+            bin.lineTo(34.5, 19);
+            bin.lineTo(32, 38);
+            bin.lineTo(16, 38);
             bin.closeSubpath();
             p.drawPath(bin);
-            p.drawLine(QPointF(21, 24), QPointF(21.5, 34));
-            p.drawLine(QPointF(27, 24), QPointF(26.5, 34));
+            p.drawLine(QPointF(20, 24), QPointF(20.5, 33));
+            p.drawLine(QPointF(24, 24), QPointF(24, 33));
+            p.drawLine(QPointF(28, 24), QPointF(27.5, 33));
+            p.restore();
         });
     }
     if (id == QStringLiteral("view"))
     {
+        // Eye with iris ring and a solid accent pupil.
         return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             QPainterPath eye;
-            eye.moveTo(6, 24);
+            eye.moveTo(5, 24);
             eye.quadTo(QPointF(15, 11), QPointF(24, 11));
-            eye.quadTo(QPointF(33, 11), QPointF(42, 24));
+            eye.quadTo(QPointF(33, 11), QPointF(43, 24));
             eye.quadTo(QPointF(33, 37), QPointF(24, 37));
-            eye.quadTo(QPointF(15, 37), QPointF(6, 24));
+            eye.quadTo(QPointF(15, 37), QPointF(5, 24));
             p.drawPath(eye);
             p.drawEllipse(QPointF(24, 24), 6.5, 6.5);
+            p.restore();
             p.save();
             p.setBrush(accentColor());
             p.setPen(Qt::NoPen);
-            p.drawEllipse(QPointF(24, 24), 2.6, 2.6);
+            p.drawEllipse(QPointF(24, 24), 3.0, 3.0);
             p.restore();
         });
     }
     if (id == QStringLiteral("settings"))
     {
+        // Gear: eight filled teeth (rotated rectangles) around a disc with
+        // a centre hole.
         return makeIcon([](QPainter& p) {
-            p.drawEllipse(QPointF(24, 24), 11, 11);
-            p.drawEllipse(QPointF(24, 24), 4.5, 4.5);
+            p.save();
+            p.translate(24, 24);
+            p.setBrush(inkColor());
+            p.setPen(Qt::NoPen);
             for (int i = 0; i < 8; ++i)
             {
-                const double angle = i * 3.141592653589793 / 4.0;
-                const QPointF inner(24 + 11 * std::cos(angle), 24 + 11 * std::sin(angle));
-                const QPointF outer(24 + 16.5 * std::cos(angle), 24 + 16.5 * std::sin(angle));
-                p.drawLine(inner, outer);
+                p.save();
+                p.rotate(i * 45.0);
+                p.drawRoundedRect(QRectF(-3.25, -16.5, 6.5, 9.5), 1.5, 1.5);
+                p.restore();
             }
+            p.restore();
+            p.save();
+            p.setBrush(baseColor());
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(24, 24), 11, 11);
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(QPointF(24, 24), 4.5, 4.5);
+            p.restore();
         });
     }
     if (id == QStringLiteral("duplicate"))
     {
+        // Two overlapping documents plus a circled-plus badge.
         return makeIcon([](QPainter& p) {
-            drawDoc(p, QRectF(19, 7, 20, 27), false);
-            drawDoc(p, QRectF(8, 14, 20, 27), true);
+            drawDoc(p, QRectF(15, 6, 20, 28), false);
+            drawDoc(p, QRectF(8, 12, 20, 28), true);
+            drawPlusBadge(p, QPointF(34, 34), 8);
         });
     }
     if (id == QStringLiteral("copyfiles"))
     {
+        // Clipboard with a second sheet peeking out behind it and two
+        // page lines on the front sheet.
         return makeIcon([](QPainter& p) {
-            p.drawRoundedRect(QRectF(14, 11, 20, 28), 3, 3);
+            p.drawRoundedRect(QRectF(16, 13, 22, 29), 3, 3);
             p.save();
+            p.setBrush(baseColor());
+            p.drawRoundedRect(QRectF(10, 10, 22, 29), 3, 3);
             p.setBrush(inkColor());
-            p.drawRoundedRect(QRectF(20, 6, 8, 7), 2, 2);
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(16, 6, 10, 7), 2, 2);
             p.restore();
-            p.drawLine(QPointF(19, 22), QPointF(29, 22));
-            p.drawLine(QPointF(19, 28), QPointF(26, 28));
+            p.drawLine(QPointF(15, 21), QPointF(27, 21));
+            p.drawLine(QPointF(15, 27), QPointF(24, 27));
         });
     }
     if (id == QStringLiteral("cutfiles"))
     {
+        // Scissors over a page: two grip rings, crossing blades, accent pivot.
         return makeIcon([](QPainter& p) {
-            p.drawEllipse(QPointF(14, 35), 5, 5);
-            p.drawEllipse(QPointF(34, 35), 5, 5);
-            p.drawLine(QPointF(17.5, 31), QPointF(36, 12));
-            p.drawLine(QPointF(30.5, 31), QPointF(12, 12));
             p.save();
-            p.setBrush(inkColor());
+            p.setBrush(baseColor());
+            p.drawRoundedRect(QRectF(15, 7, 19, 32), 2.5, 2.5);
+            p.restore();
+            p.drawRoundedRect(QRectF(15, 7, 19, 32), 2.5, 2.5);
+            p.drawLine(QPointF(28, 7), QPointF(34, 13));
+            p.drawLine(QPointF(28, 7), QPointF(28, 13));
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(18.5, 31.5), QPointF(33, 13));
+            p.drawLine(QPointF(29.5, 31.5), QPointF(15, 13));
+            p.drawEllipse(QPointF(16, 35), 4.5, 4.5);
+            p.drawEllipse(QPointF(32, 35), 4.5, 4.5);
+            p.restore();
+            p.save();
+            p.setBrush(accentColor());
             p.setPen(Qt::NoPen);
-            p.drawEllipse(QPointF(24, 22), 2.2, 2.2);
+            p.drawEllipse(QPointF(24, 24.5), 2.4, 2.4);
             p.restore();
         });
     }
     if (id == QStringLiteral("pastefiles"))
     {
+        // Clipboard with a bold down arrow onto a target line.
         return makeIcon([](QPainter& p) {
-            p.drawRoundedRect(QRectF(14, 11, 20, 28), 3, 3);
+            p.drawRoundedRect(QRectF(13, 11, 22, 29), 3, 3);
             p.save();
             p.setBrush(inkColor());
-            p.drawRoundedRect(QRectF(20, 6, 8, 7), 2, 2);
-            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.setBrush(Qt::NoBrush);
-            p.drawLine(QPointF(24, 17), QPointF(24, 31));
-            drawArrowHead(p, QPointF(24, 32), QPointF(19, 26), QPointF(29, 26));
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(19, 6, 10, 7), 2, 2);
             p.restore();
+            drawAccentArrow(p, QPointF(24, 17), QPointF(24, 33), QPointF(18, 26), QPointF(30, 26), 3.2);
+            p.drawLine(QPointF(18, 37), QPointF(30, 37));
         });
     }
     if (id == QStringLiteral("attributes"))
     {
+        // Properties: three slider tracks with solid accent knobs.
         return makeIcon([](QPainter& p) {
             const auto slider = [&p](qreal y, qreal knobX) {
-                p.drawLine(QPointF(10, y), QPointF(38, y));
                 p.save();
-                p.setBrush(baseColor());
-                p.drawEllipse(QPointF(knobX, y), 3.8, 3.8);
+                p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                p.drawLine(QPointF(9, y), QPointF(39, y));
+                p.restore();
+                p.save();
+                p.setBrush(accentColor());
+                p.setPen(Qt::NoPen);
+                p.drawEllipse(QPointF(knobX, y), 4.2, 4.2);
                 p.restore();
             };
-            slider(15, 29);
-            slider(24, 19);
-            slider(33, 31);
+            slider(14, 28);
+            slider(24, 18);
+            slider(34, 31);
         });
     }
     if (id == QStringLiteral("runas"))
     {
+        // Shield with a bold up arrow (run elevated).
         return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             QPainterPath shield;
             shield.moveTo(24, 7);
             shield.lineTo(38, 12);
@@ -294,29 +404,206 @@ QIcon iconForActionId(const QString& id)
             shield.lineTo(10, 12);
             shield.closeSubpath();
             p.drawPath(shield);
-            p.save();
-            p.setPen(QPen(accentColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            QPainterPath check;
-            check.moveTo(17, 24);
-            check.lineTo(22, 30);
-            check.lineTo(32, 18);
-            p.drawPath(check);
             p.restore();
+            drawAccentArrow(p, QPointF(24, 33), QPointF(24, 19), QPointF(17, 26), QPointF(31, 26), 3.2);
         });
     }
     if (id == QStringLiteral("shortcut"))
     {
+        // Document with a curved link arrow sweeping to the right.
+        return makeIcon([](QPainter& p) {
+            drawDoc(p, QRectF(13, 8, 22, 32), false);
+            p.save();
+            p.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath curve;
+            curve.moveTo(18, 34);
+            curve.quadTo(QPointF(19, 19), QPointF(31, 23));
+            p.drawPath(curve);
+            drawArrowHead(p, QPointF(33, 24), QPointF(24.5, 27.5), QPointF(28.3, 16.1));
+            p.restore();
+        });
+    }
+    // The ids below are registered toolbar actions that previously fell back
+    // to generic Qt standard pixmaps in MainWindow (zoomIn/zoomOut even
+    // shared the identical fallback); they get proper glyphs here instead.
+    if (id == QStringLiteral("newFolder"))
+    {
+        // Folder plus a circled-plus badge.
+        return makeIcon([](QPainter& p) {
+            drawFolder(p, QRectF(8, 11, 25, 24));
+            drawPlusBadge(p, QPointF(34, 33), 8);
+        });
+    }
+    if (id == QStringLiteral("newFile"))
+    {
+        // Document plus a circled-plus badge.
+        return makeIcon([](QPainter& p) {
+            drawDoc(p, QRectF(9, 8, 20, 29), false);
+            drawPlusBadge(p, QPointF(33, 33), 8);
+        });
+    }
+    if (id == QStringLiteral("rename"))
+    {
+        // Diagonal pencil (accent body, ink outline, wood tip) writing on
+        // a full-width underline.
+        return makeIcon([](QPainter& p) {
+            p.drawLine(QPointF(9, 37), QPointF(39, 37));
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath body;
+            body.moveTo(20.2, 23.8);
+            body.lineTo(32.5, 11.5);
+            body.lineTo(37.5, 16.5);
+            body.lineTo(25.2, 28.8);
+            body.closeSubpath();
+            p.drawPath(body);
+            p.setBrush(baseColor());
+            QPainterPath tip;
+            tip.moveTo(17, 32);
+            tip.lineTo(20.2, 23.8);
+            tip.lineTo(25.2, 28.8);
+            tip.closeSubpath();
+            p.drawPath(tip);
+            p.setBrush(inkColor());
+            p.setPen(Qt::NoPen);
+            QPainterPath lead;
+            lead.moveTo(17, 32);
+            lead.lineTo(18.1, 29.1);
+            lead.lineTo(19.9, 30.9);
+            lead.closeSubpath();
+            p.drawPath(lead);
+            p.restore();
+            p.drawLine(QPointF(29, 15), QPointF(34, 20));
+        });
+    }
+    if (id == QStringLiteral("copyPath"))
+    {
+        // Document with an accent location pin (copy the path/location).
+        return makeIcon([](QPainter& p) {
+            drawDoc(p, QRectF(9, 9, 20, 30), false);
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(Qt::NoPen);
+            QPainterPath tip;
+            tip.moveTo(26, 32);
+            tip.lineTo(36, 32);
+            tip.lineTo(31, 40);
+            tip.closeSubpath();
+            p.drawPath(tip);
+            p.drawEllipse(QPointF(31, 27), 7, 7);
+            p.setBrush(baseColor());
+            p.drawEllipse(QPointF(31, 27), 2.6, 2.6);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("quit"))
+    {
+        // Power symbol: open circle with a vertical bar.
         return makeIcon([](QPainter& p) {
             p.save();
-            p.translate(24, 24);
-            p.rotate(-45);
-            p.drawRoundedRect(QRectF(-18, -6.5, 20, 13), 6.5, 6.5);
+            p.setPen(QPen(inkColor(), 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawArc(QRectF(11, 11, 26, 26), 135 * 16, 270 * 16);
+            p.drawLine(QPointF(24, 8), QPointF(24, 23));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("newWindow"))
+    {
+        // Two overlapping windows, the front one filled with a title bar.
+        return makeIcon([](QPainter& p) {
+            p.drawRoundedRect(QRectF(16, 9, 23, 21), 2.5, 2.5);
             p.save();
             p.setBrush(baseColor());
-            p.setPen(Qt::NoPen);
-            p.drawRoundedRect(QRectF(-2, -6.5, 20, 13), 6.5, 6.5);
+            p.drawRoundedRect(QRectF(9, 18, 23, 21), 2.5, 2.5);
             p.restore();
-            p.drawRoundedRect(QRectF(-2, -6.5, 20, 13), 6.5, 6.5);
+            p.drawLine(QPointF(13, 24), QPointF(28, 24));
+        });
+    }
+    if (id == QStringLiteral("about"))
+    {
+        // Circled "i": accent dot over an accent stem.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(24, 24), 14, 14);
+            p.restore();
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(Qt::NoPen);
+            p.drawEllipse(QPointF(24, 16.5), 2.8, 2.8);
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(24, 23), QPointF(24, 33));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("undo"))
+    {
+        // Curved arrow sweeping left over the top, accent head.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath curve;
+            curve.moveTo(36, 29);
+            curve.cubicTo(QPointF(35, 12), QPointF(24, 21), QPointF(13, 21));
+            p.drawPath(curve);
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            drawArrowHead(p, QPointF(11, 21), QPointF(19, 14), QPointF(19, 28));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("redo"))
+    {
+        // Curved arrow sweeping right over the top, accent head.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath curve;
+            curve.moveTo(12, 29);
+            curve.cubicTo(QPointF(13, 12), QPointF(24, 21), QPointF(35, 21));
+            p.drawPath(curve);
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            drawArrowHead(p, QPointF(37, 21), QPointF(29, 14), QPointF(29, 28));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("zoomIn"))
+    {
+        // Magnifier with an accent plus inside the lens.
+        return makeIcon([](QPainter& p) {
+            drawMagnifierLens(p);
+            p.save();
+            p.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(15, 20), QPointF(25, 20));
+            p.drawLine(QPointF(20, 15), QPointF(20, 25));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("zoomOut"))
+    {
+        // Magnifier with an accent minus inside the lens.
+        return makeIcon([](QPainter& p) {
+            drawMagnifierLens(p);
+            p.save();
+            p.setPen(QPen(accentColor(), 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(15, 20), QPointF(25, 20));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("zoomReset"))
+    {
+        // Magnifier with an accent zero ring inside the lens.
+        return makeIcon([](QPainter& p) {
+            drawMagnifierLens(p);
+            p.save();
+            p.setPen(QPen(accentColor(), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(20, 20), 4.5, 4.5);
             p.restore();
         });
     }

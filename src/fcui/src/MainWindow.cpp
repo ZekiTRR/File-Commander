@@ -95,6 +95,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
+#include <QContextMenuEvent>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QStorageInfo>
@@ -322,11 +323,13 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_middleLayout->setContentsMargins(0, 0, 0, 0);
     m_middleLayout->setSpacing(0);
     m_middleHost->setObjectName(QStringLiteral("middleBarHost"));
-    m_middleHost->setMinimumWidth(36);
-    m_middleHost->setMinimumHeight(36);
+    m_middleHost->setMinimumWidth(kMiddleBarThickness);
+    m_middleHost->setMinimumHeight(kMiddleBarThickness);
     m_middleHost->setStyleSheet(
-        QStringLiteral("QWidget#middleBarHost { border-left: 1px solid palette(mid);"
-                       " border-right: 1px solid palette(mid); }"));
+        QStringLiteral("QWidget#middleBarHost { border-left: 1px solid palette(mid); }"));
+    m_middleHost->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_middleHost, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { showMiddleBarContextMenu(m_middleHost->mapToGlobal(pos)); });
     m_middleHost->setVisible(false);
 
     m_outerSplitter->addWidget(m_leftColumn);
@@ -363,16 +366,9 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
 
     createActions();
 
-    // Between-panels strip: the showMiddleBar toggle and bookmark changes
-    // re-evaluate visibility/generated content (toolbar rebuilds call
-    // refreshMiddleBar() with the defs they just built).
-    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
-        if (key == QStringLiteral("behavior/showMiddleBar")
-            || key == QLatin1String(settingsKey::navigationBookmarks))
-        {
-            refreshMiddleBar(ToolbarDefinitions::load());
-        }
-    });
+    // The between-panels bar is a real "middle" toolbar def (see
+    // migrateLegacyMiddleBar): toolbar rebuilds call refreshMiddleBar()
+    // with the defs they just built, so no settings-key listener is needed.
 
     // Removable-drive arrival/removal refreshes drive lists and Places.
     m_volumeWatcher = new win::VolumeWatcher(this);
@@ -392,7 +388,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             m_quickAccess->refreshPlaces();
         }
         refreshAllPanes();
-        refreshMiddleBar(ToolbarDefinitions::load()); // refresh drive buttons in the strip
+        refreshMiddleBar(ToolbarDefinitions::load()); // re-evaluate middle-bar visibility/size
     });
     connect(m_volumeWatcher, &win::VolumeWatcher::volumesChanged, this, [this] {
         m_volumeRefreshTimer->start();
@@ -421,6 +417,10 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         resize(1200, 800);
     }
     restoreSession();
+    // The restored splitter state may predate the middle bar (or carry a
+    // stale middle size); re-apply its fixed thickness / zero width.
+    refreshMiddleBar(ToolbarDefinitions::load());
+    fixMiddleSplitter();
 
     if (m_primary
         && Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
@@ -1758,6 +1758,24 @@ void MainWindow::zoomReset()
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    // Right-click in the between-panels gutter (splitter handle region,
+    // also when the middle bar is hidden at zero width): offer the
+    // Show Middle Bar / Customize menu. This filter is installed
+    // application-wide in the constructor, so the splitter handle child
+    // widget also arrives here (its parent is m_outerSplitter).
+    if (event->type() == QEvent::ContextMenu && m_middleHost != nullptr
+        && m_outerSplitter != nullptr
+        && (watched == m_outerSplitter
+            || (watched->parent() == m_outerSplitter && watched->inherits("QSplitterHandle"))))
+    {
+        auto* contextEvent = static_cast<QContextMenuEvent*>(event);
+        const QPoint splitterPos = m_outerSplitter->mapFromGlobal(contextEvent->globalPos());
+        if (isMiddleBarGapPosition(splitterPos))
+        {
+            showMiddleBarContextMenu(contextEvent->globalPos());
+            return true;
+        }
+    }
     if (watched == m_commandLineEdit && event->type() == QEvent::KeyPress)
     {
         auto* key = static_cast<QKeyEvent*>(event);
@@ -2597,7 +2615,7 @@ QHash<QString, QString> toolbarActionCategories()
         }
     };
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
-                      "orientation", "fourPanes", "focusCommandLine"});
+                      "orientation", "fourPanes", "focusCommandLine", "goToPath"});
     add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
                             "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive", "export",
                             "wipe", "split", "combine"});
@@ -4017,6 +4035,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("toggleViewer"), QStyle::SP_FileDialogContentsView},
         {QStringLiteral("driveLeft"), QStyle::SP_DriveHDIcon},
         {QStringLiteral("driveRight"), QStyle::SP_DriveHDIcon},
+        {QStringLiteral("goToPath"), QStyle::SP_DirIcon},
         {QStringLiteral("newFolder"), QStyle::SP_DirClosedIcon},
         {QStringLiteral("rename"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("permanentDelete"), QStyle::SP_TrashIcon},
@@ -4095,7 +4114,7 @@ void MainWindow::rebuildToolbar()
     {
         ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
     }
-    const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+    const QList<ToolbarDef> defs = migrateLegacyMiddleBar(ToolbarDefinitions::load());
     m_toolbarHost->rebuild(this, defs,
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
     refreshMiddleBar(defs);
@@ -4254,6 +4273,14 @@ void MainWindow::createActions()
             panel->showDriveMenu();
         }
     });
+
+    // Parameter-only command: ToolbarHost dispatches a button's parameters
+    // through dispatchToolbarCommand() ("goToPath" + {path}) before ever
+    // triggering the registered action, but it only clones/enables buttons
+    // whose id has a registered action — so register a no-op anchor here.
+    auto* goToPathAction = new QAction(tr("Go to Path"), this);
+    goToPathAction->setToolTip(tr("Go to the folder given by the button parameters"));
+    goToPathAction->setIcon(toolbarActionIcon(QStringLiteral("goToPath")));
 
     auto* newFolderAction = new QAction(tr("New Folder"), this);
     newFolderAction->setShortcut(QKeySequence(Qt::Key_F7));
@@ -4697,6 +4724,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("toggleViewer"), toggleViewerAction);
     registerToolbarAction(QStringLiteral("driveLeft"), driveLeftAction);
     registerToolbarAction(QStringLiteral("driveRight"), driveRightAction);
+    registerToolbarAction(QStringLiteral("goToPath"), goToPathAction);
     registerToolbarAction(QStringLiteral("newFolder"), newFolderAction);
     registerToolbarAction(QStringLiteral("rename"), renameAction);
     registerToolbarAction(QStringLiteral("permanentDelete"), permanentDeleteAction);
@@ -5287,12 +5315,14 @@ void MainWindow::toggleSplitOrientation()
 
 void MainWindow::refreshMiddleBar(const QList<ToolbarDef>& defs)
 {
-    if (m_middleHost == nullptr || m_middleLayout == nullptr)
+    if (m_middleHost == nullptr || m_middleLayout == nullptr || m_outerSplitter == nullptr)
     {
         return;
     }
     // Mirror ToolbarHost: a visible "middle" def with at least one
-    // non-line-break button produces a bar in the middle host.
+    // non-line-break button produces a bar in the middle host. The bar is
+    // an ordinary toolbar def built by ToolbarHost; there is no generated
+    // widget content here anymore.
     bool hasUserMiddleBar = false;
     for (const ToolbarDef& def : defs)
     {
@@ -5314,74 +5344,40 @@ void MainWindow::refreshMiddleBar(const QList<ToolbarDef>& defs)
         }
     }
     m_hasUserMiddleBar = hasUserMiddleBar;
-    const bool showMiddleBar =
-        Settings::instance().value(QStringLiteral("behavior/showMiddleBar"), false).toBool();
-    if (hasUserMiddleBar)
-    {
-        clearMiddleBookmarks();
-        m_middleHost->setVisible(true);
-    }
-    else if (showMiddleBar)
-    {
-        rebuildMiddleBookmarks();
-        m_middleHost->setVisible(true);
-    }
-    else
-    {
-        clearMiddleBookmarks();
-        m_middleHost->setVisible(false);
-    }
+    m_middleBarShown = hasUserMiddleBar;
+    m_middleHost->setVisible(hasUserMiddleBar);
     fixMiddleSplitter();
 }
 
-void MainWindow::clearMiddleBookmarks()
+QList<ToolbarDef> MainWindow::materializeMiddleBar(const QList<ToolbarDef>& defs, bool legacyToggleOn,
+                                                   const QStringList& bookmarks, const QStringList& driveRoots)
 {
-    if (m_middleBookmarks != nullptr)
+    if (!legacyToggleOn)
     {
-        if (m_middleLayout != nullptr)
+        return defs;
+    }
+    for (const ToolbarDef& def : defs)
+    {
+        if (def.position == QStringLiteral("middle"))
         {
-            m_middleLayout->removeWidget(m_middleBookmarks);
+            return defs;
         }
-        delete m_middleBookmarks;
-        m_middleBookmarks = nullptr;
     }
-}
-
-void MainWindow::rebuildMiddleBookmarks()
-{
-    clearMiddleBookmarks();
-    if (m_middleHost == nullptr || m_middleLayout == nullptr)
-    {
-        return;
-    }
-    // Panels stacked vertically -> horizontal strip; side by side -> vertical.
-    const bool horizontal =
-        m_outerSplitter != nullptr && m_outerSplitter->orientation() == Qt::Vertical;
-    auto* strip = new QWidget(m_middleHost);
-    strip->setObjectName(QStringLiteral("middleBookmarks"));
-    QBoxLayout* stripLayout = horizontal ? static_cast<QBoxLayout*>(new QHBoxLayout(strip))
-                                         : static_cast<QBoxLayout*>(new QVBoxLayout(strip));
-    stripLayout->setContentsMargins(2, 2, 2, 2);
-    stripLayout->setSpacing(2);
-
-    const QFileIconProvider iconProvider;
-    const auto addNavButton = [this, strip, stripLayout](const QString& path, const QString& label,
-                                                         const QIcon& icon, const QString& tooltip,
-                                                         QStyle::StandardPixmap fallback) {
-        auto* button = new QToolButton(strip);
-        button->setIcon(icon.isNull() ? style()->standardIcon(fallback) : icon);
-        button->setIconSize(QSize(24, 24));
-        button->setToolTip(tooltip);
-        button->setAccessibleName(label);
-        button->setMinimumSize(36, 36);
-        button->setAutoRaise(true);
-        connect(button, &QToolButton::clicked, this, [this, path] { openPath(path); });
-        stripLayout->addWidget(button);
+    const auto makeNavButton = [](const QString& path, const QString& label) {
+        ToolbarButtonDef button;
+        button.type = ToolbarButtonType::Action;
+        button.id = QStringLiteral("goToPath");
+        button.parameters = {path};
+        button.label = label;
+        button.tooltip = QDir::toNativeSeparators(path);
+        return button;
     };
 
-    // Same source as the panel bookmarks menu / BookmarksDialog.
-    const QStringList bookmarks =
-        Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    ToolbarDef middle;
+    middle.name = tr("Middle Bar");
+    middle.position = QStringLiteral("middle");
+    middle.visible = true;
+
     QStringList seen;
     bool addedBookmark = false;
     for (const QString& path : bookmarks)
@@ -5396,64 +5392,196 @@ void MainWindow::rebuildMiddleBookmarks()
         {
             label = path;
         }
-        addNavButton(path, label, iconProvider.icon(QFileInfo(path)), QDir::toNativeSeparators(path),
-                     QStyle::SP_DirIcon);
+        middle.buttons.append(makeNavButton(path, label));
         addedBookmark = true;
     }
 
-    // Drive quick buttons, mirroring ToolbarHost::addDriveBar's source.
-    QStringList driveRoots;
+    QStringList validDrives;
+    for (const QString& root : driveRoots)
+    {
+        if (!root.isEmpty() && !seen.contains(root) && !validDrives.contains(root))
+        {
+            validDrives.append(root);
+        }
+    }
+    if (addedBookmark && !validDrives.isEmpty())
+    {
+        ToolbarButtonDef separator;
+        separator.type = ToolbarButtonType::Separator;
+        separator.separatorStyle = 1; // space
+        middle.buttons.append(separator);
+    }
+    for (const QString& root : validDrives)
+    {
+        QString label = QFileInfo(root).fileName();
+        if (label.isEmpty())
+        {
+            label = root.size() >= 2 ? root.left(2) : root;
+        }
+        middle.buttons.append(makeNavButton(root, label));
+    }
+
+    QList<ToolbarDef> result = defs;
+    result.append(middle);
+    return result;
+}
+
+QList<ToolbarDef> MainWindow::migrateLegacyMiddleBar(const QList<ToolbarDef>& defs)
+{
+    Settings& settings = Settings::instance();
+    if (!settings.value(QStringLiteral("behavior/showMiddleBar"), false).toBool())
+    {
+        return defs;
+    }
+    const QStringList bookmarks =
+        settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    const QList<ToolbarDef> result = materializeMiddleBar(defs, true, bookmarks, middleBarDriveRoots());
+    if (result.size() != defs.size() && !ToolbarDefinitions::save(result))
+    {
+        return result; // keep the legacy key so the next start retries
+    }
+    settings.remove(QStringLiteral("behavior/showMiddleBar"));
+    return result;
+}
+
+QStringList MainWindow::middleBarDriveRoots()
+{
+    QStringList roots;
     for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
     {
-        if (!storage.isValid() || storage.rootPath().isEmpty())
+        if (storage.isValid() && !storage.rootPath().isEmpty())
+        {
+            roots.append(QDir::toNativeSeparators(storage.rootPath()));
+        }
+    }
+    return roots;
+}
+
+void MainWindow::setMiddleBarVisible(bool visible)
+{
+    QList<ToolbarDef> defs = ToolbarDefinitions::load();
+    const qsizetype loadedCount = defs.size();
+    defs = materializeMiddleBar(defs, visible,
+                                 Settings::instance()
+                                     .value(QLatin1String(settingsKey::navigationBookmarks))
+                                     .toStringList(),
+                                 middleBarDriveRoots());
+    bool toggled = false;
+    for (ToolbarDef& def : defs)
+    {
+        if (def.position == QStringLiteral("middle") && def.visible != visible)
+        {
+            def.visible = visible;
+            toggled = true;
+        }
+    }
+    if (toggled || defs.size() != loadedCount)
+    {
+        ToolbarDefinitions::save(defs);
+    }
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
+                                              && m_outerSplitter->orientation() == Qt::Vertical);
+        m_toolbarHost->rebuild(this, defs,
+                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+    }
+    refreshMiddleBar(defs);
+}
+
+bool MainWindow::isMiddleBarGapPosition(const QPoint& splitterPos) const
+{
+    if (m_outerSplitter == nullptr || m_leftColumn == nullptr || m_rightColumn == nullptr)
+    {
+        return false;
+    }
+    const int tolerance = m_outerSplitter->handleWidth() + 2;
+    if (m_outerSplitter->orientation() == Qt::Horizontal)
+    {
+        const int leftRight = m_leftColumn->x() + m_leftColumn->width();
+        const int rightLeft = m_rightColumn->x();
+        return splitterPos.x() >= leftRight - tolerance && splitterPos.x() < rightLeft + tolerance;
+    }
+    const int topBottom = m_leftColumn->y() + m_leftColumn->height();
+    const int bottomTop = m_rightColumn->y();
+    return splitterPos.y() >= topBottom - tolerance && splitterPos.y() < bottomTop + tolerance;
+}
+
+void MainWindow::showMiddleBarContextMenu(const QPoint& globalPos)
+{
+    bool shown = false;
+    for (const ToolbarDef& def : ToolbarDefinitions::load())
+    {
+        if (!def.visible || def.position != QStringLiteral("middle"))
         {
             continue;
         }
-        driveRoots.append(QDir::toNativeSeparators(storage.rootPath()));
-    }
-    if (!driveRoots.isEmpty())
-    {
-        if (addedBookmark)
+        for (const ToolbarButtonDef& button : def.buttons)
         {
-            auto* separator = new QFrame(strip);
-            separator->setFrameShape(horizontal ? QFrame::VLine : QFrame::HLine);
-            separator->setFrameShadow(QFrame::Sunken);
-            stripLayout->addWidget(separator);
+            if (!(button.type == ToolbarButtonType::Separator && button.separatorStyle == 2))
+            {
+                shown = true;
+                break;
+            }
         }
-        for (const QString& root : driveRoots)
+        if (shown)
         {
-            const QStorageInfo storage(root);
-            const QString tooltip = tr("%1 (%2)").arg(root, storage.displayName());
-            addNavButton(root, root.left(2), iconProvider.icon(QFileInfo(root)), tooltip,
-                         QStyle::SP_DriveHDIcon);
+            break;
         }
     }
 
-    stripLayout->addStretch(1);
-    m_middleLayout->addWidget(strip);
-    m_middleBookmarks = strip;
+    QMenu menu(this);
+    auto* showAction = menu.addAction(tr("Show Middle Bar"));
+    showAction->setCheckable(true);
+    showAction->setChecked(shown);
+    menu.addSeparator();
+    auto* customizeAction = menu.addAction(tr("Customize Toolbars..."));
+    QAction* picked = menu.exec(globalPos);
+    if (picked == showAction)
+    {
+        setMiddleBarVisible(showAction->isChecked());
+    }
+    else if (picked == customizeAction)
+    {
+        customizeToolbars();
+    }
 }
 
 void MainWindow::fixMiddleSplitter()
 {
-    if (m_middleHost == nullptr || m_outerSplitter == nullptr || !m_middleHost->isVisible())
+    if (m_middleHost == nullptr || m_outerSplitter == nullptr)
     {
         return;
     }
     QList<int> sizes = m_outerSplitter->sizes();
-    if (sizes.size() == 3 && sizes.at(1) == 0)
+    if (sizes.size() != 3)
     {
-        sizes[1] = 36;
-        if (sizes.at(0) > 36)
-        {
-            sizes[0] -= 18;
-        }
-        if (sizes.at(2) > 18)
-        {
-            sizes[2] -= 18;
-        }
-        m_outerSplitter->setSizes(sizes);
+        return;
     }
+    const int total = sizes.at(0) + sizes.at(1) + sizes.at(2);
+    if (total <= 0)
+    {
+        return;
+    }
+    // The middle host only ever takes its fixed thickness out of the
+    // existing gutter: the two panel columns keep their relative sizes
+    // and absorb/give back the thickness proportionally when the bar is
+    // shown/hidden (0 exactly while hidden).
+    const int target = m_middleBarShown ? qMin(kMiddleBarThickness, total) : 0;
+    if (sizes.at(1) == target)
+    {
+        return;
+    }
+    const int available = total - target;
+    const int panelTotal = sizes.at(0) + sizes.at(2);
+    int first = available / 2;
+    if (panelTotal > 0)
+    {
+        first = qRound(static_cast<double>(available) * sizes.at(0) / panelTotal);
+    }
+    first = std::clamp(first, 0, available);
+    sizes = {first, target, available - first};
+    m_outerSplitter->setSizes(sizes);
 }
 
 void MainWindow::openSettings()

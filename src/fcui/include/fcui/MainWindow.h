@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QList>
 #include <QMainWindow>
+#include <QPoint>
 #include <QPointer>
 #include <QStringList>
 
@@ -50,6 +51,17 @@ public:
 
     // Navigates the active panel, or the other panel when inOtherPanel.
     void openPath(const QString& path, bool inOtherPanel = false);
+
+    // Returns defs with a generated "Middle Bar" (position "middle") appended
+    // when legacyToggleOn (the former behavior/showMiddleBar toggle) is set
+    // and no middle-position def exists yet; otherwise returns defs unchanged.
+    // The generated bar holds one goToPath Action button per bookmark, a
+    // space separator, then one per drive root. Materialization happens once;
+    // afterwards the def is a normal user-editable toolbar.
+    [[nodiscard]] static QList<ToolbarDef> materializeMiddleBar(const QList<ToolbarDef>& defs,
+                                                                 bool legacyToggleOn,
+                                                                 const QStringList& bookmarks,
+                                                                 const QStringList& driveRoots);
 
 signals:
     // Emitted when the primary window closes; main() quits the app on it
@@ -111,11 +123,20 @@ private:
     void toggleSplitOrientation();
     void fixMiddleSplitter();
     // Re-evaluates the between-panels host after a ToolbarHost rebuild with
-    // the given defs: visible when a user "middle" bar exists or when the
-    // behavior/showMiddleBar toggle is on (generated bookmarks strip then).
+    // the given defs: visible exactly when a visible "middle" toolbar def
+    // with content exists (ToolbarHost builds it into m_middleHost).
     void refreshMiddleBar(const QList<ToolbarDef>& defs);
-    void rebuildMiddleBookmarks();
-    void clearMiddleBookmarks();
+    // One-time migration of the former behavior/showMiddleBar toggle: when
+    // the legacy key is set and no middle def exists, materializes the
+    // "Middle Bar" def, persists it and clears the legacy key.
+    [[nodiscard]] QList<ToolbarDef> migrateLegacyMiddleBar(const QList<ToolbarDef>& defs);
+    // Shows/hides the middle bar by toggling the visible flag of the
+    // middle-position def(s), materializing the bar first when showing it
+    // and none exists. Persists and rebuilds.
+    void setMiddleBarVisible(bool visible);
+    void showMiddleBarContextMenu(const QPoint& globalPos);
+    [[nodiscard]] bool isMiddleBarGapPosition(const QPoint& splitterPos) const;
+    [[nodiscard]] static QStringList middleBarDriveRoots();
     [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
@@ -207,10 +228,11 @@ private:
     QSplitter* m_outerSplitter = nullptr;
     QSplitter* m_leftColumn = nullptr;
     QSplitter* m_rightColumn = nullptr;
+    static constexpr int kMiddleBarThickness = 40; // px taken from the existing gutter
     QWidget* m_middleHost = nullptr;     // between-panels toolbar host
     QBoxLayout* m_middleLayout = nullptr; // NOLINT: Qt-parented layout
-    QWidget* m_middleBookmarks = nullptr; // generated bookmark/drive strip in m_middleHost
     bool m_hasUserMiddleBar = false;      // last rebuild had a visible user "middle" bar
+    bool m_middleBarShown = false;        // m_middleHost visibility last applied by refreshMiddleBar()
     std::array<PanelTabs*, 4> m_panes{}; // 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
     int m_paneCount = 2;
     PanelTabs* m_activeTabs = nullptr;

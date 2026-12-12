@@ -139,6 +139,7 @@ private slots:
     void dcBarImportExportRoundtrip();
     void toolbarRelativePathsResolve();
     void middleBarHostShowsButtons();
+    void middleBarMaterializesFromToggle();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
     void accessibilityNamesPresent();
@@ -1803,6 +1804,77 @@ void PanelWidgetTest::middleBarHostShowsButtons()
     QCOMPARE(spy.count(), 1);
 }
 
+void PanelWidgetTest::middleBarMaterializesFromToggle()
+{
+    const QStringList bookmarks = {QStringLiteral("C:/Users/test/Documents"),
+                                   QStringLiteral("D:/Projects")};
+    const QStringList driveRoots = {QStringLiteral("C:/"), QStringLiteral("D:/")};
+
+    fc::ToolbarDef mainBar;
+    mainBar.name = QStringLiteral("Main Toolbar");
+    mainBar.position = QStringLiteral("top");
+    const QList<fc::ToolbarDef> defs{mainBar};
+
+    // Legacy toggle off: unchanged, no middle def is created.
+    const QList<fc::ToolbarDef> untouched =
+        fc::MainWindow::materializeMiddleBar(defs, false, bookmarks, driveRoots);
+    QCOMPARE(untouched.size(), 1);
+    QCOMPARE(untouched.first().position, QStringLiteral("top"));
+
+    // Legacy toggle on, no middle def: exactly one visible "Middle Bar"
+    // with one goToPath button per bookmark, a space separator, then one
+    // per drive root.
+    const QList<fc::ToolbarDef> materialized =
+        fc::MainWindow::materializeMiddleBar(defs, true, bookmarks, driveRoots);
+    QCOMPARE(materialized.size(), 2);
+    QCOMPARE(materialized.first().name, QStringLiteral("Main Toolbar"));
+    const fc::ToolbarDef& middle = materialized.last();
+    QCOMPARE(middle.name, QStringLiteral("Middle Bar"));
+    QCOMPARE(middle.position, QStringLiteral("middle"));
+    QVERIFY(middle.visible);
+    QCOMPARE(middle.buttons.size(), 5);
+
+    const auto checkNavButton = [](const fc::ToolbarButtonDef& button, const QString& path,
+                                   const QString& label) {
+        QVERIFY(button.type == fc::ToolbarButtonType::Action);
+        QCOMPARE(button.id, QStringLiteral("goToPath"));
+        QCOMPARE(button.parameters, QStringList{path});
+        QCOMPARE(button.label, label);
+        QCOMPARE(button.tooltip, QDir::toNativeSeparators(path));
+    };
+    checkNavButton(middle.buttons.at(0), bookmarks.at(0), QStringLiteral("Documents"));
+    checkNavButton(middle.buttons.at(1), bookmarks.at(1), QStringLiteral("Projects"));
+    QVERIFY(middle.buttons.at(2).type == fc::ToolbarButtonType::Separator);
+    QCOMPARE(middle.buttons.at(2).separatorStyle, 1); // space
+    for (qsizetype i = 3; i < middle.buttons.size(); ++i)
+    {
+        const fc::ToolbarButtonDef& driveButton = middle.buttons.at(i);
+        QVERIFY(driveButton.type == fc::ToolbarButtonType::Action);
+        QCOMPARE(driveButton.id, QStringLiteral("goToPath"));
+        QCOMPARE(driveButton.parameters, QStringList{driveRoots.at(i - 3)});
+        QVERIFY(!driveButton.label.isEmpty());
+        QCOMPARE(driveButton.tooltip, QDir::toNativeSeparators(driveRoots.at(i - 3)));
+    }
+
+    // Legacy toggle on but a middle def already exists: unchanged.
+    fc::ToolbarDef existing;
+    existing.name = QStringLiteral("Custom Middle");
+    existing.position = QStringLiteral("middle");
+    existing.visible = false;
+    fc::ToolbarButtonDef customButton;
+    customButton.type = fc::ToolbarButtonType::Action;
+    customButton.id = QStringLiteral("testMiddleAction");
+    existing.buttons.append(customButton);
+    const QList<fc::ToolbarDef> withExisting{mainBar, existing};
+    const QList<fc::ToolbarDef> unchanged =
+        fc::MainWindow::materializeMiddleBar(withExisting, true, bookmarks, driveRoots);
+    QCOMPARE(unchanged.size(), 2);
+    QCOMPARE(unchanged.last().name, QStringLiteral("Custom Middle"));
+    QVERIFY(!unchanged.last().visible);
+    QCOMPARE(unchanged.last().buttons.size(), 1);
+    QCOMPARE(unchanged.last().buttons.first().id, QStringLiteral("testMiddleAction"));
+}
+
 void PanelWidgetTest::placeholderExpanderCore()
 {
     const QString dir = QDir::cleanPath(QDir::tempPath());
@@ -2034,7 +2106,7 @@ void PanelWidgetTest::embeddedTerminalEchoes()
     {
         input->setText(QStringLiteral("exit"));
         Q_EMIT input->returnPressed();
-        QTest::qWaitFor([&exitedSpy] { return exitedSpy.count() >= 1; }, 5000);
+        (void)QTest::qWaitFor([&exitedSpy] { return exitedSpy.count() >= 1; }, 5000);
     }
     QVERIFY(exitedSpy.count() >= 1);
     QVERIFY(!terminal.start(temp.path()));
