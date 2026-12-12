@@ -1,5 +1,7 @@
 #include "fccore/NaturalCompare.h"
 
+#include <QChar>
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -7,9 +9,14 @@
 namespace fc {
 namespace {
 
-constexpr char16_t foldAscii(char16_t c) noexcept
+constexpr bool isHighSurrogate(char16_t c) noexcept
 {
-    return (c >= u'A' && c <= u'Z') ? static_cast<char16_t>(c + (u'a' - u'A')) : c;
+    return c >= 0xD800 && c <= 0xDBFF;
+}
+
+constexpr bool isLowSurrogate(char16_t c) noexcept
+{
+    return c >= 0xDC00 && c <= 0xDFFF;
 }
 
 enum class TokenKind : std::uint8_t
@@ -22,7 +29,7 @@ enum class TokenKind : std::uint8_t
 struct Token
 {
     TokenKind kind = TokenKind::End;
-    std::uint64_t value = 0; // numeric value for Number, folded code unit for Char
+    std::uint64_t value = 0; // numeric value for Number, folded code point for Char
     std::uint32_t length = 0; // code units consumed
 };
 
@@ -60,8 +67,19 @@ Token nextToken(QStringView text, qsizetype& position) noexcept
         return {TokenKind::Number, result, static_cast<std::uint32_t>(position - start)};
     }
 
+    const char16_t first = data[position];
+    if (isHighSurrogate(first) && position + 1 < size && isLowSurrogate(data[position + 1]))
+    {
+        // Astral code point: compare by value (no simple fold table for the
+        // rare cased astral scripts; BMP folding below covers the rest).
+        const auto codePoint = static_cast<std::uint32_t>(0x10000)
+            + ((static_cast<std::uint32_t>(first) - 0xD800) << 10)
+            + (static_cast<std::uint32_t>(data[position + 1]) - 0xDC00);
+        position += 2;
+        return {TokenKind::Char, codePoint, 2};
+    }
     ++position;
-    return {TokenKind::Char, foldAscii(data[position - 1]), 1};
+    return {TokenKind::Char, QChar(first).toLower().unicode(), 1};
 }
 
 int compareTokens(const Token& lhs, const Token& rhs) noexcept
@@ -104,6 +122,16 @@ void appendUnit(std::string& key, char16_t unit)
     key.push_back(static_cast<char>(unit & 0xFF));
 }
 
+// Code points (max 0x10FFFF) as 3-byte big-endian: memcmp order equals
+// code point order, and the number marker '0' ranks exactly like in
+// compareTokens.
+void appendCodePoint(std::string& key, std::uint32_t codePoint)
+{
+    key.push_back(static_cast<char>((codePoint >> 16) & 0xFF));
+    key.push_back(static_cast<char>((codePoint >> 8) & 0xFF));
+    key.push_back(static_cast<char>(codePoint & 0xFF));
+}
+
 } // namespace
 
 int naturalCompare(QStringView lhs, QStringView rhs) noexcept
@@ -137,12 +165,12 @@ void appendNaturalKey(QStringView text, std::string& key)
         case TokenKind::End:
             return;
         case TokenKind::Char:
-            appendUnit(key, static_cast<char16_t>(token.value));
+            appendCodePoint(key, static_cast<std::uint32_t>(token.value));
             break;
         case TokenKind::Number:
             // '0' cannot appear as a Char token (digit runs are always Number
             // tokens), so it unambiguously marks a number.
-            appendUnit(key, u'0');
+            appendCodePoint(key, u'0');
             for (int shift = 56; shift >= 0; shift -= 8)
             {
                 key.push_back(static_cast<char>((token.value >> shift) & 0xFF));

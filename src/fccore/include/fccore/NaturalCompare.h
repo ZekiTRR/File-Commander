@@ -8,7 +8,8 @@
 namespace fc {
 
 // Natural ordering: "file2" < "file10". Deterministic total order:
-//  - ASCII letters are case-folded; other code units compare as-is,
+//  - letters are case-folded with Unicode simple mapping for BMP code
+//    points (astral-plane letters compare by code point as-is),
 //  - a run of digits compares as one token: numeric value first, then
 //    the number of digits (so "1" < "01"),
 //  - a number token ranks like the digit '0' against ordinary characters,
@@ -17,7 +18,7 @@ namespace fc {
 [[nodiscard]] int naturalCompare(QStringView lhs, QStringView rhs) noexcept;
 
 // Precomputed sort key. appendNaturalKey() encodes the same order as
-// naturalCompare() into a byte string (UTF-16 big-endian units), so sorting
+// naturalCompare() into a byte string (code points big-endian), so sorting
 // N names costs O(N * length) once and each comparison becomes a memcmp.
 void appendNaturalKey(QStringView text, std::string& key);
 
