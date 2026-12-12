@@ -1,5 +1,7 @@
 #include "fcui/LuaScriptEngine.h"
 
+#include "fccore/Settings.h"
+
 // This is the ONLY translation unit that may include Lua headers:
 // Lua types must never leak into the public header above. Lua 5.4 headers
 // carry no extern "C" guards, so wrap them explicitly.
@@ -371,6 +373,28 @@ int dcExpandVar(lua_State* L)
     return pushQString(L, text);
 }
 
+// Persistent per-key string stash (Settings key "luaStash/<key>"), for
+// DC scripts that carry state between invocations.
+int dcStashSet(lua_State* L)
+{
+    const QString key = checkQString(L, 1);
+    const QString value = checkQString(L, 2);
+    Settings::instance().setValue(QStringLiteral("luaStash/%1").arg(key), value);
+    return pushBool(L, true);
+}
+
+int dcStashGet(lua_State* L)
+{
+    const QString key = checkQString(L, 1);
+    const QVariant value = Settings::instance().value(QStringLiteral("luaStash/%1").arg(key));
+    if (!value.isValid())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+    return pushQString(L, value.toString());
+}
+
 int dcGoToFile(lua_State* L)
 {
     const QString path = checkQString(L, 1);
@@ -425,15 +449,14 @@ int sysRemoveDirectory(lua_State* L)
     return pushBool(L, QDir(path).removeRecursively());
 }
 
-int sysFileGetAttr(lua_State* L)
+// Pascal fa* attribute bits from QFileInfo:
+//   0x20 (faArchive)   regular file
+//   0x10 (faDirectory) directory
+//   0x01 (faReadOnly)  not writable
+//   0x02 (faHidden)    hidden file
+// A path that does not exist yields 0 (no attributes set).
+int pascalAttrOf(const QFileInfo& info)
 {
-    // Approximation of the Pascal fa* attribute bits from QFileInfo:
-    //   0x20 (faArchive)   regular file
-    //   0x10 (faDirectory) directory
-    //   0x01 (faReadOnly)  not writable
-    //   0x02 (faHidden)    hidden file
-    // A path that does not exist yields 0 (no attributes set).
-    const QFileInfo info(checkQString(L, 1));
     int attributes = 0;
     if (info.exists())
     {
@@ -446,7 +469,12 @@ int sysFileGetAttr(lua_State* L)
         if (info.isHidden())
             attributes |= 0x02;
     }
-    lua_pushinteger(L, static_cast<lua_Integer>(attributes));
+    return attributes;
+}
+
+int sysFileGetAttr(lua_State* L)
+{
+    lua_pushinteger(L, static_cast<lua_Integer>(pascalAttrOf(QFileInfo(checkQString(L, 1)))));
     return 1;
 }
 
@@ -454,6 +482,146 @@ int sysGetTickCount(lua_State* L)
 {
     lua_pushinteger(L, static_cast<lua_Integer>(QDateTime::currentMSecsSinceEpoch()));
     return 1;
+}
+
+int sysChar(lua_State* L)
+{
+    QString result;
+    for (int i = 1; i <= lua_gettop(L); ++i)
+    {
+        const auto codePoint = static_cast<std::uint32_t>(luaL_checkinteger(L, i));
+        if (codePoint <= 0x10FFFF && !(codePoint >= 0xD800 && codePoint <= 0xDFFF))
+        {
+            result.append(QString::fromUcs4(&codePoint, 1));
+        }
+        else
+        {
+            result.append(QChar::ReplacementCharacter);
+        }
+    }
+    return pushQString(L, result);
+}
+
+// ---------------------------------------------------------------------------
+// SysUtils.FindFirst / FindNext / FindClose (Pascal-style directory search)
+// ---------------------------------------------------------------------------
+
+struct FindHandle
+{
+    QList<QFileInfo> entries;
+    qsizetype index = 0;
+    bool closed = false;
+};
+
+constexpr const char* findHandleMetatable = "FCFindHandle";
+
+int findHandleGc(lua_State* L)
+{
+    auto* handle = static_cast<FindHandle*>(lua_touserdata(L, 1));
+    if (handle != nullptr)
+    {
+        handle->entries.clear();
+    }
+    return 0;
+}
+
+FindHandle* checkFindHandle(lua_State* L, int index)
+{
+    return static_cast<FindHandle*>(luaL_checkudata(L, index, findHandleMetatable));
+}
+
+int pushFindEntry(lua_State* L, const QFileInfo& info)
+{
+    lua_newtable(L);
+    lua_pushstring(L, info.fileName().toUtf8().constData());
+    lua_setfield(L, -2, "Name");
+    lua_pushstring(L, QDir::toNativeSeparators(info.absoluteFilePath()).toUtf8().constData());
+    lua_setfield(L, -2, "Path");
+    lua_pushinteger(L, static_cast<lua_Integer>(info.isDir() ? 0 : info.size()));
+    lua_setfield(L, -2, "Size");
+    lua_pushinteger(L, static_cast<lua_Integer>(pascalAttrOf(info)));
+    lua_setfield(L, -2, "Attr");
+    lua_pushinteger(L, static_cast<lua_Integer>(info.lastModified().toSecsSinceEpoch()));
+    lua_setfield(L, -2, "Time");
+    return 1;
+}
+
+int sysFindFirst(lua_State* L)
+{
+    const QString pattern = checkQString(L, 1);
+    const int attr = lua_isnoneornil(L, 2) ? 63 : static_cast<int>(luaL_checkinteger(L, 2));
+    const QFileInfo patternInfo(pattern);
+    const QString dirPart = patternInfo.path();
+    const QString mask = patternInfo.fileName();
+    QDir dir(dirPart.isEmpty() ? QStringLiteral(".") : dirPart);
+    if (!dir.exists())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const bool wantFiles = attr == 63 || attr == 0 || (attr & 0x20) != 0;
+    const bool wantDirs = attr == 63 || attr == 0 || (attr & 0x10) != 0;
+    const bool includeHidden = attr == 63 || (attr & 0x02) != 0;
+    QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+    if (includeHidden)
+    {
+        filters |= QDir::Hidden | QDir::System;
+    }
+    if (!mask.isEmpty())
+    {
+        dir.setNameFilters({mask});
+    }
+    QList<QFileInfo> entries;
+    for (const QFileInfo& info : dir.entryInfoList(filters, QDir::Name))
+    {
+        if (info.isDir() && !wantDirs)
+        {
+            continue;
+        }
+        if (info.isFile() && !wantFiles)
+        {
+            continue;
+        }
+        entries.append(info);
+    }
+    if (entries.isEmpty())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    if (luaL_newmetatable(L, findHandleMetatable))
+    {
+        lua_pushcfunction(L, findHandleGc);
+        lua_setfield(L, -2, "__gc");
+    }
+    lua_pop(L, 1); // metatable (re-fetched below by name for the instance)
+
+    auto* handle = static_cast<FindHandle*>(lua_newuserdatauv(L, sizeof(FindHandle), 0));
+    new (handle) FindHandle{std::move(entries), 0, false};
+    luaL_getmetatable(L, findHandleMetatable);
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
+int sysFindNext(lua_State* L)
+{
+    FindHandle* handle = checkFindHandle(L, 1);
+    if (handle->closed || handle->index >= handle->entries.size())
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+    return pushFindEntry(L, handle->entries.at(static_cast<std::size_t>(handle->index++)));
+}
+
+int sysFindClose(lua_State* L)
+{
+    FindHandle* handle = checkFindHandle(L, 1);
+    handle->closed = true;
+    handle->entries.clear();
+    return pushBool(L, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -876,6 +1044,8 @@ void registerDcTable(lua_State* L)
     registerFunction(L, "ExecuteCommand", dcExecuteCommand);
     registerFunction(L, "ExpandVar", dcExpandVar);
     registerFunction(L, "GoToFile", dcGoToFile);
+    registerFunction(L, "StashGet", dcStashGet);
+    registerFunction(L, "StashSet", dcStashSet);
     lua_setglobal(L, "DC");
 }
 
@@ -903,6 +1073,11 @@ void registerSysUtilsTable(lua_State* L)
     registerFunction(L, "ExpandEnv", sysExpandEnv);
     registerFunction(L, "EscapeStr", sysEscapeStr);
     registerFunction(L, "GetTempName", sysGetTempName);
+    registerFunction(L, "Char", sysChar);
+    registerFunction(L, "Chr", sysChar);
+    registerFunction(L, "FindFirst", sysFindFirst);
+    registerFunction(L, "FindNext", sysFindNext);
+    registerFunction(L, "FindClose", sysFindClose);
     lua_pushstring(L, "\\");
     lua_setfield(L, -2, "PathDelim");
     lua_setglobal(L, "SysUtils");

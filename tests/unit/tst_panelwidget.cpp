@@ -1555,6 +1555,58 @@ void PanelWidgetTest::luaScriptEngineBasic()
     QCOMPARE(logs, QStringList({QStringLiteral("one|two"), QStringLiteral("file.txt"), QStringLiteral("2"),
                                 QStringLiteral("envval")}));
 
+    // v2 API: FindFirst/FindNext/FindClose, Char/Chr and DC.Stash*.
+    fc::Settings::instance().initialize();
+    fc::Settings::instance().remove(QStringLiteral("luaStash/fcTestKey"));
+    const QString findDir = temp.path() + QStringLiteral("/finddir");
+    QVERIFY(QDir().mkpath(findDir + QStringLiteral("/sub")));
+    for (const char* name : {"a.txt", "b.txt", "c.log"})
+    {
+        QFile file(findDir + u'/' + QString::fromLatin1(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("x") == 1);
+    }
+    const QString script2Path = temp.path() + QStringLiteral("/test2.lua");
+    {
+        QFile file(script2Path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("local d = ...\n"
+                   "local count = 0\n"
+                   "local names = \"\"\n"
+                   "local h = SysUtils.FindFirst(d .. \"/*.txt\")\n"
+                   "while h do\n"
+                   "  local e = SysUtils.FindNext(h)\n"
+                   "  if not e then break end\n"
+                   "  count = count + 1\n"
+                   "  names = names .. e.Name .. \",\"\n"
+                   "end\n"
+                   "SysUtils.FindClose(h)\n"
+                   "DC.LogWrite(tostring(count))\n"
+                   "DC.LogWrite(names)\n"
+                   "local dirs = 0\n"
+                   "local hd = SysUtils.FindFirst(d .. \"/*\", 16)\n"
+                   "while hd do\n"
+                   "  local e = SysUtils.FindNext(hd)\n"
+                   "  if not e then break end\n"
+                   "  dirs = dirs + 1\n"
+                   "end\n"
+                   "SysUtils.FindClose(hd)\n"
+                   "DC.LogWrite(tostring(dirs))\n"
+                   "DC.LogWrite(SysUtils.Char(72, 105))\n"
+                   "DC.LogWrite(SysUtils.Chr(33))\n"
+                   "DC.StashSet(\"fcTestKey\", \"stashval\")\n"
+                   "DC.LogWrite(DC.StashGet(\"fcTestKey\"))\n"
+                   "DC.LogWrite(tostring(DC.StashGet(\"fcTestMissing\")))\n");
+    }
+    logs.clear();
+    error.clear();
+    QVERIFY2(fc::lua::executeScript(script2Path, {QDir::toNativeSeparators(findDir)}, context, &error),
+             qPrintable(error));
+    QCOMPARE(logs, QStringList({QStringLiteral("2"), QStringLiteral("a.txt,b.txt,"), QStringLiteral("1"),
+                                QStringLiteral("Hi"), QStringLiteral("!"), QStringLiteral("stashval"),
+                                QStringLiteral("nil")}));
+    fc::Settings::instance().remove(QStringLiteral("luaStash/fcTestKey"));
+
     // Script errors are reported, not fatal.
     const QString badPath = temp.path() + QStringLiteral("/bad.lua");
     {
