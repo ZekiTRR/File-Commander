@@ -9,6 +9,7 @@
 
 #include <optional>
 
+class QAction;
 class QCloseEvent;
 class QComboBox;
 class QLabel;
@@ -63,6 +64,11 @@ private:
     // the file. Returns an error string on failure.
     [[nodiscard]] std::optional<QString> saveTextBuffer();
     void refreshSaveState();
+    // Image editing: kind 0=rotate CW, 1=rotate CCW, 2=flip horizontal,
+    // 3=flip vertical. saveImageBuffer returns an error string on failure.
+    void transformImage(int kind);
+    [[nodiscard]] std::optional<QString> saveImageBuffer();
+    void refreshImageEditState();
 
     enum class TextEncoding
     {
@@ -90,6 +96,9 @@ private:
     QString m_savedText; // text buffer as loaded/last saved
     bool m_textEditable = false;
     bool m_textCrLf = false;
+    bool m_imageModified = false;
+    QAction* m_saveImageAction = nullptr;
+    QList<QAction*> m_imageTransformActions;
 };
 
 } // namespace fc

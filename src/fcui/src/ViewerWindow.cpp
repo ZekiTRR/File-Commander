@@ -22,6 +22,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QTransform>
 #include <QPushButton>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -257,6 +258,23 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     toolbar->addWidget(m_modeCombo);
     toolbar->addWidget(m_saveButton);
 
+    const auto addTransformAction = [this, toolbar](const char* text, int kind) {
+        auto* action = new QAction(tr(text), this);
+        connect(action, &QAction::triggered, this, [this, kind] { transformImage(kind); });
+        action->setEnabled(false);
+        toolbar->addAction(action);
+        m_imageTransformActions.append(action);
+        return action;
+    };
+    addTransformAction("Rotate Right", 0);
+    addTransformAction("Rotate Left", 1);
+    addTransformAction("Flip Horizontal", 2);
+    addTransformAction("Flip Vertical", 3);
+    m_saveImageAction = new QAction(tr("Save Image"), this);
+    connect(m_saveImageAction, &QAction::triggered, this, [this] { saveWithConfirmation(); });
+    m_saveImageAction->setEnabled(false);
+    toolbar->addAction(m_saveImageAction);
+
     m_text = new QPlainTextEdit(this);
     m_text->setReadOnly(true);
     m_text->setLineWrapMode(QPlainTextEdit::NoWrap);
@@ -410,6 +428,10 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     // still decides, and PE is reached by selecting it in the combo.
     applyPeSections(peSections, infoReport);
 
+    m_imageData = QImage();
+    m_imageModified = false;
+    refreshImageEditState();
+
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated
     // view over the real file.
@@ -438,6 +460,7 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
             page->setErrorText(QString{});
             page->setImage(image);
             imageLoaded = true;
+            refreshImageEditState();
         }
     }
     if (imageLoaded)
@@ -513,7 +536,7 @@ bool ViewerWindow::isTextModified() const
 void ViewerWindow::refreshSaveState()
 {
     const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly();
-    const bool modified = hexModified || isTextModified();
+    const bool modified = hexModified || isTextModified() || m_imageModified;
     if (m_saveButton != nullptr)
     {
         m_saveButton->setEnabled(modified);
@@ -576,11 +599,74 @@ std::optional<QString> ViewerWindow::saveTextBuffer()
     return std::nullopt;
 }
 
+void ViewerWindow::refreshImageEditState()
+{
+    const bool hasImage = !m_imageData.isNull();
+    for (QAction* action : m_imageTransformActions)
+    {
+        action->setEnabled(hasImage);
+    }
+    if (m_saveImageAction != nullptr)
+    {
+        m_saveImageAction->setEnabled(hasImage && m_imageModified);
+    }
+}
+
+void ViewerWindow::transformImage(int kind)
+{
+    if (m_imageData.isNull())
+    {
+        return;
+    }
+    QImage transformed;
+    switch (kind)
+    {
+    case 0:
+        transformed = m_imageData.transformed(QTransform().rotate(90));
+        break;
+    case 1:
+        transformed = m_imageData.transformed(QTransform().rotate(270));
+        break;
+    case 2:
+        transformed = m_imageData.mirrored(true, false);
+        break;
+    default:
+        transformed = m_imageData.mirrored(false, true);
+        break;
+    }
+    if (transformed.isNull())
+    {
+        return;
+    }
+    m_imageData = transformed;
+    m_imageModified = true;
+    static_cast<ImagePage*>(m_imagePage)->setImage(m_imageData);
+    refreshImageEditState();
+    refreshSaveState();
+}
+
+std::optional<QString> ViewerWindow::saveImageBuffer()
+{
+    if (m_imageData.isNull())
+    {
+        return tr("No image to save.");
+    }
+    if (!m_imageData.save(toWin32Path(m_path)))
+    {
+        return tr("Could not write %1 (unsupported format or write failure).").arg(QDir::toNativeSeparators(m_path));
+    }
+    m_imageModified = false;
+    refreshImageEditState();
+    refreshSaveState();
+    return std::nullopt;
+}
+
 bool ViewerWindow::saveWithConfirmation()
 {
     const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified();
     const bool textModified = isTextModified();
-    if (!hexModified && !textModified)
+    const bool imageModified = m_imageModified && !m_imageData.isNull();
+    if (!hexModified && !textModified && !imageModified)
     {
         return true;
     }
@@ -615,6 +701,14 @@ bool ViewerWindow::saveWithConfirmation()
             return false;
         }
     }
+    if (imageModified)
+    {
+        if (const std::optional<QString> error = saveImageBuffer())
+        {
+            QMessageBox::warning(this, tr("Save changes"), *error);
+            return false;
+        }
+    }
     // Resync both views with what is on disk now.
     load();
     return true;
@@ -622,7 +716,7 @@ bool ViewerWindow::saveWithConfirmation()
 
 void ViewerWindow::closeEvent(QCloseEvent* event)
 {
-    if ((m_hexEditor != nullptr && m_hexEditor->isModified()) || isTextModified())
+    if ((m_hexEditor != nullptr && m_hexEditor->isModified()) || isTextModified() || m_imageModified)
     {
         const QMessageBox::StandardButton answer =
             QMessageBox::question(this, tr("Unsaved changes"),

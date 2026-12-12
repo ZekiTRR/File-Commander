@@ -22,6 +22,7 @@
 #include "fcui/ViewerWindow.h"
 #include "fpfs/ArchiveProvider.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
@@ -113,6 +114,7 @@ private slots:
     void gitStatusColumnReflectsRepo();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
+    void viewerImageEditingRoundtrip();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
@@ -1130,6 +1132,71 @@ void PanelWidgetTest::viewerTextEditingRoundtrip()
     const QString backupText = QString::fromUtf16(reinterpret_cast<const char16_t*>(backupBytes.constData() + 2),
                                                   (backupBytes.size() - 2) / 2);
     QCOMPARE(backupText, original);
+}
+
+void PanelWidgetTest::viewerImageEditingRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.path() + QStringLiteral("/picture.png");
+    {
+        QImage image(8, 4, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        image.setPixel(0, 0, QColor(Qt::blue).rgb());
+        QVERIFY(image.save(path, "PNG"));
+    }
+
+    fc::ViewerWindow viewer(path);
+    viewer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&viewer));
+
+    auto* stack = viewer.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
+
+    QAction* rotateRight = nullptr;
+    QAction* saveImage = nullptr;
+    for (QAction* action : viewer.findChildren<QAction*>())
+    {
+        if (action->text() == QStringLiteral("Rotate Right"))
+        {
+            rotateRight = action;
+        }
+        else if (action->text() == QStringLiteral("Save Image"))
+        {
+            saveImage = action;
+        }
+    }
+    QVERIFY(rotateRight != nullptr);
+    QVERIFY(saveImage != nullptr);
+    QVERIFY(rotateRight->isEnabled());
+    QVERIFY(!saveImage->isEnabled());
+
+    rotateRight->trigger();
+    QVERIFY(saveImage->isEnabled());
+
+    QTimer::singleShot(250, &viewer, [&viewer] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+        {
+            if (auto* save = box->button(QMessageBox::Save))
+            {
+                save->click();
+            }
+        }
+    });
+    saveImage->trigger();
+
+    QVERIFY(QTest::qWaitFor([&path] {
+        QImage image(path);
+        return !image.isNull() && image.size() == QSize(4, 8);
+    }, 5000));
+    QVERIFY(QFile::exists(path + QStringLiteral(".bak")));
+    QVERIFY(!saveImage->isEnabled());
+
+    QImage rotated(path);
+    QCOMPARE(rotated.size(), QSize(4, 8));
+    // Clockwise rotation moves the top-left blue pixel to the top-right.
+    QCOMPARE(QColor(rotated.pixel(3, 0)), QColor(Qt::blue));
 }
 
 void PanelWidgetTest::folderSizeServiceToggle()
