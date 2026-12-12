@@ -26,6 +26,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QListView>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTableView>
@@ -38,7 +39,10 @@
 #include <QImage>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -96,6 +100,7 @@ private slots:
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
     void viewerOpensImageInImageMode();
+    void viewerTextEditingRoundtrip();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
     void gitGraphLanesBasic();
@@ -846,6 +851,90 @@ void PanelWidgetTest::viewerOpensImageInImageMode()
     auto* stack = viewer.findChild<QStackedWidget*>();
     QVERIFY(stack != nullptr);
     QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 2; }, 5000));
+}
+
+void PanelWidgetTest::viewerTextEditingRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.path() + QStringLiteral("/notes.txt");
+    const QString original = QStringLiteral("hello\r\nworld\r\n");
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const std::u16string wide = original.toStdU16String();
+        QByteArray bytes("\xFF\xFE", 2);
+        bytes.append(reinterpret_cast<const char*>(wide.data()), static_cast<qsizetype>(wide.size() * 2));
+        QCOMPARE(file.write(bytes), static_cast<qint64>(bytes.size()));
+    }
+
+    fc::ViewerWindow viewer(path);
+    viewer.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&viewer));
+
+    auto* stack = viewer.findChild<QStackedWidget*>();
+    QVERIFY(stack != nullptr);
+    auto* textEdit = qobject_cast<QPlainTextEdit*>(stack->widget(0));
+    QVERIFY(textEdit != nullptr);
+    QVERIFY(QTest::qWaitFor([textEdit] { return textEdit->toPlainText().contains(QStringLiteral("hello")); }, 5000));
+    QVERIFY(!textEdit->isReadOnly());
+
+    QPushButton* saveButton = nullptr;
+    for (QPushButton* button : viewer.findChildren<QPushButton*>())
+    {
+        if (button->text() == QStringLiteral("Save"))
+        {
+            saveButton = button;
+            break;
+        }
+    }
+    QVERIFY(saveButton != nullptr);
+    QVERIFY(!saveButton->isEnabled());
+
+    textEdit->setPlainText(QStringLiteral("edited\ntext\n"));
+    QVERIFY(saveButton->isEnabled());
+
+    // Confirm the modal Save/Cancel question from a timer (we are inside
+    // its nested event loop while the click is processed).
+    QTimer::singleShot(250, &viewer, [&viewer] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+        {
+            if (auto* save = box->button(QMessageBox::Save))
+            {
+                save->click();
+            }
+        }
+    });
+    QTest::mouseClick(saveButton, Qt::LeftButton);
+
+    QVERIFY(QTest::qWaitFor([&path] {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) && file.readAll().startsWith(QByteArray("\xFF\xFE", 2));
+    }, 5000));
+
+    // UTF-16LE BOM and CRLF line endings round-trip; .bak holds the original.
+    QByteArray savedBytes;
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        savedBytes = file.readAll();
+    }
+    QVERIFY(savedBytes.startsWith(QByteArray("\xFF\xFE", 2)));
+    const QString savedText = QString::fromUtf16(reinterpret_cast<const char16_t*>(savedBytes.constData() + 2),
+                                                 (savedBytes.size() - 2) / 2);
+    QCOMPARE(savedText, QStringLiteral("edited\r\ntext\r\n"));
+
+    const QString backup = path + QStringLiteral(".bak");
+    QVERIFY(QFile::exists(backup));
+    QByteArray backupBytes;
+    {
+        QFile file(backup);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        backupBytes = file.readAll();
+    }
+    const QString backupText = QString::fromUtf16(reinterpret_cast<const char16_t*>(backupBytes.constData() + 2),
+                                                  (backupBytes.size() - 2) / 2);
+    QCOMPARE(backupText, original);
 }
 
 void PanelWidgetTest::folderSizeServiceToggle()

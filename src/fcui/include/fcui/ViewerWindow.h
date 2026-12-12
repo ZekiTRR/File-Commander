@@ -7,6 +7,8 @@
 #include <QPair>
 #include <QString>
 
+#include <optional>
+
 class QCloseEvent;
 class QComboBox;
 class QLabel;
@@ -20,8 +22,10 @@ namespace fc {
 class HexEditorView;
 
 // Internal viewer for text, hex, images and PE details (with file info on
-// the PE page's final "Info" sub-tab). Files are read (and analysed for the
-// PE page) asynchronously on a worker; nothing blocks the UI thread.
+// the PE page's final "Info" sub-tab). Fully loaded text files open
+// editable (encoding and CRLF style round-trip on save); truncated views
+// stay read-only. Files are read (and analysed for the PE page)
+// asynchronously on a worker; nothing blocks the UI thread.
 class ViewerWindow final : public QMainWindow
 {
     Q_OBJECT
@@ -54,6 +58,20 @@ private:
     // Warns, creates a .bak backup, then asks the editor to save.
     // Returns true when the buffer matches the file afterwards.
     bool saveWithConfirmation();
+    [[nodiscard]] bool isTextModified() const;
+    // Encodes the text buffer with the detected source encoding; writes
+    // the file. Returns an error string on failure.
+    [[nodiscard]] std::optional<QString> saveTextBuffer();
+    void refreshSaveState();
+
+    enum class TextEncoding
+    {
+        Utf8,
+        Utf8Bom,
+        Utf16LeBom,
+        Utf16BeBom,
+        Local8Bit,
+    };
 
     QString m_path;
     QStackedWidget* m_stack = nullptr;
@@ -68,6 +86,10 @@ private:
     QPushButton* m_saveButton = nullptr;
     QImage m_imageData;
     QString m_imageError; // shown on the Image page when decoding failed
+    TextEncoding m_textEncoding = TextEncoding::Utf8;
+    QString m_savedText; // text buffer as loaded/last saved
+    bool m_textEditable = false;
+    bool m_textCrLf = false;
 };
 
 } // namespace fc

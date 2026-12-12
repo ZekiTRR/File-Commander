@@ -1,5 +1,6 @@
 #include "fcui/ViewerWindow.h"
 
+#include "fccore/PathUtils.h"
 #include "fcui/HexEditorView.h"
 #include "fcui/PeReport.h"
 #include "fcwin/FileSecurityInfo.h"
@@ -15,6 +16,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QMap>
 #include <QMessageBox>
@@ -74,19 +76,30 @@ bool looksLikeText(const QByteArray& data)
     return true;
 }
 
-QString decodeText(const QByteArray& data)
+// Encoding codes match ViewerWindow::TextEncoding order:
+// 0=Utf8, 1=Utf8Bom, 2=Utf16LeBom, 3=Utf16BeBom, 4=Local8Bit.
+QString decodeText(const QByteArray& data, int* encodingOut = nullptr)
 {
+    const auto report = [encodingOut](int code) {
+        if (encodingOut != nullptr)
+        {
+            *encodingOut = code;
+        }
+    };
     if (data.startsWith("\xEF\xBB\xBF"))
     {
+        report(1);
         return QString::fromUtf8(data.sliced(3));
     }
     if (data.startsWith("\xFF\xFE"))
     {
+        report(2);
         return QString::fromUtf16(reinterpret_cast<const char16_t*>(data.constData() + 2),
                                  (data.size() - 2) / 2);
     }
     if (data.startsWith("\xFE\xFF"))
     {
+        report(3);
         QByteArray copy = data.sliced(2);
         for (qsizetype i = 0; i + 1 < copy.size(); i += 2)
         {
@@ -97,8 +110,10 @@ QString decodeText(const QByteArray& data)
     const QString text = QString::fromUtf8(data);
     if (!text.contains(QChar::ReplacementCharacter))
     {
+        report(0);
         return text;
     }
+    report(4);
     return QString::fromLocal8Bit(data); // ANSI fallback (native NLS, no ICU)
 }
 
@@ -248,6 +263,17 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     QFont textFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     textFont.setPointSize(10);
     m_text->setFont(textFont);
+    connect(m_text, &QPlainTextEdit::textChanged, this, [this] { refreshSaveState(); });
+    auto* textSaveShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), m_text);
+    connect(textSaveShortcut, &QShortcut::activated, this, [this] { saveWithConfirmation(); });
+    auto* textFindShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), m_text);
+    connect(textFindShortcut, &QShortcut::activated, this, [this] {
+        const QString needle = QInputDialog::getText(this, tr("Find Text"), tr("Find:"));
+        if (!needle.isEmpty())
+        {
+            m_text->find(needle);
+        }
+    });
 
     // PE page: one sub-tab per peReportSections() section (titles fixed
     // here, in section order), plus a final "Info" sub-tab holding the
@@ -285,11 +311,7 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_peTabs->addTab(m_infoEditor, tr("Info"));
 
     m_hexEditor = new HexEditorView(this);
-    connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool modified) {
-        m_saveButton->setEnabled(modified && !m_hexEditor->isReadOnly());
-        setWindowTitle(modified ? QStringLiteral("*") + QDir::toNativeSeparators(m_path)
-                                : QDir::toNativeSeparators(m_path));
-    });
+    connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool) { refreshSaveState(); });
     connect(m_hexEditor, &HexEditorView::saveRequested, this, [this] { saveWithConfirmation(); });
     m_imagePage = new ImagePage(this);
 
@@ -438,12 +460,25 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     if (looksLikeText(content))
     {
         const QByteArray textData = content.size() > maxTextBytes ? content.first(maxTextBytes) : content;
-        m_text->setPlainText(decodeText(textData));
-        if (content.size() > maxTextBytes)
+        int encodingCode = 0;
+        const QString decoded = decodeText(textData, &encodingCode);
+        m_textEncoding = static_cast<TextEncoding>(encodingCode);
+        m_textCrLf = decoded.contains(u"\r\n");
         {
-            m_text->appendPlainText(tr("\n[text truncated at %1 MB; use Hex for the rest]")
-                                        .arg(maxTextBytes / (1024 * 1024)));
+            const QSignalBlocker blocker(m_text);
+            m_text->setPlainText(decoded);
+            if (content.size() > maxTextBytes)
+            {
+                m_text->appendPlainText(tr("\n[text truncated at %1 MB; use Hex for the rest]")
+                                            .arg(maxTextBytes / (1024 * 1024)));
+            }
+            m_savedText = m_text->toPlainText();
         }
+        // Editing (and saving back) is only offered for the fully loaded
+        // text: a truncated view must never overwrite the real file.
+        m_textEditable = !truncated && content.size() <= maxTextBytes;
+        m_text->setReadOnly(!m_textEditable);
+        refreshSaveState();
         setMode(Mode::Text);
     }
     else
@@ -470,9 +505,82 @@ void ViewerWindow::setMode(Mode mode)
     }
 }
 
+bool ViewerWindow::isTextModified() const
+{
+    return m_text != nullptr && m_textEditable && m_text->toPlainText() != m_savedText;
+}
+
+void ViewerWindow::refreshSaveState()
+{
+    const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly();
+    const bool modified = hexModified || isTextModified();
+    if (m_saveButton != nullptr)
+    {
+        m_saveButton->setEnabled(modified);
+    }
+    setWindowTitle(modified ? QStringLiteral("*") + QDir::toNativeSeparators(m_path)
+                            : QDir::toNativeSeparators(m_path));
+}
+
+std::optional<QString> ViewerWindow::saveTextBuffer()
+{
+    QString text = m_text->toPlainText();
+    if (m_textCrLf)
+    {
+        text = text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"))
+                     .replace(QStringLiteral("\n"), QStringLiteral("\r\n"));
+    }
+
+    QByteArray bytes;
+    switch (m_textEncoding)
+    {
+    case TextEncoding::Utf8:
+        bytes = text.toUtf8();
+        break;
+    case TextEncoding::Utf8Bom:
+        bytes = QByteArray("\xEF\xBB\xBF", 3) + text.toUtf8();
+        break;
+    case TextEncoding::Local8Bit:
+        bytes = text.toLocal8Bit();
+        break;
+    case TextEncoding::Utf16LeBom:
+    case TextEncoding::Utf16BeBom: {
+        const std::u16string wide = text.toStdU16String();
+        bytes = m_textEncoding == TextEncoding::Utf16LeBom ? QByteArray("\xFF\xFE", 2) : QByteArray("\xFE\xFF", 2);
+        const qsizetype byteCount = static_cast<qsizetype>(wide.size() * 2);
+        bytes.append(reinterpret_cast<const char*>(wide.data()), byteCount);
+        if (m_textEncoding == TextEncoding::Utf16BeBom)
+        {
+            for (qsizetype i = 2; i + 1 < bytes.size(); i += 2)
+            {
+                std::swap(bytes[i], bytes[i + 1]);
+            }
+        }
+        break;
+    }
+    }
+
+    QFile file(toWin32Path(m_path));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    {
+        return file.errorString();
+    }
+    const bool written = file.write(bytes) == bytes.size() && file.flush();
+    const QString error = file.errorString();
+    file.close();
+    if (!written)
+    {
+        return error.isEmpty() ? tr("Failed to write the file.") : error;
+    }
+    m_savedText = m_text->toPlainText();
+    return std::nullopt;
+}
+
 bool ViewerWindow::saveWithConfirmation()
 {
-    if (m_hexEditor == nullptr || !m_hexEditor->isModified())
+    const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified();
+    const bool textModified = isTextModified();
+    if (!hexModified && !textModified)
     {
         return true;
     }
@@ -487,24 +595,34 @@ bool ViewerWindow::saveWithConfirmation()
         return false;
     }
     const QString backupPath = m_path + QStringLiteral(".bak");
-    QFile::remove(backupPath);
-    if (!QFile::copy(m_path, backupPath))
+    QFile::remove(toWin32Path(backupPath));
+    if (!QFile::copy(toWin32Path(m_path), toWin32Path(backupPath)))
     {
         QMessageBox::warning(this, tr("Save changes"), tr("Could not create backup copy %1.").arg(QDir::toNativeSeparators(backupPath)));
         return false;
     }
-    if (!m_hexEditor->save())
+    if (hexModified && !m_hexEditor->save())
     {
         QMessageBox::warning(this, tr("Save changes"),
                              tr("Could not write %1: %2").arg(nativePath, m_hexEditor->lastError()));
         return false;
     }
-    return !m_hexEditor->isModified();
+    if (textModified)
+    {
+        if (const std::optional<QString> error = saveTextBuffer())
+        {
+            QMessageBox::warning(this, tr("Save changes"), tr("Could not write %1: %2").arg(nativePath, *error));
+            return false;
+        }
+    }
+    // Resync both views with what is on disk now.
+    load();
+    return true;
 }
 
 void ViewerWindow::closeEvent(QCloseEvent* event)
 {
-    if (m_hexEditor != nullptr && m_hexEditor->isModified())
+    if ((m_hexEditor != nullptr && m_hexEditor->isModified()) || isTextModified())
     {
         const QMessageBox::StandardButton answer =
             QMessageBox::question(this, tr("Unsaved changes"),
