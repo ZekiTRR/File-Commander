@@ -9,6 +9,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
 #include "fcui/ToolbarTcBar.h"
@@ -98,6 +99,7 @@ private slots:
     void contextMenuCustomItemsMatchAndExpand();
     void actionIconOverridesRoundtrip();
     void tcBarImportExportRoundtrip();
+    void placeholderExpanderCore();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -1044,6 +1046,41 @@ void PanelWidgetTest::tcBarImportExportRoundtrip()
     QCOMPARE(roundTripped.toolbars.first().buttons.size(), 4);
     QCOMPARE(roundTripped.toolbars.first().buttons.at(0).id, QStringLiteral("copy"));
     QCOMPARE(roundTripped.toolbars.first().buttons.at(3).id, QStringLiteral("delete"));
+}
+
+void PanelWidgetTest::placeholderExpanderCore()
+{
+    const QString dir = QDir::cleanPath(QDir::tempPath());
+    fc::placeholders::Context ctx;
+    ctx.activeDirectory = dir;
+    ctx.otherDirectory = QStringLiteral("D:/other");
+    ctx.rightDirectory = QStringLiteral("D:/right");
+    ctx.selectedPaths = {dir + QStringLiteral("/alpha.txt"), dir + QStringLiteral("/beta.log")};
+    ctx.cursorPath = dir + QStringLiteral("/alpha.txt");
+
+    using fc::placeholders::expand;
+    QCOMPARE(expand(QStringLiteral("%p"), ctx).text, dir);
+    QCOMPARE(expand(QStringLiteral("%f"), ctx).text, dir + QStringLiteral("/alpha.txt"));
+    QCOMPARE(expand(QStringLiteral("%f2"), ctx).text, dir + QStringLiteral("/beta.log"));
+    QCOMPARE(expand(QStringLiteral("%o"), ctx).text, QStringLiteral("alpha"));
+    QCOMPARE(expand(QStringLiteral("%e"), ctx).text, QStringLiteral("txt"));
+    QCOMPARE(expand(QStringLiteral("%pr"), ctx).text, QStringLiteral("D:/right"));
+    QCOMPARE(expand(QStringLiteral("$(Name)"), ctx).text, QStringLiteral("alpha.txt"));
+    QCOMPARE(expand(QStringLiteral("$(NamePart)"), ctx).text, QStringLiteral("alpha"));
+    QCOMPARE(expand(QStringLiteral("$(ExtPart)"), ctx).text, QStringLiteral("txt"));
+    QCOMPARE(expand(QStringLiteral("$(FullPath)"), ctx).text, dir);
+    QCOMPARE(expand(QStringLiteral("$(ListOfSelectedFullNames)"), ctx).text,
+             dir + QStringLiteral("/alpha.txt ") + dir + QStringLiteral("/beta.log"));
+
+    qputenv("FC_TEST_PH", "hello");
+    QCOMPARE(expand(QStringLiteral("$[FC_TEST_PH]"), ctx).text, QStringLiteral("hello"));
+    QCOMPARE(expand(QStringLiteral("%FC_TEST_PH%"), ctx).text, QStringLiteral("hello"));
+    qunsetenv("FC_TEST_PH");
+
+    QVERIFY(fc::placeholders::containsPerItemVariables({QStringLiteral("%f")}));
+    QVERIFY(fc::placeholders::containsPerItemVariables({QStringLiteral("$(Name)")}));
+    QVERIFY(!fc::placeholders::containsPerItemVariables({QStringLiteral("%p")}));
+    QVERIFY(!fc::placeholders::containsPerItemVariables({QStringLiteral("%n")}));
 }
 
 QTEST_MAIN(PanelWidgetTest)

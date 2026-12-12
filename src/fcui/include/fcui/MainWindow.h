@@ -49,6 +49,9 @@ private:
     void createViewMenu();
     void createOperationsDock();
     void registerToolbarAction(const QString& key, QAction* action);
+    // Parameterized toolbar commands (Action buttons with parameters);
+    // returns false for ids it does not handle (caller triggers the action).
+    bool dispatchToolbarCommand(const QString& id, const QStringList& parameters);
     [[nodiscard]] QIcon toolbarActionIcon(const QString& id) const;
     void rebuildToolbar();
     void setCompactMode(bool compact);

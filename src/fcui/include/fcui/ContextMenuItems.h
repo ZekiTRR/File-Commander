@@ -1,8 +1,12 @@
 #pragma once
 
+#include "fcui/PlaceholderExpander.h"
+
 #include <QList>
 #include <QString>
 #include <QStringList>
+
+class QWidget;
 
 namespace fc {
 
@@ -42,7 +46,7 @@ void saveContextMenuCustomItems(const QList<ContextMenuCustomItem>& items);
                                                     const QString& otherDirectory, const QStringList& paths,
                                                     const QString& directory);
 
-bool runContextMenuCustomItem(const ContextMenuCustomItem& item, const QString& activeDirectory,
-                              const QString& otherDirectory, const QStringList& paths, const QString& directory);
+bool runContextMenuCustomItem(const ContextMenuCustomItem& item, const placeholders::Context& ctx,
+                              QWidget* parent = nullptr);
 
 } // namespace fc

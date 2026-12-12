@@ -83,60 +83,7 @@ QIcon fallbackIcon(QObject* parent, QStyle::StandardPixmap kind)
     return style != nullptr ? style->standardIcon(kind) : QIcon();
 }
 
-QString quotedJoinedPaths(const QStringList& paths)
-{
-    QStringList quoted;
-    quoted.reserve(paths.size());
-    for (const QString& path : paths) {
-        quoted.append(QStringLiteral("\"%1\"").arg(QString(path).replace(u'"', QStringLiteral("\\\""))));
-    }
-    return quoted.join(u' ');
-}
-
-// Single-pass expansion so a path that literally contains "%p" etc. is not
-// re-expanded. Unknown tokens pass through unchanged.
-QString expandPlaceholdersText(const QString& text, const QString& activePath, const QString& otherPath,
-                               const QStringList& selected)
-{
-    QString result;
-    result.reserve(text.size());
-    for (int i = 0; i < text.size();) {
-        const QChar ch = text.at(i);
-        if (ch == u'%' && i + 1 < text.size()) {
-            const QChar next = text.at(i + 1);
-            if (next == u'p') {
-                result += activePath;
-                i += 2;
-                continue;
-            }
-            if (next == u't') {
-                result += otherPath;
-                i += 2;
-                continue;
-            }
-            if (next == u'f') {
-                result += selected.isEmpty() ? QString() : selected.first();
-                i += 2;
-                continue;
-            }
-            if (next == u'n') {
-                result += quotedJoinedPaths(selected);
-                i += 2;
-                continue;
-            }
-            if (next == u'%') {
-                result += u'%';
-                i += 2;
-                continue;
-            }
-        }
-        result += ch;
-        ++i;
-    }
-    return result;
-}
-
-}  // namespace
+} // namespace
 
 ToolbarHost::ToolbarHost(QObject* parent) : QObject(parent) {}
 
@@ -145,13 +92,14 @@ void ToolbarHost::setActions(const QHash<QString, QAction*>& actions)
     m_actions = actions;
 }
 
-void ToolbarHost::setContextProvider(std::function<QString()> activePanelPath,
-                                     std::function<QStringList()> selectedPaths,
-                                     std::function<QString()> otherPanelPath)
+void ToolbarHost::setContextProvider(ContextProvider provider)
 {
-    m_activePanelPath = std::move(activePanelPath);
-    m_selectedPaths = std::move(selectedPaths);
-    m_otherPanelPath = std::move(otherPanelPath);
+    m_contextProvider = std::move(provider);
+}
+
+void ToolbarHost::setCommandDispatcher(CommandDispatcher dispatcher)
+{
+    m_commandDispatcher = std::move(dispatcher);
 }
 
 void ToolbarHost::setBaseIconSize(int pixels)
@@ -166,24 +114,28 @@ int ToolbarHost::baseIconSize() const
     return m_baseIconSize;
 }
 
-QString ToolbarHost::activePanelPath() const
+placeholders::Context ToolbarHost::placeholderContext() const
 {
-    return m_activePanelPath ? m_activePanelPath() : QString();
-}
-
-QString ToolbarHost::otherPanelPath() const
-{
-    return m_otherPanelPath ? m_otherPanelPath() : QString();
-}
-
-QStringList ToolbarHost::selectedPaths() const
-{
-    return m_selectedPaths ? m_selectedPaths() : QStringList();
+    const auto& provider = m_contextProvider;
+    placeholders::Context ctx;
+    ctx.activeDirectory = provider.activeDirectory ? provider.activeDirectory() : QString{};
+    ctx.selectedPaths = provider.selectedPaths ? provider.selectedPaths() : QStringList{};
+    ctx.cursorPath = provider.cursorPath ? provider.cursorPath() : QString{};
+    ctx.otherDirectory = provider.otherDirectory ? provider.otherDirectory() : QString{};
+    ctx.otherSelectedPaths = provider.otherSelectedPaths ? provider.otherSelectedPaths() : QStringList{};
+    ctx.otherCursorPath = provider.otherCursorPath ? provider.otherCursorPath() : QString{};
+    ctx.leftDirectory = provider.leftDirectory ? provider.leftDirectory() : QString{};
+    ctx.rightDirectory = provider.rightDirectory ? provider.rightDirectory() : QString{};
+    ctx.leftSelectedPaths = provider.leftSelectedPaths ? provider.leftSelectedPaths() : QStringList{};
+    ctx.rightSelectedPaths = provider.rightSelectedPaths ? provider.rightSelectedPaths() : QStringList{};
+    ctx.leftCursorPath = provider.leftCursorPath ? provider.leftCursorPath() : QString{};
+    ctx.rightCursorPath = provider.rightCursorPath ? provider.rightCursorPath() : QString{};
+    return ctx;
 }
 
 QString ToolbarHost::expandPlaceholders(const QString& text) const
 {
-    return expandPlaceholdersText(text, activePanelPath(), otherPanelPath(), selectedPaths());
+    return placeholders::expand(text, placeholderContext()).text;
 }
 
 int ToolbarHost::effectiveIconSize(const ToolbarDef& def) const
@@ -196,31 +148,24 @@ int ToolbarHost::effectiveIconSize(const ToolbarDef& def) const
 
 void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
 {
-    const QString program = expandPlaceholders(def.command).trimmed();
-    if (program.isEmpty()) {
-        qWarning() << "ToolbarHost: program button with an empty command";
-        return;
-    }
+    placeholders::LaunchOptions options;
+    options.workingDirectory = def.workingDirectory;
+    options.runMode = def.runMode;
+    options.waitForExit = def.waitForExit;
+    options.throughShell = def.throughShell;
+    options.closeShell = def.closeShell;
+    options.parent = m_window.data();
 
-    QStringList arguments;
-    arguments.reserve(def.arguments.size());
-    for (const QString& argument : def.arguments) {
-        arguments.append(expandPlaceholders(argument));
-    }
-
-    QString workingDirectory = activePanelPath();
-    if (!QFileInfo(workingDirectory).isDir()) {
-        workingDirectory.clear();
-    }
-
-    if (!QProcess::startDetached(program, arguments, workingDirectory)) {
-        qWarning() << "ToolbarHost: failed to start" << program << arguments;
+    QString error;
+    if (!placeholders::launch(def.command, def.arguments, options, placeholderContext(), &error)) {
+        qWarning() << "ToolbarHost: failed to launch" << def.command << error;
+        const QString message =
+            error.isEmpty() ? tr("Failed to start \"%1\"").arg(def.command) : error;
         if (m_window != nullptr && m_window->statusBar() != nullptr) {
-            m_window->statusBar()->showMessage(tr("Failed to start \"%1\"").arg(program), 5000);
+            m_window->statusBar()->showMessage(message, 5000);
         }
         if (reportErrors && m_window != nullptr) {
-            QMessageBox::warning(m_window, tr("Toolbar"),
-                                 tr("Failed to start \"%1\".").arg(program));
+            QMessageBox::warning(m_window, tr("Toolbar"), message);
         }
     }
 }
@@ -279,7 +224,19 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
             // original keeps its shortcut, the clone-trigger path is the
             // mouse/menu route, and the tooltip above shows the sequence.
             const QPointer<QAction> originalPtr(original);
-            connect(action, &QAction::triggered, action, [originalPtr] {
+            const QPointer<ToolbarHost> host(this);
+            connect(action, &QAction::triggered, action, [host, originalPtr, def] {
+                if (host != nullptr && !def.parameters.isEmpty() && host->m_commandDispatcher) {
+                    QStringList expanded;
+                    expanded.reserve(def.parameters.size());
+                    const placeholders::Context ctx = host->placeholderContext();
+                    for (const QString& parameter : def.parameters) {
+                        expanded.append(placeholders::expand(parameter, ctx).text);
+                    }
+                    if (host->m_commandDispatcher(def.id, expanded)) {
+                        return;
+                    }
+                }
                 if (originalPtr != nullptr) {
                     originalPtr->trigger();
                 }

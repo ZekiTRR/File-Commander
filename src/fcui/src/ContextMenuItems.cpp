@@ -6,32 +6,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
+#include <QWidget>
+#include <QDebug>
 
 namespace fc {
 namespace {
 
 constexpr QLatin1String customItemsKey{"contextMenu/customItemsV1"};
-
-QString quotedJoined(const QStringList& paths)
-{
-    QStringList quoted;
-    quoted.reserve(paths.size());
-    for (const QString& path : paths)
-    {
-        quoted.append(QStringLiteral("\"%1\"").arg(QString(path).replace(u'"', QStringLiteral("\\\""))));
-    }
-    return quoted.join(u' ');
-}
-
-QStringList effectivePaths(const QStringList& paths, const QString& directory)
-{
-    if (!paths.isEmpty())
-    {
-        return paths;
-    }
-    return directory.isEmpty() ? QStringList{} : QStringList{directory};
-}
 
 } // namespace
 
@@ -155,76 +136,32 @@ QString expandContextMenuPlaceholders(const QString& text, const QString& active
                                       const QString& otherDirectory, const QStringList& paths,
                                       const QString& directory)
 {
-    const QStringList effective = effectivePaths(paths, directory);
-    QString result;
-    result.reserve(text.size());
-    for (int i = 0; i < text.size();)
-    {
-        const QChar ch = text.at(i);
-        if (ch == u'%' && i + 1 < text.size())
-        {
-            const QChar next = text.at(i + 1);
-            if (next == u'p')
-            {
-                result += activeDirectory;
-                i += 2;
-                continue;
-            }
-            if (next == u't')
-            {
-                result += otherDirectory;
-                i += 2;
-                continue;
-            }
-            if (next == u'd')
-            {
-                result += directory;
-                i += 2;
-                continue;
-            }
-            if (next == u'f')
-            {
-                result += effective.isEmpty() ? QString() : effective.first();
-                i += 2;
-                continue;
-            }
-            if (next == u'n')
-            {
-                result += quotedJoined(effective);
-                i += 2;
-                continue;
-            }
-            if (next == u'%')
-            {
-                result += u'%';
-                i += 2;
-                continue;
-            }
-        }
-        result += ch;
-        ++i;
-    }
-    return result;
+    // Legacy-compatible wrapper over the unified placeholder engine:
+    // background clicks substitute the directory for %f/%n via the
+    // cursor fallback, and %d is the clicked directory.
+    placeholders::Context ctx;
+    ctx.activeDirectory = activeDirectory;
+    ctx.otherDirectory = otherDirectory;
+    ctx.selectedPaths = paths;
+    ctx.cursorPath = paths.isEmpty() ? directory : paths.first();
+    return placeholders::expand(text, ctx).text;
 }
 
-bool runContextMenuCustomItem(const ContextMenuCustomItem& item, const QString& activeDirectory,
-                              const QString& otherDirectory, const QStringList& paths, const QString& directory)
+bool runContextMenuCustomItem(const ContextMenuCustomItem& item, const placeholders::Context& ctx, QWidget* parent)
 {
-    const QString program =
-        expandContextMenuPlaceholders(item.command, activeDirectory, otherDirectory, paths, directory).trimmed();
-    if (program.isEmpty())
+    placeholders::LaunchOptions options;
+    options.workingDirectory = item.workingDirectory;
+    options.runMode = item.runMode;
+    options.throughShell = item.throughShell;
+    options.closeShell = item.closeShell;
+    options.parent = parent;
+    QString error;
+    const bool ok = placeholders::launch(item.command, item.arguments, options, ctx, &error);
+    if (!ok && !error.isEmpty())
     {
-        return false;
+        qWarning() << "ContextMenuItems: failed to run" << item.command << error;
     }
-    QStringList arguments;
-    arguments.reserve(item.arguments.size());
-    for (const QString& argument : item.arguments)
-    {
-        arguments.append(
-            expandContextMenuPlaceholders(argument, activeDirectory, otherDirectory, paths, directory));
-    }
-    const QString workingDirectory = QFileInfo(directory).isDir() ? directory : activeDirectory;
-    return QProcess::startDetached(program, arguments, workingDirectory);
+    return ok;
 }
 
 } // namespace fc

@@ -48,6 +48,7 @@ add_library(fcui STATIC
     include/fcui/OperationHistoryDialog.h
     include/fcui/PanelTabs.h
     include/fcui/PanelWidget.h
+    include/fcui/PlaceholderExpander.h
     include/fcui/ProfileDialog.h
     include/fcui/QuickAccessPanel.h
     include/fcui/SettingsDialog.h
@@ -104,6 +105,7 @@ add_library(fcui STATIC
     src/OperationHistoryDialog.cpp
     src/PanelTabs.cpp
     src/PanelWidget.cpp
+    src/PlaceholderExpander.cpp
     src/ProfileDialog.cpp
     src/QuickAccessPanel.cpp
     src/SettingsDialog.cpp

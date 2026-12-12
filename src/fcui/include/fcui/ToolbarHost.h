@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fcui/PlaceholderExpander.h"
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QHash>
@@ -30,13 +31,10 @@ namespace fc {
 // one window would fight over it); the shortcut text is appended to the
 // tooltip instead.
 //
-// Program buttons expand these placeholders in command/arguments at click
-// time (single pass, unknown %x tokens are left untouched):
-//   %p  active panel path            %f  first selected path (or empty)
-//   %t  other panel path             %n  all selected paths
-// %n is replaced inline by space-joined, double-quoted paths (embedded
-// quotes escaped as \") and the result stays ONE argument -- it is meant
-// for use inside one argument, not in the command itself.
+// Program buttons and parameterized actions expand placeholders in
+// command/arguments/parameters at click time via the unified expander
+// (fcui/PlaceholderExpander.h): legacy %p/%t/%f/%n plus the wider
+// Double Commander % variables and Salamander $(...) variables.
 class ToolbarHost final : public QObject
 {
     Q_OBJECT
@@ -46,8 +44,30 @@ public:
 
     // id -> action (borrowed pointers; normally MainWindow::m_toolbarActions)
     void setActions(const QHash<QString, QAction*>& actions);
-    void setContextProvider(std::function<QString()> activePanelPath, std::function<QStringList()> selectedPaths,
-                            std::function<QString()> otherPanelPath);
+
+    // Panel context for placeholder expansion (%p/%f/$(Name)/...).
+    struct ContextProvider
+    {
+        std::function<QString()> activeDirectory;
+        std::function<QStringList()> selectedPaths;
+        std::function<QString()> cursorPath;
+        std::function<QString()> otherDirectory;
+        std::function<QStringList()> otherSelectedPaths;
+        std::function<QString()> otherCursorPath;
+        std::function<QString()> leftDirectory;
+        std::function<QString()> rightDirectory;
+        std::function<QStringList()> leftSelectedPaths;
+        std::function<QStringList()> rightSelectedPaths;
+        std::function<QString()> leftCursorPath;
+        std::function<QString()> rightCursorPath;
+    };
+    void setContextProvider(ContextProvider provider);
+
+    // Handles parameterized internal commands (Action buttons with a
+    // non-empty parameters list): return true when handled; returning
+    // false falls back to triggering the registered action.
+    using CommandDispatcher = std::function<bool(const QString& id, const QStringList& parameters)>;
+    void setCommandDispatcher(CommandDispatcher dispatcher);
 
     // Icon size used for toolbars whose def has iconSize == 0 ("auto").
     void setBaseIconSize(int pixels);
@@ -63,9 +83,7 @@ public:
 private:
     void rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& defs);
     [[nodiscard]] int effectiveIconSize(const ToolbarDef& def) const;
-    [[nodiscard]] QString activePanelPath() const;
-    [[nodiscard]] QString otherPanelPath() const;
-    [[nodiscard]] QStringList selectedPaths() const;
+    [[nodiscard]] placeholders::Context placeholderContext() const;
     [[nodiscard]] QString expandPlaceholders(const QString& text) const;
     void launchProgram(const ToolbarButtonDef& def, bool reportErrors = false);
 
@@ -77,9 +95,8 @@ private:
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
 
     QHash<QString, QAction*> m_actions;  // borrowed
-    std::function<QString()> m_activePanelPath;
-    std::function<QStringList()> m_selectedPaths;
-    std::function<QString()> m_otherPanelPath;
+    ContextProvider m_contextProvider;
+    CommandDispatcher m_commandDispatcher;
     QList<QPointer<QToolBar>> m_toolbars;
     QPointer<QMainWindow> m_window;
     int m_baseIconSize = 24;
