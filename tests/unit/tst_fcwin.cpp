@@ -679,7 +679,10 @@ void FcwinTest::jumpListUpdateIsSafe()
 {
     // No taskbar is guaranteed in the test session, so only the contract
     // matters here: setting the AUMID and publishing folders (including
-    // nonexistent ones, which are filtered) must not crash or hang.
+    // nonexistent ones, which are filtered) must not crash or hang. The
+    // empty-list call additionally exercises publishing the jump-list
+    // tasks ("Open FileCommander" / "New Window") without a category.
+    // Return values are not asserted (no taskbar may be present).
     fc::win::setExplicitAppUserModelId();
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
@@ -688,6 +691,8 @@ void FcwinTest::jumpListUpdateIsSafe()
     (void)published;
     const bool cleared = fc::win::updateJumpList({});
     (void)cleared;
+    const bool republished = fc::win::updateJumpList({temp.path()});
+    (void)republished;
 }
 
 QTEST_MAIN(FcwinTest)

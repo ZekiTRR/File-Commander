@@ -35,7 +35,7 @@ struct ComInitGuard
     }
 };
 
-ComPtr<IShellLinkW> makeFolderLink(const QString& exePath, const QString& folder)
+ComPtr<IShellLinkW> makeLink(const QString& exePath, const QString& args, const QString& description)
 {
     ComPtr<IShellLinkW> link;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))))
@@ -43,11 +43,19 @@ ComPtr<IShellLinkW> makeFolderLink(const QString& exePath, const QString& folder
         return link;
     }
     link->SetPath(exePath.toStdWString().c_str());
-    const QString quoted = u'"' + QDir::toNativeSeparators(folder) + u'"';
-    link->SetArguments(quoted.toStdWString().c_str());
-    link->SetDescription(QDir::toNativeSeparators(folder).toStdWString().c_str());
+    if (!args.isEmpty())
+    {
+        link->SetArguments(args.toStdWString().c_str());
+    }
+    link->SetDescription(description.toStdWString().c_str());
     link->SetIconLocation(exePath.toStdWString().c_str(), 0);
     return link;
+}
+
+ComPtr<IShellLinkW> makeFolderLink(const QString& exePath, const QString& folder)
+{
+    const QString quoted = u'"' + QDir::toNativeSeparators(folder) + u'"';
+    return makeLink(exePath, quoted, QDir::toNativeSeparators(folder));
 }
 
 } // namespace
@@ -94,25 +102,47 @@ bool updateJumpList(const QStringList& recentFolders)
         return false;
     }
 
+    const QString exePath = QCoreApplication::applicationFilePath();
+
+    // User tasks: published even when there are no recent folders, so
+    // clearing recents does not remove them. Best effort: a failure here
+    // must not prevent the category below or CommitList from running.
+    {
+        ComPtr<IObjectCollection> tasks;
+        if (SUCCEEDED(CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&tasks))))
+        {
+            if (ComPtr<IShellLinkW> link =
+                    makeLink(exePath, QString{}, QStringLiteral("Open FileCommander"));
+                link != nullptr)
+            {
+                tasks->AddObject(link.Get());
+            }
+            if (ComPtr<IShellLinkW> link =
+                    makeLink(exePath, QStringLiteral("-w"),
+                             QStringLiteral("Open a new FileCommander window"));
+                link != nullptr)
+            {
+                tasks->AddObject(link.Get());
+            }
+            (void)destList->AddUserTasks(tasks.Get());
+        }
+    }
+
     if (!folders.isEmpty())
     {
         ComPtr<IObjectCollection> collection;
-        if (FAILED(CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_PPV_ARGS(&collection))))
+        if (SUCCEEDED(CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&collection))))
         {
-            return false;
-        }
-        const QString exePath = QCoreApplication::applicationFilePath();
-        for (const QString& folder : folders)
-        {
-            if (ComPtr<IShellLinkW> link = makeFolderLink(exePath, folder); link != nullptr)
+            for (const QString& folder : folders)
             {
-                collection->AddObject(link.Get());
+                if (ComPtr<IShellLinkW> link = makeFolderLink(exePath, folder); link != nullptr)
+                {
+                    collection->AddObject(link.Get());
+                }
             }
-        }
-        if (FAILED(destList->AppendCategory(L"Recent Folders", collection.Get())))
-        {
-            return false;
+            (void)destList->AppendCategory(L"Recent Folders", collection.Get());
         }
     }
     return SUCCEEDED(destList->CommitList());
