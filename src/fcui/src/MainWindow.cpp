@@ -5459,18 +5459,51 @@ QList<ToolbarDef> MainWindow::materializeMiddleBar(const QList<ToolbarDef>& defs
 QList<ToolbarDef> MainWindow::migrateLegacyMiddleBar(const QList<ToolbarDef>& defs)
 {
     Settings& settings = Settings::instance();
-    if (!settings.value(QStringLiteral("behavior/showMiddleBar"), false).toBool())
+    const bool initialized = settings.value(QStringLiteral("tabs/middleBarInitializedV1"), false).toBool();
+    const bool legacyToggle = settings.value(QStringLiteral("behavior/showMiddleBar"), false).toBool();
+    const bool hasMiddleDef = std::any_of(defs.cbegin(), defs.cend(), [](const ToolbarDef& def) {
+        return def.position == QStringLiteral("middle");
+    });
+
+    QList<ToolbarDef> result = defs;
+    bool changed = false;
+    if (!hasMiddleDef && !initialized)
     {
-        return defs;
+        // First run of this build: the user asked for the gutter to be used,
+        // so materialize a visible Middle Bar with bookmarks + drives. The
+        // marker keeps a later explicit deletion from being undone.
+        const QStringList bookmarks =
+            settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+        result = materializeMiddleBar(defs, true, bookmarks, middleBarDriveRoots());
+        changed = result.size() != defs.size();
     }
-    const QStringList bookmarks =
-        settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
-    const QList<ToolbarDef> result = materializeMiddleBar(defs, true, bookmarks, middleBarDriveRoots());
-    if (result.size() != defs.size() && !ToolbarDefinitions::save(result))
+    else if (hasMiddleDef && !initialized)
     {
-        return result; // keep the legacy key so the next start retries
+        // One-time default: show the existing Middle Bar even if it was
+        // saved hidden (older builds materialized it unchecked). Later
+        // explicit choices stick because the marker is set below.
+        for (ToolbarDef& def : result)
+        {
+            if (def.position == QStringLiteral("middle") && !def.visible)
+            {
+                def.visible = true;
+                changed = true;
+            }
+        }
     }
-    settings.remove(QStringLiteral("behavior/showMiddleBar"));
+
+    if (changed && !ToolbarDefinitions::save(result))
+    {
+        return result; // retry on the next start (marker not set)
+    }
+    if (!initialized)
+    {
+        settings.setValue(QStringLiteral("tabs/middleBarInitializedV1"), true);
+    }
+    if (legacyToggle)
+    {
+        settings.remove(QStringLiteral("behavior/showMiddleBar"));
+    }
     return result;
 }
 
