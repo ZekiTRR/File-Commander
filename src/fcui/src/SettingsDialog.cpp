@@ -236,6 +236,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_smartWorkspaceCheck->setToolTip(tr("Takes effect on the next start"));
     m_thumbnailsCheck = new QCheckBox(tr("Generate thumbnails"), this);
     m_previewPaneCheck = new QCheckBox(tr("Show preview pane"), this);
+    m_showCommandLineCheck = new QCheckBox(tr("Show panel command line"), this);
     m_iconSizeSpin = new QSpinBox(this);
     m_iconSizeSpin->setRange(16, 256);
     m_iconSizeSpin->setSuffix(tr(" px"));
@@ -271,6 +272,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(m_smartWorkspaceCheck);
     panelsForm->addRow(m_thumbnailsCheck);
     panelsForm->addRow(m_previewPaneCheck);
+    panelsForm->addRow(m_showCommandLineCheck);
     panelsForm->addRow(tr("Default view mode:"), m_viewModeCombo);
     panelsForm->addRow(tr("Panel icon size:"), m_iconSizeSpin);
     panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
@@ -1139,6 +1141,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_smartWorkspaceCheck, QStringLiteral("behavior/smartWorkspaceRestore"));
     connectCheck(m_thumbnailsCheck, QStringLiteral("behavior/thumbnails"));
     connectCheck(m_previewPaneCheck, QStringLiteral("behavior/previewPane"));
+    connectCheck(m_showCommandLineCheck, QStringLiteral("behavior/showCommandLine"));
     connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
     connect(m_iconSizeSpin, &QSpinBox::valueChanged, this, [this](int value) {
         if (!m_zoomResetPending)
@@ -1538,7 +1541,8 @@ void SettingsDialog::load()
         QLatin1String(settingsKey::behaviorIndexFiles),
         QLatin1String(settingsKey::behaviorCountFolderSizes),
         QStringLiteral("behavior/smartWorkspaceRestore"), QStringLiteral("behavior/thumbnails"),
-        QStringLiteral("behavior/previewPane"), QStringLiteral("view/iconSizePx"),
+        QStringLiteral("behavior/previewPane"), QStringLiteral("behavior/showCommandLine"),
+        QStringLiteral("view/iconSizePx"),
         QStringLiteral("view/modeV2"), QStringLiteral("layout/orientation"),
         QStringLiteral("layout/paneCount"), QStringLiteral("search/useIndex"),
         QLatin1String(settingsKey::previewCommand), QStringLiteral("archives/unrarPath"),
@@ -1604,6 +1608,7 @@ void SettingsDialog::load()
         settings.value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool());
     m_thumbnailsCheck->setChecked(settings.value(QStringLiteral("behavior/thumbnails"), true).toBool());
     m_previewPaneCheck->setChecked(settings.value(QStringLiteral("behavior/previewPane"), true).toBool());
+    m_showCommandLineCheck->setChecked(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     m_iconSizeSpin->setValue(
         std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256));
     setComboBoxData(m_orientationCombo,
@@ -2304,6 +2309,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("behavior/smartWorkspaceRestore"), m_smartWorkspaceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/thumbnails"), m_thumbnailsCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/previewPane"), m_previewPaneCheck->isChecked());
+    settings.setValue(QStringLiteral("behavior/showCommandLine"), m_showCommandLineCheck->isChecked());
     if (m_zoomResetPending)
     {
         // Reset Zoom removed the override; do not resurrect it from the spin.

@@ -77,6 +77,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -267,7 +268,21 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_rightColumn->addWidget(m_panes[1]);
     connectPane(m_panes[0]);
     connectPane(m_panes[1]);
-    setCentralWidget(m_outerSplitter);
+
+    // Panel command line under the panes: external commands run in the
+    // active panel folder through cmd.exe, `cd <path>` navigates the panel.
+    auto* central = new QWidget(this);
+    auto* centralLayout = new QVBoxLayout(central);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+    centralLayout->addWidget(m_outerSplitter, 1);
+    m_commandLineEdit = new QLineEdit(central);
+    m_commandLineEdit->setPlaceholderText(tr("Command line (runs in the active panel folder; cd <path> navigates)"));
+    m_commandLineEdit->setVisible(Settings::instance().value(QStringLiteral("behavior/showCommandLine"), true).toBool());
+    connect(m_commandLineEdit, &QLineEdit::returnPressed, this, &MainWindow::runPanelCommand);
+    m_commandLineEdit->installEventFilter(this);
+    centralLayout->addWidget(m_commandLineEdit);
+    setCentralWidget(central);
 
     createActions();
 
@@ -1318,6 +1333,40 @@ void MainWindow::zoomReset()
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    if (watched == m_commandLineEdit && event->type() == QEvent::KeyPress)
+    {
+        auto* key = static_cast<QKeyEvent*>(event);
+        if (key->key() == Qt::Key_Up)
+        {
+            if (!m_commandHistory.isEmpty())
+            {
+                if (m_commandHistoryIndex < 0)
+                {
+                    m_commandHistoryIndex = m_commandHistory.size();
+                }
+                m_commandHistoryIndex = qMax(0, m_commandHistoryIndex - 1);
+                m_commandLineEdit->setText(m_commandHistory.at(m_commandHistoryIndex));
+            }
+            return true;
+        }
+        if (key->key() == Qt::Key_Down)
+        {
+            if (m_commandHistoryIndex >= 0)
+            {
+                ++m_commandHistoryIndex;
+                if (m_commandHistoryIndex >= m_commandHistory.size())
+                {
+                    m_commandHistoryIndex = -1;
+                    m_commandLineEdit->setText(QString());
+                }
+                else
+                {
+                    m_commandLineEdit->setText(m_commandHistory.at(m_commandHistoryIndex));
+                }
+            }
+            return true;
+        }
+    }
     if (event->type() == QEvent::Wheel)
     {
         auto* wheel = static_cast<QWheelEvent*>(event);
@@ -2480,6 +2529,67 @@ void MainWindow::redoLastOperation()
     }
     statusBar()->showMessage(tr("Redo queued"), 2500);
     refreshAllPanes();
+}
+
+void MainWindow::runPanelCommand()
+{
+    const QString command = m_commandLineEdit->text().trimmed();
+    if (command.isEmpty())
+    {
+        return;
+    }
+    if (m_commandHistory.isEmpty() || m_commandHistory.constLast() != command)
+    {
+        m_commandHistory.append(command);
+        while (m_commandHistory.size() > 100)
+        {
+            m_commandHistory.removeFirst();
+        }
+    }
+    m_commandHistoryIndex = -1;
+    m_commandLineEdit->clear();
+
+    if (m_activePanel == nullptr)
+    {
+        return;
+    }
+    const QString workingDir = m_activePanel->isArchivePath() ? QString() : m_activePanel->currentPath();
+
+    static const QRegularExpression cdPattern(QStringLiteral(R"(^(?:cd|chdir)\s+(.+)$)"), QRegularExpression::CaseInsensitiveOption);
+    if (const QRegularExpressionMatch match = cdPattern.match(command); match.hasMatch())
+    {
+        QString destination = match.captured(1).trimmed();
+        if (destination.size() >= 2 && destination.startsWith(u'"') && destination.endsWith(u'"'))
+        {
+            destination = destination.mid(1, destination.size() - 2);
+        }
+        const QString target =
+            QDir::isAbsolutePath(destination) ? QDir::cleanPath(destination) : QDir::cleanPath(workingDir + u'/' + destination);
+        if (QFileInfo(target).isDir())
+        {
+            m_activePanel->navigateTo(target);
+        }
+        else
+        {
+            statusBar()->showMessage(tr("Folder not found: %1").arg(QDir::toNativeSeparators(target)), 2500);
+        }
+        return;
+    }
+    if (command.compare(QStringLiteral("cls"), Qt::CaseInsensitive) == 0)
+    {
+        return; // no console surface to clear in detached mode
+    }
+
+    if (workingDir.isEmpty() || win::isVfsPath(workingDir))
+    {
+        statusBar()->showMessage(tr("The command line needs a local folder"), 2500);
+        return;
+    }
+    if (!QProcess::startDetached(QStringLiteral("cmd.exe"),
+                                 {QStringLiteral("/d"), QStringLiteral("/c"), command}, workingDir))
+    {
+        statusBar()->showMessage(tr("Could not start command: %1").arg(command), 2500);
+    }
 }
 
 void MainWindow::showCommandPalette()
@@ -4393,6 +4503,10 @@ void MainWindow::openSettings()
 void MainWindow::applySettings()
 {
     Settings& settings = Settings::instance();
+    if (m_commandLineEdit != nullptr)
+    {
+        m_commandLineEdit->setVisible(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
+    }
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
 
     const int savedZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);

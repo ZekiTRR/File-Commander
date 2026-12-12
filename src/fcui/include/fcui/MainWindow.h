@@ -13,6 +13,7 @@ class QAction;
 class QBoxLayout;
 class QDockWidget;
 class QIcon;
+class QLineEdit;
 class QListWidget;
 class QSplitter;
 class QTimer;
@@ -126,6 +127,7 @@ private:
     void compareFiles();
     void undoLastOperation();
     void redoLastOperation();
+    void runPanelCommand();
     void wipeSelected();
     void splitSelected();
     void combineSelected();
@@ -193,6 +195,9 @@ private:
     bool m_primary = true;
     bool m_clipboardIsMove = false; // last internal Ctrl+C (false) / Ctrl+X (true)
     QStringList m_clipboardPaths;   // sources of the last internal file copy/cut
+    QLineEdit* m_commandLineEdit = nullptr;
+    QStringList m_commandHistory;
+    int m_commandHistoryIndex = -1;
 };
 
 } // namespace fc
