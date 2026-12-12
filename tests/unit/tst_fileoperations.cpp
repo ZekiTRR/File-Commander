@@ -28,6 +28,7 @@ class FileOperationsTest final : public QObject
 
 private slots:
     void copiesFile();
+    void streamedCopyResumesAfterCancel();
     void copiesDirectoryTree();
     void movesFile();
     void deletesRecursively();
@@ -62,6 +63,49 @@ void FileOperationsTest::copiesFile()
     QFile copied(target);
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), QByteArray("hello"));
+}
+
+void FileOperationsTest::streamedCopyResumesAfterCancel()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("stream-source.bin"));
+    const QString target = dir.filePath(QStringLiteral("stream-target.bin"));
+    QByteArray content(3 * 1024 * 1024, '\0');
+    for (qsizetype i = 0; i < content.size(); ++i)
+    {
+        content[i] = static_cast<char>('A' + (i % 26));
+    }
+    writeFile(source, content);
+
+    fc::win::StreamedCopyOptions options;
+    options.bytesPerSecond = 0;
+    options.resume = true;
+    bool cancelled = false;
+    const auto firstResult = fc::win::copyFileStreamed(
+        source, target,
+        [&cancelled](std::uint64_t, std::uint64_t) {
+            if (!cancelled)
+            {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        },
+        options);
+    QVERIFY(!firstResult.has_value());
+    QVERIFY(!QFile::exists(target));
+    QVERIFY(QFile::exists(target + QStringLiteral(".fcpartial")));
+    QVERIFY(QFile::exists(target + QStringLiteral(".fcjournal")));
+
+    const auto secondResult = fc::win::copyFileStreamed(
+        source, target, [](std::uint64_t, std::uint64_t) { return true; }, options);
+    QVERIFY2(secondResult.has_value(), qPrintable(secondResult ? QString() : secondResult.error().message));
+    QFile copied(target);
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), content);
+    QVERIFY(!QFile::exists(target + QStringLiteral(".fcpartial")));
+    QVERIFY(!QFile::exists(target + QStringLiteral(".fcjournal")));
 }
 
 void FileOperationsTest::copiesDirectoryTree()

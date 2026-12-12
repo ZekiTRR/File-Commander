@@ -3,11 +3,17 @@
 #include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <array>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <wrl/client.h>
@@ -419,6 +425,257 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
         return {};
     }
     return std::unexpected(makeFileOpError(result, source));
+}
+
+namespace {
+
+struct FileHandleDeleter
+{
+    void operator()(HANDLE handle) const noexcept
+    {
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(handle);
+        }
+    }
+};
+using FileHandle = std::unique_ptr<void, FileHandleDeleter>;
+
+// Process-wide token bucket shared by all streamed copies, so the
+// configured limit is a total throughput cap, not per-file.
+bool acquireRateLimit(std::uint64_t bytes, std::uint64_t ratePerSecond, const ProgressFunction& progress,
+                      std::uint64_t done, std::uint64_t total)
+{
+    if (ratePerSecond == 0)
+    {
+        return true;
+    }
+    static std::mutex mutex;
+    static double tokens = 0.0;
+    static auto lastRefill = std::chrono::steady_clock::now();
+    static bool bucketInitialized = false;
+    for (;;)
+    {
+        {
+            const std::lock_guard lock(mutex);
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed = std::chrono::duration<double>(now - lastRefill).count();
+            lastRefill = now;
+            const double cap = std::max<double>(static_cast<double>(ratePerSecond), static_cast<double>(bytes));
+            if (!bucketInitialized)
+            {
+                // Start with one chunk available instead of delaying the
+                // first write until a whole chunk has accumulated.
+                bucketInitialized = true;
+                tokens = cap;
+            }
+            tokens = std::min(tokens + elapsed * static_cast<double>(ratePerSecond), cap);
+            if (tokens >= static_cast<double>(bytes))
+            {
+                tokens -= static_cast<double>(bytes);
+                return true;
+            }
+        }
+        Sleep(5);
+        if (!progress(done, total))
+        {
+            return false;
+        }
+    }
+}
+
+QString sampleHashOfFile(const QString& path, std::uint64_t maxBytes)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return {};
+    }
+    const QByteArray sample = file.read(static_cast<qsizetype>(std::min<std::uint64_t>(maxBytes, 256 * 1024)));
+    return QString::fromLatin1(QCryptographicHash::hash(sample, QCryptographicHash::Sha256).toHex());
+}
+
+} // namespace
+
+std::expected<void, FileOpError> copyFileStreamed(const QString& source, const QString& target,
+                                                  const ProgressFunction& progress, const StreamedCopyOptions& options)
+{
+    const QString sourceWin = toWin32Path(source);
+    const QString targetWin = toWin32Path(target);
+    const QString partialDisplay = target + QStringLiteral(".fcpartial");
+    const QString journalDisplay = target + QStringLiteral(".fcjournal");
+    const QString partialWin = targetWin + QStringLiteral(".fcpartial");
+
+    WIN32_FILE_ATTRIBUTE_DATA sourceData{};
+    if (GetFileAttributesExW(reinterpret_cast<LPCWSTR>(sourceWin.utf16()), GetFileExInfoStandard, &sourceData) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+    }
+    const std::uint64_t sourceSize =
+        (static_cast<std::uint64_t>(sourceData.nFileSizeHigh) << 32) | sourceData.nFileSizeLow;
+    const std::uint64_t mtimeTicks =
+        (static_cast<std::uint64_t>(sourceData.ftLastWriteTime.dwHighDateTime) << 32)
+        | sourceData.ftLastWriteTime.dwLowDateTime;
+
+    FileHandle sourceHandle(CreateFileW(reinterpret_cast<LPCWSTR>(sourceWin.utf16()), GENERIC_READ,
+                                        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (sourceHandle.get() == nullptr || sourceHandle.get() == INVALID_HANDLE_VALUE)
+    {
+        sourceHandle.release();
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+    }
+
+    std::uint64_t done = 0;
+    if (options.resume && QFileInfo::exists(partialDisplay) && QFileInfo::exists(journalDisplay))
+    {
+        QFile journalFile(journalDisplay);
+        if (journalFile.open(QIODevice::ReadOnly))
+        {
+            const QJsonObject journal = QJsonDocument::fromJson(journalFile.readAll()).object();
+            // Sizes and FILETIME ticks exceed the exact-integer range of a
+            // JSON double, so the journal stores them as decimal strings.
+            const auto journalUInt = [&journal](const char* key) -> std::uint64_t {
+                const QJsonValue value = journal.value(QLatin1String(key));
+                if (value.isString())
+                {
+                    bool ok = false;
+                    const std::uint64_t parsed = value.toString().toULongLong(&ok);
+                    return ok ? parsed : 0;
+                }
+                const double number = value.toDouble(-1);
+                return number < 0 ? 0 : static_cast<std::uint64_t>(number);
+            };
+            const std::uint64_t journalDone = journalUInt("done");
+            const bool journalMatches =
+                journal.value(QStringLiteral("source")).toString() == QDir::toNativeSeparators(source)
+                && journalUInt("size") == sourceSize
+                && journalUInt("mtime") == mtimeTicks
+                && journalDone <= sourceSize
+                && static_cast<std::uint64_t>(QFileInfo(partialDisplay).size()) == journalDone
+                && sampleHashOfFile(partialDisplay, journalDone) == journal.value(QStringLiteral("sample")).toString();
+            if (journalMatches && journalDone > 0)
+            {
+                done = journalDone;
+            }
+        }
+    }
+
+    const DWORD creation = done > 0 ? OPEN_EXISTING : CREATE_ALWAYS;
+    FileHandle partialHandle(CreateFileW(reinterpret_cast<LPCWSTR>(partialWin.utf16()),
+                                         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, creation,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (partialHandle.get() == nullptr || partialHandle.get() == INVALID_HANDLE_VALUE)
+    {
+        partialHandle.release();
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+    }
+    if (done > 0)
+    {
+        LARGE_INTEGER offset{};
+        offset.QuadPart = static_cast<LONGLONG>(done);
+        if (SetFilePointerEx(partialHandle.get(), offset, nullptr, FILE_BEGIN) == 0)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+        }
+        offset.QuadPart = static_cast<LONGLONG>(done);
+        if (SetFilePointerEx(sourceHandle.get(), offset, nullptr, FILE_BEGIN) == 0)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+        }
+    }
+
+    const auto writeJournal = [&]() {
+        if (!options.resume)
+        {
+            return;
+        }
+        FlushFileBuffers(partialHandle.get());
+        QJsonObject journal;
+        journal.insert(QStringLiteral("source"), QDir::toNativeSeparators(source));
+        journal.insert(QStringLiteral("size"), QString::number(sourceSize));
+        journal.insert(QStringLiteral("mtime"), QString::number(mtimeTicks));
+        journal.insert(QStringLiteral("done"), QString::number(done));
+        journal.insert(QStringLiteral("sample"), sampleHashOfFile(partialDisplay, done));
+        QFile journalFile(journalDisplay);
+        if (journalFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        {
+            journalFile.write(QJsonDocument(journal).toJson(QJsonDocument::Compact));
+        }
+    };
+
+    constexpr std::uint64_t chunkBytes = 1024 * 1024;
+    constexpr std::uint64_t journalEveryBytes = 16 * 1024 * 1024;
+    std::uint64_t nextJournalAt = journalEveryBytes;
+    std::vector<char> buffer(static_cast<std::size_t>(chunkBytes));
+    while (done < sourceSize)
+    {
+        const DWORD wanted = static_cast<DWORD>(std::min<std::uint64_t>(chunkBytes, sourceSize - done));
+        DWORD readBytes = 0;
+        if (ReadFile(sourceHandle.get(), buffer.data(), wanted, &readBytes, nullptr) == 0 || readBytes == 0)
+        {
+            writeJournal();
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+        }
+        if (!acquireRateLimit(readBytes, options.bytesPerSecond, progress, done, sourceSize))
+        {
+            writeJournal();
+            return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
+        }
+        DWORD written = 0;
+        if (WriteFile(partialHandle.get(), buffer.data(), readBytes, &written, nullptr) == 0 || written != readBytes)
+        {
+            const DWORD writeError = GetLastError();
+            // Drop any partially written chunk so the journaled length and
+            // the partial file length describe the same prefix on resume.
+            LARGE_INTEGER truncateAt{};
+            truncateAt.QuadPart = static_cast<LONGLONG>(done);
+            if (SetFilePointerEx(partialHandle.get(), truncateAt, nullptr, FILE_BEGIN) != 0)
+            {
+                SetEndOfFile(partialHandle.get());
+            }
+            writeJournal();
+            return std::unexpected(makeFileOpError(static_cast<long>(writeError), target));
+        }
+        done += readBytes;
+        if (!progress(done, sourceSize))
+        {
+            writeJournal();
+            return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
+        }
+        if (done >= nextJournalAt)
+        {
+            FlushFileBuffers(partialHandle.get());
+            writeJournal();
+            nextJournalAt = done + journalEveryBytes;
+        }
+    }
+
+    writeJournal();
+    FlushFileBuffers(partialHandle.get());
+    partialHandle.reset();
+    sourceHandle.reset();
+
+    if (MoveFileExW(reinterpret_cast<LPCWSTR>(partialWin.utf16()), reinterpret_cast<LPCWSTR>(targetWin.utf16()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+    }
+    QFile::remove(journalDisplay);
+
+    const DWORD preserveMask = ~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE
+                                 | FILE_ATTRIBUTE_TEMPORARY);
+    SetFileAttributesW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), sourceData.dwFileAttributes & preserveMask);
+    {
+        FileHandle targetHandle(CreateFileW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), FILE_WRITE_ATTRIBUTES, 0,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (targetHandle.get() != nullptr && targetHandle.get() != INVALID_HANDLE_VALUE)
+        {
+            SetFileTime(targetHandle.get(), &sourceData.ftCreationTime, &sourceData.ftLastAccessTime,
+                        &sourceData.ftLastWriteTime);
+        }
+    }
+    return {};
 }
 
 std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress)

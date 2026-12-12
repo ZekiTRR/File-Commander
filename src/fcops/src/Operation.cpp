@@ -26,12 +26,21 @@ namespace {
 constexpr char verifyAfterCopyKey[] = "operations/verifyAfterCopy";
 constexpr char retryCountKey[] = "operations/retryCount";
 constexpr char retryDelayMsKey[] = "operations/retryDelayMs";
+constexpr char speedLimitKey[] = "operations/speedLimitBytesPerSecond";
+constexpr char resumeCopiesKey[] = "operations/resumeCopies";
 constexpr char verificationAlgorithm[] = "SHA256";
 
 int settingInt(const char* key, int fallback, int low, int high)
 {
     const int value = Settings::instance().value(QLatin1String(key), fallback).toInt();
     return std::clamp(value, low, high);
+}
+
+std::uint64_t settingSpeedLimitBytesPerSecond()
+{
+    bool ok = false;
+    const qlonglong value = Settings::instance().value(QLatin1String(speedLimitKey), 0).toLongLong(&ok);
+    return ok && value > 0 ? static_cast<std::uint64_t>(value) : 0;
 }
 
 bool sameAbsolutePath(const QString& left, const QString& right)
@@ -141,6 +150,8 @@ Operation::Operation(OperationRequest request, QObject* parent)
     , m_request(std::move(request))
     , m_verifyAfterCopy(Settings::instance().value(QLatin1String(verifyAfterCopyKey), false).toBool())
 {
+    m_speedLimitBytesPerSecond = settingSpeedLimitBytesPerSecond();
+    m_resumeCopies = Settings::instance().value(QLatin1String(resumeCopiesKey), true).toBool();
     m_retryDelayMs = settingInt(retryDelayMsKey, 500, 0, 60000);
     m_maxRetries = m_request.maxRetries < 0 ? settingInt(retryCountKey, 2, 0, 10) : m_request.maxRetries;
 }
@@ -782,7 +793,24 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
             return !m_cancel.load(std::memory_order_relaxed);
         };
 
-        auto result = move ? win::moveFile(source, target, progress) : win::copyFile(source, target, progress);
+        std::expected<void, win::FileOpError> result;
+        if (move)
+        {
+            result = win::moveFile(source, target, progress);
+        }
+        else if (m_speedLimitBytesPerSecond > 0 || m_resumeCopies)
+        {
+            // Streamed copies honor the process-wide rate limit and keep a
+            // resumable partial/journal pair when interrupted.
+            result = win::copyFileStreamed(source,
+                                           target,
+                                           progress,
+                                           win::StreamedCopyOptions{m_speedLimitBytesPerSecond, m_resumeCopies});
+        }
+        else
+        {
+            result = win::copyFile(source, target, progress);
+        }
         if (result)
         {
             m_currentFileDone.store(sourceSize, std::memory_order_relaxed);

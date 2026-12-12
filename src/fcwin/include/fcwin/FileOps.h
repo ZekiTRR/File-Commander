@@ -26,6 +26,21 @@ using ProgressFunction = std::function<bool(std::uint64_t doneBytes, std::uint64
 // timestamps, and reports progress through the callback.
 std::expected<void, FileOpError> copyFile(const QString& source, const QString& target, const ProgressFunction& progress);
 
+struct StreamedCopyOptions
+{
+    std::uint64_t bytesPerSecond = 0; // 0 = unlimited (process-wide shared bucket)
+    bool resume = true;               // resume from a <target>.fcpartial + journal after interruption
+};
+
+// Copies one file in chunks to "<target>.fcpartial" (rate-limited when
+// bytesPerSecond > 0, resumable via a "<target>.fcjournal" sidecar naming
+// source size/mtime, bytes done and a prefix sample hash), then atomically
+// renames it over the target and copies attributes/timestamps. The partial
+// file and journal are kept when the copy is cancelled or fails.
+std::expected<void, FileOpError> copyFileStreamed(const QString& source, const QString& target,
+                                                  const ProgressFunction& progress,
+                                                  const StreamedCopyOptions& options = {});
+
 // Moves one file or directory through MoveFileWithProgressW (cross-volume
 // moves are allowed and internally copy).
 std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress);

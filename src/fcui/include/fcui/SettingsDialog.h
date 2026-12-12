@@ -138,6 +138,8 @@ private:
     QSpinBox* m_retryDelaySpin = nullptr;
     QComboBox* m_conflictPolicyCombo = nullptr;
     QCheckBox* m_verifyAfterCopyCheck = nullptr;
+    QSpinBox* m_speedLimitSpin = nullptr; // MiB/s; 0 = unlimited
+    QCheckBox* m_resumeCopiesCheck = nullptr;
 
     QTableWidget* m_shortcutTable = nullptr;
     std::vector<ShortcutRow> m_shortcutRows;

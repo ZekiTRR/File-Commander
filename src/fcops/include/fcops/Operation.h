@@ -250,6 +250,8 @@ private:
     bool m_pauseIntervalActive = false;
     double m_accumulatedPausedSeconds = 0.0;
     bool m_verifyAfterCopy = false; // snapshotted from settings when enqueued
+    std::uint64_t m_speedLimitBytesPerSecond = 0; // snapshotted; 0 = unlimited
+    bool m_resumeCopies = true;                   // snapshotted
     int m_maxRetries = 0; // snapshotted when enqueued
     int m_retryDelayMs = 500; // snapshotted when enqueued
 };

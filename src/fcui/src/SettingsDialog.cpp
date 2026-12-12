@@ -312,6 +312,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_conflictPolicyCombo->addItem(tr("Newer wins"), QStringLiteral("newer"));
     m_conflictPolicyCombo->addItem(tr("Older wins"), QStringLiteral("older"));
     m_verifyAfterCopyCheck = new QCheckBox(tr("Verify copied files with SHA-256"), this);
+    m_speedLimitSpin = new QSpinBox(this);
+    m_speedLimitSpin->setRange(0, 1024);
+    m_speedLimitSpin->setSuffix(tr(" MiB/s"));
+    m_speedLimitSpin->setSpecialValueText(tr("Unlimited"));
+    m_speedLimitSpin->setToolTip(tr("Total throughput cap for streamed copies; 0 means unlimited"));
+    m_resumeCopiesCheck = new QCheckBox(tr("Resume interrupted file copies"), this);
+    m_resumeCopiesCheck->setToolTip(
+        tr("Keep a .fcpartial/.fcjournal pair for an interrupted copy so a later run can continue it"));
 
     auto* operationsPage = new QWidget(this);
     auto* operationsForm = new QFormLayout(operationsPage);
@@ -320,6 +328,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     operationsForm->addRow(tr("Retry delay:"), m_retryDelaySpin);
     operationsForm->addRow(tr("When target exists:"), m_conflictPolicyCombo);
     operationsForm->addRow(m_verifyAfterCopyCheck);
+    operationsForm->addRow(tr("Copy speed limit:"), m_speedLimitSpin);
+    operationsForm->addRow(m_resumeCopiesCheck);
 
     m_unrarPathEdit = new QLineEdit(this);
     m_unrarPathEdit->setPlaceholderText(tr("Auto-detected when empty (UnRAR.exe)"));
@@ -1146,6 +1156,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectSpin(m_retryDelaySpin, QStringLiteral("operations/retryDelayMs"));
     connectCombo(m_conflictPolicyCombo, QStringLiteral("operations/defaultConflictPolicy"));
     connectCheck(m_verifyAfterCopyCheck, QStringLiteral("operations/verifyAfterCopy"));
+    connect(m_speedLimitSpin, &QSpinBox::valueChanged, this, [this](int mibPerSecond) {
+        previewSetValue(QStringLiteral("operations/speedLimitBytesPerSecond"),
+                        static_cast<qlonglong>(mibPerSecond) * 1024 * 1024);
+    });
+    connectCheck(m_resumeCopiesCheck, QStringLiteral("operations/resumeCopies"));
     connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
@@ -1524,7 +1539,8 @@ void SettingsDialog::load()
         QLatin1String(settingsKey::previewCommand), QStringLiteral("archives/unrarPath"),
         QStringLiteral("operations/maxParallel"), QStringLiteral("operations/retryCount"),
         QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
-        QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("toolbars/driveBar"),
+        QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
+        QStringLiteral("operations/resumeCopies"), QStringLiteral("toolbars/driveBar"),
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
         QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
@@ -1664,6 +1680,14 @@ void SettingsDialog::load()
         settings.value(QStringLiteral("operations/defaultConflictPolicy"), QStringLiteral("ask")).toString();
     m_conflictPolicyCombo->setCurrentIndex(std::max(0, m_conflictPolicyCombo->findData(policy)));
     m_verifyAfterCopyCheck->setChecked(settings.value(QStringLiteral("operations/verifyAfterCopy"), false).toBool());
+    {
+        const qlonglong bytesPerSecond =
+            settings.value(QStringLiteral("operations/speedLimitBytesPerSecond"), 0).toLongLong();
+        const qlonglong mibPerSecond =
+            std::clamp((bytesPerSecond + 512 * 1024) / (1024 * 1024), 0LL, 1024LL);
+        m_speedLimitSpin->setValue(static_cast<int>(mibPerSecond));
+    }
+    m_resumeCopiesCheck->setChecked(settings.value(QStringLiteral("operations/resumeCopies"), true).toBool());
 
     for (ShortcutRow& row : m_shortcutRows) {
         if (row.edit == nullptr) {
@@ -2300,6 +2324,9 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("operations/defaultConflictPolicy"),
                       m_conflictPolicyCombo->currentData().toString());
     settings.setValue(QStringLiteral("operations/verifyAfterCopy"), m_verifyAfterCopyCheck->isChecked());
+    settings.setValue(QStringLiteral("operations/speedLimitBytesPerSecond"),
+                      static_cast<qlonglong>(m_speedLimitSpin->value()) * 1024 * 1024);
+    settings.setValue(QStringLiteral("operations/resumeCopies"), m_resumeCopiesCheck->isChecked());
 
     for (const ShortcutRow& row : m_shortcutRows) {
         if (row.edit != nullptr) {
