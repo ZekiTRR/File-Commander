@@ -55,6 +55,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QBoxLayout>
 #include <QStyle>
 #include <QApplication>
 #include <array>
@@ -243,12 +244,19 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_outerSplitter = new QSplitter(Qt::Horizontal, this);
     m_leftColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
     m_rightColumn = new QSplitter(Qt::Vertical, m_outerSplitter);
+    m_middleHost = new QWidget(m_outerSplitter);
+    m_middleLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_middleHost);
+    m_middleLayout->setContentsMargins(0, 0, 0, 0);
+    m_middleLayout->setSpacing(0);
+    m_middleHost->setVisible(false);
+
     m_outerSplitter->addWidget(m_leftColumn);
+    m_outerSplitter->addWidget(m_middleHost);
     m_outerSplitter->addWidget(m_rightColumn);
     m_outerSplitter->setChildrenCollapsible(false);
     m_leftColumn->setChildrenCollapsible(false);
     m_rightColumn->setChildrenCollapsible(false);
-    m_outerSplitter->setSizes({600, 600});
+    m_outerSplitter->setSizes({600, 0, 600});
 
     m_panes[0] = new PanelTabs(m_icons, m_leftColumn);
     m_leftColumn->addWidget(m_panes[0]);
@@ -3091,6 +3099,7 @@ void MainWindow::rebuildToolbar()
     }
     m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+    fixMiddleSplitter();
 }
 
 void MainWindow::pastePathFromClipboard()
@@ -3800,6 +3809,9 @@ void MainWindow::createActions()
     });
     m_toolbarHost->setDriveDropHandler(
         [this](const QStringList& paths, const QString& rootPath, bool move) { handleDrop(paths, rootPath, move); });
+    m_toolbarHost->setMiddleBarHost(m_middleHost, m_middleLayout);
+    m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
+                                          && m_outerSplitter->orientation() == Qt::Vertical);
     m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
 
@@ -4056,6 +4068,33 @@ void MainWindow::toggleSplitOrientation()
         m_outerSplitter->orientation() == Qt::Horizontal ? Qt::Vertical : Qt::Horizontal;
     m_outerSplitter->setOrientation(orientation);
     Settings::instance().setValue(QStringLiteral("layout/orientation"), static_cast<int>(orientation));
+    if (m_toolbarHost != nullptr)
+    {
+        m_toolbarHost->setMiddleBarHorizontal(orientation == Qt::Vertical);
+    }
+    rebuildToolbar();
+}
+
+void MainWindow::fixMiddleSplitter()
+{
+    if (m_middleHost == nullptr || m_outerSplitter == nullptr || !m_middleHost->isVisible())
+    {
+        return;
+    }
+    QList<int> sizes = m_outerSplitter->sizes();
+    if (sizes.size() == 3 && sizes.at(1) == 0)
+    {
+        sizes[1] = 36;
+        if (sizes.at(0) > 36)
+        {
+            sizes[0] -= 18;
+        }
+        if (sizes.at(2) > 18)
+        {
+            sizes[2] -= 18;
+        }
+        m_outerSplitter->setSizes(sizes);
+    }
 }
 
 void MainWindow::openSettings()
@@ -4130,8 +4169,10 @@ void MainWindow::applySettings()
     // Toolbars were persisted by the Settings dialog (toolbars.xml).
     if (m_toolbarHost != nullptr)
     {
+        m_toolbarHost->setMiddleBarHorizontal(orientation == Qt::Vertical);
         m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
                                m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        fixMiddleSplitter();
     }
 }
 

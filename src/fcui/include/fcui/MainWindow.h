@@ -10,6 +10,7 @@
 #include <array>
 
 class QAction;
+class QBoxLayout;
 class QDockWidget;
 class QIcon;
 class QListWidget;
@@ -80,6 +81,7 @@ private:
     void applySettings();
     void restoreSession();
     void toggleSplitOrientation();
+    void fixMiddleSplitter();
     [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
@@ -158,6 +160,8 @@ private:
     QSplitter* m_outerSplitter = nullptr;
     QSplitter* m_leftColumn = nullptr;
     QSplitter* m_rightColumn = nullptr;
+    QWidget* m_middleHost = nullptr;     // between-panels toolbar host
+    QBoxLayout* m_middleLayout = nullptr; // NOLINT: Qt-parented layout
     std::array<PanelTabs*, 4> m_panes{}; // 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right
     int m_paneCount = 2;
     PanelTabs* m_activeTabs = nullptr;

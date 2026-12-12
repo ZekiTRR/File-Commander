@@ -11,9 +11,11 @@
 #include <QIcon>
 #include <QMainWindow>
 #include <QKeySequence>
+#include <QBoxLayout>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileIconProvider>
+#include <QGuiApplication>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
@@ -126,6 +128,25 @@ void ToolbarHost::setDriveDropHandler(DriveDropHandler handler)
     m_driveDropHandler = std::move(handler);
 }
 
+void ToolbarHost::setMiddleBarHost(QWidget* host, QBoxLayout* layout)
+{
+    m_middleHost = host;
+    m_middleLayout = layout;
+    if (m_middleLayout != nullptr)
+    {
+        m_middleLayout->setDirection(m_middleHorizontal ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    }
+}
+
+void ToolbarHost::setMiddleBarHorizontal(bool horizontal)
+{
+    m_middleHorizontal = horizontal;
+    if (m_middleLayout != nullptr)
+    {
+        m_middleLayout->setDirection(horizontal ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    }
+}
+
 bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
 {
     if (m_driveDropHandler && watched != nullptr && watched->property("driveRoot").isValid())
@@ -163,7 +184,7 @@ bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
     return QObject::eventFilter(watched, event);
 }
 
-void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, const QSet<int>& edgesWithBars)
+void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
 {
     if (Settings::instance().value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString()
         != QStringLiteral("top"))
@@ -234,6 +255,7 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
         window->addToolBarBreak(Qt::TopToolBarArea);
     }
     window->addToolBar(Qt::TopToolBarArea, driveBar);
+    edgesWithBars.insert(static_cast<int>(Qt::TopToolBarArea));
     m_toolbars.append(driveBar);
     driveBar->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(driveBar, &QWidget::customContextMenuRequested, this,
@@ -562,6 +584,10 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
     m_toolbars.clear();
     m_lastDefs = defs;
     m_barMappings.clear();
+    if (m_middleHost != nullptr)
+    {
+        m_middleHost->setVisible(false);
+    }
 
     QSet<QString> usedObjectNames;
     QSet<int> edgesWithBars; // Qt::ToolBarArea values (int to keep QSet simple)
@@ -572,6 +598,11 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         }
 
         const QString displayName = def.name.trimmed().isEmpty() ? tr("Toolbar %1").arg(index + 1) : def.name;
+        const bool isMiddle = def.position == QStringLiteral("middle");
+        if (isMiddle && (m_middleHost == nullptr || m_middleLayout == nullptr))
+        {
+            continue;
+        }
         const Qt::ToolBarArea area = dockAreaFor(def.position);
 
         // Split the button list into rows at line-break separators; each
@@ -613,12 +644,14 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             }
             usedObjectNames.insert(objectName);
 
-            auto* toolbar = new QToolBar(displayName, window);
+            auto* toolbar = new QToolBar(displayName, isMiddle ? m_middleHost : window);
             toolbar->setObjectName(objectName);
-            toolbar->setMovable(def.movable || def.floatable);
-            toolbar->setFloatable(def.floatable);
-            toolbar->setAllowedAreas(area);
-            if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
+            toolbar->setMovable(!isMiddle && (def.movable || def.floatable));
+            toolbar->setFloatable(!isMiddle && def.floatable);
+            toolbar->setAllowedAreas(isMiddle ? Qt::NoToolBarArea : area);
+            if (isMiddle) {
+                toolbar->setOrientation(m_middleHorizontal ? Qt::Horizontal : Qt::Vertical);
+            } else if (area == Qt::LeftToolBarArea || area == Qt::RightToolBarArea) {
                 toolbar->setOrientation(Qt::Vertical);
             }
             const int pixels = effectiveIconSize(def);
@@ -638,13 +671,18 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
                 }
             }
 
-            const bool needBreak =
-                segmentIndex > 0 || (def.breakBefore && edgesWithBars.contains(static_cast<int>(area)));
-            if (needBreak) {
-                window->addToolBarBreak(area);
+            if (isMiddle) {
+                m_middleLayout->addWidget(toolbar);
+                m_middleHost->setVisible(true);
+            } else {
+                const bool needBreak =
+                    segmentIndex > 0 || (def.breakBefore && edgesWithBars.contains(static_cast<int>(area)));
+                if (needBreak) {
+                    window->addToolBarBreak(area);
+                }
+                window->addToolBar(area, toolbar);
+                edgesWithBars.insert(static_cast<int>(area));
             }
-            window->addToolBar(area, toolbar);
-            edgesWithBars.insert(static_cast<int>(area));
             m_toolbars.append(toolbar);
 
             // Map actions back to button indexes for the right-click menu.
@@ -670,6 +708,8 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         }
     }
     addDriveBar(window, usedObjectNames, edgesWithBars);
+    addHotPathsBar(window, usedObjectNames, edgesWithBars);
+    addFKeyBar(window, usedObjectNames, edgesWithBars);
 }
 
 bool ToolbarHost::persistAndRebuild()
@@ -689,6 +729,151 @@ bool ToolbarHost::persistAndRebuild()
     }
     rebuild(m_window.data(), m_lastDefs, m_baseIconSize);
     return true;
+}
+
+void ToolbarHost::addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
+{
+    if (Settings::instance().value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString()
+        != QStringLiteral("top"))
+    {
+        return;
+    }
+    const QStringList bookmarks =
+        Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
+    if (bookmarks.isEmpty())
+    {
+        return;
+    }
+    QString objectName = QStringLiteral("userToolbar_hotpaths");
+    const QString uniqueBase = objectName;
+    int suffix = 2;
+    while (usedObjectNames.contains(objectName))
+    {
+        objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
+    }
+    usedObjectNames.insert(objectName);
+
+    auto* hotBar = new QToolBar(tr("Hot Paths"), window);
+    hotBar->setObjectName(objectName);
+    hotBar->setMovable(false);
+    hotBar->setFloatable(false);
+    hotBar->setAllowedAreas(Qt::TopToolBarArea);
+    const int pixels = qMax(m_baseIconSize, 16);
+    hotBar->setIconSize(QSize(pixels, pixels));
+    hotBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+    const QFileIconProvider iconProvider;
+    for (const QString& path : bookmarks)
+    {
+        if (path.isEmpty())
+        {
+            continue;
+        }
+        auto* action = new QAction(hotBar);
+        QString label = QFileInfo(path).fileName();
+        if (label.isEmpty())
+        {
+            label = path;
+        }
+        action->setText(label);
+        action->setToolTip(QDir::toNativeSeparators(path));
+        QIcon icon = iconProvider.icon(QFileInfo(path));
+        if (icon.isNull())
+        {
+            icon = fallbackIcon(hotBar, QStyle::SP_DirIcon);
+        }
+        action->setIcon(icon);
+        connect(action, &QAction::triggered, this, [this, path] {
+            if (m_driveNavigator)
+            {
+                m_driveNavigator(path);
+            }
+        });
+        hotBar->addAction(action);
+    }
+
+    if (edgesWithBars.contains(static_cast<int>(Qt::TopToolBarArea)))
+    {
+        window->addToolBarBreak(Qt::TopToolBarArea);
+    }
+    window->addToolBar(Qt::TopToolBarArea, hotBar);
+    edgesWithBars.insert(static_cast<int>(Qt::TopToolBarArea));
+    m_toolbars.append(hotBar);
+}
+
+void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
+{
+    if (!Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), false).toBool())
+    {
+        return;
+    }
+    QString objectName = QStringLiteral("userToolbar_fkeys");
+    const QString uniqueBase = objectName;
+    int suffix = 2;
+    while (usedObjectNames.contains(objectName))
+    {
+        objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
+    }
+    usedObjectNames.insert(objectName);
+
+    auto* fBar = new QToolBar(tr("Function Keys"), window);
+    fBar->setObjectName(objectName);
+    fBar->setMovable(false);
+    fBar->setFloatable(false);
+    fBar->setAllowedAreas(Qt::BottomToolBarArea);
+    const int pixels = qMax(m_baseIconSize, 16);
+    fBar->setIconSize(QSize(pixels, pixels));
+    fBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+    struct FKeyEntry
+    {
+        const char* caption;
+        const char* actionId;
+    };
+    static const FKeyEntry entries[] = {
+        {"F3 View", "view"},       {"F4 Open With", "openWith"}, {"F5 Copy", "copy"},
+        {"F6 Move", "move"},       {"F7 New Folder", "newFolder"}, {"F8 Delete", "delete"},
+        {"F9 User Menu", "userMenu"}, {"F10 Exit", "quit"},
+    };
+    for (const FKeyEntry& entry : entries)
+    {
+        QAction* original = m_actions.value(QString::fromLatin1(entry.actionId));
+        auto* action = new QAction(tr(entry.caption), fBar);
+        if (original != nullptr)
+        {
+            action->setIcon(original->icon());
+            const QPointer<QAction> originalPtr(original);
+            const QString actionId = QString::fromLatin1(entry.actionId);
+            connect(action, &QAction::triggered, this, [originalPtr, actionId, this] {
+                if (actionId == QStringLiteral("delete")
+                    && (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) != 0)
+                {
+                    if (QAction* permanent = m_actions.value(QStringLiteral("permanentDelete")))
+                    {
+                        permanent->trigger();
+                        return;
+                    }
+                }
+                if (originalPtr != nullptr)
+                {
+                    originalPtr->trigger();
+                }
+            });
+        }
+        else
+        {
+            action->setEnabled(false);
+        }
+        fBar->addAction(action);
+    }
+
+    if (edgesWithBars.contains(static_cast<int>(Qt::BottomToolBarArea)))
+    {
+        window->addToolBarBreak(Qt::BottomToolBarArea);
+    }
+    window->addToolBar(Qt::BottomToolBarArea, fBar);
+    edgesWithBars.insert(static_cast<int>(Qt::BottomToolBarArea));
+    m_toolbars.append(fBar);
 }
 
 void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)

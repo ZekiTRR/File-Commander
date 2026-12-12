@@ -137,6 +137,7 @@ void ToolbarEditorDialog::buildUi()
     m_positionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
     m_positionCombo->addItem(tr("Left"), QStringLiteral("left"));
     m_positionCombo->addItem(tr("Right"), QStringLiteral("right"));
+    m_positionCombo->addItem(tr("Middle (between panels)"), QStringLiteral("middle"));
     settingsForm->addRow(tr("Position:"), m_positionCombo);
 
     m_iconSizeCombo = new QComboBox(settingsBox);

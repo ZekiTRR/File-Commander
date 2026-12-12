@@ -15,9 +15,11 @@
 #include <optional>
 
 class QAction;
+class QBoxLayout;
 class QMainWindow;
 class QMenu;
 class QToolBar;
+class QWidget;
 
 namespace fc {
 
@@ -83,6 +85,11 @@ public:
     void setDriveNavigator(DriveNavigator navigator);
     void setDriveDropHandler(DriveDropHandler handler);
 
+    // Bars with position "middle" are placed into this host widget
+    // between the panels instead of a QMainWindow toolbar area.
+    void setMiddleBarHost(QWidget* host, QBoxLayout* layout);
+    void setMiddleBarHorizontal(bool horizontal); // true when panels are stacked
+
     // Icon size used for toolbars whose def has iconSize == 0 ("auto").
     void setBaseIconSize(int pixels);
     [[nodiscard]] int baseIconSize() const;
@@ -111,7 +118,9 @@ private:
     void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
     bool persistAndRebuild();
     bool eventFilter(QObject* watched, QEvent* event) override;
-    void addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, const QSet<int>& edgesWithBars);
+    void addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
+    void addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
+    void addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
 
     struct BarMapping
     {
@@ -126,6 +135,9 @@ private:
     ScriptRunner m_scriptRunner;
     DriveNavigator m_driveNavigator;
     DriveDropHandler m_driveDropHandler;
+    QWidget* m_middleHost = nullptr;    // NOLINT: not owned (MainWindow widget)
+    QBoxLayout* m_middleLayout = nullptr; // NOLINT: not owned
+    bool m_middleHorizontal = false;
     QList<QPointer<QToolBar>> m_toolbars;
     QList<ToolbarDef> m_lastDefs;
     QList<BarMapping> m_barMappings;

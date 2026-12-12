@@ -430,6 +430,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_toolbarPositionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
     m_toolbarPositionCombo->addItem(tr("Left"), QStringLiteral("left"));
     m_toolbarPositionCombo->addItem(tr("Right"), QStringLiteral("right"));
+    m_toolbarPositionCombo->addItem(tr("Middle (between panels)"), QStringLiteral("middle"));
     m_toolbarIconSizeCombo = new QComboBox(this);
     m_toolbarIconSizeCombo->addItem(tr("Auto"), 0);
     m_toolbarIconSizeCombo->addItem(QStringLiteral("16"), 16);
@@ -581,6 +582,16 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     driveBarRow->addWidget(m_driveBarCombo);
     driveBarRow->addStretch(1);
     toolbarsLayout->addLayout(driveBarRow);
+    m_hotPathsBarCombo = new QComboBox(this);
+    m_hotPathsBarCombo->addItem(tr("Off"), QStringLiteral("off"));
+    m_hotPathsBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
+    auto* hotPathsRow = new QHBoxLayout();
+    hotPathsRow->addWidget(new QLabel(tr("Hot paths bar (bookmarks):"), this));
+    hotPathsRow->addWidget(m_hotPathsBarCombo);
+    hotPathsRow->addStretch(1);
+    toolbarsLayout->addLayout(hotPathsRow);
+    m_fKeyBarCheck = new QCheckBox(tr("Show bottom function-key bar (F3 View, F5 Copy, F6 Move, F7 New Folder, F8 Delete, F9 User Menu, F10 Exit; Shift+F8 deletes permanently)"), this);
+    toolbarsLayout->addWidget(m_fKeyBarCheck);
     connect(resetToolbarsButton, &QPushButton::clicked, this, [this] {
         if (QMessageBox::question(this, tr("Reset Toolbars"),
                                   tr("Replace all toolbars with the default layout?"))
@@ -1275,6 +1286,9 @@ void SettingsDialog::load()
     m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
     setComboBoxData(m_driveBarCombo,
                     settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
+    setComboBoxData(m_hotPathsBarCombo,
+                    settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
+    m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), false).toBool());
     m_iconPackEdit->setText(settings.value(QStringLiteral("toolbar/iconPackPath")).toString());
     {
         const int packCount = win::iconLibraryCount(m_iconPackEdit->text().trimmed());
@@ -1735,6 +1749,8 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbars/driveBar"), m_driveBarCombo->currentData().toString());
+    settings.setValue(QStringLiteral("toolbars/hotPathsBar"), m_hotPathsBarCombo->currentData().toString());
+    settings.setValue(QStringLiteral("toolbars/fKeyBar"), m_fKeyBarCheck->isChecked());
     saveContextMenuCustomItems(m_contextMenuItems);
     actionIcons::saveIconOverrides(m_actionIconOverrides);
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());

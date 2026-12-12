@@ -19,7 +19,8 @@ QString attribute(const QXmlStreamReader& reader, const char* name)
 bool isValidPosition(const QString& position)
 {
     return position == QStringLiteral("top") || position == QStringLiteral("bottom") ||
-           position == QStringLiteral("left") || position == QStringLiteral("right");
+           position == QStringLiteral("left") || position == QStringLiteral("right") ||
+           position == QStringLiteral("middle");
 }
 
 bool isValidIconSize(int iconSize)
