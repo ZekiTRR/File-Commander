@@ -1,5 +1,11 @@
 #include "fcwin/SftpProvider.h"
 
+#include "fccore/Settings.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFileInfo>
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -118,6 +124,32 @@ std::int64_t unixSecondsToFileTimeTicks(unsigned long mtime) noexcept
     return (static_cast<std::int64_t>(mtime) + fileTimeEpochOffsetSeconds) * 10000000ll;
 }
 
+struct KnownHostsDeleter
+{
+    void operator()(LIBSSH2_KNOWNHOSTS* hosts) const noexcept
+    {
+        if (hosts != nullptr)
+        {
+            libssh2_knownhost_free(hosts);
+        }
+    }
+};
+
+using KnownHosts = std::unique_ptr<LIBSSH2_KNOWNHOSTS, KnownHostsDeleter>;
+
+// OpenSSH-style fingerprint: "SHA256:" + base64(sha256(key blob)) sans padding.
+QString hostKeyFingerprint(const char* key, std::size_t length)
+{
+    const QByteArray digest = QCryptographicHash::hash(QByteArray(key, static_cast<qsizetype>(length)),
+                                                       QCryptographicHash::Sha256);
+    QString encoded = QString::fromLatin1(digest.toBase64());
+    while (encoded.endsWith(u'='))
+    {
+        encoded.chop(1);
+    }
+    return QStringLiteral("SHA256:") + encoded;
+}
+
 bool isDirectoryAttributes(const LIBSSH2_SFTP_ATTRIBUTES& attributes)
 {
     // LIBSSH2_SFTP_S_ISDIR is ((m & 0170000) == 0040000) using the SFTP
@@ -135,6 +167,114 @@ SftpProvider::SftpProvider(QString host, int port, VfsCredentials credentials)
 SftpProvider::~SftpProvider()
 {
     disconnect();
+}
+
+std::expected<void, QString> SftpProvider::verifyHostKey()
+{
+    if (!Settings::instance().value(QStringLiteral("sftp/verifyHostKeys"), true).toBool())
+    {
+        return {};
+    }
+
+    auto* session = static_cast<LIBSSH2_SESSION*>(session_);
+    std::size_t keyLength = 0;
+    int keyType = 0;
+    const char* key = libssh2_session_hostkey(session, &keyLength, &keyType);
+    if (key == nullptr || keyLength == 0)
+    {
+        return std::unexpected(
+            QStringLiteral("SSH server at '%1' port %2 did not present a host key").arg(host_).arg(port_));
+    }
+
+    int keyKind = LIBSSH2_KNOWNHOST_KEY_UNKNOWN;
+    switch (keyType)
+    {
+    case LIBSSH2_HOSTKEY_TYPE_RSA:
+        keyKind = LIBSSH2_KNOWNHOST_KEY_SSHRSA;
+        break;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_256:
+        keyKind = LIBSSH2_KNOWNHOST_KEY_ECDSA_256;
+        break;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_384:
+        keyKind = LIBSSH2_KNOWNHOST_KEY_ECDSA_384;
+        break;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_521:
+        keyKind = LIBSSH2_KNOWNHOST_KEY_ECDSA_521;
+        break;
+    case LIBSSH2_HOSTKEY_TYPE_ED25519:
+        keyKind = LIBSSH2_KNOWNHOST_KEY_ED25519;
+        break;
+    default:
+        break;
+    }
+    const int typemask = LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | keyKind;
+
+    KnownHosts hosts(libssh2_knownhost_init(session));
+    if (!hosts)
+    {
+        return std::unexpected(QStringLiteral("Cannot initialize known-hosts store for '%1'").arg(host_));
+    }
+    const QString knownHostsPath =
+        QDir(Settings::dataDirectory()).filePath(QStringLiteral("known_hosts"));
+    const QByteArray knownHostsBytes = knownHostsPath.toUtf8();
+    if (QFileInfo::exists(knownHostsPath))
+    {
+        const int readResult = libssh2_knownhost_readfile(
+            hosts.get(), knownHostsBytes.constData(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+        if (readResult < 0)
+        {
+            return std::unexpected(QStringLiteral("Cannot read known_hosts at %1 (libssh2 error %2)")
+                                       .arg(QDir::toNativeSeparators(knownHostsPath))
+                                       .arg(readResult));
+        }
+    }
+
+    struct libssh2_knownhost* stored = nullptr;
+    const QByteArray hostBytes = host_.toUtf8();
+    const int check = libssh2_knownhost_checkp(hosts.get(), hostBytes.constData(), port_, key, keyLength,
+                                               typemask, &stored);
+    if (check == LIBSSH2_KNOWNHOST_CHECK_MATCH)
+    {
+        return {};
+    }
+    if (check == LIBSSH2_KNOWNHOST_CHECK_NOTFOUND)
+    {
+        // Trust on first use: record the key in OpenSSH format ([host]:port
+        // for non-default ports) and accept this connection.
+        const QString storedName =
+            port_ == 22 ? host_ : QStringLiteral("[%1]:%2").arg(host_).arg(port_);
+        const QByteArray nameBytes = storedName.toUtf8();
+        const int addResult = libssh2_knownhost_addc(hosts.get(), nameBytes.constData(), nullptr, key,
+                                                     keyLength, nullptr, 0, typemask, nullptr);
+        if (addResult < 0 || libssh2_knownhost_writefile(hosts.get(), knownHostsBytes.constData(),
+                                                         LIBSSH2_KNOWNHOST_FILE_OPENSSH) < 0)
+        {
+            return std::unexpected(
+                QStringLiteral("Cannot record host key for '%1' in %2").arg(host_, QDir::toNativeSeparators(knownHostsPath)));
+        }
+        return {};
+    }
+    if (check == LIBSSH2_KNOWNHOST_CHECK_MISMATCH)
+    {
+        QString expectedFingerprint = QStringLiteral("<unknown>");
+        if (stored != nullptr && stored->key != nullptr)
+        {
+            const QByteArray blob = QByteArray::fromBase64(QByteArray(stored->key));
+            if (!blob.isEmpty())
+            {
+                expectedFingerprint = hostKeyFingerprint(blob.constData(), static_cast<std::size_t>(blob.size()));
+            }
+        }
+        return std::unexpected(
+            QStringLiteral("Host key mismatch for '%1' port %2: stored %3, presented %4. "
+                           "Refusing to connect; remove the entry from %5 only if the new key is expected.")
+                .arg(host_)
+                .arg(port_)
+                .arg(expectedFingerprint, hostKeyFingerprint(key, keyLength),
+                     QDir::toNativeSeparators(knownHostsPath)));
+    }
+    return std::unexpected(
+        QStringLiteral("Host key check failed for '%1' port %2 (libssh2 error %3)").arg(host_).arg(port_).arg(check));
 }
 
 std::expected<void, QString> SftpProvider::ensureConnected()
@@ -234,14 +374,11 @@ std::expected<void, QString> SftpProvider::ensureConnected()
         return std::unexpected(message);
     }
 
-    // Host-key verification v1: accept-and-note. libssh2_session_hostkey()
-    // yields the negotiated host key blob and type after the handshake, but
-    // the value is intentionally not checked against any known_hosts/trust
-    // store and nothing is logged or persisted. Host-key verification is
-    // therefore NOT enforced in v1 (see SftpProvider.h).
-    std::size_t hostKeyLength = 0;
-    int hostKeyType = 0;
-    (void)libssh2_session_hostkey(session, &hostKeyLength, &hostKeyType);
+    if (auto verified = verifyHostKey(); !verified)
+    {
+        disconnect();
+        return verified;
+    }
 
     const QByteArray usernameBytes = credentials_.username.toUtf8();
     const QByteArray passwordBytes = credentials_.password.toUtf8();

@@ -20,13 +20,11 @@ namespace fc::win {
 // subsequent operations. Instances are used from one worker thread at a time,
 // matching the VfsProvider contract, so no locking is performed.
 //
-// Host-key verification v1: accept-and-note. After the handshake the host key
-// blob/type returned by libssh2_session_hostkey() is inspected only in the
-// sense that the call is made; it is NOT compared against a known_hosts store
-// or any other trust database, and nothing is logged or recorded. In other
-// words, host-key verification is not yet enforced and a man-in-the-middle
-// could impersonate the server. Accepting any host key is a deliberate v1
-// limitation to be revisited.
+// Host-key verification: trust-on-first-use against a portable OpenSSH
+// known_hosts file kept next to the executable (Settings::dataDirectory()).
+// An unseen host key is recorded and accepted; a changed key refuses the
+// connection with both fingerprints in the error. Set sftp/verifyHostKeys
+// to false to restore the old accept-any-key behavior.
 //
 // Authentication is password-only: there is no keyboard-interactive auth and
 // no SSH agent / public-key auth in v1.
@@ -52,6 +50,9 @@ private:
     // connected. On failure all partial state is torn down so a later call
     // may retry the connection from scratch.
     [[nodiscard]] std::expected<void, QString> ensureConnected();
+    // TOFU host-key check against the portable known_hosts store; called
+    // after the handshake, before authentication.
+    [[nodiscard]] std::expected<void, QString> verifyHostKey();
     void disconnect();
 
     // Recursive-removal helper; assumes ensureConnected() has already run.
