@@ -422,14 +422,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // The restored splitter state may predate the middle bar (or carry a
     // stale middle size), and restoreSession() may have changed the
     // splitter orientation after createActions() synced the middle bar.
-    // Re-sync and rebuild so the middle toolbar orientation/layout match
-    // the actual orientation; this also re-applies the fixed thickness.
+    // Re-sync here, but DEFER the rebuild to the event loop: rebuilding
+    // (which shows/hides the middle host) re-enters layout activation
+    // while restoreState's own visibility changes are still settling,
+    // which fast-fails the release build (0xC0000409) on saved sessions.
     if (m_toolbarHost != nullptr)
     {
         m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
                                               && m_outerSplitter->orientation() == Qt::Vertical);
     }
-    rebuildToolbar();
+    QTimer::singleShot(0, this, [this] { rebuildToolbar(); });
 
     if (m_primary
         && Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
@@ -5083,7 +5085,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
-    settings.setValue(QStringLiteral("window/state"), saveState(1));
+    settings.setValue(QStringLiteral("window/state"), saveState(2));
 
     for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
     {
@@ -5147,7 +5149,10 @@ void MainWindow::restoreSession()
     const QByteArray windowState = settings.value(QStringLiteral("window/state")).toByteArray();
     if (!windowState.isEmpty())
     {
-        restoreState(windowState, 1); // docks and toolbars
+        // Version 2: v1 blobs (saved before the terminal dock / middle-bar
+        // rework) crash QtWidgets' restore on this build — the version
+        // check rejects them before anything is applied.
+        restoreState(windowState, 2); // docks and toolbars
     }
     // A saved geometry can be a pathological wide-short "strip" (e.g. a
     // full-width 1917x587 normal rect): restoring it verbatim makes the
