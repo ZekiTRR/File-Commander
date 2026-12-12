@@ -30,8 +30,10 @@ QColor accentColor()
     return QColor(QStringLiteral("#2f7fd0"));
 }
 
-// Draws on a 96x96 pixmap scaled down by painter transform, i.e. all
-// drawing coordinates are in a 48x48 logical canvas.
+// Draws on a 96x96 pixmap with device pixel ratio 2: painter coordinates
+// are logical (0..48) and the paint engine scales them by the DPR, so the
+// drawing must NOT be scaled again (that would crop it to the top-left
+// quadrant).
 QIcon makeIcon(const std::function<void(QPainter&)>& draw)
 {
     QPixmap pixmap(96, 96);
@@ -39,7 +41,6 @@ QIcon makeIcon(const std::function<void(QPainter&)>& draw)
     pixmap.setDevicePixelRatio(2.0);
     QPainter painter(&pixmap);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.scale(2.0, 2.0);
     painter.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.setBrush(Qt::NoBrush);
     draw(painter);

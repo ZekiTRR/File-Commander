@@ -838,6 +838,28 @@ void PanelWidgetTest::actionIconsDistinct()
         QVERIFY2(!icon.isNull(), qPrintable(id));
         const QImage image = icon.pixmap(48, 48).toImage().convertToFormat(QImage::Format_RGBA8888);
         QVERIFY2(!image.isNull(), qPrintable(id));
+        // The drawing must be centered in its canvas, not cropped into a
+        // corner (regression: painter was scaled on top of the pixmap DPR).
+        int minX = image.width();
+        int minY = image.height();
+        int maxX = -1;
+        int maxY = -1;
+        for (int y = 0; y < image.height(); ++y)
+        {
+            for (int x = 0; x < image.width(); ++x)
+            {
+                if (image.pixelColor(x, y).alpha() > 0)
+                {
+                    minX = qMin(minX, x);
+                    minY = qMin(minY, y);
+                    maxX = qMax(maxX, x);
+                    maxY = qMax(maxY, y);
+                }
+            }
+        }
+        QVERIFY2(maxX >= minX, qPrintable(id));
+        QVERIFY2(qAbs((minX + maxX) / 2.0 - (image.width() - 1) / 2.0) <= 4.0, qPrintable(id));
+        QVERIFY2(qAbs((minY + maxY) / 2.0 - (image.height() - 1) / 2.0) <= 4.0, qPrintable(id));
         const QByteArray bytes(reinterpret_cast<const char*>(image.constBits()),
                                static_cast<qsizetype>(image.sizeInBytes()));
         QVERIFY2(!images.contains(bytes), qPrintable(QStringLiteral("icon for %1 duplicates another").arg(id)));
@@ -858,23 +880,38 @@ void PanelWidgetTest::newTabButtonMatchesTabBarHeight()
     fc::IconService icons;
     fc::PanelTabs tabs(&icons, nullptr);
     tabs.addTab(QDir::tempPath());
+    // A large font makes the tab bar taller than the button, which is
+    // where the old fixed-height button ended up parked at the bottom.
+    QFont bigFont = tabs.font();
+    bigFont.setPointSize(16);
+    tabs.setFont(bigFont);
     tabs.resize(480, 240);
     tabs.show();
     QVERIFY(QTest::qWaitForWindowExposed(&tabs));
     QCoreApplication::processEvents();
+    QTest::qWait(50); // let the deferred "+" positioning run
 
     auto* tabWidget = tabs.findChild<QTabWidget*>();
     QVERIFY(tabWidget != nullptr);
     QTabBar* tabBar = tabWidget->tabBar();
     QVERIFY(tabBar != nullptr);
-    auto* button = qobject_cast<QToolButton*>(tabWidget->cornerWidget(Qt::TopRightCorner));
+    auto* button = tabs.findChild<QToolButton*>();
     QVERIFY(button != nullptr);
 
-    QVERIFY(tabBar->height() > 0);
-    // Same height as the tab bar and vertically centered on it (the "+"
-    // button used to be a short 24px button flush with the bottom edge).
-    QCOMPARE(button->height(), tabBar->height());
-    QVERIFY(qAbs((button->geometry().center().y()) - (tabBar->geometry().center().y())) <= 1);
+    QVERIFY(tabBar->height() >= button->height());
+    // Vertically centered on the tab bar (in window coordinates), not
+    // flush with its bottom edge.
+    const QPoint buttonCenter = button->mapTo(&tabs, button->rect().center());
+    const QPoint tabBarCenter = tabBar->mapTo(&tabs, tabBar->rect().center());
+    const QString geometryInfo =
+        QStringLiteral("btnC=%1 barC=%2 btnY=%3 btnH=%4 barY=%5 barH=%6")
+            .arg(buttonCenter.y())
+            .arg(tabBarCenter.y())
+            .arg(button->y())
+            .arg(button->height())
+            .arg(tabBar->y())
+            .arg(tabBar->height());
+    QVERIFY2(qAbs(buttonCenter.y() - tabBarCenter.y()) <= 1, qPrintable(geometryInfo));
 }
 
 QTEST_MAIN(PanelWidgetTest)

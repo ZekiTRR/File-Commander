@@ -9,6 +9,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileInfo>
+#include <QEvent>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
@@ -20,6 +21,8 @@
 #include <QShortcut>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTimer>
+#include <QHBoxLayout>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -58,24 +61,7 @@ public:
         setAcceptDrops(true);
     }
 
-    void setNewTabButton(QToolButton* button)
-    {
-        m_newTabButton = button;
-        syncNewTabButtonHeight();
-    }
-
 protected:
-    void resizeEvent(QResizeEvent* event) override
-    {
-        QTabBar::resizeEvent(event);
-        syncNewTabButtonHeight();
-    }
-
-    void showEvent(QShowEvent* event) override
-    {
-        QTabBar::showEvent(event);
-        syncNewTabButtonHeight();
-    }
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton)
@@ -177,19 +163,7 @@ protected:
     }
 
 private:
-    // The "+" corner button spans the full tab-bar height (instead of a
-    // short fixed 24px button anchored to the bottom edge), so it lines
-    // up with the tabs at any font/theme metrics.
-    void syncNewTabButtonHeight()
-    {
-        if (m_newTabButton != nullptr && height() > 0)
-        {
-            m_newTabButton->setFixedHeight(height());
-        }
-    }
-
     PanelTabs* m_owner = nullptr;
-    QToolButton* m_newTabButton = nullptr; // NOLINT: owned by the QTabWidget corner area
     int m_pressIndex = -1;
     QPoint m_pressPosition;
 };
@@ -212,7 +186,12 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     m_tabs->setMovable(false);
     m_tabs->setDocumentMode(true);
 
-    auto* newTabButton = new QToolButton(m_tabs);
+    // The "+" button is a sibling of the tab widget (see the layout
+    // below), not a QTabWidget corner widget: the corner area is laid
+    // out by the widget style below the tab tops, which parked the
+    // button at the bottom edge of the tab bar at any font size.
+    auto* newTabButton = new QToolButton(this);
+    m_newTabButton = newTabButton;
     {
         QPixmap pixmap(16, 16);
         pixmap.fill(Qt::transparent);
@@ -224,16 +203,9 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         newTabButton->setIcon(QIcon(pixmap));
     }
     newTabButton->setIconSize(QSize(16, 16));
-    // Width fixed; height is synced to the tab-bar height by
-    // PanelTabBar so the button is flush with the tabs top and bottom.
-    newTabButton->setFixedWidth(28);
-    newTabButton->setFixedHeight(24);
+    newTabButton->setFixedSize(28, 28);
     newTabButton->setAutoRaise(false);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
-    m_tabs->setCornerWidget(newTabButton, Qt::TopRightCorner);
-    // The tab bar was installed above as a PanelTabBar (no Q_OBJECT, so
-    // no qobject_cast); static_cast is exact here.
-    static_cast<PanelTabBar*>(m_tabs->tabBar())->setNewTabButton(newTabButton);
     connect(newTabButton, &QToolButton::clicked, this, [this] {
         const QString path = currentPanel() != nullptr ? currentPanel()->currentPath() : QDir::homePath();
         addTab(path);
@@ -247,9 +219,13 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &PanelTabs::closeTab);
 
-    auto* layout = new QVBoxLayout(this);
+    // Reserve a 34px column at the right edge for the "+" button, which
+    // positionNewTabButton() centers vertically on the tab bar.
+    auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(m_tabs);
+    layout->setSpacing(0);
+    layout->addWidget(m_tabs, 1);
+    layout->addSpacing(34);
 
     const auto addShortcut = [this](const QKeySequence& sequence, const std::function<void()>& handler) {
         auto* shortcut = new QShortcut(sequence, m_tabs);
@@ -289,6 +265,58 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
             m_tabs->setCurrentIndex((m_tabs->currentIndex() + 1) % m_tabs->count());
         }
     });
+}
+
+void PanelTabs::positionNewTabButton()
+{
+    if (m_newTabButton == nullptr || m_tabs == nullptr || m_tabs->tabBar() == nullptr)
+    {
+        return;
+    }
+    const QTabBar* tabBar = m_tabs->tabBar();
+    if (tabBar->height() <= 0 || width() <= 0)
+    {
+        return;
+    }
+    const int tabBarTop = m_tabs->y() + tabBar->y();
+    const int y = tabBarTop + (tabBar->height() - m_newTabButton->height()) / 2;
+    const int x = width() - 34 + (34 - m_newTabButton->width()) / 2;
+    m_newTabButton->setGeometry(x, y, m_newTabButton->width(), m_newTabButton->height());
+    m_newTabButton->raise();
+}
+
+void PanelTabs::scheduleNewTabButtonPosition()
+{
+    if (m_newTabButtonFixScheduled)
+    {
+        return;
+    }
+    m_newTabButtonFixScheduled = true;
+    // Deferred: the tab widget lays out its tab bar during its own
+    // resize handling, so the final tab-bar height is only known after
+    // this widget's resize event finishes.
+    QTimer::singleShot(0, this, [this] {
+        m_newTabButtonFixScheduled = false;
+        positionNewTabButton();
+    });
+}
+
+void PanelTabs::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    positionNewTabButton();
+    scheduleNewTabButtonPosition();
+}
+
+bool PanelTabs::event(QEvent* event)
+{
+    const bool handled = QWidget::event(event);
+    if (event->type() == QEvent::FontChange || event->type() == QEvent::LayoutRequest
+        || event->type() == QEvent::Show)
+    {
+        scheduleNewTabButtonPosition();
+    }
+    return handled;
 }
 
 PanelTabs::~PanelTabs()

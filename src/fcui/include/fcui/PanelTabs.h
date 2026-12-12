@@ -3,7 +3,10 @@
 #include <QList>
 #include <QWidget>
 
+class QEvent;
+class QResizeEvent;
 class QTabWidget;
+class QToolButton;
 
 namespace fc {
 
@@ -47,9 +50,16 @@ signals:
 private:
     PanelWidget* createTab(const QString& path, int index);
     void updateTabTitle(PanelWidget* panel);
+    void positionNewTabButton();
+    void scheduleNewTabButtonPosition();
+
+    void resizeEvent(QResizeEvent* event) override;
+    bool event(QEvent* event) override;
 
     IconService* m_icons = nullptr;
     QTabWidget* m_tabs = nullptr;
+    QToolButton* m_newTabButton = nullptr; // NOLINT: Qt-parented widget
+    bool m_newTabButtonFixScheduled = false;
 };
 
 } // namespace fc
