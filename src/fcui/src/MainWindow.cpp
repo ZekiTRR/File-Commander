@@ -668,7 +668,26 @@ void MainWindow::connectPanel(PanelWidget* panel)
                            return !win::isVfsPath(path)
                                   && !path.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
                        });
-                const int tagsPseudoIndex = tagsAvailable ? matching.size() : -1;
+                // FileCommander's own creation/terminal entries ride
+                // along in the native menu (as reserved-id custom
+                // items) so they work even where the shell's own New >
+                // submenu verbs do not. They create in directoryPath
+                // regardless of what was clicked, which also covers
+                // full folders with no empty background area.
+                const bool localContextDirectory =
+                    !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
+                    && !isVirtualFolderPath(directoryPath)
+                    && !directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
+                const int builtinBase = matching.size();
+                int builtinCount = 0;
+                if (localContextDirectory)
+                {
+                    shellItems.append(win::ShellContextMenuCustomItem{tr("New Folder"), true});
+                    shellItems.append(win::ShellContextMenuCustomItem{tr("New File"), false});
+                    shellItems.append(win::ShellContextMenuCustomItem{tr("Open Terminal Here"), false});
+                    builtinCount = 3;
+                }
+                const int tagsPseudoIndex = tagsAvailable ? matching.size() + builtinCount : -1;
                 if (tagsAvailable)
                 {
                     shellItems.append(win::ShellContextMenuCustomItem{tr("Tags..."), true});
@@ -702,6 +721,16 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     if (clickedPaths.isEmpty())
                     {
                         addBuiltin("pastefiles");
+                        const bool localDirectory =
+                            !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
+                            && !isVirtualFolderPath(directoryPath)
+                            && !directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
+                        if (localDirectory)
+                        {
+                            addBuiltin("newFolder");
+                            addBuiltin("newFile");
+                            addBuiltin("terminal");
+                        }
                     }
                     else
                     {
@@ -772,7 +801,63 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     }
                 }
 
-                if (tagsAvailable && outcome.menuShown && chosen == tagsPseudoIndex)
+                if (outcome.createFolderRequested)
+                {
+                    if (panel != m_activePanel)
+                    {
+                        setActivePanel(panel);
+                    }
+                    createFolder();
+                }
+                else if (!outcome.shellVerb.isEmpty())
+                {
+                    // Shell verbs FileCommander performs itself (see
+                    // ShellContextMenu): run the equivalent panel actions.
+                    if (panel != m_activePanel)
+                    {
+                        setActivePanel(panel);
+                    }
+                    const QString& verb = outcome.shellVerb;
+                    if (verb == QStringLiteral("rename"))
+                    {
+                        renameSelected();
+                    }
+                    else if (verb == QStringLiteral("delete"))
+                    {
+                        deleteSelected(false);
+                    }
+                    else
+                    {
+                        const QString actionId = verb == QStringLiteral("cut")      ? QStringLiteral("cutfiles")
+                                                 : verb == QStringLiteral("copy")  ? QStringLiteral("copyfiles")
+                                                 : verb == QStringLiteral("paste") ? QStringLiteral("pastefiles")
+                                                                                   : QString{};
+                        if (QAction* action = m_toolbarActions.value(actionId); action != nullptr)
+                        {
+                            action->trigger();
+                        }
+                    }
+                }
+                else if (chosen >= builtinBase && chosen < builtinBase + builtinCount)
+                {
+                    if (panel != m_activePanel)
+                    {
+                        setActivePanel(panel);
+                    }
+                    switch (chosen - builtinBase)
+                    {
+                    case 0:
+                        createFolder();
+                        break;
+                    case 1:
+                        createFile();
+                        break;
+                    default:
+                        openTerminal();
+                        break;
+                    }
+                }
+                else if (tagsAvailable && outcome.menuShown && chosen == tagsPseudoIndex)
                 {
                     showFileTagsMenu(globalPosition, clickedPaths, panel);
                 }
@@ -4339,6 +4424,15 @@ void MainWindow::createActions()
     toggleViewerAction->setToolTip(tr("Toggle Viewer (Ctrl+Q)"));
     connect(toggleViewerAction, &QAction::triggered, this, &MainWindow::toggleViewer);
 
+    auto* flatViewAction = new QAction(tr("Flat View"), this);
+    flatViewAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
+    connect(flatViewAction, &QAction::triggered, this, [this] {
+        if (m_activePanel != nullptr)
+        {
+            m_activePanel->toggleFlatView();
+        }
+    });
+
     auto* driveLeftAction = new QAction(tr("Select Drive (Left Panel)"), this);
     driveLeftAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_F1));
     connect(driveLeftAction, &QAction::triggered, this, [this] {
@@ -4631,6 +4725,7 @@ void MainWindow::createActions()
     fileMenu->addSeparator();
     fileMenu->addAction(viewAction);
     fileMenu->addAction(toggleViewerAction);
+    fileMenu->addAction(flatViewAction);
     fileMenu->addAction(copyAction);
     fileMenu->addAction(copyMultipleAction);
     fileMenu->addAction(moveAction);
@@ -4814,6 +4909,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("fourPanes"), m_fourPanesAction);
     registerToolbarAction(QStringLiteral("addToCollection"), addToCollectionAction);
     registerToolbarAction(QStringLiteral("toggleViewer"), toggleViewerAction);
+    registerToolbarAction(QStringLiteral("flatView"), flatViewAction);
     registerToolbarAction(QStringLiteral("driveLeft"), driveLeftAction);
     registerToolbarAction(QStringLiteral("driveRight"), driveRightAction);
     registerToolbarAction(QStringLiteral("goToPath"), goToPathAction);
@@ -4893,6 +4989,7 @@ void MainWindow::createActions()
         {QStringLiteral("move"), moveAction},
         {QStringLiteral("view"), viewAction},
         {QStringLiteral("toggleViewer"), toggleViewerAction},
+        {QStringLiteral("flatView"), flatViewAction},
         {QStringLiteral("delete"), deleteAction},
         {QStringLiteral("newFolder"), newFolderAction},
         {QStringLiteral("rename"), renameAction},
@@ -5072,10 +5169,28 @@ void MainWindow::applyHotkeys()
         {
             continue; // keep the built-in default from createActions()
         }
-        if (it.key() == QStringLiteral("delete") && stored.toString().isEmpty())
+        if (it.key() == QStringLiteral("delete"))
         {
-            it.value()->setShortcuts(
-                {QKeySequence(QStringLiteral("F8")), QKeySequence(Qt::Key_Delete)});
+            // Delete always mirrors F8 (recycle), even when the stored
+            // binding is just "F8" (the Settings dialog default): the
+            // plain Delete key must keep working next to F8.
+            QList<QKeySequence> sequences;
+            if (!stored.toString().isEmpty())
+            {
+                sequences.append(QKeySequence(stored.toString()));
+            }
+            else
+            {
+                sequences.append(QKeySequence(QStringLiteral("F8")));
+            }
+            const bool hasDeleteKey = std::any_of(sequences.cbegin(), sequences.cend(), [](const QKeySequence& sequence) {
+                return sequence == QKeySequence(Qt::Key_Delete);
+            });
+            if (!hasDeleteKey)
+            {
+                sequences.append(QKeySequence(Qt::Key_Delete));
+            }
+            it.value()->setShortcuts(sequences);
             continue;
         }
         it.value()->setShortcut(QKeySequence(stored.toString()));

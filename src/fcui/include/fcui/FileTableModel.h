@@ -94,6 +94,11 @@ public:
     void setGroupingMode(GroupMode mode);
     [[nodiscard]] GroupMode groupingMode() const;
     [[nodiscard]] bool isGroupRow(int row) const;
+    // Synthetic ".." row (parent directory / flat root) shown first
+    // when enabled; it has no snapshot entry.
+    [[nodiscard]] bool isUpRow(int row) const;
+    void setShowUpEntry(bool show);
+    [[nodiscard]] bool showUpEntry() const { return m_showUpEntry; }
 
     // Additional filters, combined with the name substring filter: entries
     // must carry one of the given extensions (lowercase, without dot; empty
@@ -146,12 +151,14 @@ private:
     [[nodiscard]] int groupBucketFor(std::uint32_t entryIndex) const;
     [[nodiscard]] int compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept;
 
-    // One display row: either a snapshot entry or a grouping header row.
+    // One display row: either a snapshot entry, a grouping header row,
+    // or the synthetic ".." up row (isUp).
     struct DisplayRow
     {
         bool isGroup = false;
         std::uint32_t entryIndex = 0;
         QString groupTitle;
+        bool isUp = false;
     };
 
     DirectorySnapshotPtr m_snapshot;
@@ -185,6 +192,7 @@ private:
     QList<CompiledColorRule> m_compiledColorRules;
     bool m_highlightNewItems = false;
     std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
+    bool m_showUpEntry = false;
 };
 
 // Migrations for view settings written before the Extension and Folder Size

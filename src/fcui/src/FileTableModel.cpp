@@ -296,6 +296,24 @@ bool FileTableModel::isGroupRow(int row) const
            && m_displayRows.at(static_cast<std::size_t>(row)).isGroup;
 }
 
+bool FileTableModel::isUpRow(int row) const
+{
+    return row >= 0 && row < static_cast<int>(m_displayRows.size())
+           && m_displayRows.at(static_cast<std::size_t>(row)).isUp;
+}
+
+void FileTableModel::setShowUpEntry(bool show)
+{
+    if (show == m_showUpEntry)
+    {
+        return;
+    }
+    m_showUpEntry = show;
+    beginResetModel();
+    rebuildUnsafe();
+    endResetModel();
+}
+
 void FileTableModel::setExtensionFilter(const QStringList& extensions)
 {
     QStringList normalized;
@@ -560,6 +578,10 @@ void FileTableModel::buildDisplayRows()
 {
     m_displayRows.clear();
     m_displayRows.reserve(static_cast<qsizetype>(m_order.size()) + 8);
+    if (m_showUpEntry && m_snapshot != nullptr)
+    {
+        m_displayRows.append(DisplayRow{false, 0, {}, true});
+    }
     QString lastTitle;
     bool haveLast = false;
     for (const std::uint32_t entryIndex : m_order)
@@ -592,7 +614,7 @@ void FileTableModel::buildDisplayRows()
         for (int row = 0; row < m_displayRows.size(); ++row)
         {
             const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
-            if (displayRow.isGroup)
+            if (displayRow.isGroup || displayRow.isUp)
             {
                 continue;
             }
@@ -747,7 +769,7 @@ const Entry& FileTableModel::entryForRow(int row) const noexcept
 
 QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
 {
-    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()))
+    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()) || isUpRow(index.row()))
     {
         return {};
     }
@@ -756,7 +778,7 @@ QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
 
 const Entry* FileTableModel::entryAt(const QModelIndex& index) const noexcept
 {
-    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()))
+    if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()) || isUpRow(index.row()))
     {
         return nullptr;
     }
@@ -788,22 +810,31 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         return {};
     }
 
-    if (isGroupRow(index.row()))
+    if (isGroupRow(index.row()) || isUpRow(index.row()))
     {
+        const bool upRow = isUpRow(index.row());
         switch (role)
         {
         case Qt::DisplayRole:
-            return index.column() == NameColumn
-                       ? m_displayRows.at(static_cast<std::size_t>(index.row())).groupTitle
-                       : QVariant{};
+            if (index.column() != NameColumn)
+            {
+                return {};
+            }
+            return upRow ? QVariant(QStringLiteral(".."))
+                         : m_displayRows.at(static_cast<std::size_t>(index.row())).groupTitle;
         case Qt::FontRole:
         {
+            if (upRow)
+            {
+                return {};
+            }
             QFont font;
             font.setBold(true);
             return font;
         }
         case Qt::BackgroundRole:
-            return QBrush(QApplication::palette().color(QPalette::Active, QPalette::Midlight));
+            return upRow ? QVariant{}
+                         : QBrush(QApplication::palette().color(QPalette::Active, QPalette::Midlight));
         case Qt::TextAlignmentRole:
             return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
         default:
@@ -1015,6 +1046,10 @@ Qt::ItemFlags FileTableModel::flags(const QModelIndex& index) const
     {
         return Qt::ItemIsEnabled; // visible header, but not selectable/draggable
     }
+    if (index.isValid() && isUpRow(index.row()))
+    {
+        return Qt::ItemIsEnabled | Qt::ItemIsSelectable; // ".." activates on double-click only
+    }
     Qt::ItemFlags result = QAbstractTableModel::flags(index);
     if (index.isValid())
     {
@@ -1033,7 +1068,7 @@ QMimeData* FileTableModel::mimeData(const QModelIndexList& indexes) const
     QList<QUrl> urls;
     for (const QModelIndex& index : indexes)
     {
-        if (!index.isValid() || index.column() != NameColumn)
+        if (!index.isValid() || index.column() != NameColumn || isUpRow(index.row()))
         {
             continue;
         }

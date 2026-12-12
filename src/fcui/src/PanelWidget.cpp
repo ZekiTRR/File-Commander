@@ -1182,8 +1182,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     escapeShortcut->setContext(Qt::WidgetShortcut);
     connect(escapeShortcut, &QShortcut::activated, this, &PanelWidget::hideQuickFilter);
 
-    auto* flatShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+B")), this);
-    connect(flatShortcut, &QShortcut::activated, this, &PanelWidget::toggleFlatView);
+    // Ctrl+B (Flat view) is a MainWindow hotkey action ("flatView",
+    // rebindable in Settings > Hotkeys), not a panel-local shortcut.
     connect(m_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this](const QModelIndex&, const QModelIndex&) {
                 if (m_flatActive && !m_flatCursorToTopPending)
@@ -1297,6 +1297,10 @@ QString PanelWidget::currentItemPath() const
     if (!index.isValid())
     {
         return {};
+    }
+    if (m_model->isUpRow(index.row()))
+    {
+        return m_flatActive ? m_flatRoot : parentOfCurrentPath();
     }
     const QStringView name = m_model->nameView(index);
     if (name.isEmpty())
@@ -2589,10 +2593,32 @@ void PanelWidget::setViewMode(int mode)
     const bool enteringFlat = requested == FlatMode || requested == BranchMode;
     if (!enteringFlat && m_flatActive)
     {
+        // Leaving Flat via a mode switch lands in the cursor file's
+        // directory (selecting the file there). Cursor on ".." (or
+        // still at the top on entry) keeps the flat root directory.
+        QString flatCursorPath;
+        if (!m_flatAtTop && m_view != nullptr && m_view->currentIndex().isValid()
+            && !m_model->isUpRow(m_view->currentIndex().row()))
+        {
+            flatCursorPath = currentItemPath();
+        }
         m_flatActive = false;
         m_flatAtTop = false;
         m_flatRoot.clear();
-        if (!m_currentPath.isEmpty() && !isArchivePath())
+        if (!flatCursorPath.isEmpty())
+        {
+            const QFileInfo info(flatCursorPath);
+            if (info.isDir())
+            {
+                navigateTo(flatCursorPath);
+            }
+            else
+            {
+                m_pendingSelectPath = flatCursorPath;
+                navigateTo(info.absolutePath());
+            }
+        }
+        else if (!m_currentPath.isEmpty() && !isArchivePath())
         {
             loadDirectory(m_currentPath);
         }
@@ -2692,31 +2718,29 @@ void PanelWidget::toggleFlatView()
 
 void PanelWidget::exitFlatToCursorItem()
 {
-    const QString itemPath = m_flatAtTop ? QString{} : currentItemPath();
+    // setViewMode()'s exiting-Flat branch performs the cursor-item
+    // navigation (cursor on ".."/top stays at the flat root).
     const int returnMode =
         (m_modeBeforeFlat == FlatMode || m_modeBeforeFlat == BranchMode) ? DetailsMode : m_modeBeforeFlat;
-    m_flatAtTop = false;
     setViewMode(returnMode);
-    if (itemPath.isEmpty())
-    {
-        return;
-    }
-    const QFileInfo info(itemPath);
-    if (info.isDir())
-    {
-        navigateTo(itemPath);
-    }
-    else
-    {
-        m_pendingSelectPath = itemPath;
-        navigateTo(info.absolutePath());
-    }
 }
 
 void PanelWidget::selectFirstEntryRow()
 {
     if (m_view == nullptr || m_model == nullptr)
     {
+        return;
+    }
+    if (m_flatActive && m_model->isUpRow(0))
+    {
+        const QModelIndex index = m_model->index(0, FileTableModel::NameColumn);
+        m_view->setCurrentIndex(index);
+        if (m_view->selectionModel() != nullptr)
+        {
+            m_view->selectionModel()->select(index,
+                                              QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        }
+        m_view->scrollToTop();
         return;
     }
     for (int row = 0; row < m_model->rowCount(); ++row)
@@ -3147,18 +3171,21 @@ void PanelWidget::loadDirectory(const QString& path)
 
     if (path.startsWith(archiveScheme))
     {
+        m_model->setShowUpEntry(false);
         loadArchiveDirectory(path, generation);
         return;
     }
 
     if (win::isVfsPath(path))
     {
+        m_model->setShowUpEntry(false);
         loadVfsDirectory(path, generation);
         return;
     }
 
     if (fc::isVirtualFolderPath(path))
     {
+        m_model->setShowUpEntry(false);
         loadVirtualDirectory(path, generation);
         return;
     }
@@ -3177,6 +3204,9 @@ void PanelWidget::loadDirectory(const QString& path)
         {
             m_loadedPath = path;
             m_navInFlight = false;
+            // ".." row: always in Flat view (it marks the flat root),
+            // otherwise everywhere except at a drive root.
+            m_model->setShowUpEntry(m_flatActive || !isRootPath(m_currentPath));
             m_model->setDirectory(m_currentPath);
             m_model->setSnapshot(*result);
             m_firstSnapshotLoaded = true;
@@ -3636,6 +3666,18 @@ void PanelWidget::openArchiveEntry(const QString& virtualPath)
 
 void PanelWidget::activateIndex(const QModelIndex& index)
 {
+    if (m_model->isUpRow(index.row()))
+    {
+        if (m_flatActive)
+        {
+            toggleFlatView(); // exit Flat at its root (directory unchanged)
+        }
+        else
+        {
+            navigateTo(parentOfCurrentPath());
+        }
+        return;
+    }
     const Entry* entry = m_model->entryAt(index);
     if (entry == nullptr)
     {

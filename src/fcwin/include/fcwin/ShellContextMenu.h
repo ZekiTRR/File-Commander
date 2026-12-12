@@ -18,6 +18,14 @@ struct ShellContextMenuOutcome
 {
     bool menuShown = false;   // A popup menu was actually shown
     int customIndex = -1;     // Index into the custom items when one was picked, else -1
+    // The shell "New Folder" verb was picked. It is not invoked through
+    // the shell (foreign hosts cannot rely on it); the caller should
+    // run its own create-folder flow instead.
+    bool createFolderRequested = false;
+    // Lowercase shell verb ("rename"/"cut"/"copy"/"paste"/"delete") for
+    // commands FileCommander handles itself instead of invoking through
+    // the shell; empty when the command was invoked normally.
+    QString shellVerb;
 };
 
 // Shows the native Explorer context menu for `paths` at `screenPosition`,

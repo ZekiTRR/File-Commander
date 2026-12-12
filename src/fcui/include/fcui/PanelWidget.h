@@ -112,6 +112,9 @@ public slots:
     void selectByRegex(const QString& pattern);
     void invertSelection();
     void selectAll();
+    // Toggles Flat view on this panel (MainWindow's rebindable
+    // "flatView" hotkey action calls this on the active panel).
+    void toggleFlatView();
 
 signals:
     void pathChanged(const QString& path, int itemCount);
@@ -144,7 +147,6 @@ private:
     void applyColumnProfile(const QString& profileName, bool applyWidths = false);
     void showFilterDialog();
     void updateStatusSelection();
-    void toggleFlatView();
     void exitFlatToCursorItem();
     void selectFirstEntryRow();
     void selectPathRow(const QString& path);

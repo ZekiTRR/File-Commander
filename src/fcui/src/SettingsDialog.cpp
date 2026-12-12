@@ -66,6 +66,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"move", "Move to Other Panel", "F6"},
     {"view", "View", "F3"},
     {"toggleViewer", "Toggle Viewer", "Ctrl+Q"},
+    {"flatView", "Flat View", "Ctrl+B"},
     {"delete", "Delete to Recycle Bin", "F8"},
     {"newFolder", "New Folder", "F7"},
     {"rename", "Rename", "F2"},

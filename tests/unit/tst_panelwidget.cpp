@@ -139,6 +139,9 @@ private slots:
     void viewerTextEditingRoundtrip();
     void viewerImageEditingRoundtrip();
     void viewerOpensPdfAsRawBytes();
+    void deleteKeyMirrorsF8();
+    void flatViewUpEntryAndExitToCursor();
+    void flatViewHotkeyIsRebindable();
     void imageViewerWidgetZoomAndTransform();
     void imageDecodeServiceLoadsAndCaches();
     void viewerNavigatesFolderImages();
@@ -324,7 +327,7 @@ void PanelWidgetTest::startupAutoFitsColumnsToContent()
     QCOMPARE(visibleColumns, 5); // Default profile: appended metadata columns hidden
 
     panel.navigateTo(tempDir.path());
-    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000); // ".." + 2 files
 
     const auto contentMaxAdvance = [&panel, table](int logical) {
         const QFontMetrics metrics(table->font());
@@ -406,7 +409,7 @@ void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
     QVERIFY(header != nullptr);
 
     panel.navigateTo(root.path());
-    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000); // ".." + 2 files
     QTest::qWait(400); // let the deferred/forced auto-fit passes run
 
     const auto contentMaxAdvance = [&panel, table](int logical) {
@@ -450,11 +453,12 @@ void PanelWidgetTest::selectedSizeShownInStatus()
     panel.show();
     QVERIFY(QTest::qWaitForWindowExposed(&panel));
     panel.navigateTo(tempDir.path());
-    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000);
+    // ".." up row + a.txt + b.bin
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000);
 
     auto* table = panel.findChild<QTableView*>();
     QVERIFY(table != nullptr);
-    const QModelIndex first = panel.model()->index(0, fc::FileTableModel::NameColumn);
+    const QModelIndex first = panel.model()->index(1, fc::FileTableModel::NameColumn);
     table->selectionModel()->select(first, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
     const auto statusShowsSize = [&panel] {
@@ -619,7 +623,7 @@ void PanelWidgetTest::wheelScrollsByRowsInIconMode()
     modeCombo->setCurrentIndex(modeCombo->findData(fc::PanelWidget::IconsMode));
 
     panel.navigateTo(tempDir.path());
-    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 200, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 201, 5000); // ".." + 200 files
 
     QListView* listView = nullptr;
     for (QListView* candidate : panel.findChildren<QListView*>())
@@ -714,8 +718,14 @@ void PanelWidgetTest::panelSizesStableOnNavigate()
     // Navigating into a folder with very long names must not resize panes.
     left->navigateTo(dirA);
     QVERIFY(QTest::qWaitFor([&left, &longName] {
-        return left->model()->rowCount() > 0
-               && left->model()->nameView(left->model()->index(0, 0)).toString().contains(longName.left(4));
+        for (int row = 0; row < left->model()->rowCount(); ++row)
+        {
+            if (left->model()->nameView(left->model()->index(row, 0)).toString().contains(longName.left(4)))
+            {
+                return true;
+            }
+        }
+        return false;
     }, 5000));
     QTest::qWait(600);
     QCOMPARE(splitter.sizes(), before);
@@ -795,7 +805,7 @@ void PanelWidgetTest::failedNavigationRollsBack()
     // still-displayed listing of the last good directory stay consistent.
     panel.navigateTo(temp.path() + QStringLiteral("/missing-folder"));
     QVERIFY(QTest::qWaitFor([&panel, &dirA] { return panel.currentPath() == QDir::cleanPath(dirA); }, 5000));
-    QCOMPARE(panel.model()->rowCount(), 1);
+    QCOMPARE(panel.model()->rowCount(), 2); // ".." + a.txt
 
     // History was restored too: Back is a no-op now.
     panel.goBack();
@@ -1583,6 +1593,121 @@ void PanelWidgetTest::viewerOpensPdfAsRawBytes()
     QVERIFY(textEdit != nullptr);
     QVERIFY(textEdit->isReadOnly());
     QVERIFY(textEdit->toPlainText().contains(QStringLiteral("%PDF-")));
+}
+
+void PanelWidgetTest::deleteKeyMirrorsF8()
+{
+    // Regression: the stored binding for "delete" is just "F8" (the
+    // Settings dialog default writes a single sequence), and
+    // applyHotkeys() used to replace the action shortcuts with it,
+    // dropping the plain Delete key. Delete must always mirror F8.
+    fc::Settings::instance().initialize();
+    fc::Settings::instance().setValue(QStringLiteral("shortcuts/delete"), QStringLiteral("F8"));
+    const auto cleanup = qScopeGuard([] {
+        fc::Settings::instance().remove(QStringLiteral("shortcuts/delete"));
+    });
+
+    fc::MainWindow window;
+    QAction* deleteAction = nullptr;
+    for (QAction* action : window.findChildren<QAction*>())
+    {
+        if (action->text() == QStringLiteral("Delete to Recycle Bin"))
+        {
+            deleteAction = action;
+            break;
+        }
+    }
+    QVERIFY(deleteAction != nullptr);
+    QVERIFY(deleteAction->shortcuts().contains(QKeySequence(Qt::Key_F8)));
+    QVERIFY(deleteAction->shortcuts().contains(QKeySequence(Qt::Key_Delete)));
+}
+
+void PanelWidgetTest::flatViewUpEntryAndExitToCursor()
+{
+    fc::IconService icons;
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = QDir::cleanPath(temp.path());
+    const QString sub = root + QStringLiteral("/sub");
+    QVERIFY(QDir().mkpath(sub));
+    const auto makeFile = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write("x") == 1;
+    };
+    QVERIFY(makeFile(root + QStringLiteral("/top.txt")));
+    QVERIFY(makeFile(sub + QStringLiteral("/inner.txt")));
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(root);
+    // ".." + sub + top.txt
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000);
+    QVERIFY(panel.model()->isUpRow(0));
+    QCOMPARE(panel.model()->data(panel.model()->index(0, fc::FileTableModel::NameColumn), Qt::DisplayRole).toString(),
+             QStringLiteral(".."));
+    QVERIFY(panel.model()->entryAt(panel.model()->index(0, fc::FileTableModel::NameColumn)) == nullptr);
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    const auto selectRowByName = [&panel, table](const QString& needle) {
+        for (int row = 0; row < panel.model()->rowCount(); ++row)
+        {
+            const QModelIndex index = panel.model()->index(row, fc::FileTableModel::NameColumn);
+            if (panel.model()->nameView(index).toString().contains(needle))
+            {
+                table->selectionModel()->select(
+                    index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                table->setCurrentIndex(index);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Enter Flat: ".." + sub + sub/inner.txt + top.txt.
+    panel.toggleFlatView();
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 4, 5000);
+    QVERIFY(panel.model()->isUpRow(0));
+    QVERIFY(selectRowByName(QStringLiteral("inner.txt")));
+
+    // Switching to Details lands in the cursor file's directory.
+    panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+    QTRY_COMPARE_WITH_TIMEOUT(QDir::cleanPath(panel.currentPath()), QDir::cleanPath(sub), 5000);
+
+    // Re-enter Flat (root = sub now), leave the cursor on "..", and
+    // switch back to Details: directory unchanged.
+    panel.toggleFlatView();
+    QTRY_VERIFY_WITH_TIMEOUT(panel.model()->rowCount() >= 2, 5000);
+    QVERIFY(panel.model()->isUpRow(0));
+    table->setCurrentIndex(panel.model()->index(0, fc::FileTableModel::NameColumn));
+    panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+    QCoreApplication::processEvents();
+    QTest::qWait(100);
+    QCOMPARE(QDir::cleanPath(panel.currentPath()), QDir::cleanPath(sub));
+}
+
+void PanelWidgetTest::flatViewHotkeyIsRebindable()
+{
+    fc::Settings::instance().initialize();
+    fc::Settings::instance().setValue(QStringLiteral("shortcuts/flatView"), QStringLiteral("Ctrl+Alt+B"));
+    const auto cleanup = qScopeGuard([] {
+        fc::Settings::instance().remove(QStringLiteral("shortcuts/flatView"));
+    });
+
+    fc::MainWindow window;
+    QAction* flatAction = nullptr;
+    for (QAction* action : window.findChildren<QAction*>())
+    {
+        if (action->text() == QStringLiteral("Flat View"))
+        {
+            flatAction = action;
+            break;
+        }
+    }
+    QVERIFY(flatAction != nullptr);
+    QVERIFY(flatAction->shortcuts().contains(QKeySequence(QStringLiteral("Ctrl+Alt+B"))));
 }
 
 void PanelWidgetTest::imageViewerWidgetZoomAndTransform()
