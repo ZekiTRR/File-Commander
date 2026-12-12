@@ -486,35 +486,8 @@ void MainWindow::connectPanel(PanelWidget* panel)
 
                 if (chosen >= 0 && chosen < matching.size())
                 {
-                    PanelTabs* partner = partnerTabsOf(tabsForPanel(panel));
-                    PanelWidget* const otherPanelWidget = partner != nullptr ? partner->currentPanel() : nullptr;
-                    placeholders::Context ctx;
-                    ctx.activeDirectory = panel->currentPath();
-                    ctx.selectedPaths = clickedPaths;
-                    ctx.cursorPath = clickedPaths.isEmpty() ? directoryPath : panel->currentItemPath();
-                    ctx.otherDirectory = otherPanelWidget != nullptr ? otherPanelWidget->currentPath() : QString();
-                    ctx.otherSelectedPaths =
-                        otherPanelWidget != nullptr ? otherPanelWidget->selectedPaths() : QStringList{};
-                    ctx.otherCursorPath =
-                        otherPanelWidget != nullptr ? otherPanelWidget->currentItemPath() : QString();
-                    const auto panePanel = [this](int paneIndex) -> PanelWidget* {
-                        return (paneIndex >= 0 && static_cast<std::size_t>(paneIndex) < m_panes.size()
-                                && m_panes[paneIndex] != nullptr)
-                                   ? m_panes[paneIndex]->currentPanel()
-                                   : nullptr;
-                    };
-                    if (PanelWidget* left = panePanel(0))
-                    {
-                        ctx.leftDirectory = left->currentPath();
-                        ctx.leftSelectedPaths = left->selectedPaths();
-                        ctx.leftCursorPath = left->currentItemPath();
-                    }
-                    if (PanelWidget* right = panePanel(1))
-                    {
-                        ctx.rightDirectory = right->currentPath();
-                        ctx.rightSelectedPaths = right->selectedPaths();
-                        ctx.rightCursorPath = right->currentItemPath();
-                    }
+                    const placeholders::Context ctx = placeholderContextForPanel(
+                        panel, clickedPaths, clickedPaths.isEmpty() ? directoryPath : QString{});
                     runContextMenuCustomItem(matching.at(chosen), ctx, this);
                 }
                 panel->refresh(); // the menu may have renamed, moved or deleted files
@@ -2759,6 +2732,105 @@ void MainWindow::setCompactMode(bool compact)
     statusBar()->setVisible(!compact);
 }
 
+placeholders::Context MainWindow::placeholderContextForPanel(PanelWidget* panel, const QStringList& selectedPaths,
+                                                           const QString& cursorOverride) const
+{
+    placeholders::Context ctx;
+    if (panel == nullptr)
+    {
+        return ctx;
+    }
+    const auto cursorOf = [&cursorOverride](PanelWidget* source) {
+        if (!cursorOverride.isEmpty())
+        {
+            return cursorOverride;
+        }
+        const QString item = source != nullptr ? source->currentItemPath() : QString{};
+        return !item.isEmpty() ? item : (source != nullptr ? source->currentPath() : QString{});
+    };
+
+    ctx.activeDirectory = panel->currentPath();
+    ctx.selectedPaths = selectedPaths;
+    ctx.cursorPath = cursorOf(panel);
+
+    PanelTabs* partner = partnerTabsOf(tabsForPanel(panel));
+    if (PanelWidget* other = partner != nullptr ? partner->currentPanel() : nullptr)
+    {
+        ctx.otherDirectory = other->currentPath();
+        ctx.otherSelectedPaths = other->selectedPaths();
+        ctx.otherCursorPath = cursorOf(other);
+        if (!cursorOverride.isEmpty())
+        {
+            ctx.otherCursorPath = other->currentItemPath();
+        }
+    }
+    const auto panePanel = [this](int paneIndex) -> PanelWidget* {
+        return (paneIndex >= 0 && static_cast<std::size_t>(paneIndex) < m_panes.size() && m_panes[paneIndex] != nullptr)
+                   ? m_panes[paneIndex]->currentPanel()
+                   : nullptr;
+    };
+    if (PanelWidget* left = panePanel(0))
+    {
+        ctx.leftDirectory = left->currentPath();
+        ctx.leftSelectedPaths = left->selectedPaths();
+        ctx.leftCursorPath = left->currentItemPath();
+    }
+    if (PanelWidget* right = panePanel(1))
+    {
+        ctx.rightDirectory = right->currentPath();
+        ctx.rightSelectedPaths = right->selectedPaths();
+        ctx.rightCursorPath = right->currentItemPath();
+    }
+    return ctx;
+}
+
+void MainWindow::showUserMenuPopup()
+{
+    if (m_activePanel == nullptr)
+    {
+        return;
+    }
+    PanelWidget* panel = m_activePanel.data();
+    const QStringList selected = panel->selectedPaths();
+    const QList<ContextMenuCustomItem> matching =
+        matchingContextMenuItems(loadContextMenuCustomItems(), selected, panel->currentPath());
+
+    QMenu menu(this);
+    for (int i = 0; i < matching.size(); ++i)
+    {
+        const ContextMenuCustomItem& item = matching.at(i);
+        if (item.separatorBefore)
+        {
+            menu.addSeparator();
+        }
+        QAction* action = menu.addAction(item.name);
+        action->setData(i);
+        if (!item.iconPath.isEmpty())
+        {
+            const QIcon icon = win::loadLibraryIcon(item.iconPath, item.iconIndex, 16);
+            if (!icon.isNull())
+            {
+                action->setIcon(icon);
+            }
+        }
+    }
+    if (menu.isEmpty())
+    {
+        QAction* empty = menu.addAction(tr("(empty)"));
+        empty->setEnabled(false);
+    }
+    QAction* picked = menu.exec(QCursor::pos());
+    if (picked != nullptr && picked->data().isValid())
+    {
+        const int chosen = picked->data().toInt();
+        if (chosen >= 0 && chosen < matching.size())
+        {
+            runContextMenuCustomItem(matching.at(chosen), placeholderContextForPanel(panel, selected), this);
+            panel->refresh();
+        }
+    }
+}
+
 bool MainWindow::dispatchToolbarCommand(const QString& id, const QStringList& parameters)
 {
     const QString first = parameters.isEmpty() ? QString() : parameters.first().trimmed();
@@ -2887,17 +2959,8 @@ bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& argu
         return executeLuaCommand(command, args);
     };
     context.expandVar = [this](const QString& text) {
-        placeholders::Context ctx;
-        ctx.activeDirectory = m_activePanel ? m_activePanel->currentPath() : QString{};
-        ctx.selectedPaths = m_activePanel ? m_activePanel->selectedPaths() : QStringList{};
-        ctx.cursorPath = m_activePanel ? m_activePanel->currentItemPath() : QString{};
-        if (PanelWidget* other = otherPanel())
-        {
-            ctx.otherDirectory = other->currentPath();
-            ctx.otherSelectedPaths = other->selectedPaths();
-            ctx.otherCursorPath = other->currentItemPath();
-        }
-        return placeholders::expand(text, ctx).text;
+        const QStringList selected = m_activePanel ? m_activePanel->selectedPaths() : QStringList{};
+        return placeholders::expand(text, placeholderContextForPanel(m_activePanel.data(), selected)).text;
     };
     context.logWrite = [this](const QString& text) {
         qInfo() << "Lua:" << text;
@@ -2991,6 +3054,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("combine"), QStyle::SP_DialogOkButton},
         {QStringLiteral("streams"), QStyle::SP_FileDialogInfoView},
         {QStringLiteral("commandPalette"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("userMenu"), QStyle::SP_DialogOpenButton},
         {QStringLiteral("copyPath"), QStyle::SP_FileDialogContentsView},
         {QStringLiteral("copyNames"), QStyle::SP_FileDialogListView},
         {QStringLiteral("copyBaseNames"), QStyle::SP_FileDialogListView},
@@ -3305,6 +3369,10 @@ void MainWindow::createActions()
     auto* streamsAction = new QAction(tr("Data Streams..."), this);
     connect(streamsAction, &QAction::triggered, this, &MainWindow::showDataStreams);
 
+    auto* userMenuAction = new QAction(tr("User Menu..."), this);
+    userMenuAction->setShortcut(QKeySequence(Qt::Key_F9));
+    connect(userMenuAction, &QAction::triggered, this, &MainWindow::showUserMenuPopup);
+
     auto* commandPaletteAction = new QAction(tr("Command Palette..."), this);
     commandPaletteAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+P")));
     connect(commandPaletteAction, &QAction::triggered, this, &MainWindow::showCommandPalette);
@@ -3605,6 +3673,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("combine"), combineAction);
     registerToolbarAction(QStringLiteral("streams"), streamsAction);
     registerToolbarAction(QStringLiteral("commandPalette"), commandPaletteAction);
+    registerToolbarAction(QStringLiteral("userMenu"), userMenuAction);
     registerToolbarAction(QStringLiteral("copyPath"), copyPathAction);
     registerToolbarAction(QStringLiteral("copyNames"), copyNamesAction);
     registerToolbarAction(QStringLiteral("copyBaseNames"), copyBaseNamesAction);
@@ -3654,6 +3723,7 @@ void MainWindow::createActions()
         {QStringLiteral("hashDialog"), hashAction},
         {QStringLiteral("diskAnalyzer"), diskAnalyzerAction},
         {QStringLiteral("developerTools"), developerToolsAction},
+        {QStringLiteral("userMenu"), userMenuAction},
     };
     applyHotkeys();
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
@@ -3720,6 +3790,16 @@ void MainWindow::createActions()
         [this](const QString& path, const QStringList& args, QString* error) {
             return runLuaScript(path, args, error);
         });
+    m_toolbarHost->setDriveNavigator([this](const QString& rootPath) {
+        if (m_activePanel == nullptr)
+        {
+            return false;
+        }
+        m_activePanel->navigateTo(rootPath);
+        return true;
+    });
+    m_toolbarHost->setDriveDropHandler(
+        [this](const QStringList& paths, const QString& rootPath, bool move) { handleDrop(paths, rootPath, move); });
     m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
 

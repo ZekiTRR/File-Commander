@@ -1,5 +1,6 @@
 #include "fcui/ToolbarHost.h"
 
+#include "fccore/Settings.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/ToolbarEditorDialog.h"
 #include "fcwin/IconLibrary.h"
@@ -10,8 +11,13 @@
 #include <QIcon>
 #include <QMainWindow>
 #include <QKeySequence>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileIconProvider>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QStorageInfo>
 #include <QProcess>
 #include <QSet>
 #include <QStatusBar>
@@ -108,6 +114,130 @@ void ToolbarHost::setCommandDispatcher(CommandDispatcher dispatcher)
 void ToolbarHost::setScriptRunner(ScriptRunner runner)
 {
     m_scriptRunner = std::move(runner);
+}
+
+void ToolbarHost::setDriveNavigator(DriveNavigator navigator)
+{
+    m_driveNavigator = std::move(navigator);
+}
+
+void ToolbarHost::setDriveDropHandler(DriveDropHandler handler)
+{
+    m_driveDropHandler = std::move(handler);
+}
+
+bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
+{
+    if (m_driveDropHandler && watched != nullptr && watched->property("driveRoot").isValid())
+    {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)
+        {
+            if (auto* drag = static_cast<QDragEnterEvent*>(event); drag->mimeData()->hasUrls())
+            {
+                drag->acceptProposedAction();
+                return true;
+            }
+        }
+        else if (event->type() == QEvent::Drop)
+        {
+            auto* drop = static_cast<QDropEvent*>(event);
+            const QString root = watched->property("driveRoot").toString();
+            QStringList paths;
+            for (const QUrl& url : drop->mimeData()->urls())
+            {
+                if (url.isLocalFile())
+                {
+                    paths.append(QDir::toNativeSeparators(url.toLocalFile()));
+                }
+            }
+            if (!paths.isEmpty())
+            {
+                const bool move = (drop->modifiers() & Qt::ControlModifier) != 0
+                                  || drop->dropAction() == Qt::MoveAction;
+                m_driveDropHandler(paths, root, move);
+            }
+            drop->acceptProposedAction();
+            return true;
+        }
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, const QSet<int>& edgesWithBars)
+{
+    if (Settings::instance().value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString()
+        != QStringLiteral("top"))
+    {
+        return;
+    }
+    QString objectName = QStringLiteral("userToolbar_drives");
+    const QString uniqueBase = objectName;
+    int suffix = 2;
+    while (usedObjectNames.contains(objectName))
+    {
+        objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
+    }
+    usedObjectNames.insert(objectName);
+
+    auto* driveBar = new QToolBar(tr("Drives"), window);
+    driveBar->setObjectName(objectName);
+    driveBar->setMovable(false);
+    driveBar->setFloatable(false);
+    driveBar->setAllowedAreas(Qt::TopToolBarArea);
+    const int pixels = qMax(m_baseIconSize, 16);
+    driveBar->setIconSize(QSize(pixels, pixels));
+    driveBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+    const QString activeDirectory = placeholderContext().activeDirectory;
+    const QString currentRoot = QStorageInfo(activeDirectory).rootPath();
+    const QFileIconProvider iconProvider;
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (!storage.isValid() || storage.rootPath().isEmpty())
+        {
+            continue;
+        }
+        const QString root = QDir::toNativeSeparators(storage.rootPath());
+        auto* action = new QAction(driveBar);
+        action->setCheckable(true);
+        action->setChecked(root.compare(currentRoot, Qt::CaseInsensitive) == 0);
+        QString label = storage.name().isEmpty() ? root.left(2) : storage.name();
+        if (label.size() > 3)
+        {
+            label = root.left(2);
+        }
+        action->setText(label);
+        action->setToolTip(tr("%1 (%2)").arg(root, storage.displayName()));
+        QIcon icon = iconProvider.icon(QFileInfo(root));
+        if (icon.isNull())
+        {
+            icon = fallbackIcon(driveBar, QStyle::SP_DriveHDIcon);
+        }
+        action->setIcon(icon);
+        connect(action, &QAction::triggered, this, [this, root] {
+            if (m_driveNavigator)
+            {
+                m_driveNavigator(root);
+            }
+        });
+        driveBar->addAction(action);
+        if (QWidget* widget = driveBar->widgetForAction(action))
+        {
+            widget->setProperty("driveRoot", root);
+            widget->setAcceptDrops(true);
+            widget->installEventFilter(this);
+        }
+    }
+
+    if (edgesWithBars.contains(static_cast<int>(Qt::TopToolBarArea)))
+    {
+        window->addToolBarBreak(Qt::TopToolBarArea);
+    }
+    window->addToolBar(Qt::TopToolBarArea, driveBar);
+    m_toolbars.append(driveBar);
+    driveBar->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(driveBar, &QWidget::customContextMenuRequested, this,
+            [this, driveBar](const QPoint& position) { showBarButtonMenu(driveBar, position); });
 }
 
 void ToolbarHost::setBaseIconSize(int pixels)
@@ -539,6 +669,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
                     [this, toolbar](const QPoint& position) { showBarButtonMenu(toolbar, position); });
         }
     }
+    addDriveBar(window, usedObjectNames, edgesWithBars);
 }
 
 bool ToolbarHost::persistAndRebuild()

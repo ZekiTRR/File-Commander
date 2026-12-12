@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fcui/PlaceholderExpander.h"
+
 #include <QHash>
 #include <QMainWindow>
 #include <QPointer>
@@ -144,6 +146,10 @@ private:
     void applyHotkeys();
     void openFolderIntelligence();
     void customizeToolbars();
+    void showUserMenuPopup();
+    [[nodiscard]] placeholders::Context placeholderContextForPanel(PanelWidget* panel,
+                                                                  const QStringList& selectedPaths,
+                                                                  const QString& cursorOverride = {}) const;
     void saveSmartWorkspace();
     void updateCutMarks();
 

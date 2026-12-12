@@ -81,6 +81,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"hashDialog", "Calculate Hashes...", "Ctrl+Shift+H"},
     {"diskAnalyzer", "Disk Analyzer...", ""},
     {"developerTools", "Developer Tools...", "Ctrl+F3"},
+    {"userMenu", "User Menu...", "F9"},
 };
 
 void setComboBoxData(QComboBox* combo, const QVariant& data)
@@ -565,11 +566,31 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     auto* importTcButton = new QPushButton(tr("Import TC .BAR..."), this);
     auto* exportTcButton = new QPushButton(tr("Export first toolbar to TC .BAR..."), this);
+    auto* resetToolbarsButton = new QPushButton(tr("Reset Toolbars to Default"), this);
     auto* tcBarButtonsRow = new QHBoxLayout();
     tcBarButtonsRow->addWidget(importTcButton);
     tcBarButtonsRow->addWidget(exportTcButton);
+    tcBarButtonsRow->addWidget(resetToolbarsButton);
     tcBarButtonsRow->addStretch(1);
     toolbarsLayout->addLayout(tcBarButtonsRow);
+    m_driveBarCombo = new QComboBox(this);
+    m_driveBarCombo->addItem(tr("Off"), QStringLiteral("off"));
+    m_driveBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
+    auto* driveBarRow = new QHBoxLayout();
+    driveBarRow->addWidget(new QLabel(tr("Drive bar:"), this));
+    driveBarRow->addWidget(m_driveBarCombo);
+    driveBarRow->addStretch(1);
+    toolbarsLayout->addLayout(driveBarRow);
+    connect(resetToolbarsButton, &QPushButton::clicked, this, [this] {
+        if (QMessageBox::question(this, tr("Reset Toolbars"),
+                                  tr("Replace all toolbars with the default layout?"))
+            == QMessageBox::Yes)
+        {
+            m_toolbars = ToolbarDefinitions::defaultMainToolbar();
+            m_currentSettingsToolbar = 0;
+            refreshSettingsToolbarList();
+        }
+    });
     connect(importTcButton, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Import Total Commander Button Bar"), QString(),
@@ -1252,6 +1273,8 @@ void SettingsDialog::load()
 
     m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
     m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
+    setComboBoxData(m_driveBarCombo,
+                    settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
     m_iconPackEdit->setText(settings.value(QStringLiteral("toolbar/iconPackPath")).toString());
     {
         const int packCount = win::iconLibraryCount(m_iconPackEdit->text().trimmed());
@@ -1711,6 +1734,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
+    settings.setValue(QStringLiteral("toolbars/driveBar"), m_driveBarCombo->currentData().toString());
     saveContextMenuCustomItems(m_contextMenuItems);
     actionIcons::saveIconOverrides(m_actionIconOverrides);
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());
@@ -1786,6 +1810,18 @@ void SettingsDialog::exportConfig()
         QMessageBox::critical(this, tr("Export Settings"), tr("Cannot export settings to:\n%1").arg(destinationPath));
         return;
     }
+    // Include the toolbar layout (it lives outside the INI profile).
+    const QString toolbarsSource = ToolbarDefinitions::filePath();
+    if (QFileInfo::exists(toolbarsSource))
+    {
+        const QString toolbarsDest =
+            QFileInfo(destinationPath).absolutePath() + QStringLiteral("/toolbars.xml");
+        if (!sameFilePath(toolbarsSource, toolbarsDest))
+        {
+            QFile::remove(toolbarsDest);
+            QFile::copy(toolbarsSource, toolbarsDest);
+        }
+    }
     QMessageBox::information(this, tr("Export Settings"), tr("Settings exported to:\n%1").arg(destinationPath));
 }
 
@@ -1818,6 +1854,24 @@ void SettingsDialog::importConfig()
     if (!QFile::copy(sourcePath, destinationPath)) {
         QMessageBox::critical(this, tr("Import Settings"), tr("Cannot import settings from:\n%1").arg(sourcePath));
         return;
+    }
+
+    // Restore a bundled toolbars.xml when the import folder contains one
+    // (previous layout kept as toolbars.xml.bak next to the executable).
+    const QString importedToolbars =
+        QFileInfo(sourcePath).absolutePath() + QStringLiteral("/toolbars.xml");
+    if (QFileInfo::exists(importedToolbars))
+    {
+        const QString toolbarsDest = ToolbarDefinitions::filePath();
+        if (!sameFilePath(importedToolbars, toolbarsDest))
+        {
+            QFile::remove(toolbarsDest + QStringLiteral(".bak"));
+            if (QFileInfo::exists(toolbarsDest))
+            {
+                QFile::rename(toolbarsDest, toolbarsDest + QStringLiteral(".bak"));
+            }
+            QFile::copy(importedToolbars, toolbarsDest);
+        }
     }
 
     m_configImported = true;

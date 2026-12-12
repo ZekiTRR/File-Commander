@@ -162,6 +162,7 @@ private:
     QPushButton* m_clearSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
     QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
+    QComboBox* m_driveBarCombo = nullptr;           // NOLINT: Qt-parented widget
 
     // Context Menu page state.
     QList<ContextMenuCustomItem> m_contextMenuItems;

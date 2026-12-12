@@ -76,6 +76,13 @@ public:
                                             QString* error)>;
     void setScriptRunner(ScriptRunner runner);
 
+    // Generated drive bar support: navigate the active panel to a drive
+    // root, and handle files dropped onto a drive button.
+    using DriveNavigator = std::function<bool(const QString& rootPath)>;
+    using DriveDropHandler = std::function<void(const QStringList& paths, const QString& rootPath, bool move)>;
+    void setDriveNavigator(DriveNavigator navigator);
+    void setDriveDropHandler(DriveDropHandler handler);
+
     // Icon size used for toolbars whose def has iconSize == 0 ("auto").
     void setBaseIconSize(int pixels);
     [[nodiscard]] int baseIconSize() const;
@@ -103,6 +110,8 @@ private:
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
     void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
     bool persistAndRebuild();
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, const QSet<int>& edgesWithBars);
 
     struct BarMapping
     {
@@ -115,6 +124,8 @@ private:
     ContextProvider m_contextProvider;
     CommandDispatcher m_commandDispatcher;
     ScriptRunner m_scriptRunner;
+    DriveNavigator m_driveNavigator;
+    DriveDropHandler m_driveDropHandler;
     QList<QPointer<QToolBar>> m_toolbars;
     QList<ToolbarDef> m_lastDefs;
     QList<BarMapping> m_barMappings;
