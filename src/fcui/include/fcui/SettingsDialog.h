@@ -5,6 +5,7 @@
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QDialog>
+#include <QHash>
 #include <QKeySequence>
 #include <QList>
 #include <QPair>
@@ -41,6 +42,7 @@ public:
     // (id, label) pairs whose icons can be overridden selectively in the
     // Toolbars page (MainWindow passes its registered toolbar actions).
     void setActionIconTargets(const QList<QPair<QString, QString>>& targets);
+    void setToolbarActionCategories(const QHash<QString, QString>& categories);
 
 signals:
     void settingsApplied();
@@ -64,6 +66,7 @@ private:
     void deleteSelectedSettingsButton();
     void duplicateSelectedSettingsButton();
     void moveSelectedSettingsButton(int direction);
+    void reorderSettingsButtonsFromList(int destRow);
     void pickIconForSelectedSettingsButton();
     void clearIconForSelectedSettingsButton();
     void applyIconPackToSelectedToolbar();
@@ -133,6 +136,7 @@ private:
     int m_currentSettingsToolbar = -1;
     bool m_loadingSettingsToolbar = false;
     QStringList m_toolbarActionIds;
+    QHash<QString, QString> m_toolbarActionCategories;
     QListWidget* m_settingsToolbarList = nullptr;   // NOLINT: Qt-parented widget
     QListWidget* m_settingsButtonList = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarPositionCombo = nullptr;    // NOLINT: Qt-parented widget

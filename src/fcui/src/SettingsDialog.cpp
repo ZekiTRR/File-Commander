@@ -27,6 +27,7 @@
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QKeySequenceEdit>
+#include <QAbstractItemModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -425,6 +426,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     // including per-button custom icons from packs or own image files.
     m_settingsToolbarList = new QListWidget(this);
     m_settingsButtonList = new QListWidget(this);
+    m_settingsButtonList->setDragDropMode(QAbstractItemView::InternalMove);
+    m_settingsButtonList->setDefaultDropAction(Qt::MoveAction);
+    connect(m_settingsButtonList->model(), &QAbstractItemModel::rowsMoved, this,
+            [this](const QModelIndex&, int, int, const QModelIndex&, int destRow) {
+                reorderSettingsButtonsFromList(destRow);
+            });
     m_toolbarPositionCombo = new QComboBox(this);
     m_toolbarPositionCombo->addItem(tr("Top"), QStringLiteral("top"));
     m_toolbarPositionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
@@ -511,6 +518,23 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* settingsButtonRow3 = new QHBoxLayout();
     settingsButtonRow3->addWidget(m_moveSettingsUpButton);
     settingsButtonRow3->addWidget(m_moveSettingsDownButton);
+    auto* searchReplaceSettingsButton = new QPushButton(tr("Search & Replace..."), this);
+    settingsButtonRow3->addWidget(searchReplaceSettingsButton);
+    connect(searchReplaceSettingsButton, &QPushButton::clicked, this, [this] {
+        const int index = m_currentSettingsToolbar;
+        if (index < 0 || index >= m_toolbars.size())
+        {
+            return;
+        }
+        commitToolbarSettings();
+        const int count = ToolbarEditorDialog::searchReplaceInToolbar(this, m_toolbars[index]);
+        if (count > 0)
+        {
+            refreshSettingsButtonList();
+            QMessageBox::information(this, tr("Search & Replace"),
+                                     tr("%n replacement(s) made.", nullptr, count));
+        }
+    });
     settingsButtonRow3->addWidget(m_pickSettingsIconButton);
     settingsButtonRow3->addWidget(m_clearSettingsIconButton);
     settingsButtonRow3->addStretch(1);
@@ -760,7 +784,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         {
             def.id = ids.first();
         }
-        if (ToolbarEditorDialog::editActionButton(this, def, ids))
+        if (ToolbarEditorDialog::editActionButton(this, def, ids, m_toolbarActionCategories))
         {
             insertSettingsButton(def);
         }
@@ -790,7 +814,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Submenu;
         if (ToolbarEditorDialog::editSubmenuButton(
-                this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds))
+                this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds,
+                m_toolbarActionCategories))
         {
             insertSettingsButton(def);
         }
@@ -1335,6 +1360,11 @@ void SettingsDialog::setToolbarActionIds(const QStringList& ids)
     m_toolbarActionIds = ids;
 }
 
+void SettingsDialog::setToolbarActionCategories(const QHash<QString, QString>& categories)
+{
+    m_toolbarActionCategories = categories;
+}
+
 void SettingsDialog::commitToolbarSettings()
 {
     if (m_loadingSettingsToolbar)
@@ -1429,9 +1459,12 @@ void SettingsDialog::refreshSettingsButtonList()
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
     if (hasToolbar)
     {
-        for (const ToolbarButtonDef& def : m_toolbars.at(index).buttons)
+        const QList<ToolbarButtonDef>& buttons = m_toolbars.at(index).buttons;
+        for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex)
         {
+            const ToolbarButtonDef& def = buttons.at(buttonIndex);
             auto* item = new QListWidgetItem(settingsButtonText(def), m_settingsButtonList);
+            item->setData(Qt::UserRole, buttonIndex);
             QIcon icon;
             if (!def.iconPath.isEmpty())
             {
@@ -1531,7 +1564,7 @@ void SettingsDialog::editSelectedSettingsButton()
     {
     case ToolbarButtonType::Action: {
         const QStringList ids = m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds;
-        ToolbarEditorDialog::editActionButton(this, def, ids);
+        ToolbarEditorDialog::editActionButton(this, def, ids, m_toolbarActionCategories);
         break;
     }
     case ToolbarButtonType::Program:
@@ -1542,7 +1575,8 @@ void SettingsDialog::editSelectedSettingsButton()
         break;
     case ToolbarButtonType::Submenu:
         ToolbarEditorDialog::editSubmenuButton(
-            this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds);
+            this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds,
+            m_toolbarActionCategories);
         break;
     case ToolbarButtonType::Separator:
         ToolbarEditorDialog::editSeparatorButton(this, def);
@@ -1591,6 +1625,47 @@ void SettingsDialog::duplicateSelectedSettingsButton()
     toolbar.buttons.insert(row + 1, copy);
     refreshSettingsButtonList();
     m_settingsButtonList->setCurrentRow(row + 1);
+}
+
+void SettingsDialog::reorderSettingsButtonsFromList(int destRow)
+{
+    const int index = m_currentSettingsToolbar;
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    ToolbarDef& toolbar = m_toolbars[index];
+    QList<int> order;
+    order.reserve(m_settingsButtonList->count());
+    for (int row = 0; row < m_settingsButtonList->count(); ++row)
+    {
+        const QListWidgetItem* item = m_settingsButtonList->item(row);
+        if (item == nullptr)
+        {
+            return;
+        }
+        order.append(item->data(Qt::UserRole).toInt());
+    }
+    if (order.size() != toolbar.buttons.size())
+    {
+        return;
+    }
+    QList<ToolbarButtonDef> reordered;
+    reordered.reserve(order.size());
+    for (const int oldIndex : order)
+    {
+        if (oldIndex < 0 || oldIndex >= toolbar.buttons.size())
+        {
+            return;
+        }
+        reordered.append(toolbar.buttons.at(oldIndex));
+    }
+    toolbar.buttons = reordered;
+    refreshSettingsButtonList();
+    if (!toolbar.buttons.isEmpty())
+    {
+        m_settingsButtonList->setCurrentRow(qBound(0, destRow, toolbar.buttons.size() - 1));
+    }
 }
 
 void SettingsDialog::moveSelectedSettingsButton(int direction)

@@ -1809,11 +1809,43 @@ void MainWindow::openFolderIntelligence()
     dialog->show();
 }
 
+namespace {
+
+QHash<QString, QString> toolbarActionCategories()
+{
+    QHash<QString, QString> categories;
+    const auto add = [&categories](const char* category, std::initializer_list<const char*> ids) {
+        for (const char* id : ids)
+        {
+            categories.insert(QString::fromLatin1(id), QString::fromLatin1(category));
+        }
+    };
+    add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
+                      "orientation", "fourPanes"});
+    add("File Operations", {"copy", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
+                            "permanentDelete", "createArchive", "testArchive", "archiveProperties", "export",
+                            "wipe", "split", "combine"});
+    add("Clipboard", {"copyfiles", "cutfiles", "pastefiles", "copyPath", "copyNames", "copyBaseNames"});
+    add("Selection", {"selectAll", "selectMask", "selectRegex", "invertSelection"});
+    add("View", {"view", "toggleViewer", "zoomIn", "zoomOut", "zoomReset", "fullScreen", "compact",
+                 "fileColors"});
+    add("Tools", {"find", "multiRename", "hashDialog", "diskAnalyzer", "compareDirs", "developerTools",
+                  "diskTools", "folderIntelligence", "sync", "gitHistory", "perfMonitor", "treeExport",
+                  "compareFiles", "locking", "streams", "commandPalette", "terminal"});
+    add("Configuration", {"settings", "profiles", "customizeToolbars", "indexFiles", "folderSizes"});
+    add("Window", {"quit", "newWindow", "about"});
+    add("User", {"userMenu", "addToCollection", "saveWorkspace", "undo", "history", "attributes", "runas",
+                 "shortcut", "createSymlink", "createJunction", "createHardLink", "openWith", "properties"});
+    return categories;
+}
+
+} // namespace
+
 void MainWindow::customizeToolbars()
 {
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
-    ToolbarEditorDialog dialog(knownIds, this);
+    ToolbarEditorDialog dialog(knownIds, this, toolbarActionCategories());
     connect(&dialog, &ToolbarEditorDialog::changed, this, [this] {
         if (m_toolbarHost != nullptr)
         {
@@ -4103,6 +4135,7 @@ void MainWindow::openSettings()
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
     dialog.setToolbarActionIds(knownIds);
+    dialog.setToolbarActionCategories(toolbarActionCategories());
     QList<QPair<QString, QString>> iconTargets;
     iconTargets.reserve(m_toolbarActions.size());
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)

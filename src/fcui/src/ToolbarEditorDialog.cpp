@@ -4,6 +4,7 @@
 #include "fcui/ToolbarTcBar.h"
 #include "fcwin/IconLibrary.h"
 
+#include <QAbstractItemModel>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -26,6 +27,8 @@
 #include <QVBoxLayout>
 
 #include <QtAlgorithms>
+
+#include <functional>
 
 namespace fc {
 namespace {
@@ -50,8 +53,9 @@ QStringList trimmedLines(const QString& text)
 
 }  // namespace
 
-ToolbarEditorDialog::ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent)
-    : QDialog(parent), m_knownActionIds(knownActionIds)
+ToolbarEditorDialog::ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent,
+                                         const QHash<QString, QString>& actionCategories)
+    : QDialog(parent), m_knownActionIds(knownActionIds), m_knownActionCategories(actionCategories)
 {
     setWindowTitle(tr("Toolbar Editor"));
     setWindowFlag(Qt::WindowContextHelpButtonHint, false);
@@ -95,7 +99,13 @@ void ToolbarEditorDialog::buildUi()
     mainLayout->addLayout(rightLayout, 1);
     rightLayout->addWidget(new QLabel(tr("Buttons:"), this));
     m_buttonList = new QListWidget(this);
+    m_buttonList->setDragDropMode(QAbstractItemView::InternalMove);
+    m_buttonList->setDefaultDropAction(Qt::MoveAction);
     rightLayout->addWidget(m_buttonList, 1);
+    connect(m_buttonList->model(), &QAbstractItemModel::rowsMoved, this,
+            [this](const QModelIndex&, int, int, const QModelIndex&, int destRow) {
+                reorderButtonsFromList(destRow);
+            });
 
     m_addActionButton = new QPushButton(tr("Add Action..."), this);
     m_addProgramButton = new QPushButton(tr("Add Program..."), this);
@@ -120,10 +130,27 @@ void ToolbarEditorDialog::buildUi()
     buttonRow2->addWidget(m_deleteButtonButton);
     buttonRow2->addWidget(m_duplicateButtonButton);
     buttonRow2->addStretch(1);
+    auto* searchReplaceButton = new QPushButton(tr("Search & Replace..."), this);
     auto* buttonRow3 = new QHBoxLayout();
     buttonRow3->addWidget(m_moveUpButton);
     buttonRow3->addWidget(m_moveDownButton);
+    buttonRow3->addWidget(searchReplaceButton);
     buttonRow3->addStretch(1);
+    connect(searchReplaceButton, &QPushButton::clicked, this, [this] {
+        const int index = currentToolbarIndex();
+        if (index < 0 || index >= m_toolbars.size())
+        {
+            return;
+        }
+        commitSettings();
+        const int count = searchReplaceInToolbar(this, m_toolbars[index]);
+        if (count > 0)
+        {
+            refreshButtonList();
+            QMessageBox::information(this, tr("Search & Replace"),
+                                     tr("%n replacement(s) made.", nullptr, count));
+        }
+    });
     rightLayout->addLayout(buttonRow1);
     rightLayout->addLayout(buttonRow2);
     rightLayout->addLayout(buttonRow3);
@@ -444,8 +471,10 @@ void ToolbarEditorDialog::refreshButtonList()
     const int index = currentToolbarIndex();
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
     if (hasToolbar) {
-        for (const ToolbarButtonDef& def : m_toolbars.at(index).buttons) {
-            m_buttonList->addItem(buttonDisplayText(def));
+        const QList<ToolbarButtonDef>& buttons = m_toolbars.at(index).buttons;
+        for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex) {
+            auto* item = new QListWidgetItem(buttonDisplayText(buttons.at(buttonIndex)), m_buttonList);
+            item->setData(Qt::UserRole, buttonIndex);
         }
     }
     m_addActionButton->setEnabled(hasToolbar);
@@ -528,24 +557,81 @@ void ToolbarEditorDialog::insertButton(const ToolbarButtonDef& def)
 
 bool ToolbarEditorDialog::editActionDef(ToolbarButtonDef& def)
 {
-    return editActionButton(this, def, m_knownActionIds);
+    return editActionButton(this, def, m_knownActionIds, m_knownActionCategories);
 }
 
 bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& def,
-                                           const QStringList& knownActionIds)
+                                           const QStringList& knownActionIds,
+                                           const QHash<QString, QString>& actionCategories)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Action Button"));
     dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
 
+    auto* categoryCombo = new QComboBox(&dialog);
+    categoryCombo->addItem(tr("All categories"), QString());
+    {
+        QStringList categories;
+        for (const QString& id : knownActionIds)
+        {
+            const QString category = actionCategories.value(id);
+            if (!category.isEmpty() && !categories.contains(category))
+            {
+                categories.append(category);
+            }
+        }
+        std::sort(categories.begin(), categories.end());
+        for (const QString& category : categories)
+        {
+            categoryCombo->addItem(category, category);
+        }
+        const QString defCategory = actionCategories.value(def.id);
+        if (!defCategory.isEmpty())
+        {
+            setComboData(categoryCombo, defCategory);
+        }
+    }
+    auto* filterEdit = new QLineEdit(&dialog);
+    filterEdit->setPlaceholderText(tr("Filter actions by id or caption text fragment..."));
     auto* idCombo = new QComboBox(&dialog);
     idCombo->setEditable(true);
-    idCombo->addItems(knownActionIds);
-    if (!def.id.isEmpty()) {
-        idCombo->setCurrentText(def.id);
-    } else if (!knownActionIds.isEmpty()) {
-        idCombo->setCurrentIndex(0);
-    }
+    const auto rebuildIdItems = [idCombo, categoryCombo, filterEdit, &knownActionIds, &actionCategories, &def] {
+        const QString category = categoryCombo->currentData().toString();
+        const QString filter = filterEdit->text().trimmed().toLower();
+        const QString previousText = idCombo->currentText();
+        QStringList items;
+        for (const QString& id : knownActionIds)
+        {
+            if (!category.isEmpty() && actionCategories.value(id) != category)
+            {
+                continue;
+            }
+            if (!filter.isEmpty() && !id.toLower().contains(filter))
+            {
+                continue;
+            }
+            items.append(id);
+        }
+        idCombo->clear();
+        idCombo->addItems(items);
+        if (!def.id.isEmpty() && items.contains(def.id))
+        {
+            idCombo->setCurrentText(def.id);
+        }
+        else if (!previousText.isEmpty())
+        {
+            idCombo->setCurrentText(previousText);
+        }
+        else if (!items.isEmpty())
+        {
+            idCombo->setCurrentIndex(0);
+        }
+    };
+    rebuildIdItems();
+    connect(categoryCombo, &QComboBox::currentIndexChanged, &dialog,
+            [rebuildIdItems](int) { rebuildIdItems(); });
+    connect(filterEdit, &QLineEdit::textChanged, &dialog,
+            [rebuildIdItems](const QString&) { rebuildIdItems(); });
     auto* labelEdit = new QLineEdit(def.label, &dialog);
     labelEdit->setPlaceholderText(tr("Blank = the action's own text"));
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
@@ -597,14 +683,44 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
 
     auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
     hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+    auto* suggestTooltipButton = new QPushButton(tr("Suggest"), &dialog);
+    connect(suggestTooltipButton, &QPushButton::clicked, &dialog,
+            [labelEdit, tooltipEdit, parametersEdit] {
+                QString base = tooltipEdit->text().trimmed();
+                if (base.isEmpty())
+                {
+                    base = labelEdit->text().trimmed();
+                }
+                QStringList parts;
+                if (!base.isEmpty())
+                {
+                    parts.append(base);
+                }
+                for (const QString& line : parametersEdit->toPlainText().split(u'\n', Qt::SkipEmptyParts))
+                {
+                    const QString trimmed = line.trimmed();
+                    if (!trimmed.isEmpty())
+                    {
+                        parts.append(trimmed);
+                    }
+                }
+                tooltipEdit->setText(parts.join(QStringLiteral(" | ")));
+            });
+    auto* tooltipRow = new QWidget(&dialog);
+    auto* tooltipRowLayout = new QHBoxLayout(tooltipRow);
+    tooltipRowLayout->setContentsMargins(0, 0, 0, 0);
+    tooltipRowLayout->addWidget(tooltipEdit, 1);
+    tooltipRowLayout->addWidget(suggestTooltipButton);
 
     auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Category:"), categoryCombo);
+    form->addRow(tr("Filter:"), filterEdit);
     form->addRow(tr("Action id:"), idCombo);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Icon:"), iconRow);
     form->addRow(tr("Parameters:"), parametersEdit);
     form->addRow(tr("Hotkey:"), hotkeyEdit);
-    form->addRow(tr("Tooltip:"), tooltipEdit);
+    form->addRow(tr("Tooltip:"), tooltipRow);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
@@ -733,6 +849,42 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     closeShellCheck->setChecked(def.closeShell);
     auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
     hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+    auto* suggestTooltipButton = new QPushButton(tr("Suggest"), &dialog);
+    connect(suggestTooltipButton, &QPushButton::clicked, &dialog,
+            [labelEdit, tooltipEdit, commandEdit, argumentsEdit, workingDirEdit] {
+                QString base = tooltipEdit->text().trimmed();
+                if (base.isEmpty())
+                {
+                    base = labelEdit->text().trimmed();
+                }
+                QStringList parts;
+                if (!base.isEmpty())
+                {
+                    parts.append(base);
+                }
+                if (!commandEdit->text().trimmed().isEmpty())
+                {
+                    parts.append(commandEdit->text().trimmed());
+                }
+                for (const QString& line : argumentsEdit->toPlainText().split(u'\n', Qt::SkipEmptyParts))
+                {
+                    const QString trimmed = line.trimmed();
+                    if (!trimmed.isEmpty())
+                    {
+                        parts.append(trimmed);
+                    }
+                }
+                if (!workingDirEdit->text().trimmed().isEmpty())
+                {
+                    parts.append(workingDirEdit->text().trimmed());
+                }
+                tooltipEdit->setText(parts.join(QStringLiteral(" | ")));
+            });
+    auto* tooltipRow = new QWidget(&dialog);
+    auto* tooltipRowLayout = new QHBoxLayout(tooltipRow);
+    tooltipRowLayout->setContentsMargins(0, 0, 0, 0);
+    tooltipRowLayout->addWidget(tooltipEdit, 1);
+    tooltipRowLayout->addWidget(suggestTooltipButton);
 
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
@@ -745,7 +897,7 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     form->addRow(closeShellCheck);
     form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Icon:"), iconRow);
-    form->addRow(tr("Tooltip:"), tooltipEdit);
+    form->addRow(tr("Tooltip:"), tooltipRow);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
@@ -778,7 +930,8 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
 }
 
 bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
-                                            const QStringList& knownActionIds)
+                                            const QStringList& knownActionIds,
+                                            const QHash<QString, QString>& actionCategories)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Submenu Button"));
@@ -872,7 +1025,8 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     };
     refreshChildren(0);
 
-    const auto editChildAt = [&dialog, &children, &refreshChildren, childrenList, &knownActionIds](int row) {
+    const auto editChildAt = [&dialog, &children, &refreshChildren, childrenList, &knownActionIds,
+                              &actionCategories](int row) {
         if (row < 0 || row >= children.size())
         {
             return;
@@ -881,7 +1035,7 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
         switch (child.type)
         {
         case ToolbarButtonType::Action:
-            editActionButton(&dialog, child, knownActionIds);
+            editActionButton(&dialog, child, knownActionIds, actionCategories);
             break;
         case ToolbarButtonType::Program:
             editProgramButton(&dialog, child);
@@ -893,7 +1047,7 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
             editSeparatorButton(&dialog, child);
             break;
         case ToolbarButtonType::Submenu:
-            editSubmenuButton(&dialog, child, knownActionIds);
+            editSubmenuButton(&dialog, child, knownActionIds, actionCategories);
             break;
         }
         refreshChildren(row);
@@ -929,14 +1083,14 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     childrenRow->addWidget(childrenList, 1);
     childrenRow->addLayout(childrenButtons);
 
-    connect(addActionChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds] {
+    connect(addActionChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds, &actionCategories] {
         ToolbarButtonDef child;
         child.type = ToolbarButtonType::Action;
         if (!knownActionIds.isEmpty())
         {
             child.id = knownActionIds.first();
         }
-        if (editActionButton(&dialog, child, knownActionIds))
+        if (editActionButton(&dialog, child, knownActionIds, actionCategories))
         {
             insertChild(child);
         }
@@ -965,10 +1119,10 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
             insertChild(child);
         }
     });
-    connect(addSubmenuChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds] {
+    connect(addSubmenuChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds, &actionCategories] {
         ToolbarButtonDef child;
         child.type = ToolbarButtonType::Submenu;
-        if (editSubmenuButton(&dialog, child, knownActionIds))
+        if (editSubmenuButton(&dialog, child, knownActionIds, actionCategories))
         {
             insertChild(child);
         }
@@ -1166,6 +1320,105 @@ bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& de
     return true;
 }
 
+int ToolbarEditorDialog::searchReplaceInToolbar(QWidget* parent, ToolbarDef& bar)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(tr("Search & Replace in Toolbar"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* findEdit = new QLineEdit(&dialog);
+    auto* replaceEdit = new QLineEdit(&dialog);
+    auto* iconsCheck = new QCheckBox(tr("Icon paths"), &dialog);
+    iconsCheck->setChecked(true);
+    auto* commandsCheck = new QCheckBox(tr("Commands (ids, programs, scripts)"), &dialog);
+    commandsCheck->setChecked(true);
+    auto* paramsCheck = new QCheckBox(tr("Arguments and parameters"), &dialog);
+    paramsCheck->setChecked(true);
+    auto* workDirCheck = new QCheckBox(tr("Working directories"), &dialog);
+    workDirCheck->setChecked(true);
+    auto* caseCheck = new QCheckBox(tr("Case sensitive"), &dialog);
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Find:"), findEdit);
+    form->addRow(tr("Replace with:"), replaceEdit);
+    form->addRow(iconsCheck);
+    form->addRow(commandsCheck);
+    form->addRow(paramsCheck);
+    form->addRow(workDirCheck);
+    form->addRow(caseCheck);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [findEdit, &dialog] {
+        if (findEdit->text().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Search & Replace"), tr("The Find text must not be empty."));
+            return;
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return 0;
+    }
+
+    const QString find = findEdit->text();
+    const QString replacement = replaceEdit->text();
+    const Qt::CaseSensitivity sensitivity = caseCheck->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    int replacements = 0;
+    const auto replaceIn = [&](QString& text, bool enabled) {
+        if (!enabled || text.isEmpty())
+        {
+            return;
+        }
+        int count = 0;
+        int from = 0;
+        while (true)
+        {
+            const int at = text.indexOf(find, from, sensitivity);
+            if (at < 0)
+            {
+                break;
+            }
+            ++count;
+            from = at + qMax(1, replacement.size());
+        }
+        if (count > 0)
+        {
+            text.replace(find, replacement, sensitivity);
+            replacements += count;
+        }
+    };
+    const std::function<void(QList<ToolbarButtonDef>&)> visit =
+        [&visit, &replaceIn, iconsCheck, commandsCheck, paramsCheck, workDirCheck](QList<ToolbarButtonDef>& buttons) {
+            for (ToolbarButtonDef& button : buttons)
+            {
+                replaceIn(button.iconPath, iconsCheck->isChecked());
+                if (button.type == ToolbarButtonType::Action)
+                {
+                    replaceIn(button.id, commandsCheck->isChecked());
+                }
+                else if (button.type == ToolbarButtonType::Program || button.type == ToolbarButtonType::Script)
+                {
+                    replaceIn(button.command, commandsCheck->isChecked());
+                }
+                for (QString& argument : button.arguments)
+                {
+                    replaceIn(argument, paramsCheck->isChecked());
+                }
+                for (QString& parameter : button.parameters)
+                {
+                    replaceIn(parameter, paramsCheck->isChecked());
+                }
+                replaceIn(button.workingDirectory, workDirCheck->isChecked());
+                visit(button.children);
+            }
+        };
+    visit(bar.buttons);
+    return replacements;
+}
+
 void ToolbarEditorDialog::addActionButton()
 {
     ToolbarButtonDef def;
@@ -1201,7 +1454,7 @@ void ToolbarEditorDialog::addSubmenuButton()
 {
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Submenu;
-    if (editSubmenuButton(this, def, m_knownActionIds)) {
+    if (editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories)) {
         insertButton(def);
     }
 }
@@ -1229,7 +1482,7 @@ void ToolbarEditorDialog::editSelectedButton()
         editScriptButton(this, def);
         break;
     case ToolbarButtonType::Submenu:
-        editSubmenuButton(this, def, m_knownActionIds);
+        editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories);
         break;
     case ToolbarButtonType::Separator:
         editSeparatorButton(this, def);
@@ -1275,6 +1528,47 @@ void ToolbarEditorDialog::duplicateSelectedButton()
     toolbar.buttons.insert(row + 1, copy);
     refreshButtonList();
     m_buttonList->setCurrentRow(row + 1);
+}
+
+void ToolbarEditorDialog::reorderButtonsFromList(int destRow)
+{
+    const int index = currentToolbarIndex();
+    if (index < 0 || index >= m_toolbars.size())
+    {
+        return;
+    }
+    ToolbarDef& toolbar = m_toolbars[index];
+    QList<int> order;
+    order.reserve(m_buttonList->count());
+    for (int row = 0; row < m_buttonList->count(); ++row)
+    {
+        const QListWidgetItem* item = m_buttonList->item(row);
+        if (item == nullptr)
+        {
+            return;
+        }
+        order.append(item->data(Qt::UserRole).toInt());
+    }
+    if (order.size() != toolbar.buttons.size())
+    {
+        return;
+    }
+    QList<ToolbarButtonDef> reordered;
+    reordered.reserve(order.size());
+    for (const int oldIndex : order)
+    {
+        if (oldIndex < 0 || oldIndex >= toolbar.buttons.size())
+        {
+            return;
+        }
+        reordered.append(toolbar.buttons.at(oldIndex));
+    }
+    toolbar.buttons = reordered;
+    refreshButtonList();
+    if (!toolbar.buttons.isEmpty())
+    {
+        m_buttonList->setCurrentRow(qBound(0, destRow, toolbar.buttons.size() - 1));
+    }
 }
 
 void ToolbarEditorDialog::moveSelectedButton(int direction)

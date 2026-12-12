@@ -3,6 +3,7 @@
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QDialog>
+#include <QHash>
 #include <QStringList>
 
 class QCheckBox;
@@ -26,16 +27,23 @@ class ToolbarEditorDialog final : public QDialog
     Q_OBJECT
 
 public:
-    explicit ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent = nullptr);
+    explicit ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent = nullptr,
+                                 const QHash<QString, QString>& actionCategories = {});
 
     // Shared per-button edit dialogs, also used by the Settings toolbars
     // page. Each returns true when accepted and updates def in place.
-    static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds);
+    static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds,
+                                 const QHash<QString, QString>& actionCategories = {});
     static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def);
     static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
-                                  const QStringList& knownActionIds = {});
+                                  const QStringList& knownActionIds = {},
+                                  const QHash<QString, QString>& actionCategories = {});
     static bool editSeparatorButton(QWidget* parent, ToolbarButtonDef& def);
     static bool editScriptButton(QWidget* parent, ToolbarButtonDef& def);
+
+    // Recursive find & replace over one toolbar's buttons (incl. submenu
+    // children). Returns the number of replacements made.
+    static int searchReplaceInToolbar(QWidget* parent, ToolbarDef& bar);
 
 signals:
     void changed();
@@ -58,11 +66,13 @@ private:
     void deleteSelectedButton();
     void duplicateSelectedButton();
     void moveSelectedButton(int direction);
+    void reorderButtonsFromList(int destRow);
     bool saveToFile();
     bool editActionDef(ToolbarButtonDef& def);
     bool editProgramDef(ToolbarButtonDef& def);
 
     QStringList m_knownActionIds;
+    QHash<QString, QString> m_knownActionCategories;
     QList<ToolbarDef> m_toolbars;
     int m_currentIndex = -1;
     bool m_loading = false;
