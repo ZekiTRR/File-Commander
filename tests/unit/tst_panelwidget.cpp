@@ -12,6 +12,7 @@
 #include "fcui/PanelWidget.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/MainWindow.h"
+#include "fcui/FileTags.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
@@ -102,6 +103,7 @@ private slots:
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
     void minimizeToTrayHidesInsteadOfClosing();
+    void fileTagsRoundtrip();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
     void folderSizeServiceToggle();
@@ -853,6 +855,45 @@ void PanelWidgetTest::minimizeToTrayHidesInsteadOfClosing()
     window.show();
     window.close();
     QCOMPARE(closedSpy.count(), 1);
+}
+
+void PanelWidgetTest::fileTagsRoundtrip()
+{
+    fc::Settings::instance().initialize();
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString pathA = temp.path() + QStringLiteral("/tagged-a.txt");
+    const QString pathB = temp.path() + QStringLiteral("/tagged-b.txt");
+    fc::FileTags::setTagsForPath(pathA, {});
+    fc::FileTags::setTagsForPath(pathB, {});
+
+    const QList<fc::TagDefinition> definitions = fc::FileTags::definitions();
+    QVERIFY(!definitions.isEmpty());
+    QVERIFY(std::any_of(definitions.cbegin(), definitions.cend(),
+                        [](const fc::TagDefinition& def) { return def.name == QStringLiteral("Important"); }));
+
+    // Toggle on for a mixed selection adds everywhere; toggling again
+    // (all present) removes everywhere.
+    fc::FileTags::toggleTag({pathA, pathB}, QStringLiteral("Important"));
+    QVERIFY(fc::FileTags::hasTag({pathA, pathB}, QStringLiteral("Important")));
+    QCOMPARE(fc::FileTags::tagsForPath(pathA), QStringList{QStringLiteral("Important")});
+    QVERIFY(fc::FileTags::colorForTag(QStringLiteral("Important")).isValid());
+    fc::FileTags::toggleTag({pathA, pathB}, QStringLiteral("Important"));
+    QVERIFY(!fc::FileTags::hasTag({pathA, pathB}, QStringLiteral("Important")));
+    QVERIFY(fc::FileTags::tagsForPath(pathA).isEmpty());
+
+    // Case-insensitive path keys and definition de-duplication.
+    fc::FileTags::setTagsForPath(pathA.toUpper(), {QStringLiteral("Work")});
+    QCOMPARE(fc::FileTags::tagsForPath(pathA), QStringList{QStringLiteral("Work")});
+    const int definitionCount = fc::FileTags::definitions().size();
+    const fc::TagDefinition created =
+        fc::FileTags::addDefinition(QStringLiteral("ZebraTag"), QColor(QStringLiteral("#123456")));
+    QCOMPARE(created.name, QStringLiteral("ZebraTag"));
+    QCOMPARE(fc::FileTags::addDefinition(QStringLiteral("zebratag"), QColor(QStringLiteral("#654321"))).color.name(),
+             QStringLiteral("#123456"));
+    QCOMPARE(fc::FileTags::definitions().size(), definitionCount + 1);
+
+    fc::FileTags::setTagsForPath(pathA, {});
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

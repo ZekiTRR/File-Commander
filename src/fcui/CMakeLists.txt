@@ -30,6 +30,7 @@ add_library(fcui STATIC
     include/fcui/FileCompareDialog.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
+    include/fcui/FileTags.h
     include/fcui/FileColorsDialog.h
     include/fcui/FilterDialog.h
     include/fcui/FindDialog.h
@@ -89,6 +90,7 @@ add_library(fcui STATIC
     src/CompareDialog.cpp
     src/FileCompareDialog.cpp
     src/FileTableModel.cpp
+    src/FileTags.cpp
     src/FileColorsDialog.cpp
     src/FilterDialog.cpp
     src/FileItemDelegate.cpp

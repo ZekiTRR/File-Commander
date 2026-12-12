@@ -30,6 +30,7 @@
 #include "fcui/IconService.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
+#include "fcui/FileTags.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/MultiRenameDialog.h"
 #include "fcui/OperationHistoryDialog.h"
@@ -72,7 +73,10 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QHBoxLayout>
+#include <QColorDialog>
 #include <QInputDialog>
+#include <QPainter>
+#include <QPixmap>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -413,6 +417,78 @@ void MainWindow::createOperationsDock()
     addDockWidget(Qt::LeftDockWidgetArea, quickAccessDock);
 }
 
+QMenu* MainWindow::buildFileTagsMenu(const QStringList& paths, int dataOffset)
+{
+    auto* menu = new QMenu(this);
+    const QList<TagDefinition> definitions = FileTags::definitions();
+    for (int i = 0; i < definitions.size(); ++i)
+    {
+        const TagDefinition& definition = definitions.at(i);
+        QAction* action = menu->addAction(definition.name);
+        action->setCheckable(true);
+        action->setChecked(FileTags::hasTag(paths, definition.name));
+        action->setData(dataOffset + i);
+        if (definition.color.isValid())
+        {
+            QPixmap pixmap(14, 14);
+            pixmap.fill(Qt::transparent);
+            QPainter painter(&pixmap);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setBrush(definition.color);
+            painter.setPen(Qt::NoPen);
+            painter.drawEllipse(QRectF(2, 2, 10, 10));
+            action->setIcon(QIcon(pixmap));
+        }
+    }
+    menu->addSeparator();
+    QAction* newTagAction = menu->addAction(tr("New Tag..."));
+    newTagAction->setData(dataOffset + definitions.size());
+    return menu;
+}
+
+void MainWindow::applyFileTagChoice(int index, const QStringList& paths, PanelWidget* panel)
+{
+    const QList<TagDefinition> definitions = FileTags::definitions();
+    if (index < 0 || index > definitions.size())
+    {
+        return;
+    }
+    QString tagName;
+    if (index == definitions.size())
+    {
+        const QString name = QInputDialog::getText(this, tr("New Tag"), tr("Tag name:")).trimmed();
+        if (name.isEmpty())
+        {
+            return;
+        }
+        const QColor color = QColorDialog::getColor(QColor(QStringLiteral("#8a8f98")), this, tr("Tag Color"));
+        if (!color.isValid())
+        {
+            return;
+        }
+        tagName = FileTags::addDefinition(name, color).name;
+    }
+    else
+    {
+        tagName = definitions.at(index).name;
+    }
+    FileTags::toggleTag(paths, tagName);
+    if (panel != nullptr)
+    {
+        panel->refresh();
+    }
+}
+
+void MainWindow::showFileTagsMenu(const QPoint& position, const QStringList& paths, PanelWidget* panel)
+{
+    QMenu* menu = buildFileTagsMenu(paths, 0);
+    if (QAction* picked = menu->exec(position); picked != nullptr && picked->data().isValid())
+    {
+        applyFileTagChoice(picked->data().toInt(), paths, panel);
+    }
+    delete menu;
+}
+
 void MainWindow::connectPanel(PanelWidget* panel)
 {
     panel->model()->setShowHidden(
@@ -451,6 +527,17 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 for (const ContextMenuCustomItem& item : matching)
                 {
                     shellItems.append(win::ShellContextMenuCustomItem{item.name, item.separatorBefore});
+                }
+                const bool tagsAvailable =
+                    !clickedPaths.isEmpty()
+                    && std::all_of(clickedPaths.cbegin(), clickedPaths.cend(), [](const QString& path) {
+                           return !win::isVfsPath(path)
+                                  && !path.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
+                       });
+                const int tagsPseudoIndex = tagsAvailable ? matching.size() : -1;
+                if (tagsAvailable)
+                {
+                    shellItems.append(win::ShellContextMenuCustomItem{tr("Tags..."), true});
                 }
                 const bool insertAtTop =
                     Settings::instance().value(QStringLiteral("contextMenu/customPosition"),
@@ -500,6 +587,13 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         addBuiltin("runas");
                         addBuiltin("shortcut");
                     }
+                    QMenu* tagsMenu = nullptr;
+                    if (tagsAvailable)
+                    {
+                        tagsMenu = buildFileTagsMenu(clickedPaths, -1);
+                        tagsMenu->setTitle(tr("Tags"));
+                        fallbackMenu.addMenu(tagsMenu);
+                    }
                     if (!matching.isEmpty() && !fallbackMenu.isEmpty())
                     {
                         fallbackMenu.addSeparator();
@@ -522,13 +616,32 @@ void MainWindow::connectPanel(PanelWidget* panel)
                             }
                         }
                     }
-                    if (QAction* picked = fallbackMenu.exec(globalPosition); picked != nullptr && picked->data().isValid())
+                    QAction* picked = fallbackMenu.exec(globalPosition);
+                    int pickedTagIndex = -1;
+                    if (picked != nullptr && picked->data().isValid())
                     {
-                        chosen = picked->data().toInt();
+                        const int pickedData = picked->data().toInt();
+                        if (pickedData < 0)
+                        {
+                            pickedTagIndex = -1 - pickedData;
+                        }
+                        else
+                        {
+                            chosen = pickedData;
+                        }
+                    }
+                    delete tagsMenu;
+                    if (pickedTagIndex >= 0)
+                    {
+                        applyFileTagChoice(pickedTagIndex, clickedPaths, panel);
                     }
                 }
 
-                if (chosen >= 0 && chosen < matching.size())
+                if (tagsAvailable && outcome.menuShown && chosen == tagsPseudoIndex)
+                {
+                    showFileTagsMenu(globalPosition, clickedPaths, panel);
+                }
+                else if (chosen >= 0 && chosen < matching.size())
                 {
                     const placeholders::Context ctx = placeholderContextForPanel(
                         panel, clickedPaths, clickedPaths.isEmpty() ? directoryPath : QString{});

@@ -14,6 +14,7 @@ class QBoxLayout;
 class QDockWidget;
 class QIcon;
 class QLineEdit;
+class QMenu;
 class QListWidget;
 class QSplitter;
 class QSystemTrayIcon;
@@ -166,6 +167,9 @@ private:
                                                                   const QString& cursorOverride = {}) const;
     void saveSmartWorkspace();
     void updateTrayIcon();
+    [[nodiscard]] QMenu* buildFileTagsMenu(const QStringList& paths, int dataOffset);
+    void showFileTagsMenu(const QPoint& position, const QStringList& paths, PanelWidget* panel);
+    void applyFileTagChoice(int index, const QStringList& paths, PanelWidget* panel);
     void updateCutMarks();
 
     IconService* m_icons = nullptr;

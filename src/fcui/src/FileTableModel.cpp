@@ -6,6 +6,7 @@
 #include "fccore/TimeUtils.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/EntryInfoService.h"
+#include "fcui/FileTags.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -767,10 +768,17 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
     case Qt::DisplayRole:
         switch (index.column())
         {
-        case NameColumn:
-            // Zero-copy: wraps the arena pointer in a QString without allocating.
-            // The returned string is valid while this model keeps the snapshot alive.
-            return QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
+        case NameColumn: {
+            // Zero-copy for untagged rows: wraps the arena pointer without
+            // allocating. Tagged rows append their tag names in brackets.
+            QString nameText = QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
+            const QStringList tags = FileTags::tagsForPath(joinPath(m_directory, nameText));
+            if (!tags.isEmpty())
+            {
+                nameText += QStringLiteral(" [") + tags.join(QStringLiteral(", ")) + u']';
+            }
+            return nameText;
+        }
         case SizeColumn:
         {
             if (!entry.isDirectory())
@@ -857,6 +865,14 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             if (rule.pattern.match(nameText).hasMatch())
             {
                 return rule.brush;
+            }
+        }
+        const QStringList tags = FileTags::tagsForPath(joinPath(m_directory, nameText));
+        if (!tags.isEmpty())
+        {
+            if (const QColor tagColor = FileTags::colorForTag(tags.constFirst()); tagColor.isValid())
+            {
+                return QBrush(tagColor);
             }
         }
         return {};
