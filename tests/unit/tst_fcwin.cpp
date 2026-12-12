@@ -1,4 +1,5 @@
 #include "fcwin/ClipboardFiles.h"
+#include "fcwin/DirectoryChangeWatcher.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/IconLibrary.h"
@@ -20,6 +21,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -84,6 +86,7 @@ private slots:
     void fileSecurityInfoTempFile();
     void registryProviderRoundtrip();
     void iconLibraryFormats();
+    void directoryWatcherReportsChanges();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -644,6 +647,30 @@ void FcwinTest::iconLibraryFormats()
 
     QVERIFY(!fc::win::isIconLibraryFile(QStringLiteral("notes.txt")));
     QCOMPARE(fc::win::iconLibraryCount(temp.path() + QStringLiteral("/missing.png")), 0);
+}
+
+void FcwinTest::directoryWatcherReportsChanges()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString subDir = temp.path() + QStringLiteral("/sub");
+    QVERIFY(QDir().mkpath(subDir));
+
+    fc::win::DirectoryChangeWatcher watcher;
+    QVERIFY(!watcher.startWatching(temp.path() + QStringLiteral("/missing")));
+    QVERIFY(watcher.startWatching(temp.path()));
+    QVERIFY(watcher.isWatching());
+    QVERIFY(samePath(watcher.watchedPath(), temp.path()));
+
+    QSignalSpy spy(&watcher, &fc::win::DirectoryChangeWatcher::changesDetected);
+    QVERIFY(spy.isValid());
+
+    const QString created = createTempFile(subDir, QStringLiteral("created.txt"));
+    QVERIFY(!created.isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 10000);
+
+    watcher.stopWatching();
+    QVERIFY(!watcher.isWatching());
 }
 
 QTEST_MAIN(FcwinTest)

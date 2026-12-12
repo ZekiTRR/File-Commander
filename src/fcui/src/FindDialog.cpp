@@ -5,6 +5,7 @@
 #include "fccore/TimeUtils.h"
 #include "fcsearch/SearchEngine.h"
 #include "fcsearch/SearchQuery.h"
+#include "fcwin/DirectoryChangeWatcher.h"
 
 #include <QAbstractTableModel>
 #include <QCheckBox>
@@ -653,17 +654,51 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
 
     m_engine = new SearchEngine(this);
     m_index = new FileIndex(this);
+    m_dirWatcher = new win::DirectoryChangeWatcher(this);
+    connect(m_dirWatcher, &win::DirectoryChangeWatcher::changesDetected, this, [this](const QString&) {
+        if (m_closing)
+        {
+            return;
+        }
+        if (m_index->isBusy())
+        {
+            m_indexDirtyWhileBusy = true; // retry once the current update ends
+            return;
+        }
+        m_indexStatusLabel->setText(tr("Folder changed - updating index..."));
+        m_index->updateAsync();
+    });
     connect(m_index, &FileIndex::rebuildFinished, this, [this](int entryCount, bool success) {
         m_buildIndexButton->setEnabled(true);
         m_updateIndexButton->setEnabled(true);
         m_indexStatusLabel->setText(success ? tr("Index built: %1 files").arg(entryCount)
                                             : tr("Index build failed"));
+        if (success)
+        {
+            // Keep the fresh index live while the dialog stays open.
+            m_dirWatcher->startWatching(m_index->rootPath());
+            if (m_indexDirtyWhileBusy)
+            {
+                m_indexDirtyWhileBusy = false;
+                m_index->updateAsync();
+            }
+        }
     });
     connect(m_index, &FileIndex::updateFinished, this, [this](int changedCount, bool success) {
         m_buildIndexButton->setEnabled(true);
         m_updateIndexButton->setEnabled(true);
         m_indexStatusLabel->setText(success ? tr("Index updated: %1 changes").arg(changedCount)
                                             : tr("Index update failed"));
+        if (success && (!m_dirWatcher->isWatching() || m_dirWatcher->watchedPath() != m_index->rootPath()))
+        {
+            m_dirWatcher->startWatching(m_index->rootPath());
+        }
+        if (success && m_indexDirtyWhileBusy && !m_closing)
+        {
+            m_indexDirtyWhileBusy = false;
+            m_indexStatusLabel->setText(tr("Folder changed - updating index..."));
+            m_index->updateAsync();
+        }
     });
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QLatin1String(settingsKey::behaviorIndexFiles))
@@ -838,6 +873,10 @@ void FindDialog::applyIndexAvailability()
     m_updateIndexButton->setEnabled(enabled);
     if (!enabled)
     {
+        if (m_dirWatcher != nullptr)
+        {
+            m_dirWatcher->stopWatching();
+        }
         m_indexStatusLabel->setText(tr("Indexing disabled in Tools settings"));
     }
     else if (m_indexStatusLabel->text() == tr("Indexing disabled in Tools settings"))

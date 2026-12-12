@@ -23,6 +23,10 @@ namespace fc {
 
 class SearchEngine;
 
+namespace win {
+class DirectoryChangeWatcher;
+} // namespace win
+
 // Search form plus a live results table. The dialog owns its SearchEngine;
 // closing it cancels the running search and later results are ignored.
 class FindDialog final : public QDialog
@@ -97,6 +101,8 @@ private:
     QPushButton* m_updateIndexButton = nullptr;
     QLabel* m_indexStatusLabel = nullptr;
     FileIndex* m_index = nullptr;
+    win::DirectoryChangeWatcher* m_dirWatcher = nullptr;
+    bool m_indexDirtyWhileBusy = false;
     QFutureWatcher<QList<IndexedMatch>>* m_indexWatcher = nullptr;
     quint64 m_indexSearchToken = 0;
     QList<QPair<QString, SearchQuery>> m_savedQueries;
