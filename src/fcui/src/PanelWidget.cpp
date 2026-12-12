@@ -1864,6 +1864,11 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     {
         return;
     }
+    if (property("fcTabLocked").toBool())
+    {
+        m_statusLabel->setText(tr("Tab is locked"));
+        return; // locked tab: navigation is blocked until unlocked
+    }
     // Snapshot history so a failed load can roll the navigation back
     // instead of leaving the panel aimed at a folder that never opened.
     m_navPreviousHistory = m_history;

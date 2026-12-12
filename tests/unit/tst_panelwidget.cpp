@@ -94,6 +94,7 @@ private slots:
     void sideButtonsNavigateHistory();
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
+    void tabPinAndLock();
     void viewerOpensImageInImageMode();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
@@ -772,6 +773,50 @@ void PanelWidgetTest::hexEditorRejectsOversizedFile()
     editor.loadFile(smallPath);
     QCOMPARE(editor.data(), QByteArray("AB"));
     QVERIFY(editor.lastError().isEmpty());
+}
+
+void PanelWidgetTest::tabPinAndLock()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons);
+    tabs.resize(800, 500);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+
+    tabs.addTab(dirA);
+    tabs.addTab(dirB);
+    QVERIFY(QTest::qWaitFor([&tabs, &dirB] {
+        return tabs.currentPanel() != nullptr && tabs.currentPanel()->currentPath() == QDir::cleanPath(dirB);
+    }, 5000));
+    const int count = tabs.tabCount();
+    QVERIFY(count >= 2);
+    const int pinnedIndex = tabs.currentIndex();
+
+    // Pinned tabs refuse to close.
+    tabs.setTabPinned(pinnedIndex, true);
+    QVERIFY(tabs.isTabPinned(pinnedIndex));
+    tabs.closeTab(pinnedIndex);
+    QCOMPARE(tabs.tabCount(), count);
+
+    // Locked tabs refuse navigation (via PanelTabs and directly), then
+    // navigate normally again after unlocking.
+    tabs.setTabLocked(pinnedIndex, true);
+    QVERIFY(tabs.isTabLocked(pinnedIndex));
+    tabs.navigateTo(dirA);
+    QCOMPARE(tabs.currentPanel()->currentPath(), QDir::cleanPath(dirB));
+    tabs.setTabLocked(pinnedIndex, false);
+    tabs.navigateTo(dirA);
+    QVERIFY(QTest::qWaitFor([&tabs, &dirA] {
+        return tabs.currentPanel() != nullptr && tabs.currentPanel()->currentPath() == QDir::cleanPath(dirA);
+    }, 5000));
+    QVERIFY(tabs.isTabPinned(pinnedIndex));
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

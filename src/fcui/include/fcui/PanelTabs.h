@@ -37,6 +37,13 @@ public:
 
     void closeTab(int index);
 
+    // Pinning protects a tab from closing; locking blocks navigation in
+    // its panel until unlocked. Both are shown as tab icons.
+    void setTabPinned(int index, bool pinned);
+    void setTabLocked(int index, bool locked);
+    [[nodiscard]] bool isTabPinned(int index) const;
+    [[nodiscard]] bool isTabLocked(int index) const;
+
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);
     void removeTabByPath(const QString& path);

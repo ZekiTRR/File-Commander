@@ -11,6 +11,8 @@
 #include <QFileInfo>
 #include <QEvent>
 #include <QMimeData>
+#include <QContextMenuEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPen>
@@ -39,6 +41,46 @@ QSet<PanelTabs*>& livePanels()
 {
     static QSet<PanelTabs*> panels;
     return panels;
+}
+
+bool panelProp(const PanelWidget* panel, const char* name)
+{
+    return panel != nullptr && panel->property(name).toBool();
+}
+
+QIcon makePinIcon()
+{
+    static const QIcon icon = [] {
+        QPixmap pixmap(16, 16);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QColor color = QGuiApplication::palette().windowText().color();
+        painter.setPen(QPen(color, 2));
+        painter.drawEllipse(QRectF(5, 1, 6, 6));
+        painter.drawLine(QPointF(8, 7), QPointF(8, 14));
+        painter.drawLine(QPointF(4, 10), QPointF(12, 10));
+        return QIcon(pixmap);
+    }();
+    return icon;
+}
+
+QIcon makeLockIcon()
+{
+    static const QIcon icon = [] {
+        QPixmap pixmap(16, 16);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QColor color = QGuiApplication::palette().windowText().color();
+        painter.setPen(QPen(color, 2));
+        painter.drawArc(QRectF(4.5, 1.5, 7, 7), 0, 180 * 16);
+        painter.drawRect(QRectF(3, 8, 10, 6));
+        painter.setBrush(color);
+        painter.drawEllipse(QRectF(7, 10, 2, 2));
+        return QIcon(pixmap);
+    }();
+    return icon;
 }
 
 class TabHost final : public QTabWidget
@@ -84,6 +126,39 @@ protected:
             const QString path = m_owner->currentPanel() != nullptr ? m_owner->currentPanel()->currentPath()
                                                                     : QDir::homePath();
             m_owner->addTab(path);
+        }
+        event->accept();
+    }
+
+    void contextMenuEvent(QContextMenuEvent* event) override
+    {
+        const int index = tabAt(event->pos());
+        if (index < 0)
+        {
+            QTabBar::contextMenuEvent(event);
+            return;
+        }
+        QMenu menu(this);
+        auto* pinAction = menu.addAction(tr("Pin Tab"));
+        pinAction->setCheckable(true);
+        pinAction->setChecked(m_owner->isTabPinned(index));
+        auto* lockAction = menu.addAction(tr("Lock Tab (prevent navigation)"));
+        lockAction->setCheckable(true);
+        lockAction->setChecked(m_owner->isTabLocked(index));
+        menu.addSeparator();
+        auto* closeAction = menu.addAction(tr("Close Tab"));
+        QAction* chosen = menu.exec(event->globalPos());
+        if (chosen == pinAction)
+        {
+            m_owner->setTabPinned(index, pinAction->isChecked());
+        }
+        else if (chosen == lockAction)
+        {
+            m_owner->setTabLocked(index, lockAction->isChecked());
+        }
+        else if (chosen == closeAction)
+        {
+            m_owner->closeTab(index);
         }
         event->accept();
     }
@@ -447,11 +522,51 @@ void PanelTabs::refreshAll()
     }
 }
 
+void PanelTabs::setTabPinned(int index, bool pinned)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget != nullptr)
+    {
+        widget->setProperty("fcTabPinned", pinned);
+        updateTabTitle(static_cast<PanelWidget*>(widget));
+    }
+}
+
+void PanelTabs::setTabLocked(int index, bool locked)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget != nullptr)
+    {
+        widget->setProperty("fcTabLocked", locked);
+        updateTabTitle(static_cast<PanelWidget*>(widget));
+    }
+}
+
+bool PanelTabs::isTabPinned(int index) const
+{
+    PanelWidget* panel = (index >= 0 && index < m_tabs->count())
+                             ? static_cast<PanelWidget*>(m_tabs->widget(index))
+                             : nullptr;
+    return panelProp(panel, "fcTabPinned");
+}
+
+bool PanelTabs::isTabLocked(int index) const
+{
+    PanelWidget* panel = (index >= 0 && index < m_tabs->count())
+                             ? static_cast<PanelWidget*>(m_tabs->widget(index))
+                             : nullptr;
+    return panelProp(panel, "fcTabLocked");
+}
+
 void PanelTabs::closeTab(int index)
 {
     if (m_tabs->count() <= 1 || index < 0)
     {
         return; // always keep one tab
+    }
+    if (isTabPinned(index))
+    {
+        return; // pinned tabs survive closing (unlock by unpinning first)
     }
     QWidget* widget = m_tabs->widget(index);
     m_tabs->removeTab(index);
@@ -473,6 +588,9 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     }
     m_tabs->setTabText(index, title);
     m_tabs->setTabToolTip(index, QDir::toNativeSeparators(path));
+    m_tabs->setTabIcon(index, panelProp(panel, "fcTabLocked") ? makeLockIcon()
+                                : panelProp(panel, "fcTabPinned") ? makePinIcon()
+                                                                   : QIcon());
 }
 
 } // namespace fc
