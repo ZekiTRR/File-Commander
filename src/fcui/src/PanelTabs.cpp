@@ -402,6 +402,7 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     newTabButton->setFixedSize(28, 28);
     newTabButton->setAutoRaise(false);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
+    newTabButton->setAccessibleName(tr("New Tab"));
     connect(newTabButton, &QToolButton::clicked, this, [this] {
         const QString path = currentPanel() != nullptr ? currentPanel()->currentPath() : QDir::homePath();
         addTab(path);
@@ -414,6 +415,8 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         }
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &PanelTabs::closeTab);
+    // Per-tab close buttons are named in updateTabTitle() (tabLayoutChange
+    // is a protected signal, unreachable from here).
 
     // Reserve a 34px column at the right edge for the "+" button, which
     // positionNewTabButton() centers vertically on the tab bar.
@@ -833,6 +836,10 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
         title = QDir::toNativeSeparators(path);
     }
     m_tabs->setTabText(index, title);
+    if (QWidget* closeButton = m_tabs->tabBar()->tabButton(index, QTabBar::RightSide))
+    {
+        closeButton->setAccessibleName(tr("Close tab %1").arg(title));
+    }
     m_tabs->setTabToolTip(index, QDir::toNativeSeparators(path));
     m_tabs->setTabIcon(index, panelProp(panel, "fcTabLocked") ? makeLockIcon()
                                 : panelProp(panel, "fcTabPinned") ? makePinIcon()

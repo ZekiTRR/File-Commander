@@ -128,6 +128,7 @@ private slots:
     void toolbarRelativePathsResolve();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
+    void accessibilityNamesPresent();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -1751,6 +1752,82 @@ void PanelWidgetTest::luaScriptEngineBasic()
     error.clear();
     QVERIFY(!fc::lua::executeScript(badPath, {}, context, &error));
     QVERIFY(error.contains(QStringLiteral("boom")));
+}
+
+void PanelWidgetTest::accessibilityNamesPresent()
+{
+    fc::IconService icons;
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    const auto findByToolTip = [&panel](const QString& needle) {
+        for (QToolButton* button : panel.findChildren<QToolButton*>())
+        {
+            // Only buttons created by PanelWidget itself (direct children),
+            // not any nested widget's controls.
+            if (button->parentWidget() == &panel && button->toolTip().contains(needle))
+            {
+                return button;
+            }
+        }
+        return static_cast<QToolButton*>(nullptr);
+    };
+
+    // The side navigation buttons are icon-only and tooltip-only, so each
+    // must carry an accessible name (the tooltip minus its shortcut hint).
+    const QStringList sideButtons = {QStringLiteral("Back"), QStringLiteral("Forward"),
+                                     QStringLiteral("Up"), QStringLiteral("Refresh"),
+                                     QStringLiteral("Directory Tree"), QStringLiteral("Bookmarks"),
+                                     QStringLiteral("Filter")};
+    for (const QString& needle : sideButtons)
+    {
+        QToolButton* button = findByToolTip(needle);
+        QVERIFY2(button != nullptr, qPrintable(QStringLiteral("no tool button with tooltip containing %1").arg(needle)));
+        QVERIFY2(!button->accessibleName().trimmed().isEmpty(),
+                 qPrintable(QStringLiteral("%1 button has no accessible name").arg(needle)));
+    }
+
+    // Every text-less tool button in the panel must be named for assistive
+    // technology, and so must the drive/view-mode combos.
+    for (QToolButton* button : panel.findChildren<QToolButton*>())
+    {
+        if (button->parentWidget() == &panel && button->text().isEmpty())
+        {
+            QVERIFY2(!button->accessibleName().trimmed().isEmpty(),
+                     qPrintable(QStringLiteral("unnamed icon-only button: %1").arg(button->toolTip())));
+        }
+    }
+    const QList<QComboBox*> combos = panel.findChildren<QComboBox*>();
+    QVERIFY(!combos.isEmpty());
+    for (QComboBox* combo : combos)
+    {
+        if (combo->parentWidget() == &panel)
+        {
+            QVERIFY2(!combo->accessibleName().trimmed().isEmpty(), "panel combo without accessible name");
+        }
+    }
+
+    // The PanelTabs "+" button is icon-only too.
+    fc::PanelTabs tabs(&icons);
+    tabs.resize(800, 500);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+    tabs.addTab(QDir::tempPath());
+
+    QToolButton* newTabButton = nullptr;
+    for (QToolButton* button : tabs.findChildren<QToolButton*>())
+    {
+        if (button->parentWidget() == &tabs && button->toolTip().contains(QStringLiteral("New Tab")))
+        {
+            newTabButton = button;
+            break;
+        }
+    }
+    QVERIFY(newTabButton != nullptr);
+    QVERIFY(!newTabButton->accessibleName().trimmed().isEmpty());
 }
 
 QTEST_MAIN(PanelWidgetTest)

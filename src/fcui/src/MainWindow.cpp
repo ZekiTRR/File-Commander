@@ -75,6 +75,7 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHash>
+#include <QHeaderView>
 #include <QHBoxLayout>
 #include <QColorDialog>
 #include <QInputDialog>
@@ -99,6 +100,7 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QShortcut>
 #include <QWheelEvent>
 #include <QScreen>
 #include <QSplitter>
@@ -106,6 +108,7 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QSystemTrayIcon>
+#include <QTableWidget>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -287,6 +290,8 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     centralLayout->addWidget(m_outerSplitter, 1);
     m_commandLineEdit = new QLineEdit(central);
     m_commandLineEdit->setPlaceholderText(tr("Command line (runs in the active panel folder; cd <path> navigates)"));
+    m_commandLineEdit->setToolTip(tr("Command line (Ctrl+K)"));
+    m_commandLineEdit->setAccessibleName(tr("Command line"));
     m_commandLineEdit->setVisible(Settings::instance().value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     connect(m_commandLineEdit, &QLineEdit::returnPressed, this, &MainWindow::runPanelCommand);
     m_commandLineEdit->installEventFilter(this);
@@ -391,9 +396,13 @@ void MainWindow::createOperationsDock()
     auto* stagingWidget = new QWidget(stagingDock);
     m_stagingList = new QListWidget(stagingWidget);
     auto* addButton = new QPushButton(tr("Add Selection"), stagingWidget);
+    addButton->setAccessibleName(tr("Add Selection"));
     auto* copyButton = new QPushButton(tr("Copy to Other Panel"), stagingWidget);
+    copyButton->setAccessibleName(tr("Copy to Other Panel"));
     auto* moveButton = new QPushButton(tr("Move to Other Panel"), stagingWidget);
+    moveButton->setAccessibleName(tr("Move to Other Panel"));
     auto* clearButton = new QPushButton(tr("Clear"), stagingWidget);
+    clearButton->setAccessibleName(tr("Clear"));
     connect(addButton, &QPushButton::clicked, this, &MainWindow::addSelectionToStaging);
     connect(copyButton, &QPushButton::clicked, this, [this] { copyStagedToOtherPanel(false); });
     connect(moveButton, &QPushButton::clicked, this, [this] { copyStagedToOtherPanel(true); });
@@ -813,6 +822,32 @@ void MainWindow::switchPanel(PanelWidget* from)
     }
 }
 
+void MainWindow::cyclePanelFocus(int direction)
+{
+    QList<PanelTabs*> visiblePanes;
+    for (int index = 0; index < m_paneCount; ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane != nullptr && !pane->isHidden() && pane->currentPanel() != nullptr)
+        {
+            visiblePanes.append(pane);
+        }
+    }
+    if (visiblePanes.size() < 2)
+    {
+        return;
+    }
+    int current = visiblePanes.indexOf(m_activeTabs);
+    if (current < 0 && m_activePanel != nullptr)
+    {
+        current = visiblePanes.indexOf(tabsForPanel(m_activePanel.data()));
+    }
+    const int next =
+        current < 0 ? 0 : static_cast<int>((current + direction) % visiblePanes.size());
+    const int target = next < 0 ? next + visiblePanes.size() : next;
+    visiblePanes.at(target)->currentPanel()->focusView();
+}
+
 void MainWindow::updateWindowTitle()
 {
     const QString path = m_activePanel ? m_activePanel->currentPath() : QString();
@@ -900,6 +935,7 @@ void MainWindow::copyToMultipleTargets()
         list->addItem(QDir::toNativeSeparators(target->currentPath()));
     }
     auto* addButton = new QPushButton(tr("Add..."), &dialog);
+    addButton->setAccessibleName(tr("Add target folder"));
     connect(addButton, &QPushButton::clicked, &dialog, [&dialog, list] {
         const QString start = list->count() > 0 ? list->item(list->count() - 1)->text() : QDir::homePath();
         const QString chosen = QFileDialog::getExistingDirectory(&dialog, tr("Choose Target Folder"), start);
@@ -917,8 +953,13 @@ void MainWindow::copyToMultipleTargets()
         }
     });
     auto* removeButton = new QPushButton(tr("Remove"), &dialog);
+    removeButton->setAccessibleName(tr("Remove target folder"));
     connect(removeButton, &QPushButton::clicked, list, [list] { delete list->currentItem(); });
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    for (QAbstractButton* button : buttons->buttons())
+    {
+        button->setAccessibleName(button->text().remove(u'&'));
+    }
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* buttonRow = new QHBoxLayout();
@@ -2199,6 +2240,7 @@ void MainWindow::replaceInArchiveSelected()
     dialog->resize(480, 160);
     auto* statusLabel = new QLabel(tr("Repacking %1...").arg(QDir::toNativeSeparators(location.archiveFile)), dialog);
     auto* closeButton = new QPushButton(tr("Close"), dialog);
+    closeButton->setAccessibleName(tr("Close"));
     closeButton->setEnabled(false);
     connect(closeButton, &QPushButton::clicked, dialog, &QDialog::close);
     auto* layout = new QVBoxLayout(dialog);
@@ -2310,7 +2352,7 @@ QHash<QString, QString> toolbarActionCategories()
         }
     };
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
-                      "orientation", "fourPanes"});
+                      "orientation", "fourPanes", "focusCommandLine"});
     add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
                             "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive", "export",
                             "wipe", "split", "combine"});
@@ -2322,7 +2364,7 @@ QHash<QString, QString> toolbarActionCategories()
                   "diskTools", "folderIntelligence", "sync", "gitHistory", "gitPull", "gitPush", "perfMonitor", "treeExport",
                   "compareFiles", "locking", "streams", "commandPalette", "terminal"});
     add("Configuration", {"settings", "profiles", "customizeToolbars", "indexFiles", "folderSizes"});
-    add("Window", {"quit", "newWindow", "about"});
+    add("Window", {"quit", "newWindow", "about", "keyboardShortcuts"});
     add("User", {"userMenu", "addToCollection", "saveWorkspace", "undo", "redo", "history", "attributes", "runas",
                  "shortcut", "createSymlink", "createJunction", "createHardLink", "openWith", "properties"});
     return categories;
@@ -2418,6 +2460,7 @@ void MainWindow::runGitCommand(const QStringList& arguments, const QString& titl
     outputEdit->setReadOnly(true);
     outputEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     auto* closeButton = new QPushButton(tr("Close"), dialog);
+    closeButton->setAccessibleName(tr("Close"));
     closeButton->setEnabled(false);
     connect(closeButton, &QPushButton::clicked, dialog, &QDialog::close);
     auto* layout = new QVBoxLayout(dialog);
@@ -3398,12 +3441,15 @@ void MainWindow::createViewMenu()
 
     auto* zoomInAction = new QAction(tr("Zoom In"), this);
     zoomInAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Plus), QKeySequence(Qt::CTRL | Qt::Key_Equal)});
+    zoomInAction->setToolTip(tr("Zoom In (Ctrl++)"));
     connect(zoomInAction, &QAction::triggered, this, &MainWindow::zoomIn);
     auto* zoomOutAction = new QAction(tr("Zoom Out"), this);
     zoomOutAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Minus), QKeySequence(Qt::CTRL | Qt::Key_Underscore)});
+    zoomOutAction->setToolTip(tr("Zoom Out (Ctrl+-)"));
     connect(zoomOutAction, &QAction::triggered, this, &MainWindow::zoomOut);
     auto* zoomResetAction = new QAction(tr("Reset Zoom"), this);
     zoomResetAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    zoomResetAction->setToolTip(tr("Reset Zoom (Ctrl+0)"));
     connect(zoomResetAction, &QAction::triggered, this, &MainWindow::zoomReset);
 
     registerToolbarAction(QStringLiteral("fullScreen"), fullScreenAction);
@@ -3712,6 +3758,8 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
     }
     static const QHash<QString, QStyle::StandardPixmap> standardIcons = {
         {QStringLiteral("address"), QStyle::SP_DialogOpenButton},
+        {QStringLiteral("focusCommandLine"), QStyle::SP_ComputerIcon},
+        {QStringLiteral("keyboardShortcuts"), QStyle::SP_DialogHelpButton},
         {QStringLiteral("orientation"), QStyle::SP_FileDialogDetailedView},
         {QStringLiteral("fourPanes"), QStyle::SP_FileDialogListView},
         {QStringLiteral("addToCollection"), QStyle::SP_DialogSaveButton},
@@ -3877,6 +3925,23 @@ void MainWindow::createActions()
         }
     });
 
+    auto* focusCommandLineAction = new QAction(tr("Focus Command Line"), this);
+    focusCommandLineAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
+    focusCommandLineAction->setToolTip(tr("Focus Command Line (Ctrl+K)"));
+    connect(focusCommandLineAction, &QAction::triggered, this, [this] {
+        if (m_commandLineEdit != nullptr && m_commandLineEdit->isVisible())
+        {
+            m_commandLineEdit->setFocus(Qt::ShortcutFocusReason);
+        }
+    });
+
+    // F6 stays bound to Move below (Total Commander convention); panel
+    // focus cycles with Tab (in the panel views) and Shift+F6 (previous
+    // pane, wrapping across every visible pane).
+    auto* previousPanelShortcut = new QShortcut(QKeySequence(QStringLiteral("Shift+F6")), this);
+    previousPanelShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(previousPanelShortcut, &QShortcut::activated, this, [this] { cyclePanelFocus(-1); });
+
     auto* orientationAction = new QAction(tr("Toggle Panel Arrangement"), this);
     orientationAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")));
     connect(orientationAction, &QAction::triggered, this, &MainWindow::toggleSplitOrientation);
@@ -3906,6 +3971,7 @@ void MainWindow::createActions()
 
     auto* toggleViewerAction = new QAction(tr("Toggle Viewer"), this);
     toggleViewerAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
+    toggleViewerAction->setToolTip(tr("Toggle Viewer (Ctrl+Q)"));
     connect(toggleViewerAction, &QAction::triggered, this, &MainWindow::toggleViewer);
 
     auto* driveLeftAction = new QAction(tr("Select Drive (Left Panel)"), this);
@@ -4179,6 +4245,9 @@ void MainWindow::createActions()
                            tr("FileCommander 0.1.0\nA fast native Windows file manager."));
     });
 
+    auto* keyboardShortcutsAction = new QAction(tr("Keyboard Shortcuts"), this);
+    connect(keyboardShortcutsAction, &QAction::triggered, this, &MainWindow::showKeyboardShortcuts);
+
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
     fileMenu->addAction(undoAction);
     fileMenu->addAction(redoAction);
@@ -4318,6 +4387,7 @@ void MainWindow::createActions()
     navigationMenu->addAction(m_fourPanesAction);
 
     QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
+    helpMenu->addAction(keyboardShortcutsAction);
     helpMenu->addAction(aboutAction);
 
     QMenu* workspacesMenu = menuBar()->addMenu(tr("&Workspaces"));
@@ -4362,6 +4432,7 @@ void MainWindow::createActions()
     // Every other MainWindow action is also available on toolbars (the
     // Settings "Action Icons" section and the toolbar editors list them).
     registerToolbarAction(QStringLiteral("address"), addressAction);
+    registerToolbarAction(QStringLiteral("focusCommandLine"), focusCommandLineAction);
     registerToolbarAction(QStringLiteral("orientation"), orientationAction);
     registerToolbarAction(QStringLiteral("fourPanes"), m_fourPanesAction);
     registerToolbarAction(QStringLiteral("addToCollection"), addToCollectionAction);
@@ -4420,6 +4491,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("newWindow"), newWindowAction);
     registerToolbarAction(QStringLiteral("profiles"), profilesAction);
     registerToolbarAction(QStringLiteral("about"), aboutAction);
+    registerToolbarAction(QStringLiteral("keyboardShortcuts"), keyboardShortcutsAction);
     registerToolbarAction(QStringLiteral("indexFiles"), indexFilesAction);
     registerToolbarAction(QStringLiteral("folderSizes"), folderSizesAction);
     registerToolbarAction(QStringLiteral("saveWorkspace"), saveWorkspaceAction);
@@ -4545,6 +4617,69 @@ void MainWindow::createActions()
 
     rebuildToolbar();
     createViewMenu();
+}
+
+void MainWindow::showKeyboardShortcuts()
+{
+    // Data-driven list of the default bindings actually defined in code
+    // (MainWindow actions, PanelWidget/PanelTabs shortcuts, and the
+    // viewer-local Ctrl+S). A few bindings can be remapped in Settings.
+    const QList<std::pair<QString, QString>> shortcuts = {
+        {QStringLiteral("F3"), tr("View selected file")},
+        {QStringLiteral("F5"), tr("Copy to other panel")},
+        {QStringLiteral("F6"), tr("Move to other panel")},
+        {QStringLiteral("F7"), tr("New folder")},
+        {QStringLiteral("F8 / Delete"), tr("Delete to Recycle Bin")},
+        {QStringLiteral("F2"), tr("Rename")},
+        {QStringLiteral("Shift+F4"), tr("New file")},
+        {QStringLiteral("F9"), tr("User menu")},
+        {QStringLiteral("Tab"), tr("Switch panel focus")},
+        {QStringLiteral("Shift+F6"), tr("Cycle panel focus (previous pane)")},
+        {QStringLiteral("Ctrl+Tab"), tr("Next tab in panel")},
+        {QStringLiteral("Ctrl+1..9"), tr("Select tab 1-9 in panel")},
+        {QStringLiteral("Ctrl+T"), tr("New tab")},
+        {QStringLiteral("Ctrl+W"), tr("Close tab")},
+        {QStringLiteral("Ctrl+Q"), tr("Toggle viewer (quick view)")},
+        {QStringLiteral("Ctrl+B"), tr("Flat view")},
+        {QStringLiteral("Ctrl+Shift+T"), tr("Directory tree")},
+        {QStringLiteral("Space"), tr("Preview current item in panel view")},
+        {QStringLiteral("Alt+D / Ctrl+L"), tr("Focus address bar")},
+        {QStringLiteral("Ctrl+K"), tr("Focus command line")},
+        {QStringLiteral("Ctrl+Alt+T"), tr("Open terminal here")},
+        {QStringLiteral("Ctrl+S"), tr("Save (in viewer/editor only)")},
+    };
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Keyboard Shortcuts"));
+    dialog.resize(520, 420);
+
+    auto* table = new QTableWidget(shortcuts.size(), 2, &dialog);
+    table->setHorizontalHeaderLabels({tr("Shortcut"), tr("Action")});
+    table->setAccessibleName(tr("Keyboard shortcuts list"));
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    for (int row = 0; row < shortcuts.size(); ++row)
+    {
+        table->setItem(row, 0, new QTableWidgetItem(shortcuts.at(row).first));
+        table->setItem(row, 1, new QTableWidgetItem(shortcuts.at(row).second));
+    }
+
+    auto* note = new QLabel(tr("Default bindings; some can be remapped in Settings."), &dialog);
+    note->setWordWrap(true);
+
+    auto* closeButton = new QPushButton(tr("Close"), &dialog);
+    closeButton->setAccessibleName(tr("Close"));
+    connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::accept);
+
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(table, 1);
+    layout->addWidget(note);
+    layout->addWidget(closeButton);
+
+    dialog.exec();
 }
 
 void MainWindow::applyHotkeys()

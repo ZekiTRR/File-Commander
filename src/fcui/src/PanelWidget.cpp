@@ -578,6 +578,19 @@ QList<FileTableModel::SortKey> decodeSortKeys(const QString& text)
     return keys;
 }
 
+// Accessible name for an icon-only button: its tooltip with a trailing
+// parenthetical shortcut hint stripped ("Back (Alt+Left)" -> "Back").
+QString accessibleNameFromToolTip(const QString& tooltip)
+{
+    QString name = tooltip.trimmed();
+    const qsizetype hint = name.lastIndexOf(QStringLiteral(" ("));
+    if (hint > 0 && name.endsWith(u')'))
+    {
+        name = name.left(hint).trimmed();
+    }
+    return name;
+}
+
 // Sets a flag for the scope and restores the previous value afterwards, so
 // nested programmatic resizes (compensation inside a fit) stay guarded.
 struct ScopedFitGuard
@@ -613,6 +626,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         auto* button = new QToolButton(this);
         button->setIcon(style()->standardIcon(icon));
         button->setToolTip(tooltip);
+        button->setAccessibleName(accessibleNameFromToolTip(tooltip));
         button->setAutoRaise(true);
         return button;
     };
@@ -625,16 +639,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeButton = new QToolButton(this);
     m_treeButton->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
     m_treeButton->setToolTip(tr("Directory Tree (Ctrl+Shift+T)"));
+    m_treeButton->setAccessibleName(tr("Directory Tree"));
     m_treeButton->setCheckable(true);
     m_treeButton->setAutoRaise(true);
 
     m_driveCombo = new QComboBox(this);
+    m_driveCombo->setToolTip(tr("Drive"));
+    m_driveCombo->setAccessibleName(tr("Drive"));
     m_driveCombo->setMinimumWidth(140);
     m_driveCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     populateDrives();
 
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
+    m_pathEdit->setToolTip(tr("Address bar (Alt+D)"));
+    m_pathEdit->setAccessibleName(tr("Address bar"));
     m_pathEdit->hide();
 
     m_breadcrumbBar = new QWidget(this);
@@ -645,10 +664,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_bookmarksButton = new QToolButton(this);
     m_bookmarksButton->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
     m_bookmarksButton->setToolTip(tr("Bookmarks (Ctrl+D adds the current folder)"));
+    m_bookmarksButton->setAccessibleName(tr("Bookmarks"));
     m_bookmarksButton->setAutoRaise(true);
     connect(m_bookmarksButton, &QToolButton::clicked, this, &PanelWidget::showBookmarksMenu);
 
     m_viewModeCombo = new QComboBox(this);
+    m_viewModeCombo->setToolTip(tr("View mode"));
+    m_viewModeCombo->setAccessibleName(tr("View mode"));
     m_viewModeCombo->addItem(tr("Details"), DetailsMode);
     m_viewModeCombo->addItem(tr("List"), ListMode);
     m_viewModeCombo->addItem(tr("Icons"), IconsMode);
@@ -666,10 +688,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_filterButton->setCheckable(true);
     m_filterButton->setAutoRaise(true);
     m_filterButton->setToolTip(tr("Filter by extension / attributes"));
+    m_filterButton->setAccessibleName(accessibleNameFromToolTip(tr("Filter by extension / attributes")));
     connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
     m_filterEdit = new QLineEdit(this);
     m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
+    m_filterEdit->setAccessibleName(tr("Quick filter"));
     m_filterEdit->setClearButtonEnabled(true);
     m_filterEdit->hide();
 
@@ -1159,6 +1183,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* bookmarkShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+D")), this);
     bookmarkShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(bookmarkShortcut, &QShortcut::activated, this, &PanelWidget::addBookmark);
+
+    // Alt+D focuses this panel's address bar (Ctrl+L on the active panel is
+    // the pre-existing MainWindow-level binding for the same edit).
+    auto* addressShortcut = new QShortcut(QKeySequence(QStringLiteral("Alt+D")), this);
+    addressShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(addressShortcut, &QShortcut::activated, this, &PanelWidget::focusAddressBar);
 
     // QFileSystemWatcher is ReadDirectoryChangesW-backed on Windows; reloads
     // are debounced because one change often produces several notifications.
@@ -2095,6 +2125,7 @@ void PanelWidget::updateBreadcrumbs()
     const auto addComponent = [this](const QString& path, const QString& label, bool last) {
         auto* button = new QToolButton(m_breadcrumbBar);
         button->setText(label);
+        button->setAccessibleName(tr("Go to %1").arg(QDir::toNativeSeparators(path)));
         button->setAutoRaise(true);
         if (last)
         {

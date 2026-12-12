@@ -86,6 +86,9 @@ private:
     [[nodiscard]] PanelTabs* tabsForPanel(PanelWidget* panel) const;
     [[nodiscard]] PanelWidget* otherPanel() const;
     void switchPanel(PanelWidget* from);
+    // Moves keyboard focus to the next/previous visible pane (wrapping).
+    void cyclePanelFocus(int direction);
+    void showKeyboardShortcuts();
     void updateWindowTitle();
     void openSettings();
     void applySettings();
