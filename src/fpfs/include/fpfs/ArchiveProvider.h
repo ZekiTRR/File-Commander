@@ -67,7 +67,11 @@ struct CreateArchiveOptions
 // XZ/BZIP2 are single-stream decompressors (liblzma/bzip2). ZIP, TAR and
 // TAR.GZ can be written (see createArchive); 7Z creation goes through
 // libarchive, or 7z.exe when a password is set or volumes are requested
-// (CreateArchiveOptions::volumeSizeBytes > 0).
+// (CreateArchiveOptions::volumeSizeBytes > 0). Additionally, user-defined
+// MultiArc-style external archivers (Settings key
+// "archives/externalArchiversV1", command templates with %A/%F placeholders)
+// provide read-only browsing for further extensions; built-in formats keep
+// precedence over external definitions.
 //
 // Thread safety: an ArchiveProvider instance is not thread-safe; use it from
 // one thread at a time. Separate instances may be used in parallel from
@@ -86,7 +90,9 @@ public:
 
     // ".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".iso", ".cab", ".rar",
     // ".7z" and multi-volume 7z first-volume names ".7z.001" style
-    // (case-insensitive).
+    // (case-insensitive); also true when a user-configured external archiver
+    // definition ("archives/externalArchiversV1" in Settings) matches the
+    // file's last suffix. Settings are re-read on every call.
     static bool isSupportedArchive(const QString& filePath);
     static std::expected<std::shared_ptr<ArchiveProvider>, QString> open(const QString& archivePath);
     // Same, with a password for encrypted archives (ZIP/RAR/7Z). The password

@@ -1,7 +1,12 @@
 #include "fpfs/ArchiveProvider.h"
 
+#include "fccore/Settings.h"
+
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -117,6 +122,7 @@ private slots:
     void repackArchiveEntryRoundtrip();
     void isoRockRidge();
     void spannedCabinet();
+    void multiArcExternalRoundtrip();
 };
 
 void FpfsTest::zipTarRoundTrips()
@@ -622,6 +628,110 @@ void FpfsTest::spannedCabinet()
     QVERIFY2(data.has_value(), qPrintable(data ? QString{} : data.error()));
     QCOMPARE(data->size(), 6000);
     QVERIFY((*opened)->verify().has_value());
+}
+
+void FpfsTest::multiArcExternalRoundtrip()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("powershell")).isEmpty())
+    {
+        QSKIP("powershell not available to run the fake external archiver");
+    }
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    // Fake MultiArc archiver: "list" prints the TSV listing protocol
+    // (<innerPath>\t<size>\t<mtimeUnixSeconds>\t), "extract" writes the
+    // entry's bytes to stdout. The archive path argument is ignored.
+    const char* scriptText = R"PS($mode = $args[0]
+if ($mode -eq "list") {
+    Write-Output "# fake MultiArc listing"
+    Write-Output "hello.txt`t13`t1700000000`t"
+    Write-Output "sub/nested.txt`t8`t1700000000`t"
+} elseif ($mode -eq "extract") {
+    $inner = $args[2]
+    $text = ""
+    if ($inner -eq "hello.txt") { $text = "hello archive" }
+    elseif ($inner -eq "sub/nested.txt") { $text = "nested!!" }
+    else { exit 3 }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+    $stdout = [System.Console]::OpenStandardOutput()
+    $stdout.Write($bytes, 0, $bytes.Length)
+    $stdout.Flush()
+    exit 0
+}
+)PS";
+    const QString scriptPath = temp.path() + QStringLiteral("/FakeArchiver.ps1");
+    QVERIFY(writeTextFile(scriptPath, QByteArray(scriptText)));
+
+    const QString archivePath = temp.path() + QStringLiteral("/dummy.xyzq");
+    QVERIFY(writeTextFile(archivePath, QByteArrayLiteral("fake archive; the script ignores this content")));
+
+    Settings& settings = Settings::instance();
+    settings.initialize();
+    const QString settingsKey = QStringLiteral("archives/externalArchiversV1");
+    const QVariant previousValue = settings.value(settingsKey);
+    // Restores the previous setting on every exit path (including QVERIFY
+    // early returns): removes the key when it was absent before the test.
+    struct SettingsRestoreGuard
+    {
+        Settings& settings;
+        QString key;
+        QVariant previous;
+        bool hadPrevious;
+
+        ~SettingsRestoreGuard()
+        {
+            if (hadPrevious)
+            {
+                settings.setValue(key, previous);
+            }
+            else
+            {
+                settings.remove(key);
+            }
+            settings.sync();
+        }
+    };
+    const SettingsRestoreGuard restoreGuard{settings, settingsKey, previousValue, previousValue.isValid()};
+    Q_UNUSED(restoreGuard);
+
+    const QString commandPrefix =
+        QStringLiteral("powershell -NoProfile -ExecutionPolicy Bypass -File \"%1\"").arg(scriptPath);
+    QJsonObject definition;
+    definition.insert(QStringLiteral("extensions"), QJsonArray{QStringLiteral("xyzq")});
+    definition.insert(QStringLiteral("list"), commandPrefix + QStringLiteral(" list %A"));
+    definition.insert(QStringLiteral("extract"), commandPrefix + QStringLiteral(" extract %A %F"));
+    const QString definitionJson =
+        QString::fromUtf8(QJsonDocument(QJsonArray{definition}).toJson(QJsonDocument::Compact));
+    settings.setValue(settingsKey, definitionJson);
+    settings.sync();
+
+    QVERIFY2(ArchiveProvider::isSupportedArchive(archivePath),
+             "external archiver definition must make .xyzq a supported archive");
+
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+    QCOMPARE(static_cast<int>(provider->entries().size()), 2);
+
+    const ArchiveEntry* hello = findEntry(*provider, QStringLiteral("hello.txt"));
+    QVERIFY(hello != nullptr);
+    QCOMPARE(static_cast<qulonglong>(hello->size), 13ULL);
+    QVERIFY(hello->modifiedTicks > 0);
+    const auto helloData = provider->readFile(hello->path);
+    QVERIFY2(helloData.has_value(), qPrintable(helloData ? QString{} : helloData.error()));
+    QCOMPARE(*helloData, QByteArrayLiteral("hello archive"));
+
+    const ArchiveEntry* nested = findEntry(*provider, QStringLiteral("nested.txt"));
+    QVERIFY(nested != nullptr);
+    QCOMPARE(nested->path, QStringLiteral("sub/nested.txt"));
+    QCOMPARE(static_cast<qulonglong>(nested->size), 8ULL);
+    const auto nestedData = provider->readFile(nested->path);
+    QVERIFY2(nestedData.has_value(), qPrintable(nestedData ? QString{} : nestedData.error()));
+    QCOMPARE(*nestedData, QByteArrayLiteral("nested!!"));
+
+    QVERIFY(provider->verify().has_value());
 }
 
 QTEST_GUILESS_MAIN(FpfsTest)

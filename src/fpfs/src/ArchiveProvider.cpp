@@ -2,6 +2,7 @@
 
 #include "ArchiveBackend.h"
 #include "ArchiveUtils.h"
+#include "ExternalArchiverBackend.h"
 
 #include "fccore/PathUtils.h"
 
@@ -58,6 +59,18 @@ bool isSevenZipVolumeFileName(const QString& filePath)
     return sevenZipVolumePattern.match(QFileInfo(filePath).fileName()).hasMatch();
 }
 
+// True when a built-in backend claims the file by suffix/name. Built-in
+// formats keep precedence over user-defined external archivers.
+bool isBuiltInArchive(const QString& filePath)
+{
+    const QString suffix = QFileInfo(filePath).suffix().toLower();
+    return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
+           suffix == QStringLiteral("tgz") || suffix == QStringLiteral("xz") || suffix == QStringLiteral("bz2") ||
+           suffix == QStringLiteral("lzma") || suffix == QStringLiteral("7z") || suffix == QStringLiteral("iso") ||
+           suffix == QStringLiteral("udf") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar") ||
+           isSevenZipVolumeFileName(filePath);
+}
+
 // True when at least one entry lives below `path`, i.e. the path is (at least)
 // an implicit directory even without an explicit directory record.
 bool hasChildEntries(const std::vector<ArchiveEntry>& entries, const QString& path)
@@ -78,12 +91,7 @@ ArchiveProvider::~ArchiveProvider() = default;
 
 bool ArchiveProvider::isSupportedArchive(const QString& filePath)
 {
-    const QString suffix = QFileInfo(filePath).suffix().toLower();
-    return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
-           suffix == QStringLiteral("tgz") || suffix == QStringLiteral("xz") || suffix == QStringLiteral("bz2") ||
-           suffix == QStringLiteral("lzma") || suffix == QStringLiteral("7z") || suffix == QStringLiteral("iso") ||
-           suffix == QStringLiteral("udf") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar") ||
-           isSevenZipVolumeFileName(filePath);
+    return isBuiltInArchive(filePath) || detail::findExternalArchiverDefinition(filePath).has_value();
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
@@ -139,24 +147,36 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
         && (isSevenZipVolumeFileName(absolutePath)
             || (!password.isEmpty() && (suffix == QStringLiteral("7z") || sevenZipMagic)));
 
-    std::expected<detail::OpenedArchive, QString> opened =
-        preferExternalSevenZip
-            ? detail::openSevenZipArchive(absolutePath, password)
-        : sniffed == QStringLiteral("libarchive")
-            ? detail::openLibarchiveArchive(absolutePath, password)
-        : sniffed == QStringLiteral("rar")
-            ? detail::openRarArchive(absolutePath, password)
-        : suffix == QStringLiteral("zip")
-            ? (password.isEmpty() ? detail::openZipArchive(absolutePath)
-                                  : detail::openLibarchiveArchive(absolutePath, password))
-        : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)
-        : suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz")
-            ? detail::openGzArchive(absolutePath)
-        : suffix == QStringLiteral("udf") ? detail::openLibarchiveArchive(absolutePath, password)
-        : suffix == QStringLiteral("iso") ? detail::openIsoArchive(absolutePath)
-        : suffix == QStringLiteral("cab") ? detail::openCabArchive(absolutePath)
-        : suffix == QStringLiteral("rar") ? detail::openRarArchive(absolutePath, password)
-                                          : detail::openLibarchiveArchive(absolutePath, password);
+    // User-defined external archivers claim only suffixes no built-in format
+    // handles; built-in formats (and the content sniffing above) keep precedence.
+    const std::optional<detail::ExternalArchiverDefinition> externalDefinition =
+        isBuiltInArchive(absolutePath) ? std::nullopt : detail::findExternalArchiverDefinition(absolutePath);
+
+    std::expected<detail::OpenedArchive, QString> opened;
+    if (externalDefinition)
+    {
+        opened = detail::openExternalArchiverArchive(absolutePath, *externalDefinition);
+    }
+    else
+    {
+        opened = preferExternalSevenZip
+                     ? detail::openSevenZipArchive(absolutePath, password)
+                 : sniffed == QStringLiteral("libarchive")
+                     ? detail::openLibarchiveArchive(absolutePath, password)
+                 : sniffed == QStringLiteral("rar")
+                     ? detail::openRarArchive(absolutePath, password)
+                 : suffix == QStringLiteral("zip")
+                     ? (password.isEmpty() ? detail::openZipArchive(absolutePath)
+                                           : detail::openLibarchiveArchive(absolutePath, password))
+                 : suffix == QStringLiteral("tar") ? detail::openTarArchive(absolutePath)
+                 : suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz")
+                     ? detail::openGzArchive(absolutePath)
+                 : suffix == QStringLiteral("udf") ? detail::openLibarchiveArchive(absolutePath, password)
+                 : suffix == QStringLiteral("iso") ? detail::openIsoArchive(absolutePath)
+                 : suffix == QStringLiteral("cab") ? detail::openCabArchive(absolutePath)
+                 : suffix == QStringLiteral("rar") ? detail::openRarArchive(absolutePath, password)
+                                                   : detail::openLibarchiveArchive(absolutePath, password);
+    }
     if (!opened && suffix == QStringLiteral("iso")) {
         // UDF-only images carry no ISO9660 tree for the native reader;
         // libarchive probes them (UDF) transparently.

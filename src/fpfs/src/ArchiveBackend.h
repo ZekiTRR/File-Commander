@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ExternalArchiverBackend.h"
+
 #include "fpfs/ArchiveProvider.h"
 
 #include <QByteArray>
@@ -80,6 +82,14 @@ struct OpenedArchive
 
 [[nodiscard]] std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archivePath,
                                                                           const QString& password);
+
+// MultiArc-style external archiver (see ExternalArchiverBackend.h for the
+// Settings format, command placeholders and listing protocol). Fails when
+// the definition's extensions do not match the file's last suffix, when the
+// definition has no list/extract command, or when the list command fails;
+// an empty listing with exit code 0 is a valid empty archive.
+[[nodiscard]] std::expected<OpenedArchive, QString> openExternalArchiverArchive(
+    const QString& archivePath, const ExternalArchiverDefinition& definition);
 
 // ZIP creation honoring a compression level (-1 = default, 0 = store,
 // 1..9). Implemented in ZipWriter.cpp next to createZip/addToZip.

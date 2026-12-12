@@ -19,11 +19,13 @@ add_library(fpfs STATIC
     include/fpfs/ArchivePath.h
     include/fpfs/ArchiveProvider.h
     src/ArchiveBackend.h
+    src/ExternalArchiverBackend.h
     src/ArchivePath.cpp
     src/ArchiveUtils.h
     src/ArchiveUtils.cpp
     src/ArchiveProvider.cpp
     src/CabBackend.cpp
+    src/ExternalArchiverBackend.cpp
     src/GzBackend.cpp
     src/IsoBackend.cpp
     src/LibarchiveBackend.cpp
