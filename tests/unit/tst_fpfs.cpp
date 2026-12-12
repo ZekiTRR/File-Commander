@@ -113,6 +113,7 @@ private slots:
     void openedArchiveDoesNotLockFile();
     void paxLongNameRoundTrip();
     void udfExtensionIsProbed();
+    void repackArchiveEntryRoundtrip();
     void isoRockRidge();
     void spannedCabinet();
 };
@@ -470,6 +471,44 @@ void FpfsTest::udfExtensionIsProbed()
     const QString errorText = opened.has_value() ? QStringLiteral("opened") : opened.error();
     QVERIFY2(opened.has_value() || !errorText.contains(QStringLiteral("Unsupported archive format")),
              qPrintable(errorText));
+}
+
+void FpfsTest::repackArchiveEntryRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const QString replacement = temp.path() + QStringLiteral("/replacement.txt");
+    QVERIFY(writeTextFile(replacement, QByteArrayLiteral("REPLACED payload")));
+
+    for (const auto& testCase : {std::pair{CreateArchiveOptions::Format::Zip, QStringLiteral("repack.zip")},
+                                 std::pair{CreateArchiveOptions::Format::Tar, QStringLiteral("repack.tar")}})
+    {
+        const QString archivePath = temp.path() + u'/' + testCase.second;
+        CreateArchiveOptions options;
+        options.format = testCase.first;
+        QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+        const auto repacked = ArchiveProvider::repackArchiveEntry(archivePath, QStringLiteral("src/root.txt"), replacement);
+        QVERIFY2(repacked.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": ")
+                            + (repacked ? QString{} : repacked.error())));
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY(opened.has_value());
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        const ArchiveEntry* root = findEntry(*provider, QStringLiteral("root.txt"));
+        QVERIFY(root != nullptr);
+        const auto rootData = provider->readFile(root->path);
+        QVERIFY(rootData.has_value());
+        QCOMPARE(*rootData, QByteArrayLiteral("REPLACED payload"));
+        const ArchiveEntry* nested = findEntry(*provider, QStringLiteral("nested.txt"));
+        QVERIFY(nested != nullptr);
+        const auto nestedData = provider->readFile(nested->path);
+        QVERIFY(nestedData.has_value());
+        QCOMPARE(*nestedData, QByteArrayLiteral("nested payload 123"));
+        QVERIFY(provider->verify().has_value());
+    }
 }
 
 void FpfsTest::isoRockRidge()

@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QStringView>
+#include <QTemporaryDir>
 
 #include <algorithm>
 #include <memory>
@@ -471,6 +472,128 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
         return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
     }
     return std::unexpected(QStringLiteral("Unsupported archive creation format"));
+}
+
+std::expected<void, QString> ArchiveProvider::repackArchiveEntry(const QString& archivePath,
+                                                                 const QString& innerPath,
+                                                                 const QString& replacementFilePath,
+                                                                 const CancelToken& cancel)
+{
+    auto opened = open(archivePath);
+    if (!opened)
+    {
+        return std::unexpected(opened.error());
+    }
+    std::shared_ptr<ArchiveProvider> provider = std::move(*opened);
+    if (provider->info().anyEncrypted)
+    {
+        return std::unexpected(QStringLiteral("Encrypted archives cannot be repacked yet: %1").arg(archivePath));
+    }
+
+    const QString suffix = QFileInfo(archivePath).suffix().toLower();
+    CreateArchiveOptions options;
+    if (suffix == QStringLiteral("zip"))
+    {
+        options.format = CreateArchiveOptions::Format::Zip;
+    }
+    else if (suffix == QStringLiteral("tar"))
+    {
+        options.format = CreateArchiveOptions::Format::Tar;
+    }
+    else if (suffix == QStringLiteral("gz") || suffix == QStringLiteral("tgz"))
+    {
+        options.format = CreateArchiveOptions::Format::TarGz;
+    }
+    else if (suffix == QStringLiteral("7z"))
+    {
+        options.format = CreateArchiveOptions::Format::SevenZip;
+    }
+    else
+    {
+        return std::unexpected(QStringLiteral("Repacking is supported for ZIP, TAR, TAR.GZ and 7Z archives: %1")
+                                   .arg(archivePath));
+    }
+
+    const std::optional<QString> normalized = detail::normalizeArchivePath(innerPath);
+    if (!normalized || normalized->isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Invalid archive path: %1").arg(innerPath));
+    }
+    const ArchiveEntry* targetEntry = nullptr;
+    for (const ArchiveEntry& entry : provider->entries())
+    {
+        if (entry.path == *normalized)
+        {
+            targetEntry = &entry;
+            break;
+        }
+    }
+    if (targetEntry == nullptr)
+    {
+        return std::unexpected(QStringLiteral("Entry not found in archive: %1").arg(*normalized));
+    }
+    if (targetEntry->isDirectory)
+    {
+        return std::unexpected(QStringLiteral("Entry is a directory, not a file: %1").arg(*normalized));
+    }
+    if (!QFileInfo(replacementFilePath).isFile())
+    {
+        return std::unexpected(QStringLiteral("Replacement file does not exist: %1").arg(replacementFilePath));
+    }
+
+    QTemporaryDir temp;
+    if (!temp.isValid())
+    {
+        return std::unexpected(QStringLiteral("Cannot create temporary directory for repacking"));
+    }
+    const QString extractDir = temp.path() + QStringLiteral("/extract");
+    if (!QDir().mkpath(extractDir))
+    {
+        return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(extractDir));
+    }
+    if (auto extracted = provider->extract(QString{}, extractDir, cancel); !extracted)
+    {
+        return extracted;
+    }
+    if (cancel.isCancelled())
+    {
+        return std::unexpected(QStringLiteral("Repacking cancelled"));
+    }
+
+    const QString targetFile = QStringLiteral("%1/%2").arg(extractDir, *normalized);
+    QFile::remove(targetFile);
+    if (!QFile::copy(replacementFilePath, targetFile))
+    {
+        return std::unexpected(QStringLiteral("Cannot place replacement file in repack directory: %1").arg(targetFile));
+    }
+
+    QStringList sources;
+    for (const QFileInfo& child : QDir(extractDir).entryInfoList(
+             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDir::Name))
+    {
+        sources.append(child.absoluteFilePath());
+    }
+    const QString repackedPath = temp.path() + QStringLiteral("/repacked.") + suffix;
+    if (auto created = createArchive(repackedPath, sources, options); !created)
+    {
+        return created;
+    }
+
+    // Swap the repacked file over the original, keeping a same-directory
+    // backup until the copy succeeds so a failure cannot lose the archive.
+    const QString backupPath = archivePath + QStringLiteral(".repack-bak");
+    QFile::remove(backupPath);
+    if (!QFile::rename(archivePath, backupPath))
+    {
+        return std::unexpected(QStringLiteral("Cannot replace archive (rename failed): %1").arg(archivePath));
+    }
+    if (!QFile::copy(repackedPath, archivePath))
+    {
+        QFile::rename(backupPath, archivePath);
+        return std::unexpected(QStringLiteral("Cannot write repacked archive: %1").arg(archivePath));
+    }
+    QFile::remove(backupPath);
+    return {};
 }
 
 }  // namespace fc

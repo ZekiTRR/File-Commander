@@ -106,6 +106,18 @@ public:
     static std::expected<void, QString> addToZip(const QString& archivePath, const QStringList& sourcePaths,
                                                 bool recursive = true);
 
+    // Replaces one file entry inside an existing archive by repacking: the
+    // archive is extracted to a temporary directory, the entry is swapped
+    // for replacementFilePath's content, and the archive is recreated in
+    // its original format (ZIP, TAR, TAR.GZ or 7Z) and moved over the
+    // original. Encrypted archives and read-only formats are refused.
+    // Other entries keep their content (timestamps come from the
+    // extraction, so they are repack-time values, not originals).
+    [[nodiscard]] static std::expected<void, QString> repackArchiveEntry(const QString& archivePath,
+                                                                         const QString& innerPath,
+                                                                         const QString& replacementFilePath,
+                                                                         const CancelToken& cancel = {});
+
     [[nodiscard]] QString archivePath() const;
     [[nodiscard]] std::span<const ArchiveEntry> entries() const;
     // Immediate children of innerDirectory ("" = root), sorted with the

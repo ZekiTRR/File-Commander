@@ -2029,6 +2029,12 @@ std::shared_ptr<win::VfsProvider> PanelWidget::currentVfsProvider() const
     return isVfsPath() ? m_vfsProvider : nullptr;
 }
 
+void PanelWidget::invalidateArchiveCache()
+{
+    m_archiveProvider.reset();
+    m_archiveFile.clear();
+}
+
 void PanelWidget::refresh()
 {
     if (!m_currentPath.isEmpty())

@@ -30,6 +30,8 @@
 #include "fcui/IconService.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
+#include "fpfs/ArchivePath.h"
+#include "fpfs/ArchiveProvider.h"
 #include "fcui/FileTags.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/MultiRenameDialog.h"
@@ -582,6 +584,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         addBuiltin("cutfiles");
                         addBuiltin("pastefiles");
                         addBuiltin("rename");
+                        addBuiltin("replaceInArchive");
                         fallbackMenu.addSeparator();
                         addBuiltin("delete");
                         addBuiltin("attributes");
@@ -2096,6 +2099,78 @@ void MainWindow::showArchiveProperties()
                                  .arg(ratio, info.anyEncrypted ? tr("yes") : tr("no")));
 }
 
+void MainWindow::replaceInArchiveSelected()
+{
+    if (!m_activePanel || !m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Select a single file inside an archive first"), 3000);
+        return;
+    }
+    const QStringList selected = m_activePanel->selectedPaths();
+    if (selected.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select a single file inside the archive"), 3000);
+        return;
+    }
+    const ArchiveLocation location = parseArchivePath(selected.first());
+    if (!location.isArchive || location.inner.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select a file inside the archive, not the archive itself"), 3000);
+        return;
+    }
+    const QString replacement = QFileDialog::getOpenFileName(
+        this, tr("Replacement File"), QFileInfo(location.archiveFile).absolutePath());
+    if (replacement.isEmpty())
+    {
+        return;
+    }
+    if (QMessageBox::question(this, tr("Replace in Archive"),
+                              tr("Replace '%1' inside %2 with:\n%3\n\nThe archive will be rebuilt.")
+                                  .arg(location.inner, QDir::toNativeSeparators(location.archiveFile),
+                                       QDir::toNativeSeparators(replacement)))
+        != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("Repacking Archive"));
+    dialog->resize(480, 160);
+    auto* statusLabel = new QLabel(tr("Repacking %1...").arg(QDir::toNativeSeparators(location.archiveFile)), dialog);
+    auto* closeButton = new QPushButton(tr("Close"), dialog);
+    closeButton->setEnabled(false);
+    connect(closeButton, &QPushButton::clicked, dialog, &QDialog::close);
+    auto* layout = new QVBoxLayout(dialog);
+    layout->addWidget(statusLabel);
+    layout->addWidget(closeButton);
+    dialog->show();
+
+    PanelWidget* panel = m_activePanel;
+    auto* watcher = new QFutureWatcher<std::expected<void, QString>>(dialog);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, panel, location, statusLabel, closeButton] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        closeButton->setEnabled(true);
+        if (!result)
+        {
+            statusLabel->setText(tr("Repacking failed"));
+            QMessageBox::warning(this, tr("Replace in Archive"), result.error());
+            return;
+        }
+        statusLabel->setText(tr("Done: %1 replaced inside %2")
+                                 .arg(location.inner, QDir::toNativeSeparators(location.archiveFile)));
+        if (panel != nullptr)
+        {
+            panel->invalidateArchiveCache();
+            panel->refresh();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([archiveFile = location.archiveFile, inner = location.inner, replacement] {
+        return ArchiveProvider::repackArchiveEntry(archiveFile, inner, replacement);
+    }));
+}
+
 void MainWindow::openHashDialog()
 {
     if (!m_activePanel)
@@ -2177,7 +2252,7 @@ QHash<QString, QString> toolbarActionCategories()
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
                       "orientation", "fourPanes"});
     add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
-                            "permanentDelete", "createArchive", "testArchive", "archiveProperties", "export",
+                            "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive", "export",
                             "wipe", "split", "combine"});
     add("Clipboard", {"copyfiles", "cutfiles", "pastefiles", "copyPath", "copyNames", "copyBaseNames"});
     add("Selection", {"selectAll", "selectMask", "selectRegex", "invertSelection"});
@@ -3596,6 +3671,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("find"), QStyle::SP_FileDialogContentsView},
         {QStringLiteral("multiRename"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("createArchive"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("replaceInArchive"), QStyle::SP_BrowserReload},
         {QStringLiteral("testArchive"), QStyle::SP_DialogOkButton},
         {QStringLiteral("archiveProperties"), QStyle::SP_FileDialogInfoView},
         {QStringLiteral("hashDialog"), QStyle::SP_FileDialogContentsView},
@@ -3861,6 +3937,8 @@ void MainWindow::createActions()
     connect(testArchiveAction, &QAction::triggered, this, &MainWindow::testSelectedArchive);
     auto* archivePropertiesAction = new QAction(tr("Archive Properties..."), this);
     connect(archivePropertiesAction, &QAction::triggered, this, &MainWindow::showArchiveProperties);
+    auto* replaceInArchiveAction = new QAction(tr("Replace in Archive..."), this);
+    connect(replaceInArchiveAction, &QAction::triggered, this, &MainWindow::replaceInArchiveSelected);
 
     auto* hashAction = new QAction(tr("Calculate Hashes..."), this);
     hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
@@ -4243,6 +4321,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("find"), findAction);
     registerToolbarAction(QStringLiteral("multiRename"), multiRenameAction);
     registerToolbarAction(QStringLiteral("createArchive"), createArchiveAction);
+    registerToolbarAction(QStringLiteral("replaceInArchive"), replaceInArchiveAction);
     registerToolbarAction(QStringLiteral("testArchive"), testArchiveAction);
     registerToolbarAction(QStringLiteral("archiveProperties"), archivePropertiesAction);
     registerToolbarAction(QStringLiteral("hashDialog"), hashAction);

@@ -101,6 +101,9 @@ public slots:
     void goForward();
     void goUp();
     void refresh();
+    // Drops the cached archive provider so the next load reopens the
+    // archive file from disk (needed after repacking it in place).
+    void invalidateArchiveCache();
     void focusAddressBar();
     void showDriveMenu();
     void refreshDrives();

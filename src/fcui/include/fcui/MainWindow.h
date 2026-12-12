@@ -123,6 +123,7 @@ private:
     void addSelectedToCollection();
     void testSelectedArchive();
     void showArchiveProperties();
+    void replaceInArchiveSelected();
     void openHashDialog();
     void openDiskAnalyzer();
     void openCompareDialog();
