@@ -41,7 +41,8 @@ class MainWindow final : public QMainWindow
 public:
     explicit MainWindow(bool primary = true, QWidget* parent = nullptr);
 
-    void openPath(const QString& path);
+    // Navigates the active panel, or the other panel when inOtherPanel.
+    void openPath(const QString& path, bool inOtherPanel = false);
 
 signals:
     // Emitted when the primary window closes; main() quits the app on it

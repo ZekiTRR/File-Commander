@@ -5,7 +5,7 @@ set_target_properties(filecommander PROPERTIES WIN32_EXECUTABLE ON)
 if(WIN32)
     target_sources(filecommander PRIVATE file_commander.rc)
 endif()
-target_link_libraries(filecommander PRIVATE fcui)
+target_link_libraries(filecommander PRIVATE fcui Qt6::Network)
 
 fc_set_project_options(filecommander)
 

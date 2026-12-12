@@ -343,11 +343,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     }
 }
 
-void MainWindow::openPath(const QString& path)
+void MainWindow::openPath(const QString& path, bool inOtherPanel)
 {
-    if (m_activePanel)
+    PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
+    if (target == nullptr)
     {
-        m_activePanel->navigateTo(path);
+        target = m_activePanel;
+    }
+    if (target != nullptr)
+    {
+        target->navigateTo(path);
     }
 }
 
