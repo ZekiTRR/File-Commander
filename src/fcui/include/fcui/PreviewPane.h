@@ -1,6 +1,9 @@
 #pragma once
 
+#include <QFutureWatcher>
+#include <QImage>
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
 class QLabel;
@@ -25,13 +28,28 @@ public slots:
 
 private:
     void showPath(const QString& path); // does the actual load (after debounce)
+    void applyPreviewResult();
+
+    struct PreviewResult
+    {
+        quint64 generation = 0;
+        QImage image;
+        QSize dimensions;
+        bool hasImage = false;
+        QString textContent;
+        bool hasText = false;
+        QStringList shellLines;
+    };
 
     QLabel* m_titleLabel;
     QLabel* m_imageLabel;
     QLabel* m_infoLabel;
     QTextBrowser* m_textBrowser;
     QTimer* m_debounceTimer;
+    QFutureWatcher<PreviewResult>* m_watcher = nullptr;
     QString m_pendingPath;
+    QStringList m_baseInfoLines;
+    quint64 m_generation = 0;
 };
 
 } // namespace fc

@@ -240,7 +240,7 @@ std::vector<ArchiveEntry> ArchiveProvider::list(const QString& innerDirectory) c
     return result;
 }
 
-std::expected<QByteArray, QString> ArchiveProvider::readFile(const QString& innerPath) const
+std::expected<QByteArray, QString> ArchiveProvider::readFile(const QString& innerPath, qsizetype maxBytes) const
 {
     const std::optional<QString> normalized = detail::normalizeArchivePath(innerPath);
     if (!normalized) {
@@ -260,6 +260,13 @@ std::expected<QByteArray, QString> ArchiveProvider::readFile(const QString& inne
     const ArchiveEntry& entry = m_impl->entries[index];
     if (entry.isDirectory) {
         return std::unexpected(QStringLiteral("Entry is a directory, not a file: %1").arg(entry.path));
+    }
+    if (maxBytes >= 0 && entry.size > static_cast<std::uint64_t>(maxBytes)) {
+        return std::unexpected(
+            QStringLiteral("Entry is too large to open in memory (%1 bytes, limit %2): %3")
+                .arg(entry.size)
+                .arg(static_cast<std::uint64_t>(maxBytes))
+                .arg(entry.path));
     }
     std::expected<QByteArray, QString> data = m_impl->backend->read(m_impl->locations[index]);
     if (!data) {
@@ -317,7 +324,7 @@ std::expected<void, QString> ArchiveProvider::extract(const QString& innerPath, 
         if (!parent.isEmpty() && !QDir().mkpath(parent)) {
             return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(parent));
         }
-        std::expected<QByteArray, QString> data = readFile(entry.path);
+        std::expected<QByteArray, QString> data = readFile(entry.path, -1);
         if (!data) {
             return std::unexpected(data.error());
         }
@@ -421,7 +428,7 @@ std::expected<void, QString> ArchiveProvider::verify(const CancelToken& cancel) 
         if (entry.isDirectory) {
             continue;
         }
-        const std::expected<QByteArray, QString> data = readFile(entry.path);
+        const std::expected<QByteArray, QString> data = readFile(entry.path, -1);
         if (!data) {
             return std::unexpected(QStringLiteral("Entry '%1': %2").arg(entry.path, data.error()));
         }

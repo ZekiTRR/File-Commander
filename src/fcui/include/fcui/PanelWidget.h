@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fccore/CancelToken.h"
+
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -229,6 +231,7 @@ private:
     QString m_watchedPath;
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;
+    CancelSource m_loadCancelSource;
     std::shared_ptr<ArchiveProvider> m_archiveProvider;
     QString m_archiveFile;
     std::unique_ptr<QTemporaryDir> m_archiveTempDir;

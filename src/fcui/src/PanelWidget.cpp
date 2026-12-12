@@ -3034,6 +3034,9 @@ void PanelWidget::updateNavigationButtons()
 void PanelWidget::loadDirectory(const QString& path)
 {
     const quint64 generation = ++m_loadGeneration;
+    m_loadCancelSource.cancel();
+    m_loadCancelSource = CancelSource{};
+    const CancelToken loadToken = m_loadCancelSource.token();
     if (m_watcher != nullptr)
     {
         m_watcher->deleteLater();
@@ -3115,7 +3118,7 @@ void PanelWidget::loadDirectory(const QString& path)
 
     if (m_flatActive && path.compare(m_flatRoot, Qt::CaseInsensitive) == 0)
     {
-        watcher->setFuture(QtConcurrent::run(&win::readDirectoryRecursive, path));
+        watcher->setFuture(QtConcurrent::run([path, loadToken] { return win::readDirectoryRecursive(path, loadToken); }));
     }
     else
     {

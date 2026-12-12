@@ -132,7 +132,8 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& direc
     return std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
 }
 
-std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory)
+std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory,
+                                                                       const CancelToken& cancel)
 {
     // Safety bound so a pathological tree (or a junction loop through plain
     // directories) cannot grow the snapshot without limit.
@@ -146,6 +147,10 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QStri
     bool isRoot = true;
     while (!pending.empty())
     {
+        if (cancel.isCancelled())
+        {
+            return std::unexpected(makeWinError(ERROR_REQUEST_ABORTED));
+        }
         auto [currentPath, prefix] = std::move(pending.back());
         pending.pop_back();
 

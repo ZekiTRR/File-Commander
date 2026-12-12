@@ -111,7 +111,10 @@ public:
     // Immediate children of innerDirectory ("" = root), sorted with the
     // project natural order; implicit directories are synthesized.
     [[nodiscard]] std::vector<ArchiveEntry> list(const QString& innerDirectory) const;
-    [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& innerPath) const;
+    // Reads one entry fully into memory; refused when the uncompressed
+    // size exceeds maxBytes (default 512 MiB; pass -1 for unlimited).
+    [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& innerPath,
+                                                              qsizetype maxBytes = 512 * 1024 * 1024) const;
     // Extracts a file, or a whole subtree for a directory, preserving relative structure.
     std::expected<void, QString> extract(const QString& innerPath, const QString& targetDirectory,
                                          const CancelToken& cancel = {}) const;

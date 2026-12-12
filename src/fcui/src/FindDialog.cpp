@@ -278,17 +278,29 @@ public:
 
     void addMatch(const QString& path, qint64 size, qint64 modifiedTicks)
     {
-        Row row;
-        row.path = path;
-        const qsizetype slash = path.lastIndexOf(u'/');
-        row.name = slash >= 0 ? path.mid(slash + 1) : path;
-        row.folder = parentDirectory(path);
-        row.size = size;
-        row.modifiedTicks = modifiedTicks;
+        addMatches({{path, size, modifiedTicks}});
+    }
 
-        const int next = static_cast<int>(m_rows.size());
-        beginInsertRows(QModelIndex(), next, next);
-        m_rows.push_back(std::move(row));
+    void addMatches(const QList<SearchMatchRecord>& matches)
+    {
+        if (matches.isEmpty())
+        {
+            return;
+        }
+        const int first = static_cast<int>(m_rows.size());
+        beginInsertRows(QModelIndex(), first, first + static_cast<int>(matches.size()) - 1);
+        m_rows.reserve(m_rows.size() + matches.size());
+        for (const SearchMatchRecord& match : matches)
+        {
+            Row row;
+            row.path = match.path;
+            const qsizetype slash = match.path.lastIndexOf(u'/');
+            row.name = slash >= 0 ? match.path.mid(slash + 1) : match.path;
+            row.folder = parentDirectory(match.path);
+            row.size = match.size;
+            row.modifiedTicks = match.modifiedTicks;
+            m_rows.push_back(std::move(row));
+        }
         endInsertRows();
     }
 
@@ -660,13 +672,13 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         }
     });
     applyIndexAvailability();
-    connect(m_engine, &SearchEngine::matchFound, this,
-            [this](const QString& path, qint64 size, qint64 modifiedTicks) {
+    connect(m_engine, &SearchEngine::matchesFound, this,
+            [this](const QList<SearchMatchRecord>& batch) {
                 if (m_closing)
                 {
                     return;
                 }
-                m_model->addMatch(path, size, modifiedTicks);
+                m_model->addMatches(batch);
             });
     connect(m_engine, &SearchEngine::progressChanged, this,
             [this](const QString& currentDirectory, int scannedFiles, int matches) {

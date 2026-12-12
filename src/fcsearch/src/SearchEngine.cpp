@@ -917,6 +917,13 @@ SearchEngine::~SearchEngine()
     {
         m_future.waitForFinished();
     }
+    for (QFuture<void>& superseded : m_supersededFutures)
+    {
+        if (!superseded.isFinished())
+        {
+            superseded.waitForFinished();
+        }
+    }
 }
 
 void SearchEngine::start(const SearchQuery& query)
@@ -924,8 +931,15 @@ void SearchEngine::start(const SearchQuery& query)
     cancel();
     if (!m_future.isFinished())
     {
-        m_future.waitForFinished();
+        // Do not block the GUI thread waiting for the superseded worker:
+        // its results are generation-guarded in postToGui and it is joined
+        // in the destructor. Keep the future alive in the superseded list.
+        m_supersededFutures.append(m_future);
     }
+    m_supersededFutures.erase(
+        std::remove_if(m_supersededFutures.begin(), m_supersededFutures.end(),
+                       [](const QFuture<void>& future) { return future.isFinished(); }),
+        m_supersededFutures.end());
 
     auto state = std::make_shared<TaskState>();
     state->query = query;
@@ -996,11 +1010,27 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         });
     };
 
+    QList<SearchMatchRecord> pendingMatches;
+    pendingMatches.reserve(256);
+    QElapsedTimer matchTimer;
+    matchTimer.start();
+    const auto flushMatches = [&] {
+        if (pendingMatches.isEmpty())
+        {
+            return;
+        }
+        QList<SearchMatchRecord> batch = std::move(pendingMatches);
+        pendingMatches.clear();
+        postToGui(state, [this, batch] { emit matchesFound(batch); });
+    };
     const auto emitMatch = [&](const QString& path, qint64 size, qint64 modified) {
         ++matches;
-        postToGui(state, [this, path, size, modified] {
-            emit matchFound(path, size, modified);
-        });
+        pendingMatches.append(SearchMatchRecord{path, size, modified});
+        if (pendingMatches.size() >= 256 || matchTimer.elapsed() >= 50)
+        {
+            flushMatches();
+            matchTimer.restart();
+        }
     };
 
     // Duplicates need two passes (size counts, then hashes of the size
@@ -1197,6 +1227,7 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         }
     }
 
+    flushMatches();
     postToGui(state, [this, scannedFiles, matches, cancelled] {
         emit finished(scannedFiles, matches, cancelled);
     });
@@ -1207,10 +1238,8 @@ QList<SearchMatchRecord> SearchEngine::runSearchSync(const SearchQuery& query, c
     QList<SearchMatchRecord> results;
     SearchEngine engine;
     bool done = false;
-    connect(&engine, &SearchEngine::matchFound, &engine,
-            [&results](const QString& path, qint64 size, qint64 modifiedTicks) {
-                results.append({path, size, modifiedTicks});
-            });
+    connect(&engine, &SearchEngine::matchesFound, &engine,
+            [&results](const QList<SearchMatchRecord>& batch) { results.append(batch); });
     connect(&engine, &SearchEngine::finished, &engine, [&done](int, int, bool) { done = true; });
 
     QTimer cancelPoll;

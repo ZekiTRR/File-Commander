@@ -152,19 +152,11 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
         return;
     }
     connect(m_directorySizes, &DirectorySizeService::sizeReady, this, [this](const QString& path, quint64) {
-        for (int row = 0; row < static_cast<int>(m_displayRows.size()); ++row)
+        const int row = rowForPath(path);
+        if (row >= 0 && entryForRow(row).isDirectory())
         {
-            if (m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
-            {
-                continue;
-            }
-            const Entry& entry = entryForRow(row);
-            if (entry.isDirectory() && joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
-            {
-                const QModelIndex changed = index(row, SizeColumn);
-                emit dataChanged(changed, changed);
-                break;
-            }
+            m_dirtySizeRows.insert(row);
+            scheduleChangeFlush();
         }
     });
     connect(m_directorySizes, &DirectorySizeService::sizesCleared, this, [this] {
@@ -208,34 +200,20 @@ void FileTableModel::setEntryInfoService(EntryInfoService* service)
     {
         return;
     }
-    const auto findRow = [this](const QString& path) {
-        for (int row = 0; row < static_cast<int>(m_displayRows.size()); ++row)
-        {
-            if (m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
-            {
-                continue;
-            }
-            const Entry& entry = entryForRow(row);
-            if (joinPath(m_directory, m_snapshot->name(entry).toString()) == path)
-            {
-                return row;
-            }
-        }
-        return -1;
-    };
-    connect(m_entryInfos, &EntryInfoService::infoReady, this, [this, findRow](const QString& path) {
-        const int row = findRow(path);
+    connect(m_entryInfos, &EntryInfoService::infoReady, this, [this](const QString& path) {
+        const int row = rowForPath(path);
         if (row >= 0)
         {
-            emit dataChanged(index(row, OwnerColumn), index(row, CountColumn));
+            m_dirtyInfoRows.insert(row);
+            scheduleChangeFlush();
         }
     });
-    connect(m_entryInfos, &EntryInfoService::hashReady, this, [this, findRow](const QString& path) {
-        const int row = findRow(path);
+    connect(m_entryInfos, &EntryInfoService::hashReady, this, [this](const QString& path) {
+        const int row = rowForPath(path);
         if (row >= 0)
         {
-            const QModelIndex changed = index(row, HashColumn);
-            emit dataChanged(changed, changed);
+            m_dirtyHashRows.insert(row);
+            scheduleChangeFlush();
         }
     });
 }
@@ -548,6 +526,85 @@ void FileTableModel::buildDisplayRows()
         }
         m_displayRows.append(DisplayRow{false, entryIndex, {}});
     }
+
+    // Path -> display row index for O(1) async-result lookup.
+    m_rowByPath.clear();
+    m_dirtySizeRows.clear();
+    m_dirtyInfoRows.clear();
+    m_dirtyHashRows.clear();
+    if (m_changeFlushTimer != nullptr)
+    {
+        m_changeFlushTimer->stop();
+    }
+    if (m_snapshot != nullptr)
+    {
+        for (int row = 0; row < m_displayRows.size(); ++row)
+        {
+            const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
+            if (displayRow.isGroup)
+            {
+                continue;
+            }
+            const Entry& entry = m_snapshot->entries()[displayRow.entryIndex];
+            m_rowByPath.insert(joinPath(m_directory, m_snapshot->name(entry).toString()), row);
+        }
+    }
+}
+
+int FileTableModel::rowForPath(const QString& path) const
+{
+    return m_rowByPath.value(path, -1);
+}
+
+void FileTableModel::scheduleChangeFlush()
+{
+    if (m_changeFlushTimer == nullptr)
+    {
+        m_changeFlushTimer = new QTimer(this);
+        m_changeFlushTimer->setSingleShot(true);
+        m_changeFlushTimer->setInterval(20);
+        connect(m_changeFlushTimer, &QTimer::timeout, this, &FileTableModel::flushPendingChanges);
+    }
+    if (!m_changeFlushTimer->isActive())
+    {
+        m_changeFlushTimer->start();
+    }
+}
+
+void FileTableModel::flushPendingChanges()
+{
+    const auto emitRanges = [this](QSet<int>& rows, int firstColumn, int lastColumn) {
+        if (rows.isEmpty())
+        {
+            return;
+        }
+        QList<int> sorted(rows.begin(), rows.end());
+        std::sort(sorted.begin(), sorted.end());
+        rows.clear();
+        int rangeStart = sorted.first();
+        int previous = rangeStart;
+        const auto emitRange = [this, firstColumn, lastColumn](int first, int last) {
+            const int maxRow = rowCount() - 1;
+            if (first <= maxRow)
+            {
+                emit dataChanged(index(first, firstColumn), index(qMin(last, maxRow), lastColumn));
+            }
+        };
+        for (int i = 1; i < sorted.size(); ++i)
+        {
+            if (sorted.at(i) == previous + 1)
+            {
+                previous = sorted.at(i);
+                continue;
+            }
+            emitRange(rangeStart, previous);
+            rangeStart = previous = sorted.at(i);
+        }
+        emitRange(rangeStart, previous);
+    };
+    emitRanges(m_dirtySizeRows, SizeColumn, SizeColumn);
+    emitRanges(m_dirtyInfoRows, OwnerColumn, CountColumn);
+    emitRanges(m_dirtyHashRows, HashColumn, HashColumn);
 }
 
 int FileTableModel::groupBucketFor(std::uint32_t entryIndex) const

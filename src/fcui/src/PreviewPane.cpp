@@ -24,6 +24,7 @@
 #include <QTextBrowser>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <array>
@@ -246,6 +247,11 @@ PreviewPane::PreviewPane(QWidget* parent)
     m_debounceTimer->setInterval(100);
     connect(m_debounceTimer, &QTimer::timeout, this, [this] { showPath(m_pendingPath); });
 
+    // Decoding/content reads run on a worker (never on the UI thread);
+    // finished results are applied only if still current (generation).
+    m_watcher = new QFutureWatcher<PreviewResult>(this);
+    connect(m_watcher, &QFutureWatcherBase::finished, this, &PreviewPane::applyPreviewResult);
+
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(m_titleLabel);
     layout->addWidget(m_imageLabel);
@@ -261,6 +267,7 @@ void PreviewPane::setFilePath(const QString& path)
 
 void PreviewPane::clearPreview()
 {
+    ++m_generation; // invalidate any in-flight worker result
     m_debounceTimer->stop();
     m_pendingPath.clear();
     m_titleLabel->clear();
@@ -274,6 +281,7 @@ void PreviewPane::clearPreview()
 
 void PreviewPane::showPath(const QString& path)
 {
+    ++m_generation; // invalidate any in-flight worker result
     // Clear previous content first.
     m_titleLabel->clear();
     m_titleLabel->setToolTip(QString());
@@ -343,49 +351,48 @@ void PreviewPane::showPath(const QString& path)
 
     if (isImageFile(info))
     {
-        QImageReader reader(path);
-        reader.setAutoTransform(true);
-        QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
-        QImage image = reader.read();
-        if (image.isNull())
-        {
-            QFile file(path);
-            if (file.open(QIODevice::ReadOnly))
-            {
-                image = win::decodeImageWithWic(file.readAll());
-            }
-        }
-        if (!image.isNull())
-        {
-            QSize scaledSize = image.size();
-            if (scaledSize.width() > maxPreviewDimension || scaledSize.height() > maxPreviewDimension)
-            {
-                scaledSize.scale(maxPreviewDimension, maxPreviewDimension, Qt::KeepAspectRatio);
-            }
-            const QImage scaled = (scaledSize == image.size())
-                                      ? image
-                                      : image.scaled(scaledSize, Qt::KeepAspectRatio,
-                                                     Qt::SmoothTransformation);
-            m_imageLabel->setPixmap(QPixmap::fromImage(scaled));
-            m_imageLabel->show();
-        }
-
-        const QSize dimensions = reader.size().isValid() ? reader.size() : image.size();
         QStringList lines;
         lines.append(tr("Name: %1").arg(info.fileName()));
         lines.append(tr("Size: %1").arg(formatSize(static_cast<std::uint64_t>(
             std::max<qint64>(info.size(), 0)))));
-        if (dimensions.isValid() && dimensions.width() > 0 && dimensions.height() > 0)
-        {
-            lines.append(tr("Dimensions: %1 x %2")
-                             .arg(dimensions.width())
-                             .arg(dimensions.height()));
-        }
         if (info.lastModified().isValid())
         {
             lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
         }
+        m_baseInfoLines = lines;
         m_infoLabel->setText(lines.join(u'\n'));
+
+        const quint64 generation = m_generation;
+        m_watcher->setFuture(QtConcurrent::run([path, generation]() -> PreviewResult {
+            PreviewResult result;
+            result.generation = generation;
+            QImageReader reader(path);
+            reader.setAutoTransform(true);
+            QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
+            QImage image = reader.read();
+            result.dimensions = reader.size().isValid() ? reader.size() : image.size();
+            if (image.isNull())
+            {
+                QFile file(path);
+                if (file.open(QIODevice::ReadOnly))
+                {
+                    image = win::decodeImageWithWic(file.readAll());
+                }
+            }
+            if (!image.isNull())
+            {
+                QSize scaledSize = image.size();
+                if (scaledSize.width() > maxPreviewDimension || scaledSize.height() > maxPreviewDimension)
+                {
+                    scaledSize.scale(maxPreviewDimension, maxPreviewDimension, Qt::KeepAspectRatio);
+                }
+                result.image = (scaledSize == image.size())
+                                   ? image
+                                   : image.scaled(scaledSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                result.hasImage = true;
+            }
+            return result;
+        }));
         return;
     }
 
@@ -410,59 +417,82 @@ void PreviewPane::showPath(const QString& path)
         lines.append(tr("Link target: %1").arg(QDir::toNativeSeparators(info.symLinkTarget())));
     }
 
-    // Content-sniff the first bytes: text (incl. UTF-16 BOM) is shown decoded,
-    // a NUL in the first 4 KB marks the file binary and shows a hex dump.
-    // Binary/other files keep their shell metadata lines as well.
-    QByteArray content;
-    QFile file(path);
-    const bool opened = file.open(QIODevice::ReadOnly);
-    if (opened)
-    {
-        content = file.read(maxContentBytes);
-        file.close();
-    }
+    m_baseInfoLines = lines;
+    m_infoLabel->setText(lines.join(u'\n'));
 
-    const bool hasUtf16Bom = content.startsWith("\xFF\xFE") || content.startsWith("\xFE\xFF");
-    bool binary = false;
-    if (!hasUtf16Bom)
-    {
-        const qsizetype probeBytes = std::min(content.size(), qsizetype{4096});
-        for (qsizetype i = 0; i < probeBytes; ++i)
+    // Content sniffing runs on a worker: text (incl. UTF-16 BOM) is shown
+    // decoded, a NUL in the first 4 KB marks the file binary and shows a
+    // hex dump; non-text files also get shell metadata lines from there.
+    const quint64 generation = m_generation;
+    m_watcher->setFuture(QtConcurrent::run([path, generation]() -> PreviewResult {
+        PreviewResult result;
+        result.generation = generation;
+        QByteArray content;
+        QFile file(path);
+        const bool opened = file.open(QIODevice::ReadOnly);
+        if (opened)
         {
-            if (content.at(i) == '\0')
+            content = file.read(maxContentBytes);
+            file.close();
+        }
+
+        const bool hasUtf16Bom = content.startsWith("\xFF\xFE") || content.startsWith("\xFE\xFF");
+        bool binary = false;
+        if (!hasUtf16Bom)
+        {
+            const qsizetype probeBytes = std::min(content.size(), qsizetype{4096});
+            for (qsizetype i = 0; i < probeBytes; ++i)
             {
-                binary = true;
-                break;
+                if (content.at(i) == '\0')
+                {
+                    binary = true;
+                    break;
+                }
             }
         }
-    }
 
-    QString textContent;
-    bool hasTextContent = false;
-    if (opened && !content.isEmpty() && !binary)
-    {
-        textContent = decodeText(content);
-        hasTextContent = true;
-    }
-
-    if (hasTextContent)
-    {
-        if (!textContent.isEmpty())
+        if (opened && !content.isEmpty() && !binary)
         {
-            m_textBrowser->setPlainText(textContent);
-            m_textBrowser->show();
+            result.textContent = decodeText(content);
+            result.hasText = true;
         }
-    }
-    else
-    {
-        lines << shellPropertyLines(win::shellFileProperties(path));
-        if (binary)
+        else
         {
-            m_textBrowser->setPlainText(hexDump(content));
-            m_textBrowser->show();
+            result.shellLines = shellPropertyLines(win::shellFileProperties(path));
+            if (binary)
+            {
+                result.textContent = hexDump(content);
+                result.hasText = true;
+            }
         }
-    }
+        return result;
+    }));
+}
 
+void PreviewPane::applyPreviewResult()
+{
+    const PreviewResult result = m_watcher->result();
+    if (result.generation != m_generation)
+    {
+        return; // stale: a newer selection superseded this load
+    }
+    if (result.hasImage && !result.image.isNull())
+    {
+        m_imageLabel->setPixmap(QPixmap::fromImage(result.image));
+        m_imageLabel->show();
+    }
+    if (result.hasText && !result.textContent.isEmpty())
+    {
+        m_textBrowser->setPlainText(result.textContent);
+        m_textBrowser->show();
+    }
+    QStringList lines = m_baseInfoLines;
+    if (result.dimensions.isValid() && result.dimensions.width() > 0 && result.dimensions.height() > 0)
+    {
+        lines.insert(qMin(2, static_cast<int>(lines.size())),
+                     tr("Dimensions: %1 x %2").arg(result.dimensions.width()).arg(result.dimensions.height()));
+    }
+    lines << result.shellLines;
     m_infoLabel->setText(lines.join(u'\n'));
 }
 

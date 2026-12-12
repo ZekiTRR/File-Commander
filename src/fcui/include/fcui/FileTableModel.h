@@ -5,7 +5,9 @@
 #include <QAbstractTableModel>
 #include <QBrush>
 #include <QColor>
+#include <QHash>
 #include <QList>
+#include <QTimer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QString>
@@ -128,6 +130,9 @@ private:
     void sortOrder();
     void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
     void buildDisplayRows();
+    [[nodiscard]] int rowForPath(const QString& path) const;
+    void scheduleChangeFlush();
+    void flushPendingChanges();
     [[nodiscard]] QString groupTitleFor(std::uint32_t entryIndex) const;
     [[nodiscard]] int groupBucketFor(std::uint32_t entryIndex) const;
     [[nodiscard]] int compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept;
@@ -149,6 +154,11 @@ private:
     class EntryInfoService* m_entryInfos = nullptr;
     std::vector<std::uint32_t> m_order; // filtered+sorted entry indices (no group rows)
     QList<DisplayRow> m_displayRows; // m_order expanded with group header rows when grouping
+    QHash<QString, int> m_rowByPath; // joined absolute path -> display row (async result lookup)
+    QSet<int> m_dirtySizeRows;
+    QSet<int> m_dirtyInfoRows;
+    QSet<int> m_dirtyHashRows;
+    QTimer* m_changeFlushTimer = nullptr; // NOLINT: Qt-parented timer
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)
     QList<SortKey> m_sortKeys{{NameColumn, Qt::AscendingOrder}};

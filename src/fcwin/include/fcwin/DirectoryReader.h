@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fccore/CancelToken.h"
 #include "fccore/DirectorySnapshot.h"
 
 #include <QString>
@@ -23,6 +24,7 @@ struct WinError
 // subdirectory entries themselves are included. Symlinked directories are
 // listed but not descended into. Unreadable subdirectories are skipped; a
 // failure to read the root directory itself is propagated as an error.
-[[nodiscard]] std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory);
+[[nodiscard]] std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(
+    const QString& directory, const CancelToken& cancel = {});
 
 } // namespace fc::win
