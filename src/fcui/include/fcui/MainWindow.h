@@ -52,6 +52,8 @@ private:
     // Parameterized toolbar commands (Action buttons with parameters);
     // returns false for ids it does not handle (caller triggers the action).
     bool dispatchToolbarCommand(const QString& id, const QStringList& parameters);
+    bool executeLuaCommand(const QString& command, const QStringList& arguments);
+    bool runLuaScript(const QString& scriptPath, const QStringList& arguments, QString* error);
     [[nodiscard]] QIcon toolbarActionIcon(const QString& id) const;
     void rebuildToolbar();
     void setCompactMode(bool compact);

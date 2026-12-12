@@ -1,0 +1,1143 @@
+#include "fcui/LuaScriptEngine.h"
+
+// This is the ONLY translation unit that may include Lua headers:
+// Lua types must never leak into the public header above. Lua 5.4 headers
+// carry no extern "C" guards, so wrap them explicitly.
+extern "C" {
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+}
+
+#include <QApplication>
+#include <QByteArray>
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QList>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QThread>
+#include <QUuid>
+
+#include <cstddef>
+
+namespace fc::lua {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Engine state shared by all callbacks of one run
+// ---------------------------------------------------------------------------
+
+// Light-userdata registry key under which the owning lua_State keeps a
+// pointer to its (heap-allocated, by-value copy of the) ScriptContext.
+const char contextRegistryKey = 0;
+
+// Reentrancy guard: thread_local so nested runs triggered from host
+// callbacks (DC.ExecuteCommand) are counted per thread. At most
+// kMaxScriptDepth runs may be active at once.
+thread_local int scriptRecursionDepth = 0;
+constexpr int kMaxScriptDepth = 4;
+
+struct ScriptDepthGuard
+{
+    ScriptDepthGuard() { ++scriptRecursionDepth; }
+    ~ScriptDepthGuard() { --scriptRecursionDepth; }
+
+    ScriptDepthGuard(const ScriptDepthGuard&) = delete;
+    ScriptDepthGuard& operator=(const ScriptDepthGuard&) = delete;
+};
+
+ScriptContext* luaContext(lua_State* L)
+{
+    lua_pushlightuserdata(L, const_cast<char*>(&contextRegistryKey));
+    lua_gettable(L, LUA_REGISTRYINDEX);
+    auto* context = static_cast<ScriptContext*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    return context;
+}
+
+QWidget* dialogParentOf(lua_State* L)
+{
+    ScriptContext* context = luaContext(L);
+    return context != nullptr ? context->dialogParent : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Small Lua <-> Qt conversion helpers
+// ---------------------------------------------------------------------------
+
+QString checkQString(lua_State* L, int index)
+{
+    const char* text = luaL_checkstring(L, index);
+    return QString::fromUtf8(text != nullptr ? text : "");
+}
+
+QString optQString(lua_State* L, int index, const QString& defaultValue)
+{
+    if (lua_isnoneornil(L, index))
+        return defaultValue;
+    const char* text = luaL_checkstring(L, index);
+    return QString::fromUtf8(text != nullptr ? text : "");
+}
+
+int pushQString(lua_State* L, const QString& value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    lua_pushlstring(L, utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    return 1;
+}
+
+int pushBool(lua_State* L, bool value)
+{
+    lua_pushboolean(L, value ? 1 : 0);
+    return 1;
+}
+
+bool optBool(lua_State* L, int index, bool defaultValue)
+{
+    if (lua_isnoneornil(L, index))
+        return defaultValue;
+    return lua_toboolean(L, index) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Pascal-style path helpers (SysUtils.ExtractFile*)
+// Paths are split on both '/' and '\' and rebuilt with '\' separators,
+// matching the Windows paths DC scripts expect.
+// ---------------------------------------------------------------------------
+
+QString normalizedPath(const QString& path)
+{
+    QString result = path;
+    result.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    return result;
+}
+
+// Directory part including a trailing '\' (empty when there is no
+// directory part). ExtractFilePath and ExtractFileDir both use this:
+// DC scripts treat both as "the directory, ready to concatenate with a
+// file name", so both keep the trailing delimiter per the v1 API spec.
+QString extractFilePathNative(const QString& path)
+{
+    const QString normalized = normalizedPath(path);
+    const int slash = normalized.lastIndexOf(QLatin1Char('\\'));
+    if (slash >= 0)
+        return normalized.left(slash + 1);
+    // Drive-relative path such as "C:file.txt": the directory part is
+    // the drive itself.
+    if (normalized.size() > 2 && normalized.at(1) == QLatin1Char(':'))
+        return normalized.left(2);
+    return QString{};
+}
+
+QString extractFileNameNative(const QString& path)
+{
+    const QString normalized = normalizedPath(path);
+    const int slash = normalized.lastIndexOf(QLatin1Char('\\'));
+    if (slash >= 0)
+        return normalized.mid(slash + 1);
+    if (normalized.size() > 2 && normalized.at(1) == QLatin1Char(':'))
+        return normalized.mid(2);
+    return normalized;
+}
+
+// Pascal ExtractFileExt: everything from the last dot of the file name
+// part (including the dot), or "" when the file name has no dot. A dot
+// in a directory component never counts. Pascal scans back from the end
+// of the name, so a leading dot (".gitignore") yields the whole name.
+QString extractFileExtNative(const QString& path)
+{
+    const QString name = extractFileNameNative(path);
+    const int dot = name.lastIndexOf(QLatin1Char('.'));
+    return dot >= 0 ? name.mid(dot) : QString{};
+}
+
+// Pascal ExtractFileDrive: "C:" for drive paths, "\\server\share" for
+// UNC paths, "" for relative paths without a drive.
+QString extractFileDriveNative(const QString& path)
+{
+    const QString normalized = normalizedPath(path);
+    if (normalized.startsWith(QStringLiteral("\\\\")))
+    {
+        const QStringList parts = normalized.split(QLatin1Char('\\'), Qt::SkipEmptyParts);
+        if (parts.size() >= 2)
+            return QStringLiteral("\\\\") + parts.at(0) + QLatin1Char('\\') + parts.at(1);
+        return QStringLiteral("\\\\");
+    }
+    if (normalized.size() >= 2 && normalized.at(1) == QLatin1Char(':')
+        && normalized.at(0).isLetter())
+        return normalized.left(2);
+    return QString{};
+}
+
+QString nativeCleanPath(const QString& path)
+{
+    return QDir::toNativeSeparators(QDir::cleanPath(QDir::fromNativeSeparators(path)));
+}
+
+// ---------------------------------------------------------------------------
+// Environment expansion helpers (SysUtils.ExpandEnv)
+// ---------------------------------------------------------------------------
+
+bool isEnvVarNameChar(QChar ch)
+{
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_');
+}
+
+void replaceCaseInsensitiveAll(QString& text, const QString& token, const QString& replacement)
+{
+    int index = text.indexOf(token, 0, Qt::CaseInsensitive);
+    while (index >= 0)
+    {
+        text.replace(index, token.size(), replacement);
+        index = text.indexOf(token, index + replacement.size(), Qt::CaseInsensitive);
+    }
+}
+
+// Expands %VAR% (Windows style: an unset variable is left untouched,
+// exactly like ExpandEnvironmentStrings) and $[VAR] (Salamander style:
+// an unset variable expands to empty).
+QString expandEnvironmentVariables(const QString& text)
+{
+    QString result;
+    result.reserve(text.size());
+
+    int i = 0;
+    while (i < text.size())
+    {
+        const QChar ch = text.at(i);
+
+        // $[VAR]
+        if (ch == QLatin1Char('$') && i + 1 < text.size() && text.at(i + 1) == QLatin1Char('['))
+        {
+            const int close = text.indexOf(QLatin1Char(']'), i + 2);
+            if (close > i + 2)
+            {
+                const QByteArray name = text.mid(i + 2, close - (i + 2)).trimmed().toUtf8();
+                if (!name.isEmpty() && qEnvironmentVariableIsSet(name.constData()))
+                    result += qEnvironmentVariable(name.constData());
+                i = close + 1;
+                continue;
+            }
+            // No closing ']' (or empty name): fall through, copy literally.
+        }
+
+        // %VAR%
+        if (ch == QLatin1Char('%'))
+        {
+            const int close = text.indexOf(QLatin1Char('%'), i + 1);
+            if (close > i + 1)
+            {
+                const QString nameText = text.mid(i + 1, close - (i + 1));
+                bool valid = true;
+                for (const QChar nameChar : nameText)
+                {
+                    if (!isEnvVarNameChar(nameChar))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid)
+                {
+                    const QByteArray name = nameText.toUtf8();
+                    if (qEnvironmentVariableIsSet(name.constData()))
+                        result += qEnvironmentVariable(name.constData());
+                    else
+                        result += text.mid(i, close - i + 1); // leave %VAR% untouched
+                    i = close + 1;
+                    continue;
+                }
+            }
+            // Lone '%' or "%%": copy one '%' and move on ("%%" -> "%"
+            // happens naturally on the next iteration start).
+            if (close == i + 1)
+            {
+                result += QLatin1Char('%');
+                i += 2;
+                continue;
+            }
+        }
+
+        result += ch;
+        ++i;
+    }
+    return result;
+}
+
+// DC's ReplaceEnvVars(special=true): the four Total Commander variables
+// are substituted against this executable before the generic pass, so a
+// real environment variable of the same name cannot shadow them.
+QString expandSpecialEnvironmentVariables(const QString& text)
+{
+    const QString appDir = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
+    const QString appExe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+    const QString appIni = QDir::toNativeSeparators(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("FileCommander.ini")));
+    const QString appDrive = extractFileDriveNative(appDir);
+
+    QString result = text;
+    replaceCaseInsensitiveAll(result, QStringLiteral("%COMMANDER_EXE%"), appExe);
+    replaceCaseInsensitiveAll(result, QStringLiteral("%COMMANDER_INI%"), appIni);
+    replaceCaseInsensitiveAll(result, QStringLiteral("%COMMANDER_PATH%"), appDir);
+    replaceCaseInsensitiveAll(result, QStringLiteral("%COMMANDER_DRIVE%"), appDrive);
+    return expandEnvironmentVariables(result);
+}
+
+// ---------------------------------------------------------------------------
+// Wildcard mask helpers (SysUtils.MatchesMask / MatchesMaskList)
+// The optional options integer carries DC's TMaskOptions bits; bit 0 is
+// moCaseSensitive. DC's default (no options) matches case-insensitively.
+// ---------------------------------------------------------------------------
+
+int maskOptionsArg(lua_State* L, int index)
+{
+    return lua_isnumber(L, index) ? static_cast<int>(lua_tointeger(L, index)) : 0;
+}
+
+bool matchesWildcard(const QString& name, const QString& mask, int options)
+{
+    const QRegularExpression::PatternOptions regexOptions =
+        (options & 1) != 0 ? QRegularExpression::PatternOptions{}
+                           : QRegularExpression::PatternOption::CaseInsensitiveOption;
+    const QString pattern = QRegularExpression::anchoredPattern(
+        QRegularExpression::wildcardToRegularExpression(mask));
+    const QRegularExpression expression(pattern, regexOptions);
+    return expression.isValid() && expression.match(name).hasMatch();
+}
+
+// ---------------------------------------------------------------------------
+// DC table
+// ---------------------------------------------------------------------------
+
+int dcLogWrite(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    // DC also accepts (text[, type[, force[, logFile]]]); the host log
+    // sink takes plain text in v1, the extra arguments are ignored.
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->logWrite)
+        context->logWrite(text);
+    return 0;
+}
+
+int dcCurrentPanel(lua_State* L)
+{
+    ScriptContext* context = luaContext(L);
+    // Always fetched BEFORE an optional switch: DC.CurrentPanel(n)
+    // returns the previously active panel, like DC itself.
+    const int previous = (context != nullptr && context->currentPanelIndex)
+        ? context->currentPanelIndex()
+        : -1;
+    if (!lua_isnoneornil(L, 1))
+    {
+        const int requested = static_cast<int>(luaL_checkinteger(L, 1));
+        if (context != nullptr && context->setCurrentPanel)
+            static_cast<void>(context->setCurrentPanel(requested));
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(previous));
+    return 1;
+}
+
+int dcExecuteCommand(lua_State* L)
+{
+    ScriptContext* context = luaContext(L);
+    if (context == nullptr || !context->executeCommand || lua_gettop(L) < 1)
+        return pushBool(L, false);
+
+    const QString command = checkQString(L, 1);
+    QStringList arguments;
+    for (int i = 2; i <= lua_gettop(L); ++i)
+        arguments.append(checkQString(L, i));
+
+    return pushBool(L, context->executeCommand(command, arguments));
+}
+
+int dcExpandVar(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->expandVar)
+        return pushQString(L, context->expandVar(text));
+    return pushQString(L, text);
+}
+
+int dcGoToFile(lua_State* L)
+{
+    const QString path = checkQString(L, 1);
+    const bool active = optBool(L, 2, true);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->goToFile)
+        static_cast<void>(context->goToFile(path, active));
+    return 0; // DC.GoToFile returns nil
+}
+
+// ---------------------------------------------------------------------------
+// SysUtils table: sleep / file system probes
+// ---------------------------------------------------------------------------
+
+int sysSleep(lua_State* L)
+{
+    const qint64 ms = static_cast<qint64>(luaL_optinteger(L, 1, 0));
+    if (ms > 0)
+        QThread::msleep(static_cast<unsigned long>(ms));
+    return 0;
+}
+
+int sysFileExists(lua_State* L)
+{
+    const QFileInfo info(checkQString(L, 1));
+    // Pascal FileExists is false for directories.
+    return pushBool(L, info.exists() && !info.isDir());
+}
+
+int sysDirectoryExists(lua_State* L)
+{
+    const QFileInfo info(checkQString(L, 1));
+    return pushBool(L, info.isDir());
+}
+
+int sysCreateDirectory(lua_State* L)
+{
+    const QString path = checkQString(L, 1);
+    if (path.isEmpty())
+        return pushBool(L, false);
+    return pushBool(L, QDir().mkpath(path));
+}
+
+int sysRemoveDirectory(lua_State* L)
+{
+    const QString path = checkQString(L, 1);
+    const QFileInfo info(path);
+    if (!info.exists())
+        return pushBool(L, true); // already absent: success, like DC
+    if (!info.isDir())
+        return pushBool(L, false);
+    return pushBool(L, QDir(path).removeRecursively());
+}
+
+int sysFileGetAttr(lua_State* L)
+{
+    // Approximation of the Pascal fa* attribute bits from QFileInfo:
+    //   0x20 (faArchive)   regular file
+    //   0x10 (faDirectory) directory
+    //   0x01 (faReadOnly)  not writable
+    //   0x02 (faHidden)    hidden file
+    // A path that does not exist yields 0 (no attributes set).
+    const QFileInfo info(checkQString(L, 1));
+    int attributes = 0;
+    if (info.exists())
+    {
+        if (info.isFile())
+            attributes |= 0x20;
+        if (info.isDir())
+            attributes |= 0x10;
+        if (!info.isWritable())
+            attributes |= 0x01;
+        if (info.isHidden())
+            attributes |= 0x02;
+    }
+    lua_pushinteger(L, static_cast<lua_Integer>(attributes));
+    return 1;
+}
+
+int sysGetTickCount(lua_State* L)
+{
+    lua_pushinteger(L, static_cast<lua_Integer>(QDateTime::currentMSecsSinceEpoch()));
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// SysUtils table: path decomposition / joining
+// ---------------------------------------------------------------------------
+
+int sysExtractFilePath(lua_State* L)
+{
+    return pushQString(L, extractFilePathNative(checkQString(L, 1)));
+}
+
+int sysExtractFileDir(lua_State* L)
+{
+    // Same trailing-'\' directory form as ExtractFilePath (see helper).
+    return pushQString(L, extractFilePathNative(checkQString(L, 1)));
+}
+
+int sysExtractFileName(lua_State* L)
+{
+    return pushQString(L, extractFileNameNative(checkQString(L, 1)));
+}
+
+int sysExtractFileExt(lua_State* L)
+{
+    return pushQString(L, extractFileExtNative(checkQString(L, 1)));
+}
+
+int sysExtractFileDrive(lua_State* L)
+{
+    return pushQString(L, extractFileDriveNative(checkQString(L, 1)));
+}
+
+int sysGetAbsolutePath(lua_State* L)
+{
+    const QString fileName = checkQString(L, 1);
+    const QString baseDir = checkQString(L, 2);
+    const QString joined = QFileInfo(fileName).isAbsolute()
+        ? fileName
+        : QDir(baseDir).filePath(fileName);
+    return pushQString(L, nativeCleanPath(joined));
+}
+
+int sysGetRelativePath(lua_State* L)
+{
+    const QString fileName = checkQString(L, 1);
+    const QString baseDir = checkQString(L, 2);
+    const QString relative = QDir(baseDir).relativeFilePath(fileName);
+    return pushQString(L, nativeCleanPath(relative));
+}
+
+// ---------------------------------------------------------------------------
+// SysUtils table: masks
+// ---------------------------------------------------------------------------
+
+int sysMatchesMask(lua_State* L)
+{
+    const QString name = checkQString(L, 1);
+    const QString mask = checkQString(L, 2);
+    return pushBool(L, matchesWildcard(name, mask, maskOptionsArg(L, 3)));
+}
+
+int sysMatchesMaskList(lua_State* L)
+{
+    const QString name = checkQString(L, 1);
+    const QString list = checkQString(L, 2);
+    // DC signature: MatchesMaskList(name, list[, separator[, options]]).
+    const QString separator = lua_isstring(L, 3) ? checkQString(L, 3) : QStringLiteral(";");
+    const int options = maskOptionsArg(L, 4);
+
+    QStringList masks;
+    if (separator.isEmpty())
+        masks.append(list);
+    else
+        masks = list.split(separator, Qt::KeepEmptyParts);
+
+    for (const QString& mask : masks)
+    {
+        const QString trimmed = mask.trimmed();
+        if (!trimmed.isEmpty() && matchesWildcard(name, trimmed, options))
+            return pushBool(L, true);
+    }
+    return pushBool(L, false);
+}
+
+// ---------------------------------------------------------------------------
+// SysUtils table: process execution / quoting / environment / temp names
+// ---------------------------------------------------------------------------
+
+int sysExecute(lua_State* L)
+{
+    const QString commandLine = optQString(L, 1, QString{});
+    if (commandLine.trimmed().isEmpty())
+        return pushBool(L, false);
+    const QStringList parts = QProcess::splitCommand(commandLine);
+    if (parts.isEmpty())
+        return pushBool(L, false);
+    return pushBool(L, QProcess::startDetached(parts.first(), parts.mid(1)));
+}
+
+int sysRunCommand(lua_State* L)
+{
+    if (lua_gettop(L) < 1)
+        return pushBool(L, false);
+
+    const QString program = checkQString(L, 1);
+    if (program.isEmpty())
+        return pushBool(L, false);
+    QStringList arguments;
+    for (int i = 2; i <= lua_gettop(L); ++i)
+        arguments.append(checkQString(L, i));
+
+    QProcess process;
+    process.setProcessChannelMode(QProcess::SeparateChannels);
+    process.start(program, arguments);
+    if (!process.waitForStarted(-1) || !process.waitForFinished(-1))
+        return pushBool(L, false);
+
+    const bool success = process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0;
+    if (!success)
+        return pushBool(L, false);
+
+    lua_pushboolean(L, 1);
+    pushQString(L, QString::fromUtf8(process.readAllStandardOutput()));
+    return 2;
+}
+
+int sysExpandEnv(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    // DC only honours a genuine boolean second argument.
+    const bool special = lua_isboolean(L, 2) && lua_toboolean(L, 2) != 0;
+    if (special)
+        return pushQString(L, expandSpecialEnvironmentVariables(text));
+    return pushQString(L, expandEnvironmentVariables(text));
+}
+
+int sysEscapeStr(lua_State* L)
+{
+    // DC's QuoteStr style adapted to double quotes: wrap in '"' and
+    // double every embedded '"' (SQL-style), e.g. a"b -> "a""b".
+    QString escaped = checkQString(L, 1);
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return pushQString(L, QLatin1Char('"') + escaped + QLatin1Char('"'));
+}
+
+int sysGetTempName(lua_State* L)
+{
+    Q_UNUSED(L);
+    // A unique, not-yet-existing path below the temp directory (the
+    // script creates whatever lives there). No directory is created.
+    QString path;
+    do {
+        const QString name = QStringLiteral("fc-lua-%1")
+            .arg(QUuid::createUuid().toString(QUuid::StringFormat::WithoutBraces));
+        path = QDir(QDir::temp()).filePath(name);
+    } while (QFileInfo::exists(path));
+    return pushQString(L, QDir::toNativeSeparators(path));
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs table
+// ---------------------------------------------------------------------------
+
+// Win32 message-box ID codes returned to Lua.
+constexpr int idOk = 1;
+constexpr int idCancel = 2;
+constexpr int idAbort = 3;
+constexpr int idRetry = 4;
+constexpr int idIgnore = 5;
+constexpr int idYes = 6;
+constexpr int idNo = 7;
+
+int win32IdForStandardButton(QMessageBox::StandardButton button)
+{
+    switch (button)
+    {
+        case QMessageBox::Ok: return idOk;
+        case QMessageBox::Cancel: return idCancel;
+        case QMessageBox::Abort: return idAbort;
+        case QMessageBox::Retry: return idRetry;
+        case QMessageBox::Ignore: return idIgnore;
+        case QMessageBox::Yes: return idYes;
+        case QMessageBox::No: return idNo;
+        default: return 0;
+    }
+}
+
+int dialogsMessageBox(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    const QString caption = optQString(L, 2, QString{});
+    const int flags = static_cast<int>(luaL_optinteger(L, 3, 0));
+
+    // Win32 MB_* button type lives in bits 0..3; unknown values fall
+    // back to a plain OK box. MB_CANCELTRYCONTINUE (6) has no Qt
+    // Try/Continue buttons, so Try Again maps to Retry (approximation).
+    QList<QMessageBox::StandardButton> ordered;
+    switch (flags & 0x0F)
+    {
+        case 1: ordered = {QMessageBox::Ok, QMessageBox::Cancel}; break;
+        case 2: ordered = {QMessageBox::Abort, QMessageBox::Retry, QMessageBox::Ignore}; break;
+        case 3: ordered = {QMessageBox::Yes, QMessageBox::No, QMessageBox::Cancel}; break;
+        case 4: ordered = {QMessageBox::Yes, QMessageBox::No}; break;
+        case 5: ordered = {QMessageBox::Retry, QMessageBox::Cancel}; break;
+        case 6: ordered = {QMessageBox::Retry, QMessageBox::Cancel}; break;
+        case 0:
+        default: ordered = {QMessageBox::Ok}; break;
+    }
+
+    // Win32 icon bits 4..6 (mask 0xF0).
+    QMessageBox::Icon icon = QMessageBox::NoIcon;
+    switch (flags & 0xF0)
+    {
+        case 0x10: icon = QMessageBox::Critical; break;  // MB_ICONHAND/STOP/ERROR
+        case 0x20: icon = QMessageBox::Question; break;  // MB_ICONQUESTION
+        case 0x30: icon = QMessageBox::Warning; break;   // MB_ICONEXCLAMATION/WARNING
+        case 0x40: icon = QMessageBox::Information; break; // MB_ICONASTERISK/INFORMATION
+        default: break;
+    }
+
+    QMessageBox::StandardButtons buttons = QMessageBox::NoButton;
+    for (const QMessageBox::StandardButton button : ordered)
+        buttons |= button;
+
+    QMessageBox box(icon, caption, text, buttons, dialogParentOf(L));
+    // MB_DEFBUTTON1/2/3/4 occupy bits 8..10 and pick the default button.
+    const int defaultIndex = (flags & 0x300) >> 8;
+    if (!ordered.isEmpty())
+        box.setDefaultButton(ordered.at(qMin(defaultIndex, ordered.size() - 1)));
+
+    const int clicked = box.exec();
+    lua_pushinteger(
+        L, static_cast<lua_Integer>(win32IdForStandardButton(static_cast<QMessageBox::StandardButton>(clicked))));
+    return 1;
+}
+
+int dialogsInputQuery(lua_State* L)
+{
+    const QString caption = checkQString(L, 1);
+    const QString prompt = checkQString(L, 2);
+    // DC passes lua_toboolean(arg3) straight through: missing/nil is false.
+    const bool maskInput = lua_toboolean(L, 3) != 0;
+    const QString defaultValue = optQString(L, 4, QString{});
+
+    bool accepted = false;
+    const QString value = QInputDialog::getText(
+        dialogParentOf(L), caption, prompt,
+        maskInput ? QLineEdit::Password : QLineEdit::Normal,
+        defaultValue, &accepted);
+    if (!accepted)
+        return pushBool(L, false);
+
+    lua_pushboolean(L, 1);
+    pushQString(L, value);
+    return 2;
+}
+
+int dialogsInputListBox(lua_State* L)
+{
+    if (lua_gettop(L) < 3 || !lua_istable(L, 3))
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const QString caption = optQString(L, 1, QString{});
+    const QString prompt = optQString(L, 2, QString{});
+
+    // luaL_len pushes the length, converts it and pops it again.
+    const lua_Integer count = luaL_len(L, 3);
+
+    QStringList items;
+    for (lua_Integer i = 1; i <= count; ++i)
+    {
+        lua_rawgeti(L, 3, i);
+        items.append(checkQString(L, -1));
+        lua_pop(L, 1);
+    }
+
+    const QString defaultValue = optQString(L, 4, QString{});
+    int current = items.indexOf(defaultValue);
+    if (current < 0)
+        current = 0;
+
+    bool accepted = false;
+    const QString value = QInputDialog::getItem(
+        dialogParentOf(L), caption, prompt, items, current, false, &accepted);
+    if (!accepted)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    pushQString(L, value);
+    // getItem returns text only; with duplicate entries the first match
+    // wins (acceptable for the v1 list box).
+    lua_pushinteger(L, static_cast<lua_Integer>(items.indexOf(value) + 1));
+    return 2;
+}
+
+// ---------------------------------------------------------------------------
+// Clipbrd table
+// ---------------------------------------------------------------------------
+
+QClipboard* clipboardOrNull()
+{
+    return QGuiApplication::clipboard();
+}
+
+int clipbrdClear(lua_State* L)
+{
+    Q_UNUSED(L);
+    if (QClipboard* clipboard = clipboardOrNull())
+        clipboard->clear();
+    return 0;
+}
+
+int clipbrdGetAsText(lua_State* L)
+{
+    QString text;
+    if (QClipboard* clipboard = clipboardOrNull())
+        text = clipboard->text();
+    return pushQString(L, text);
+}
+
+int clipbrdSetAsText(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    if (QClipboard* clipboard = clipboardOrNull())
+    {
+        auto* mimeData = new QMimeData;
+        mimeData->setText(text);
+        clipboard->setMimeData(mimeData); // clipboard takes ownership
+    }
+    return 0;
+}
+
+int clipbrdSetAsHtml(lua_State* L)
+{
+    const QString html = checkQString(L, 1);
+    if (QClipboard* clipboard = clipboardOrNull())
+    {
+        auto* mimeData = new QMimeData;
+        mimeData->setHtml(html);
+        clipboard->setMimeData(mimeData); // clipboard takes ownership
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// LazUtf8 table (character = QString code unit, 1-based positions)
+// ---------------------------------------------------------------------------
+
+int lazUtf8Pos(lua_State* L)
+{
+    const QString needle = checkQString(L, 1);
+    const QString haystack = checkQString(L, 2);
+    qint64 offset = static_cast<qint64>(luaL_optinteger(L, 3, 1));
+    if (offset < 1)
+        offset = 1;
+    const int index = haystack.indexOf(needle, static_cast<int>(offset - 1));
+    lua_pushinteger(L, static_cast<lua_Integer>(index >= 0 ? index + 1 : 0));
+    return 1;
+}
+
+int lazUtf8Copy(lua_State* L)
+{
+    const QString text = checkQString(L, 1);
+    qint64 start = static_cast<qint64>(luaL_optinteger(L, 2, 1));
+    qint64 count = static_cast<qint64>(luaL_optinteger(L, 3, 0));
+    if (count <= 0)
+        return pushQString(L, QString{});
+
+    qint64 begin = start - 1;
+    if (begin < 0)
+    {
+        count += begin;
+        begin = 0;
+        if (count <= 0)
+            return pushQString(L, QString{});
+    }
+    if (begin >= text.size())
+        return pushQString(L, QString{});
+    return pushQString(L, text.mid(static_cast<int>(begin), static_cast<int>(count)));
+}
+
+int lazUtf8Length(lua_State* L)
+{
+    lua_pushinteger(L, static_cast<lua_Integer>(checkQString(L, 1).size()));
+    return 1;
+}
+
+int lazUtf8UpperCase(lua_State* L)
+{
+    return pushQString(L, checkQString(L, 1).toUpper());
+}
+
+int lazUtf8LowerCase(lua_State* L)
+{
+    return pushQString(L, checkQString(L, 1).toLower());
+}
+
+// ---------------------------------------------------------------------------
+// Table registration helpers
+// ---------------------------------------------------------------------------
+
+void registerFunction(lua_State* L, const char* name, lua_CFunction function)
+{
+    // The table being filled is on top of the stack.
+    lua_pushcfunction(L, function);
+    lua_setfield(L, -2, name);
+}
+
+void registerDcTable(lua_State* L)
+{
+    lua_newtable(L);
+    registerFunction(L, "LogWrite", dcLogWrite);
+    registerFunction(L, "CurrentPanel", dcCurrentPanel);
+    registerFunction(L, "ExecuteCommand", dcExecuteCommand);
+    registerFunction(L, "ExpandVar", dcExpandVar);
+    registerFunction(L, "GoToFile", dcGoToFile);
+    lua_setglobal(L, "DC");
+}
+
+void registerSysUtilsTable(lua_State* L)
+{
+    lua_newtable(L);
+    registerFunction(L, "Sleep", sysSleep);
+    registerFunction(L, "FileExists", sysFileExists);
+    registerFunction(L, "DirectoryExists", sysDirectoryExists);
+    registerFunction(L, "CreateDirectory", sysCreateDirectory);
+    registerFunction(L, "RemoveDirectory", sysRemoveDirectory);
+    registerFunction(L, "FileGetAttr", sysFileGetAttr);
+    registerFunction(L, "GetTickCount", sysGetTickCount);
+    registerFunction(L, "ExtractFilePath", sysExtractFilePath);
+    registerFunction(L, "ExtractFileDir", sysExtractFileDir);
+    registerFunction(L, "ExtractFileName", sysExtractFileName);
+    registerFunction(L, "ExtractFileExt", sysExtractFileExt);
+    registerFunction(L, "ExtractFileDrive", sysExtractFileDrive);
+    registerFunction(L, "GetAbsolutePath", sysGetAbsolutePath);
+    registerFunction(L, "GetRelativePath", sysGetRelativePath);
+    registerFunction(L, "MatchesMask", sysMatchesMask);
+    registerFunction(L, "MatchesMaskList", sysMatchesMaskList);
+    registerFunction(L, "Execute", sysExecute);
+    registerFunction(L, "RunCommand", sysRunCommand);
+    registerFunction(L, "ExpandEnv", sysExpandEnv);
+    registerFunction(L, "EscapeStr", sysEscapeStr);
+    registerFunction(L, "GetTempName", sysGetTempName);
+    lua_pushstring(L, "\\");
+    lua_setfield(L, -2, "PathDelim");
+    lua_setglobal(L, "SysUtils");
+}
+
+void registerDialogsTable(lua_State* L)
+{
+    lua_newtable(L);
+    registerFunction(L, "MessageBox", dialogsMessageBox);
+    registerFunction(L, "InputQuery", dialogsInputQuery);
+    registerFunction(L, "InputListBox", dialogsInputListBox);
+    lua_setglobal(L, "Dialogs");
+}
+
+void registerClipbrdTable(lua_State* L)
+{
+    lua_newtable(L);
+    registerFunction(L, "Clear", clipbrdClear);
+    registerFunction(L, "GetAsText", clipbrdGetAsText);
+    registerFunction(L, "SetAsText", clipbrdSetAsText);
+    registerFunction(L, "SetAsHtml", clipbrdSetAsHtml);
+    lua_setglobal(L, "Clipbrd");
+}
+
+void registerLazUtf8Table(lua_State* L)
+{
+    lua_newtable(L);
+    registerFunction(L, "Pos", lazUtf8Pos);
+    registerFunction(L, "Copy", lazUtf8Copy);
+    registerFunction(L, "Length", lazUtf8Length);
+    registerFunction(L, "UpperCase", lazUtf8UpperCase);
+    registerFunction(L, "LowerCase", lazUtf8LowerCase);
+    lua_setglobal(L, "LazUtf8");
+}
+
+void registerAllTables(lua_State* L)
+{
+    registerDcTable(L);
+    registerSysUtilsTable(L);
+    registerDialogsTable(L);
+    registerClipbrdTable(L);
+    registerLazUtf8Table(L);
+}
+
+// ---------------------------------------------------------------------------
+// lua_State setup helpers
+// ---------------------------------------------------------------------------
+
+// DC scripts written for Lua 5.1 expect the global `unpack`; Lua 5.4
+// moved it into the table library.
+void installUnpackPrelude(lua_State* L)
+{
+    lua_getglobal(L, "unpack");
+    if (!lua_isnil(L, -1))
+    {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "table");
+    if (!lua_istable(L, -1))
+    {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_getfield(L, -1, "unpack");
+    lua_setglobal(L, "unpack"); // pops the value
+    lua_pop(L, 1);              // the table
+}
+
+// Prepends "<scriptDir>\?.lua;<scriptDir>\?\init.lua;" to package.path by
+// manipulating the `package` table through the C API.
+void adjustPackagePath(lua_State* L, const QString& scriptDir)
+{
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1))
+    {
+        lua_pop(L, 1);
+        return;
+    }
+
+    lua_getfield(L, -1, "path");
+    QString existing;
+    if (lua_isstring(L, -1))
+    {
+        const char* text = lua_tostring(L, -1);
+        if (text != nullptr)
+            existing = QString::fromUtf8(text);
+    }
+    lua_pop(L, 1); // the old path value; `package` remains on top
+
+    QString dir = QDir::toNativeSeparators(scriptDir);
+    while (dir.endsWith(QLatin1Char('\\')))
+        dir.chop(1);
+    if (dir.isEmpty())
+        dir = QStringLiteral("\\");
+
+    const QString updated = dir + QStringLiteral("\\?.lua;")
+        + dir + QStringLiteral("\\?\\init.lua;") + existing;
+    const QByteArray updatedUtf8 = updated.toUtf8();
+    lua_pushlstring(L, updatedUtf8.constData(), static_cast<std::size_t>(updatedUtf8.size()));
+    lua_setfield(L, -2, "path");
+    lua_pop(L, 1); // the package table
+}
+
+// Message handler for lua_pcall: turns a runtime error object into a
+// string with a full traceback appended.
+int tracebackMessageHandler(lua_State* L)
+{
+    const char* message = lua_tostring(L, 1);
+    luaL_traceback(L, L, message, 1);
+    return 1;
+}
+
+QString luaTopErrorString(lua_State* L, int status)
+{
+    const char* message = lua_tostring(L, -1);
+    if (message != nullptr && message[0] != '\0')
+        return QString::fromUtf8(message);
+    return QStringLiteral("Lua script failed (error %1)").arg(status);
+}
+
+void reportScriptError(const QString& scriptPath, const QString& message,
+                       const ScriptContext& context, QString* error)
+{
+    if (error != nullptr)
+        *error = message;
+    if (context.dialogParent != nullptr)
+        QMessageBox::critical(context.dialogParent, scriptPath, message);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+bool executeScript(const QString& scriptPath, const QStringList& arguments,
+                   const ScriptContext& context, QString* error)
+{
+    if (scriptRecursionDepth >= kMaxScriptDepth)
+    {
+        // Nested runaway protection. Reported through *error only: the
+        // outer script is still running and must not be interrupted by
+        // a modal dialog at this depth.
+        if (error != nullptr)
+        {
+            *error = QStringLiteral(
+                         "Maximum nested Lua script depth (%1) exceeded while running '%2'")
+                         .arg(kMaxScriptDepth)
+                         .arg(scriptPath);
+        }
+        return false;
+    }
+    [[maybe_unused]] const ScriptDepthGuard depthGuard;
+
+    // The script is read through QFile and handed to Lua as an in-memory
+    // buffer: luaL_loadfile would route the path through ANSI fopen and
+    // break on Unicode paths.
+    QFile scriptFile(scriptPath);
+    if (!scriptFile.open(QIODevice::ReadOnly))
+    {
+        const QString message = QStringLiteral("Cannot open Lua script '%1': %2")
+                                    .arg(scriptPath, scriptFile.errorString());
+        reportScriptError(scriptPath, message, context, error);
+        return false;
+    }
+    const QByteArray source = scriptFile.readAll();
+    scriptFile.close();
+
+    lua_State* L = luaL_newstate();
+    if (L == nullptr)
+    {
+        reportScriptError(scriptPath,
+                          QStringLiteral("Failed to create a Lua state (out of memory)"),
+                          context, error);
+        return false;
+    }
+
+    // Owned by this run; stored by value in the registry under a
+    // light-userdata key and deleted right after lua_close below, so
+    // callbacks never dereference the caller's context object.
+    auto* storedContext = new ScriptContext(context);
+
+    bool succeeded = false;
+    QString failure;
+
+    luaL_openlibs(L);
+    installUnpackPrelude(L);
+
+    lua_pushlightuserdata(L, const_cast<char*>(&contextRegistryKey));
+    lua_pushlightuserdata(L, storedContext);
+    lua_settable(L, LUA_REGISTRYINDEX);
+
+    registerAllTables(L);
+    adjustPackagePath(L, QFileInfo(scriptPath).absolutePath());
+
+    const QByteArray chunkName = QStringLiteral("@%1").arg(scriptPath).toUtf8();
+    const int loadStatus = luaL_loadbufferx(
+        L, source.constData(), static_cast<std::size_t>(source.size()),
+        chunkName.constData(), "t");
+    if (loadStatus != LUA_OK)
+    {
+        failure = luaTopErrorString(L, loadStatus);
+    }
+    else
+    {
+        // Stack: [chunk]. Slide the traceback handler underneath the
+        // chunk, then push the script arguments above it, ready for a
+        // protected call whose message handler sits nargs+2 slots from
+        // the top once everything is in place.
+        lua_pushcfunction(L, tracebackMessageHandler);
+        lua_insert(L, -2);
+
+        for (const QString& argument : arguments)
+        {
+            const QByteArray utf8 = argument.toUtf8();
+            lua_pushlstring(L, utf8.constData(), static_cast<std::size_t>(utf8.size()));
+        }
+
+        const int nargs = static_cast<int>(arguments.size());
+        const int status = lua_pcall(L, nargs, 0, -(nargs + 2));
+        if (status == LUA_OK)
+            succeeded = true;
+        else
+            failure = luaTopErrorString(L, status);
+    }
+
+    lua_close(L);
+    delete storedContext;
+
+    if (!succeeded)
+        reportScriptError(scriptPath, failure, context, error);
+    return succeeded;
+}
+
+} // namespace fc::lua

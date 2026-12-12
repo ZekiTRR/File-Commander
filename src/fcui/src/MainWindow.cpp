@@ -28,6 +28,7 @@
 #include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
+#include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/MultiRenameDialog.h"
@@ -2807,6 +2808,127 @@ bool MainWindow::dispatchToolbarCommand(const QString& id, const QStringList& pa
     return false;
 }
 
+bool MainWindow::executeLuaCommand(const QString& command, const QStringList& arguments)
+{
+    QString name = command.trimmed();
+    if (name.startsWith(QStringLiteral("cm_"), Qt::CaseInsensitive))
+    {
+        name = name.mid(3);
+    }
+    static const QHash<QString, QString> aliases = {
+        {QStringLiteral("copy"), QStringLiteral("copy")},
+        {QStringLiteral("copytootherpanel"), QStringLiteral("copy")},
+        {QStringLiteral("moveonly"), QStringLiteral("move")},
+        {QStringLiteral("renmov"), QStringLiteral("move")},
+        {QStringLiteral("renameonly"), QStringLiteral("rename")},
+        {QStringLiteral("renamesinglefile"), QStringLiteral("rename")},
+        {QStringLiteral("delete"), QStringLiteral("delete")},
+        {QStringLiteral("copysamepanel"), QStringLiteral("duplicate")},
+        {QStringLiteral("list"), QStringLiteral("view")},
+        {QStringLiteral("view"), QStringLiteral("view")},
+        {QStringLiteral("rereadsource"), QStringLiteral("refresh")},
+        {QStringLiteral("refresh"), QStringLiteral("refresh")},
+        {QStringLiteral("gotopreviousdir"), QStringLiteral("back")},
+        {QStringLiteral("gotopreviouslocaldir"), QStringLiteral("back")},
+        {QStringLiteral("gotonextdir"), QStringLiteral("forward")},
+        {QStringLiteral("gotonextlocaldir"), QStringLiteral("forward")},
+        {QStringLiteral("gotoparent"), QStringLiteral("up")},
+        {QStringLiteral("options"), QStringLiteral("settings")},
+        {QStringLiteral("config"), QStringLiteral("settings")},
+        {QStringLiteral("newdir"), QStringLiteral("newFolder")},
+        {QStringLiteral("makedir"), QStringLiteral("newFolder")},
+        {QStringLiteral("findfiles"), QStringLiteral("find")},
+        {QStringLiteral("multirename"), QStringLiteral("multiRename")},
+        {QStringLiteral("packfiles"), QStringLiteral("createArchive")},
+        {QStringLiteral("testarchive"), QStringLiteral("testArchive")},
+        {QStringLiteral("properties"), QStringLiteral("properties")},
+        {QStringLiteral("printdir"), QStringLiteral("export")},
+        {QStringLiteral("focuscmdline"), QStringLiteral("address")},
+        {QStringLiteral("exit"), QStringLiteral("quit")},
+    };
+    const QString key = name.toLower();
+    const QString id = aliases.value(key, name);
+    if (dispatchToolbarCommand(id, arguments))
+    {
+        return true;
+    }
+    QAction* action = m_toolbarActions.value(id);
+    if (action == nullptr)
+    {
+        action = m_hotkeyActions.value(id);
+    }
+    if (action != nullptr)
+    {
+        action->trigger();
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& arguments, QString* error)
+{
+    lua::ScriptContext context;
+    context.currentPanelIndex = [this] {
+        PanelTabs* tabs = tabsForPanel(m_activePanel.data());
+        return tabs != nullptr ? paneIndexOf(tabs) : -1;
+    };
+    context.setCurrentPanel = [this](int paneIndex) {
+        if (paneIndex < 0 || static_cast<std::size_t>(paneIndex) >= m_panes.size()
+            || m_panes[paneIndex] == nullptr || m_panes[paneIndex]->currentPanel() == nullptr)
+        {
+            return false;
+        }
+        PanelWidget* panel = m_panes[paneIndex]->currentPanel();
+        setActivePanel(panel);
+        panel->focusView();
+        return true;
+    };
+    context.executeCommand = [this](const QString& command, const QStringList& args) {
+        return executeLuaCommand(command, args);
+    };
+    context.expandVar = [this](const QString& text) {
+        placeholders::Context ctx;
+        ctx.activeDirectory = m_activePanel ? m_activePanel->currentPath() : QString{};
+        ctx.selectedPaths = m_activePanel ? m_activePanel->selectedPaths() : QStringList{};
+        ctx.cursorPath = m_activePanel ? m_activePanel->currentItemPath() : QString{};
+        if (PanelWidget* other = otherPanel())
+        {
+            ctx.otherDirectory = other->currentPath();
+            ctx.otherSelectedPaths = other->selectedPaths();
+            ctx.otherCursorPath = other->currentItemPath();
+        }
+        return placeholders::expand(text, ctx).text;
+    };
+    context.logWrite = [this](const QString& text) {
+        qInfo() << "Lua:" << text;
+        if (statusBar() != nullptr)
+        {
+            statusBar()->showMessage(text, 5000);
+        }
+    };
+    context.goToFile = [this](const QString& path, bool activePanelFlag) {
+        PanelWidget* target = activePanelFlag ? m_activePanel.data() : otherPanel();
+        if (target == nullptr)
+        {
+            return false;
+        }
+        const QFileInfo info(path);
+        const QString directory = info.isDir() ? path : info.absolutePath();
+        if (directory.isEmpty())
+        {
+            return false;
+        }
+        target->navigateTo(directory);
+        if (!info.isDir() && !info.fileName().isEmpty())
+        {
+            target->selectByMask(info.fileName());
+        }
+        return true;
+    };
+    context.dialogParent = this;
+    return lua::executeScript(scriptPath, arguments, context, error);
+}
+
 void MainWindow::registerToolbarAction(const QString& key, QAction* action)
 {
     m_toolbarActions.insert(key, action);
@@ -3594,6 +3716,10 @@ void MainWindow::createActions()
     }
     m_toolbarHost->setCommandDispatcher(
         [this](const QString& id, const QStringList& parameters) { return dispatchToolbarCommand(id, parameters); });
+    m_toolbarHost->setScriptRunner(
+        [this](const QString& path, const QStringList& args, QString* error) {
+            return runLuaScript(path, args, error);
+        });
     m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
 

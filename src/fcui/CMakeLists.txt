@@ -18,6 +18,7 @@ add_library(fcui STATIC
     include/fcui/ActionIcons.h
     include/fcui/ContextMenuItems.h
     include/fcui/IconPickerDialog.h
+    include/fcui/LuaScriptEngine.h
     include/fcui/ToolbarDefinitions.h
     include/fcui/ToolbarEditorDialog.h
     include/fcui/ToolbarTcBar.h
@@ -76,6 +77,7 @@ add_library(fcui STATIC
     src/ActionIcons.cpp
     src/ContextMenuItems.cpp
     src/IconPickerDialog.cpp
+    src/LuaScriptEngine.cpp
     src/ToolbarDefinitions.cpp
     src/ToolbarEditorDialog.cpp
     src/ToolbarTcBar.cpp
@@ -119,5 +121,9 @@ add_library(fcui STATIC
 
 target_include_directories(fcui PUBLIC include)
 target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent)
+
+# Vendored Lua 5.4 (static, project-default MSVC runtime to match Qt).
+add_subdirectory(../../third_party/lua ${CMAKE_CURRENT_BINARY_DIR}/lua-build EXCLUDE_FROM_ALL)
+target_link_libraries(fcui PRIVATE fclua)
 
 fc_set_project_options(fcui)

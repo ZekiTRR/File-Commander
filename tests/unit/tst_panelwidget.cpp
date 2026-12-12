@@ -9,6 +9,7 @@
 #include "fcui/IconService.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/LuaScriptEngine.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
@@ -100,6 +101,7 @@ private slots:
     void actionIconOverridesRoundtrip();
     void tcBarImportExportRoundtrip();
     void placeholderExpanderCore();
+    void luaScriptEngineBasic();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -1081,6 +1083,45 @@ void PanelWidgetTest::placeholderExpanderCore()
     QVERIFY(fc::placeholders::containsPerItemVariables({QStringLiteral("$(Name)")}));
     QVERIFY(!fc::placeholders::containsPerItemVariables({QStringLiteral("%p")}));
     QVERIFY(!fc::placeholders::containsPerItemVariables({QStringLiteral("%n")}));
+}
+
+void PanelWidgetTest::luaScriptEngineBasic()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString scriptPath = temp.path() + QStringLiteral("/test.lua");
+    {
+        QFile file(scriptPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("local a, b = ...\n"
+                   "DC.LogWrite(a .. \"|\" .. b)\n"
+                   "DC.LogWrite(SysUtils.ExtractFileName(\"C:\\\\dir\\\\file.txt\"))\n"
+                   "DC.LogWrite(tostring(DC.CurrentPanel()))\n"
+                   "DC.LogWrite(SysUtils.ExpandEnv(\"$[FC_LUA_TEST]\"))\n");
+    }
+
+    QStringList logs;
+    fc::lua::ScriptContext context;
+    context.currentPanelIndex = [] { return 2; };
+    context.logWrite = [&logs](const QString& text) { logs.append(text); };
+    qputenv("FC_LUA_TEST", "envval");
+    QString error;
+    QVERIFY2(fc::lua::executeScript(scriptPath, {QStringLiteral("one"), QStringLiteral("two")}, context, &error),
+             qPrintable(error));
+    qunsetenv("FC_LUA_TEST");
+    QCOMPARE(logs, QStringList({QStringLiteral("one|two"), QStringLiteral("file.txt"), QStringLiteral("2"),
+                                QStringLiteral("envval")}));
+
+    // Script errors are reported, not fatal.
+    const QString badPath = temp.path() + QStringLiteral("/bad.lua");
+    {
+        QFile file(badPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("error(\"boom\")\n");
+    }
+    error.clear();
+    QVERIFY(!fc::lua::executeScript(badPath, {}, context, &error));
+    QVERIFY(error.contains(QStringLiteral("boom")));
 }
 
 QTEST_MAIN(PanelWidgetTest)
