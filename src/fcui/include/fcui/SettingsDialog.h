@@ -126,6 +126,7 @@ private:
     QCheckBox* m_showCommandLineCheck = nullptr;
     QCheckBox* m_verifySftpHostKeysCheck = nullptr;
     QCheckBox* m_singleInstanceCheck = nullptr;
+    QCheckBox* m_minimizeToTrayCheck = nullptr;
     QSpinBox* m_iconSizeSpin = nullptr;
     QComboBox* m_viewModeCombo = nullptr;
     QComboBox* m_orientationCombo = nullptr;

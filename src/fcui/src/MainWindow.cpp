@@ -97,6 +97,7 @@
 #include <QTimer>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QSystemTrayIcon>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -341,6 +342,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         connect(m_smartWorkspaceTimer, &QTimer::timeout, this, [this] { saveSmartWorkspace(); });
         m_smartWorkspaceTimer->start();
     }
+    updateTrayIcon();
 }
 
 void MainWindow::openPath(const QString& path, bool inOtherPanel)
@@ -3801,7 +3803,10 @@ void MainWindow::createActions()
 
     // No Ctrl+Q shortcut: it toggles the viewer (see toggleViewerAction).
     auto* quitAction = new QAction(tr("Quit"), this);
-    connect(quitAction, &QAction::triggered, this, &QWidget::close);
+    connect(quitAction, &QAction::triggered, this, [this] {
+        m_quitRequested = true; // bypass minimize-to-tray
+        close();
+    });
 
     auto* newWindowAction = new QAction(tr("New Window"), this);
     newWindowAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
@@ -4211,11 +4216,63 @@ void MainWindow::applyHotkeys()
     }
 }
 
+void MainWindow::updateTrayIcon()
+{
+    const bool wanted = m_primary
+                        && Settings::instance().value(QStringLiteral("behavior/minimizeToTray"), false).toBool()
+                        && QSystemTrayIcon::isSystemTrayAvailable();
+    if (!wanted)
+    {
+        if (m_trayIcon != nullptr)
+        {
+            m_trayIcon->hide();
+            delete m_trayIcon;
+            m_trayIcon = nullptr;
+        }
+        return;
+    }
+    if (m_trayIcon != nullptr)
+    {
+        return;
+    }
+    m_trayIcon = new QSystemTrayIcon(QIcon(QStringLiteral(":/resources/file_commander.png")), this);
+    m_trayIcon->setToolTip(tr("FileCommander"));
+    auto* menu = new QMenu(this);
+    auto* openAction = menu->addAction(tr("Open FileCommander"));
+    connect(openAction, &QAction::triggered, this, [this] {
+        show();
+        raise();
+        activateWindow();
+    });
+    auto* quitTrayAction = menu->addAction(tr("Quit"));
+    connect(quitTrayAction, &QAction::triggered, this, [this] {
+        m_quitRequested = true;
+        close();
+    });
+    m_trayIcon->setContextMenu(menu);
+    connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+        {
+            show();
+            raise();
+            activateWindow();
+        }
+    });
+    m_trayIcon->show();
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
     if (!m_primary)
     {
         QMainWindow::closeEvent(event);
+        return;
+    }
+    if (!m_quitRequested
+        && Settings::instance().value(QStringLiteral("behavior/minimizeToTray"), false).toBool())
+    {
+        event->ignore();
+        hide();
         return;
     }
     m_queue->saveQueueSnapshot();
@@ -4512,6 +4569,7 @@ void MainWindow::applySettings()
     {
         m_commandLineEdit->setVisible(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     }
+    updateTrayIcon();
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
 
     const int savedZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);

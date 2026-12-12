@@ -11,6 +11,7 @@
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/LuaScriptEngine.h"
+#include "fcui/MainWindow.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
@@ -100,6 +101,7 @@ private slots:
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
+    void minimizeToTrayHidesInsteadOfClosing();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
     void folderSizeServiceToggle();
@@ -830,6 +832,27 @@ void PanelWidgetTest::tabPinAndLock()
     QCOMPARE(tabs.tabColor(pinnedIndex).name(), QStringLiteral("#c0392b"));
     tabs.setTabColor(pinnedIndex, QColor());
     QVERIFY(!tabs.tabColor(pinnedIndex).isValid());
+}
+
+void PanelWidgetTest::minimizeToTrayHidesInsteadOfClosing()
+{
+    fc::MainWindow window;
+    QSignalSpy closedSpy(&window, &fc::MainWindow::primaryWindowClosed);
+    QVERIFY(closedSpy.isValid());
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    // Settings stores values only after initialize() (done by main()).
+    fc::Settings::instance().initialize();
+    fc::Settings::instance().setValue(QStringLiteral("behavior/minimizeToTray"), true);
+    window.close();
+    QCOMPARE(closedSpy.count(), 0);
+    QVERIFY(window.isHidden());
+
+    fc::Settings::instance().setValue(QStringLiteral("behavior/minimizeToTray"), false);
+    window.show();
+    window.close();
+    QCOMPARE(closedSpy.count(), 1);
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()

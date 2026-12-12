@@ -16,6 +16,7 @@ class QIcon;
 class QLineEdit;
 class QListWidget;
 class QSplitter;
+class QSystemTrayIcon;
 class QTimer;
 class QToolBar;
 
@@ -164,6 +165,7 @@ private:
                                                                   const QStringList& selectedPaths,
                                                                   const QString& cursorOverride = {}) const;
     void saveSmartWorkspace();
+    void updateTrayIcon();
     void updateCutMarks();
 
     IconService* m_icons = nullptr;
@@ -197,6 +199,8 @@ private:
     bool m_clipboardIsMove = false; // last internal Ctrl+C (false) / Ctrl+X (true)
     QStringList m_clipboardPaths;   // sources of the last internal file copy/cut
     QLineEdit* m_commandLineEdit = nullptr;
+    QSystemTrayIcon* m_trayIcon = nullptr;
+    bool m_quitRequested = false; // bypasses minimize-to-tray on close
     QStringList m_commandHistory;
     int m_commandHistoryIndex = -1;
 };

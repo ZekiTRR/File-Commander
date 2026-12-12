@@ -243,6 +243,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         tr("Keys are stored in known_hosts next to the executable; a changed key blocks the connection"));
     m_singleInstanceCheck = new QCheckBox(tr("Single instance (forward new launches to the first window)"), this);
     m_singleInstanceCheck->setToolTip(tr("Takes effect on the next start"));
+    m_minimizeToTrayCheck = new QCheckBox(tr("Minimize to tray instead of closing (Quit from the File menu or tray menu)"), this);
     m_iconSizeSpin = new QSpinBox(this);
     m_iconSizeSpin->setRange(16, 256);
     m_iconSizeSpin->setSuffix(tr(" px"));
@@ -281,6 +282,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(m_showCommandLineCheck);
     panelsForm->addRow(m_verifySftpHostKeysCheck);
     panelsForm->addRow(m_singleInstanceCheck);
+    panelsForm->addRow(m_minimizeToTrayCheck);
     panelsForm->addRow(tr("Default view mode:"), m_viewModeCombo);
     panelsForm->addRow(tr("Panel icon size:"), m_iconSizeSpin);
     panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
@@ -1213,6 +1215,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_showCommandLineCheck, QStringLiteral("behavior/showCommandLine"));
     connectCheck(m_verifySftpHostKeysCheck, QStringLiteral("sftp/verifyHostKeys"));
     connectCheck(m_singleInstanceCheck, QStringLiteral("behavior/singleInstance"));
+    connectCheck(m_minimizeToTrayCheck, QStringLiteral("behavior/minimizeToTray"));
     connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
     connect(m_iconSizeSpin, &QSpinBox::valueChanged, this, [this](int value) {
         if (!m_zoomResetPending)
@@ -1614,6 +1617,7 @@ void SettingsDialog::load()
         QStringLiteral("behavior/smartWorkspaceRestore"), QStringLiteral("behavior/thumbnails"),
         QStringLiteral("behavior/previewPane"), QStringLiteral("behavior/showCommandLine"),
         QStringLiteral("sftp/verifyHostKeys"), QStringLiteral("behavior/singleInstance"),
+        QStringLiteral("behavior/minimizeToTray"),
         QStringLiteral("view/iconSizePx"),
         QStringLiteral("view/modeV2"), QStringLiteral("layout/orientation"),
         QStringLiteral("layout/paneCount"), QStringLiteral("search/useIndex"),
@@ -1683,6 +1687,7 @@ void SettingsDialog::load()
     m_showCommandLineCheck->setChecked(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     m_verifySftpHostKeysCheck->setChecked(settings.value(QStringLiteral("sftp/verifyHostKeys"), true).toBool());
     m_singleInstanceCheck->setChecked(settings.value(QStringLiteral("behavior/singleInstance"), false).toBool());
+    m_minimizeToTrayCheck->setChecked(settings.value(QStringLiteral("behavior/minimizeToTray"), false).toBool());
     m_iconSizeSpin->setValue(
         std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256));
     setComboBoxData(m_orientationCombo,
@@ -2386,6 +2391,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("behavior/showCommandLine"), m_showCommandLineCheck->isChecked());
     settings.setValue(QStringLiteral("sftp/verifyHostKeys"), m_verifySftpHostKeysCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/singleInstance"), m_singleInstanceCheck->isChecked());
+    settings.setValue(QStringLiteral("behavior/minimizeToTray"), m_minimizeToTrayCheck->isChecked());
     if (m_zoomResetPending)
     {
         // Reset Zoom removed the override; do not resurrect it from the spin.
