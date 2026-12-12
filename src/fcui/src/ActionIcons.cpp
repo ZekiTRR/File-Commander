@@ -132,6 +132,22 @@ QIcon iconForActionId(const QString& id)
             p.restore();
         });
     }
+    if (id == QStringLiteral("copyMultiple"))
+    {
+        // One document fanning out to two documents with arrows.
+        return makeIcon([](QPainter& p) {
+            drawDoc(p, QRectF(5, 15, 15, 22), false);
+            drawDoc(p, QRectF(31, 7, 12, 16), true);
+            drawDoc(p, QRectF(31, 27, 12, 16), true);
+            p.save();
+            p.setPen(QPen(accentColor(), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(21, 22), QPointF(29, 15));
+            drawArrowHead(p, QPointF(30, 14), QPointF(25, 14), QPointF(29, 19));
+            p.drawLine(QPointF(21, 30), QPointF(29, 34));
+            drawArrowHead(p, QPointF(30, 35), QPointF(25, 31), QPointF(29, 39));
+            p.restore();
+        });
+    }
     if (id == QStringLiteral("move"))
     {
         return makeIcon([](QPainter& p) {

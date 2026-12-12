@@ -67,6 +67,7 @@
 #include <QDirIterator>
 #include <QDockWidget>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHash>
@@ -75,6 +76,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -709,6 +711,106 @@ void MainWindow::copySelected()
         return;
     }
     enqueueCopyOrMove(sources, target->currentPath(), false);
+}
+
+void MainWindow::copyToMultipleTargets()
+{
+    if (!m_activePanel || !ensureLocalPanel())
+    {
+        return;
+    }
+    const QStringList sources = m_activePanel->selectedPaths();
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    for (const QString& source : sources)
+    {
+        if (win::isVfsPath(source))
+        {
+            statusBar()->showMessage(tr("Copying to multiple targets is available for local folders only"), 2500);
+            return;
+        }
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Copy to Multiple Targets"));
+    dialog.setModal(true);
+    auto* hint = new QLabel(tr("Each selected item will be copied to every target folder below."), &dialog);
+    hint->setWordWrap(true);
+    auto* list = new QListWidget(&dialog);
+    if (PanelWidget* target = otherPanel();
+        target != nullptr && !target->isArchivePath() && !win::isVfsPath(target->currentPath()))
+    {
+        list->addItem(QDir::toNativeSeparators(target->currentPath()));
+    }
+    auto* addButton = new QPushButton(tr("Add..."), &dialog);
+    connect(addButton, &QPushButton::clicked, &dialog, [&dialog, list] {
+        const QString start = list->count() > 0 ? list->item(list->count() - 1)->text() : QDir::homePath();
+        const QString chosen = QFileDialog::getExistingDirectory(&dialog, tr("Choose Target Folder"), start);
+        if (!chosen.isEmpty())
+        {
+            const QString native = QDir::toNativeSeparators(QDir::cleanPath(chosen));
+            for (int i = 0; i < list->count(); ++i)
+            {
+                if (list->item(i)->text().compare(native, Qt::CaseInsensitive) == 0)
+                {
+                    return;
+                }
+            }
+            list->addItem(native);
+        }
+    });
+    auto* removeButton = new QPushButton(tr("Remove"), &dialog);
+    connect(removeButton, &QPushButton::clicked, list, [list] { delete list->currentItem(); });
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto* buttonRow = new QHBoxLayout();
+    buttonRow->addWidget(addButton);
+    buttonRow->addWidget(removeButton);
+    buttonRow->addStretch(1);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(hint);
+    layout->addWidget(list, 1);
+    layout->addLayout(buttonRow);
+    layout->addWidget(buttons);
+    dialog.resize(520, 360);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+
+    QStringList targets;
+    for (int i = 0; i < list->count(); ++i)
+    {
+        const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(list->item(i)->text().trimmed()));
+        if (!cleaned.isEmpty() && !targets.contains(cleaned, Qt::CaseInsensitive)
+            && !win::isVfsPath(cleaned) && !cleaned.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+        {
+            targets.append(cleaned);
+        }
+    }
+    if (targets.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select at least one local target folder"), 2500);
+        return;
+    }
+
+    OperationRequest request;
+    request.type = OperationType::Copy;
+    request.sources = sources;
+    request.targetDirectory = targets.first();
+    if (targets.size() > 1)
+    {
+        request.targetDirectories = targets;
+    }
+    if (!prepareCopyOrMoveConflicts(request))
+    {
+        return; // user cancelled in the conflict dialog
+    }
+    m_queue->enqueue(std::move(request));
 }
 
 void MainWindow::moveSelected()
@@ -1898,7 +2000,7 @@ QHash<QString, QString> toolbarActionCategories()
     };
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
                       "orientation", "fourPanes"});
-    add("File Operations", {"copy", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
+    add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
                             "permanentDelete", "createArchive", "testArchive", "archiveProperties", "export",
                             "wipe", "split", "combine"});
     add("Clipboard", {"copyfiles", "cutfiles", "pastefiles", "copyPath", "copyNames", "copyBaseNames"});
@@ -3337,6 +3439,9 @@ void MainWindow::createActions()
     moveAction->setShortcut(QKeySequence(Qt::Key_F6));
     connect(moveAction, &QAction::triggered, this, &MainWindow::moveSelected);
 
+    auto* copyMultipleAction = new QAction(tr("Copy to Multiple Targets..."), this);
+    connect(copyMultipleAction, &QAction::triggered, this, &MainWindow::copyToMultipleTargets);
+
     auto* addToCollectionAction = new QAction(tr("Add Selected to Collection..."), this);
     connect(addToCollectionAction, &QAction::triggered, this, &MainWindow::addSelectedToCollection);
 
@@ -3615,6 +3720,7 @@ void MainWindow::createActions()
     fileMenu->addAction(viewAction);
     fileMenu->addAction(toggleViewerAction);
     fileMenu->addAction(copyAction);
+    fileMenu->addAction(copyMultipleAction);
     fileMenu->addAction(moveAction);
     fileMenu->addAction(addToCollectionAction);
     fileMenu->addAction(duplicateAction);
@@ -3772,6 +3878,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("up"), upAction);
     registerToolbarAction(QStringLiteral("refresh"), refreshAction);
     registerToolbarAction(QStringLiteral("copy"), copyAction);
+    registerToolbarAction(QStringLiteral("copyMultiple"), copyMultipleAction);
     registerToolbarAction(QStringLiteral("move"), moveAction);
     registerToolbarAction(QStringLiteral("delete"), deleteAction);
     registerToolbarAction(QStringLiteral("view"), viewAction);

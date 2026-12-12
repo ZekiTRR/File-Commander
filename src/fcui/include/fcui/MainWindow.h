@@ -91,6 +91,7 @@ private:
     [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
+    void copyToMultipleTargets();
     void moveSelected();
     void viewSelected();
     void toggleViewer();
