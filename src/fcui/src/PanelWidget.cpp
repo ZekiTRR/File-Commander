@@ -1864,6 +1864,11 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     {
         return;
     }
+    // Snapshot history so a failed load can roll the navigation back
+    // instead of leaving the panel aimed at a folder that never opened.
+    m_navPreviousHistory = m_history;
+    m_navPreviousHistoryPos = m_historyPos;
+    m_navInFlight = true;
     if (m_flatActive)
     {
         if (m_flatRoot.isEmpty())
@@ -1905,6 +1910,30 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     }
     updateNavigationButtons();
     loadDirectory(path);
+}
+
+void PanelWidget::rollbackFailedNavigation()
+{
+    if (!m_navInFlight)
+    {
+        return;
+    }
+    m_navInFlight = false;
+    m_pendingSelectPath.clear();
+    m_history = m_navPreviousHistory;
+    m_historyPos = m_navPreviousHistoryPos;
+    if (!m_loadedPath.isEmpty() && m_currentPath != m_loadedPath)
+    {
+        m_currentPath = m_loadedPath;
+        m_pathEdit->setText((win::isVfsPath(m_currentPath) || fc::isVirtualFolderPath(m_currentPath)
+                             || m_currentPath.startsWith(archiveScheme)
+                                 ? m_currentPath
+                                 : QDir::toNativeSeparators(m_currentPath))
+                            + (m_flatActive ? tr("  [Flat: %1]").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{}));
+        updateBreadcrumbs();
+        updateDriveSelection();
+    }
+    updateNavigationButtons();
 }
 
 void PanelWidget::goBack()
@@ -3065,7 +3094,7 @@ void PanelWidget::loadDirectory(const QString& path)
     auto* watcher = new QFutureWatcher<DirectoryResult>(this);
     m_watcher = watcher;
 
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path] {
         if (generation != m_loadGeneration)
         {
             return;
@@ -3073,6 +3102,8 @@ void PanelWidget::loadDirectory(const QString& path)
         const DirectoryResult result = watcher->result();
         if (result)
         {
+            m_loadedPath = path;
+            m_navInFlight = false;
             m_model->setDirectory(m_currentPath);
             m_model->setSnapshot(*result);
             m_firstSnapshotLoaded = true;
@@ -3113,6 +3144,7 @@ void PanelWidget::loadDirectory(const QString& path)
         else
         {
             m_statusLabel->setText(result.error().message);
+            rollbackFailedNavigation();
         }
     });
 
@@ -3164,6 +3196,7 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
                 }
             }
             m_statusLabel->setText(errorText);
+            rollbackFailedNavigation();
             return;
         }
         if (password.isEmpty() && result->provider != nullptr && result->provider->info().anyEncrypted)
@@ -3179,6 +3212,8 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         }
         m_archiveProvider = result->provider;
         m_archiveFile = location.archiveFile;
+        m_loadedPath = path;
+        m_navInFlight = false;
 
         std::vector<Entry> entries;
         std::vector<char16_t> names;
@@ -3241,6 +3276,7 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
         if (!credentials)
         {
             m_statusLabel->setText(tr("Login cancelled"));
+            rollbackFailedNavigation();
             return;
         }
     }
@@ -3257,10 +3293,13 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                 if (!result)
                 {
                     m_statusLabel->setText(result.error());
+                    rollbackFailedNavigation();
                     return;
                 }
                 m_vfsProvider = result->provider;
                 m_vfsAuthority = authority;
+                m_loadedPath = path;
+                m_navInFlight = false;
 
                 std::vector<Entry> entries;
                 std::vector<char16_t> names;
@@ -3332,6 +3371,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         if (!definition)
         {
             m_statusLabel->setText(tr("Smart Folder not found: %1").arg(name));
+            rollbackFailedNavigation();
             return;
         }
         query = definition->query;
@@ -3342,6 +3382,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         if (!definition)
         {
             m_statusLabel->setText(tr("Collection not found: %1").arg(name));
+            rollbackFailedNavigation();
             return;
         }
         collectionPaths = definition->paths;
@@ -3371,6 +3412,8 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
             entries.push_back(entry);
         }
 
+        m_loadedPath = path;
+        m_navInFlight = false;
         m_model->setDirectory(path);
         m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
         m_firstSnapshotLoaded = true;

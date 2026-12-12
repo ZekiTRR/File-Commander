@@ -151,6 +151,9 @@ private:
     [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);
     void recordHistoryEntry(const QString& path);
+    // Restores path/history/UI to the last successfully loaded directory
+    // after a failed navigation (no-op when no navigation is in flight).
+    void rollbackFailedNavigation();
     void recordRecentDirectory(const QString& path);
     void updateNavigationButtons();
     void updateBreadcrumbs();
@@ -228,6 +231,10 @@ private:
     QStringList m_history;
     qsizetype m_historyPos = -1;
     QString m_currentPath;
+    QString m_loadedPath; // last successfully loaded path (rollback target)
+    QStringList m_navPreviousHistory;
+    qsizetype m_navPreviousHistoryPos = -1;
+    bool m_navInFlight = false;
     QString m_watchedPath;
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;

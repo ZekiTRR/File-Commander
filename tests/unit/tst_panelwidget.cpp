@@ -91,6 +91,7 @@ private slots:
     void fontZoomScalesPanelFont();
     void panelSizesStableOnNavigate();
     void sideButtonsNavigateHistory();
+    void failedNavigationRollsBack();
     void viewerOpensImageInImageMode();
     void folderSizeServiceToggle();
     void smartWorkspaceRoundtrip();
@@ -703,6 +704,45 @@ void PanelWidgetTest::sideButtonsNavigateHistory()
 
     sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton2, Qt::XButton2);
     QCOMPARE(panel.currentPath(), QDir::cleanPath(dirB));
+}
+
+void PanelWidgetTest::failedNavigationRollsBack()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+    {
+        QFile file(dirA + QStringLiteral("/a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("a") == 1);
+    }
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    panel.navigateTo(dirA);
+    QVERIFY(QTest::qWaitFor([&panel] { return panel.model()->rowCount() > 0; }, 5000));
+    QCOMPARE(panel.currentPath(), QDir::cleanPath(dirA));
+
+    // Navigating to a missing folder must roll back: path, history and the
+    // still-displayed listing of the last good directory stay consistent.
+    panel.navigateTo(temp.path() + QStringLiteral("/missing-folder"));
+    QVERIFY(QTest::qWaitFor([&panel, &dirA] { return panel.currentPath() == QDir::cleanPath(dirA); }, 5000));
+    QCOMPARE(panel.model()->rowCount(), 1);
+
+    // History was restored too: Back is a no-op now.
+    panel.goBack();
+    QCOMPARE(panel.currentPath(), QDir::cleanPath(dirA));
+
+    // A subsequent good navigation still works.
+    panel.navigateTo(dirB);
+    QVERIFY(QTest::qWaitFor([&panel, &dirB] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()
