@@ -7,6 +7,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QIcon>
 #include <QMainWindow>
@@ -82,8 +83,9 @@ QString sanitizedObjectNameBase(const QString& name, int fallbackIndex)
 
 QIcon iconFromPath(const QString& iconPath, int iconIndex = 0)
 {
-    if (!iconPath.isEmpty() && QFileInfo::exists(iconPath)) {
-        return win::loadLibraryIcon(iconPath, iconIndex);
+    const QString resolved = ToolbarHost::resolvedToolbarPath(iconPath);
+    if (!resolved.isEmpty() && QFileInfo::exists(resolved)) {
+        return win::loadLibraryIcon(resolved, iconIndex);
     }
     return {};
 }
@@ -98,6 +100,17 @@ QIcon fallbackIcon(QObject* parent, QStyle::StandardPixmap kind)
 } // namespace
 
 ToolbarHost::ToolbarHost(QObject* parent) : QObject(parent) {}
+
+QString ToolbarHost::resolvedToolbarPath(const QString& path)
+{
+    if (path.isEmpty() || path.contains(u'%') || QFileInfo(path).isAbsolute())
+    {
+        return path;
+    }
+    const QString base = QFileInfo(ToolbarDefinitions::filePath()).absolutePath();
+    const QString candidate = QDir(base).filePath(path);
+    return QFileInfo::exists(candidate) ? QDir::cleanPath(candidate) : path;
+}
 
 void ToolbarHost::setActions(const QHash<QString, QAction*>& actions)
 {
@@ -310,7 +323,7 @@ int ToolbarHost::effectiveIconSize(const ToolbarDef& def) const
 void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
 {
     placeholders::LaunchOptions options;
-    options.workingDirectory = def.workingDirectory;
+    options.workingDirectory = resolvedToolbarPath(def.workingDirectory);
     options.runMode = def.runMode;
     options.waitForExit = def.waitForExit;
     options.throughShell = def.throughShell;
@@ -318,7 +331,7 @@ void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
     options.parent = m_window.data();
 
     QString error;
-    if (!placeholders::launch(def.command, def.arguments, options, placeholderContext(), &error)) {
+    if (!placeholders::launch(resolvedToolbarPath(def.command), def.arguments, options, placeholderContext(), &error)) {
         qWarning() << "ToolbarHost: failed to launch" << def.command << error;
         const QString message =
             error.isEmpty() ? tr("Failed to start \"%1\"").arg(def.command) : error;
@@ -334,7 +347,7 @@ void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
 void ToolbarHost::runScript(const ToolbarButtonDef& def, bool reportErrors)
 {
     const placeholders::Context ctx = placeholderContext();
-    const QString scriptPath = placeholders::expand(def.command, ctx).text.trimmed();
+    const QString scriptPath = resolvedToolbarPath(placeholders::expand(def.command, ctx).text.trimmed());
     if (scriptPath.isEmpty())
     {
         qWarning() << "ToolbarHost: script button with an empty path";

@@ -101,6 +101,14 @@ public:
     // Same, but from explicit definitions (no file access).
     void rebuild(QMainWindow* window, const QList<ToolbarDef>& defs, int baseIconSize = -1);
 
+    // Resolves a toolbar button path (icon/program/script/working dir)
+    // relative to the directory holding toolbars.xml when the relative
+    // candidate exists there; portable layouts can ship their tools and
+    // icons next to the executable. Absolute paths, placeholder paths
+    // ('%...') and nonexistent candidates pass through unchanged (so bare
+    // program names still resolve via PATH at launch time).
+    [[nodiscard]] static QString resolvedToolbarPath(const QString& path);
+
 private:
     void rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& defs);
     [[nodiscard]] int effectiveIconSize(const ToolbarDef& def) const;

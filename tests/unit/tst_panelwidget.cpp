@@ -17,6 +17,7 @@
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
+#include "fcui/ToolbarHost.h"
 #include "fcui/ToolbarTcBar.h"
 #include "fcui/ToolbarDcBar.h"
 #include "fcui/ViewerWindow.h"
@@ -124,6 +125,7 @@ private slots:
     void actionIconOverridesRoundtrip();
     void tcBarImportExportRoundtrip();
     void dcBarImportExportRoundtrip();
+    void toolbarRelativePathsResolve();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
 };
@@ -1587,6 +1589,30 @@ void PanelWidgetTest::dcBarImportExportRoundtrip()
     QCOMPARE(roundTripped.toolbars.first().buttons.at(0).id, QStringLiteral("copy"));
     QCOMPARE(roundTripped.toolbars.first().buttons.at(3).children.first().id, QStringLiteral("delete"));
     QCOMPARE(roundTripped.toolbars.first().buttons.at(4).command, QStringLiteral("???: cm_NoSuchCommand"));
+}
+
+void PanelWidgetTest::toolbarRelativePathsResolve()
+{
+    const QString baseDir = QFileInfo(fc::ToolbarDefinitions::filePath()).absolutePath();
+    const QString relDir = baseDir + QStringLiteral("/fc-test-rel");
+    QVERIFY(QDir().mkpath(relDir));
+    const QString iconPath = relDir + QStringLiteral("/icon.png");
+    {
+        QImage image(4, 4, QImage::Format_RGB32);
+        image.fill(Qt::green);
+        QVERIFY(image.save(iconPath, "PNG"));
+    }
+
+    QCOMPARE(fc::ToolbarHost::resolvedToolbarPath(QStringLiteral("fc-test-rel/icon.png")),
+             QDir::cleanPath(iconPath));
+    QCOMPARE(fc::ToolbarHost::resolvedToolbarPath(iconPath), iconPath);
+    QCOMPARE(fc::ToolbarHost::resolvedToolbarPath(QStringLiteral("%p/tool.exe")),
+             QStringLiteral("%p/tool.exe"));
+    QCOMPARE(fc::ToolbarHost::resolvedToolbarPath(QStringLiteral("fc-test-rel/missing.png")),
+             QStringLiteral("fc-test-rel/missing.png"));
+    QCOMPARE(fc::ToolbarHost::resolvedToolbarPath(QString()), QString());
+
+    QDir(relDir).removeRecursively();
 }
 
 void PanelWidgetTest::placeholderExpanderCore()
