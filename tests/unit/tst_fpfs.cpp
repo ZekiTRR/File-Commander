@@ -123,6 +123,7 @@ private slots:
     void isoRockRidge();
     void spannedCabinet();
     void multiArcExternalRoundtrip();
+    void multiArcExternalCreateRoundtrip();
 };
 
 void FpfsTest::zipTarRoundTrips()
@@ -732,6 +733,177 @@ if ($mode -eq "list") {
     QCOMPARE(*nestedData, QByteArrayLiteral("nested!!"));
 
     QVERIFY(provider->verify().has_value());
+}
+
+void FpfsTest::multiArcExternalCreateRoundtrip()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("powershell")).isEmpty())
+    {
+        QSKIP("powershell not available to run the fake external archiver");
+    }
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    // Fake MultiArc archiver storing payloads in a "<archive>.store" directory
+    // (the archive path with its extension replaced by "store") next to a
+    // placeholder archive file. CLI: <mode> <archive> [source|inner]. "add"
+    // copies the source into the store preserving its basename (recursively
+    // for directories), "list" prints the TSV listing protocol
+    // (<innerPath>\t<size>\t<mtimeUnixSeconds>\t) for the stored files, and
+    // "extract" writes the stored entry's bytes to stdout.
+    const char* scriptText = R"PS($mode = $args[0]
+$archive = $args[1]
+$store = [System.IO.Path]::ChangeExtension($archive, "store")
+if ($mode -eq "add") {
+    $source = $args[2]
+    New-Item -ItemType Directory -Path $store -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $archive)) {
+        New-Item -ItemType File -Path $archive -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $source -PathType Container) {
+        $destRoot = Join-Path $store (Split-Path -Leaf $source)
+        New-Item -ItemType Directory -Path $destRoot -Force | Out-Null
+        $sourcePrefix = $source.TrimEnd('\','/')
+        Get-ChildItem -LiteralPath $source -Recurse -File -Force | ForEach-Object {
+            $rel = $_.FullName.Substring($sourcePrefix.Length) -replace '^[\\/]+', ''
+            $dest = Join-Path $destRoot $rel
+            $destDir = Split-Path -Parent $dest
+            if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+                New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+        }
+    } else {
+        Copy-Item -LiteralPath $source -Destination (Join-Path $store (Split-Path -Leaf $source)) -Force
+    }
+    exit 0
+} elseif ($mode -eq "list") {
+    if (Test-Path -LiteralPath $store -PathType Container) {
+        $epoch = [datetime]::new(1970,1,1,0,0,0,[System.DateTimeKind]::Utc)
+        Get-ChildItem -LiteralPath $store -Recurse -File -Force | ForEach-Object {
+            $rel = ($_.FullName.Substring($store.Length) -replace '^[\\/]+', '') -replace '\\', '/'
+            $unix = [long](($_.LastWriteTimeUtc - $epoch).TotalSeconds)
+            [Console]::Out.WriteLine("$rel`t$($_.Length)`t$unix`t")
+        }
+    }
+    exit 0
+} elseif ($mode -eq "extract") {
+    $inner = $args[2]
+    $path = Join-Path $store ($inner -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { [Console]::Error.WriteLine("not found: $inner"); exit 3 }
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $stdout = [System.Console]::OpenStandardOutput()
+    $stdout.Write($bytes, 0, $bytes.Length)
+    $stdout.Flush()
+    exit 0
+} else {
+    [Console]::Error.WriteLine("unknown mode: $mode")
+    exit 2
+}
+)PS";
+    const QString scriptPath = temp.path() + QStringLiteral("/FakeArchiver.ps1");
+    QVERIFY(writeTextFile(scriptPath, QByteArray(scriptText)));
+
+    const QString sourcePath = temp.path() + QStringLiteral("/hello.txt");
+    QVERIFY(writeTextFile(sourcePath, QByteArrayLiteral("hello archive")));
+    const QString sourceDir = temp.path() + QStringLiteral("/srcDir");
+    QVERIFY(QDir().mkpath(sourceDir + QStringLiteral("/sub")));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/inner.txt"), QByteArrayLiteral("inner payload")));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/sub/nested.txt"), QByteArrayLiteral("nested payload")));
+
+    // The archive paths must not exist yet: createArchive refuses existing files.
+    const QString archivePath = temp.path() + QStringLiteral("/created.xyzq");
+    const QString dirArchivePath = temp.path() + QStringLiteral("/dircreated.xyzq");
+    const QString readOnlyArchivePath = temp.path() + QStringLiteral("/readonly.xyzr");
+
+    Settings& settings = Settings::instance();
+    settings.initialize();
+    const QString settingsKey = QStringLiteral("archives/externalArchiversV1");
+    const QVariant previousValue = settings.value(settingsKey);
+    // Restores the previous setting on every exit path (including QVERIFY
+    // early returns): removes the key when it was absent before the test.
+    struct SettingsRestoreGuard
+    {
+        Settings& settings;
+        QString key;
+        QVariant previous;
+        bool hadPrevious;
+
+        ~SettingsRestoreGuard()
+        {
+            if (hadPrevious)
+            {
+                settings.setValue(key, previous);
+            }
+            else
+            {
+                settings.remove(key);
+            }
+            settings.sync();
+        }
+    };
+    const SettingsRestoreGuard restoreGuard{settings, settingsKey, previousValue, previousValue.isValid()};
+    Q_UNUSED(restoreGuard);
+
+    const QString commandPrefix =
+        QStringLiteral("powershell -NoProfile -ExecutionPolicy Bypass -File \"%1\"").arg(scriptPath);
+    QJsonObject definition;
+    definition.insert(QStringLiteral("extensions"), QJsonArray{QStringLiteral("xyzq")});
+    definition.insert(QStringLiteral("list"), commandPrefix + QStringLiteral(" list %A"));
+    definition.insert(QStringLiteral("extract"), commandPrefix + QStringLiteral(" extract %A %F"));
+    definition.insert(QStringLiteral("add"), commandPrefix + QStringLiteral(" add %A %S"));
+    // Separate definition without an "add" command: creation must be refused
+    // as read-only even though browsing works.
+    QJsonObject readOnlyDefinition;
+    readOnlyDefinition.insert(QStringLiteral("extensions"), QJsonArray{QStringLiteral("xyzr")});
+    readOnlyDefinition.insert(QStringLiteral("list"), commandPrefix + QStringLiteral(" list %A"));
+    readOnlyDefinition.insert(QStringLiteral("extract"), commandPrefix + QStringLiteral(" extract %A %F"));
+    const QString definitionJson =
+        QString::fromUtf8(QJsonDocument(QJsonArray{definition, readOnlyDefinition}).toJson(QJsonDocument::Compact));
+    settings.setValue(settingsKey, definitionJson);
+    settings.sync();
+
+    QVERIFY2(ArchiveProvider::isSupportedArchive(archivePath),
+             "external archiver definition must make .xyzq a supported archive");
+
+    // Format::Zip on purpose: routing must pick the external archiver by the
+    // non-built-in suffix, not by the requested format.
+    CreateArchiveOptions options;
+    options.format = CreateArchiveOptions::Format::Zip;
+    const auto created = ArchiveProvider::createArchive(archivePath, {sourcePath}, options);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    QVERIFY(QFileInfo::exists(archivePath));
+
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    const ArchiveEntry* hello = findEntry(*provider, QStringLiteral("hello.txt"));
+    QVERIFY(hello != nullptr);
+    QCOMPARE(static_cast<qulonglong>(hello->size), 13ULL);
+    const auto helloData = provider->readFile(hello->path);
+    QVERIFY2(helloData.has_value(), qPrintable(helloData ? QString{} : helloData.error()));
+    QCOMPARE(*helloData, QByteArrayLiteral("hello archive"));
+    QVERIFY(provider->verify().has_value());
+
+    // A directory source is passed to the archiver as-is (once per source);
+    // the fake stores it recursively below its basename.
+    const auto dirCreated = ArchiveProvider::createArchive(dirArchivePath, {sourceDir}, options);
+    QVERIFY2(dirCreated.has_value(), qPrintable(dirCreated ? QString{} : dirCreated.error()));
+    auto dirOpened = ArchiveProvider::open(dirArchivePath);
+    QVERIFY2(dirOpened.has_value(), qPrintable(dirOpened ? QString{} : dirOpened.error()));
+    const ArchiveEntry* nested = findEntry(**dirOpened, QStringLiteral("nested.txt"));
+    QVERIFY(nested != nullptr);
+    QCOMPARE(nested->path, QStringLiteral("srcDir/sub/nested.txt"));
+    const auto nestedData = (*dirOpened)->readFile(nested->path);
+    QVERIFY2(nestedData.has_value(), qPrintable(nestedData ? QString{} : nestedData.error()));
+    QCOMPARE(*nestedData, QByteArrayLiteral("nested payload"));
+
+    const auto blocked = ArchiveProvider::createArchive(readOnlyArchivePath, {sourcePath}, options);
+    QVERIFY(!blocked.has_value());
+    QVERIFY2(blocked.error().contains(QStringLiteral("read-only")), qPrintable(blocked.error()));
+    QVERIFY(!QFileInfo::exists(readOnlyArchivePath));
 }
 
 QTEST_GUILESS_MAIN(FpfsTest)

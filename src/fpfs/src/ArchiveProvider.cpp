@@ -501,6 +501,23 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
     if (QFileInfo::exists(archivePath)) {
         return std::unexpected(QStringLiteral("Archive already exists: %1").arg(archivePath));
     }
+    // External MultiArc archivers claim non-built-in suffixes before the
+    // Format switch (there is no Format value for them, so options.format is
+    // ignored on this path); built-in suffixes keep precedence, exactly as
+    // when opening. A matching definition without an "add" command is a
+    // read-only format; no match falls through to the built-in formats.
+    if (!isBuiltInArchive(archivePath)) {
+        if (const std::optional<detail::ExternalArchiverDefinition> externalDefinition =
+                detail::findExternalArchiverDefinition(archivePath);
+            externalDefinition) {
+            if (externalDefinition->addCommand.trimmed().isEmpty()) {
+                return std::unexpected(
+                    QStringLiteral("external archiver for .%1 is read-only (no add command configured)")
+                        .arg(QFileInfo(archivePath).suffix().toLower()));
+            }
+            return detail::createExternalArchiverArchive(archivePath, sourcePaths, options);
+        }
+    }
     switch (options.format) {
     case CreateArchiveOptions::Format::Zip:
         if (!options.password.isEmpty()) {

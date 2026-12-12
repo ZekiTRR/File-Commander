@@ -23,13 +23,15 @@ namespace {
 // are not escaped (accepted limitation).
 QString substitutePlaceholders(const QString& commandTemplate, const QString& archivePath,
                                const QString& innerPath = {}, const QString& destinationDirectory = {},
-                               const QString& sourcePath = {})
+                               const QString& sourcePath = {}, const QString& password = {})
 {
     QString result = commandTemplate;
     result.replace(QStringLiteral("%A"), u'"' + archivePath + u'"');
     result.replace(QStringLiteral("%F"), u'"' + innerPath + u'"');
     result.replace(QStringLiteral("%D"), u'"' + destinationDirectory + u'"');
     result.replace(QStringLiteral("%S"), u'"' + sourcePath + u'"');
+    // Substituted last so a password containing a literal %A/%F/%S survives.
+    result.replace(QStringLiteral("%P"), u'"' + password + u'"');
     return result;
 }
 
@@ -47,9 +49,11 @@ struct ProcessOutcome
 };
 
 ProcessOutcome runCommandTemplate(const QString& commandTemplate, const QString& archivePath,
-                                  const QString& innerPath = {})
+                                  const QString& innerPath = {}, const QString& sourcePath = {},
+                                  const QString& password = {})
 {
-    const QString commandLine = substitutePlaceholders(commandTemplate, archivePath, innerPath);
+    const QString commandLine =
+        substitutePlaceholders(commandTemplate, archivePath, innerPath, {}, sourcePath, password);
     const QStringList parts = QProcess::splitCommand(commandLine);
     if (parts.isEmpty())
     {
@@ -75,11 +79,18 @@ ProcessOutcome runCommandTemplate(const QString& commandTemplate, const QString&
     const QByteArray output = process.readAllStandardOutput();
     const QString errors = QString::fromUtf8(process.readAllStandardError()).trimmed();
     const bool ok = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    // On failure prefer the first stderr line, then the first stdout line
+    // (archivers commonly report add errors on stdout), else the exit code.
+    const QString stdoutText = QString::fromUtf8(output).trimmed();
     return {ok,
             output,
             ok ? QString{}
-               : (errors.isEmpty() ? QStringLiteral("'%1' exited with code %2").arg(parts.first()).arg(process.exitCode())
-                                   : firstLineOf(errors))};
+               : (!errors.isEmpty() ? firstLineOf(errors)
+                                     : !stdoutText.isEmpty()
+                                           ? firstLineOf(stdoutText)
+                                           : QStringLiteral("'%1' exited with code %2")
+                                                 .arg(parts.first())
+                                                 .arg(process.exitCode()))};
 }
 
 class ExternalArchiverBackend final : public ArchiveBackend
@@ -188,6 +199,63 @@ std::optional<ExternalArchiverDefinition> findExternalArchiverDefinition(const Q
         }
     }
     return std::nullopt;
+}
+
+std::expected<void, QString> createExternalArchiverArchive(const QString& archivePath,
+                                                           const QStringList& sourcePaths,
+                                                           const CreateArchiveOptions& options)
+{
+    if (archivePath.trimmed().isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Archive path is empty"));
+    }
+    if (sourcePaths.isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Nothing to archive"));
+    }
+
+    const std::optional<ExternalArchiverDefinition> definition = findExternalArchiverDefinition(archivePath);
+    if (!definition)
+    {
+        return std::unexpected(
+            QStringLiteral("No external archiver definition matches '%1' (suffix '.%2'); configure an entry in "
+                           "Settings (%3) whose \"extensions\" list this suffix")
+                .arg(archivePath,
+                     QFileInfo(archivePath).suffix().toLower(),
+                     QString::fromLatin1(externalArchiversSettingsKey)));
+    }
+    if (definition->addCommand.trimmed().isEmpty())
+    {
+        return std::unexpected(QStringLiteral("external archiver for .%1 is read-only (no add command configured)")
+                                   .arg(QFileInfo(archivePath).suffix().toLower()));
+    }
+
+    const QString absoluteArchivePath = QFileInfo(archivePath).absoluteFilePath();
+    for (const QString& sourcePath : sourcePaths)
+    {
+        const QFileInfo sourceInfo(sourcePath);
+        if (!sourceInfo.exists())
+        {
+            return std::unexpected(QStringLiteral("Source path does not exist: %1").arg(sourcePath));
+        }
+        // One invocation per source (%A/%S absolute, %P = options.password).
+        // Directories are passed as-is: entry walking/recursion (and any
+        // trailing-'/' directory entry) is the archiver's business, since
+        // there is no placeholder for options.recursive.
+        const ProcessOutcome outcome = runCommandTemplate(definition->addCommand, absoluteArchivePath, {},
+                                                          sourceInfo.absoluteFilePath(), options.password);
+        if (!outcome.ok)
+        {
+            return std::unexpected(QStringLiteral("External archiver creation failed for '%1' -> '%2': %3")
+                                       .arg(sourceInfo.absoluteFilePath(), absoluteArchivePath, outcome.errorText));
+        }
+    }
+    if (!QFileInfo::exists(absoluteArchivePath))
+    {
+        return std::unexpected(
+            QStringLiteral("External archiver did not create the archive file: %1").arg(absoluteArchivePath));
+    }
+    return {};
 }
 
 std::expected<OpenedArchive, QString> openExternalArchiverArchive(const QString& archivePath,

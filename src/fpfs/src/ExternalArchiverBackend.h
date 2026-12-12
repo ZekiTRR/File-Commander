@@ -1,9 +1,12 @@
 #pragma once
 
+#include "fpfs/ArchiveProvider.h"
+
 #include <QFileInfo>
 #include <QString>
 #include <QStringList>
 
+#include <expected>
 #include <optional>
 #include <vector>
 
@@ -20,7 +23,7 @@ namespace fc::detail {
 //       "list":    "<command template>",
 //       "extract": "<command template>",
 //       "test":    "<command template>",   // optional, stored but not invoked
-//       "add":     "<command template>"    // optional, stored but not invoked
+//       "add":     "<command template>"    // optional; invoked to create archives
 //     }
 //   ]
 //
@@ -38,7 +41,10 @@ namespace fc::detail {
 //   %F  inner file path (extract only; the path exactly as listed)
 //   %D  destination directory (reserved; the extract-to-directory variant is
 //       not implemented, extraction always captures %F to stdout)
-//   %S  source path (reserved for a future "add" wiring)
+//   %S  source path (add only; absolute path of one source, files and
+//       directories alike — see creation below)
+//   %P  password (add only; the quoted CreateArchiveOptions::password, or ""
+//       when unset. Always "" for list/extract)
 //
 // Listing protocol: the list command (%A substituted) must print UTF-8 lines
 //
@@ -57,9 +63,17 @@ namespace fc::detail {
 // readFile(-1), so extraction of a large entry through this backend loads
 // the whole entry into memory.
 //
-// External definitions are read-only in this increment: "test" and "add" are
-// parsed and kept, but creation (and test-command verification) is not wired
-// up, so createArchive() is unaffected.
+// Creation: when the archive path's suffix is not built-in and matches a
+// definition with a non-empty "add" command, ArchiveProvider::createArchive()
+// routes to createExternalArchiverArchive() instead of the Format switch
+// (CreateArchiveOptions::format is then ignored). The add template is invoked
+// once per source path with %A/%S/%P substituted (%A and %S absolute); a
+// directory source is passed as-is — whether and how it is recursed into (and
+// whether it becomes a trailing-'/' entry) is the archiver's business, so
+// CreateArchiveOptions::recursive has no effect here, nor do compression
+// level/volume size (there is no placeholder for them). A matching definition
+// without an "add" command makes creation fail as read-only. "test" is still
+// parsed and kept but not invoked.
 inline constexpr char externalArchiversSettingsKey[] = "archives/externalArchiversV1";
 
 struct ExternalArchiverDefinition
@@ -68,7 +82,7 @@ struct ExternalArchiverDefinition
     QString listCommand;
     QString extractCommand;
     QString testCommand;  // optional; not invoked yet
-    QString addCommand;   // optional; not invoked yet (read-only for now)
+    QString addCommand;   // optional; empty makes the format read-only
 
     // True when the file's last suffix (case-insensitive) is listed. Defined
     // extensions are normalized on the fly, so a leading '.' or upper case in
@@ -107,5 +121,19 @@ struct ExternalArchiverDefinition
 
 // First loaded definition whose extensions match the file's last suffix.
 [[nodiscard]] std::optional<ExternalArchiverDefinition> findExternalArchiverDefinition(const QString& filePath);
+
+// Creates an archive through the matching definition's "add" command (looked
+// up fresh from Settings, like findExternalArchiverDefinition()): the template
+// runs once per source path with %A (archive, absolute), %S (source, absolute)
+// and %P (options.password) substituted, waiting up to 120 s per invocation.
+// Fails when no definition matches, when the definition has no "add" command
+// (read-only), when a source does not exist, when an invocation exits
+// non-zero (error carries its first stderr/stdout line), or when the archiver
+// exits 0 without creating the archive file. options.recursive,
+// compressionLevel and volumeSizeBytes are ignored (recursion is the
+// archiver's business; there is no placeholder for them).
+[[nodiscard]] std::expected<void, QString> createExternalArchiverArchive(const QString& archivePath,
+                                                                         const QStringList& sourcePaths,
+                                                                         const CreateArchiveOptions& options);
 
 }  // namespace fc::detail

@@ -69,9 +69,12 @@ struct CreateArchiveOptions
 // libarchive, or 7z.exe when a password is set or volumes are requested
 // (CreateArchiveOptions::volumeSizeBytes > 0). Additionally, user-defined
 // MultiArc-style external archivers (Settings key
-// "archives/externalArchiversV1", command templates with %A/%F placeholders)
-// provide read-only browsing for further extensions; built-in formats keep
-// precedence over external definitions.
+// "archives/externalArchiversV1", command templates with %A/%F/%S/%P
+// placeholders) provide browsing for further extensions and, when the
+// definition has an "add" command, creation for them (routed by suffix
+// before the Format switch, which is then ignored; a definition without
+// "add" is read-only); built-in formats keep precedence over external
+// definitions.
 //
 // Thread safety: an ArchiveProvider instance is not thread-safe; use it from
 // one thread at a time. Separate instances may be used in parallel from
@@ -102,7 +105,11 @@ public:
 
     // Creates a new archive at archivePath from sourcePaths (stored relative
     // to each source's parent; directories recursed into when
-    // options.recursive). Fails when the file already exists.
+    // options.recursive). Fails when the file already exists. When the
+    // suffix is not built-in and matches an external archiver definition,
+    // creation goes through its "add" command instead (options.format and
+    // options.recursive then have no effect) and fails as read-only when the
+    // definition has no "add" command.
     static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                       const CreateArchiveOptions& options = {});
 
