@@ -1,5 +1,7 @@
 #include "fcwin/ShellContextMenu.h"
 
+#include <QDir>
+
 #include <memory>
 #include <vector>
 
@@ -136,7 +138,11 @@ bool createShellContextMenu(HWND owner, const QStringList& paths, const QString&
         {
             PIDLIST_ABSOLUTE full = nullptr;
             SFGAOF attributes = 0;
-            if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(path.utf16()), nullptr, &full, 0, &attributes)))
+            // SHParseDisplayName rejects forward slashes (E_INVALIDARG);
+            // panel paths use '/' internally, so convert first.
+            const QString nativePath = QDir::toNativeSeparators(path);
+            if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(nativePath.utf16()), nullptr, &full, 0,
+                                          &attributes)))
             {
                 continue;
             }
@@ -154,14 +160,14 @@ bool createShellContextMenu(HWND owner, const QStringList& paths, const QString&
             return false;
         }
         return SUCCEEDED(parentFolder->GetUIObjectOf(owner, static_cast<UINT>(childPidls.size()),
-                                                     childPidls.data(), IID_IContextMenu, nullptr,
-                                                     &contextMenu));
+                                                     childPidls.data(), IID_IContextMenu, nullptr, &contextMenu));
     }
     if (!directory.isEmpty())
     {
         PIDLIST_ABSOLUTE folderPidl = nullptr;
         SFGAOF attributes = 0;
-        if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(directory.utf16()), nullptr, &folderPidl, 0,
+        const QString nativeDirectory = QDir::toNativeSeparators(directory);
+        if (FAILED(SHParseDisplayName(reinterpret_cast<PCWSTR>(nativeDirectory.utf16()), nullptr, &folderPidl, 0,
                                       &attributes)))
         {
             return false;

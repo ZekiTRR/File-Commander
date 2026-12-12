@@ -416,9 +416,48 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     insertAtTop);
 
                 int chosen = outcome.customIndex;
-                if (!outcome.menuShown && !matching.isEmpty())
+                if (!outcome.menuShown)
                 {
+                    // No shell menu (archive/virtual paths): fall back to
+                    // FileCommander's own actions plus the custom items.
                     QMenu fallbackMenu(this);
+                    const auto addBuiltin = [&fallbackMenu, this](const char* id) {
+                        QAction* action = m_toolbarActions.value(QString::fromLatin1(id));
+                        if (action == nullptr)
+                        {
+                            action = m_hotkeyActions.value(QString::fromLatin1(id));
+                        }
+                        if (action != nullptr)
+                        {
+                            fallbackMenu.addAction(action);
+                        }
+                    };
+                    if (clickedPaths.isEmpty())
+                    {
+                        addBuiltin("pastefiles");
+                    }
+                    else
+                    {
+                        addBuiltin("view");
+                        fallbackMenu.addSeparator();
+                        addBuiltin("copy");
+                        addBuiltin("move");
+                        addBuiltin("duplicate");
+                        fallbackMenu.addSeparator();
+                        addBuiltin("copyfiles");
+                        addBuiltin("cutfiles");
+                        addBuiltin("pastefiles");
+                        addBuiltin("rename");
+                        fallbackMenu.addSeparator();
+                        addBuiltin("delete");
+                        addBuiltin("attributes");
+                        addBuiltin("runas");
+                        addBuiltin("shortcut");
+                    }
+                    if (!matching.isEmpty() && !fallbackMenu.isEmpty())
+                    {
+                        fallbackMenu.addSeparator();
+                    }
                     for (int i = 0; i < matching.size(); ++i)
                     {
                         const ContextMenuCustomItem& item = matching.at(i);
@@ -437,7 +476,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
                             }
                         }
                     }
-                    if (QAction* picked = fallbackMenu.exec(globalPosition))
+                    if (QAction* picked = fallbackMenu.exec(globalPosition); picked != nullptr && picked->data().isValid())
                     {
                         chosen = picked->data().toInt();
                     }
@@ -3227,11 +3266,12 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("runas"), runAsAdminAction);
     registerToolbarAction(QStringLiteral("shortcut"), shortcutAction);
 
-    // Distinct built-in icons per toolbar action (the toolbar clones show
-    // these unless a button defines its own custom icon).
+    // Distinct icons per toolbar action: Settings overrides win over the
+    // built-in line icons (toolbar clones show these unless a button
+    // defines its own custom icon).
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
     {
-        it.value()->setIcon(actionIcons::iconForActionId(it.key()));
+        it.value()->setIcon(actionIcons::resolvedActionIcon(it.key()));
     }
 
     // Customizable hotkeys: Settings key "shortcuts/<id>" wins over the
@@ -3545,6 +3585,17 @@ void MainWindow::openSettings()
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
     dialog.setToolbarActionIds(knownIds);
+    QList<QPair<QString, QString>> iconTargets;
+    iconTargets.reserve(m_toolbarActions.size());
+    for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
+    {
+        iconTargets.append({it.key(), it.value()->text().remove(u'&')});
+    }
+    std::sort(iconTargets.begin(), iconTargets.end(),
+              [](const QPair<QString, QString>& lhs, const QPair<QString, QString>& rhs) {
+                  return lhs.second.toLower() < rhs.second.toLower();
+              });
+    dialog.setActionIconTargets(iconTargets);
     connect(&dialog, &SettingsDialog::settingsApplied, this, &MainWindow::applySettings);
     dialog.exec();
 }
@@ -3589,6 +3640,12 @@ void MainWindow::applySettings()
             panel->setIconPixelSize(iconPixels);
             panel->refresh();
         }
+    }
+
+    // Per-action icon overrides may have changed in Settings.
+    for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
+    {
+        it.value()->setIcon(actionIcons::resolvedActionIcon(it.key()));
     }
 
     // Toolbars were persisted by the Settings dialog (toolbars.xml).

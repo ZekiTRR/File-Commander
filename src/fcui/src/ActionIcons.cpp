@@ -1,6 +1,12 @@
 #include "fcui/ActionIcons.h"
 
+#include "fccore/Settings.h"
+#include "fcwin/IconLibrary.h"
+
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -299,6 +305,63 @@ QIcon iconForActionId(const QString& id)
         });
     }
     return {};
+}
+
+IconOverrides loadIconOverrides()
+{
+    IconOverrides overrides;
+    const QString text = Settings::instance().value(QStringLiteral("actions/iconOverridesV1")).toString();
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
+    if (!document.isObject())
+    {
+        return overrides;
+    }
+    const QJsonObject root = document.object();
+    for (auto it = root.begin(); it != root.end(); ++it)
+    {
+        const QJsonObject value = it.value().toObject();
+        IconOverride override;
+        override.path = value.value(QStringLiteral("icon")).toString();
+        override.index = value.value(QStringLiteral("iconIndex")).toInt(0);
+        if (!override.path.isEmpty())
+        {
+            overrides.insert(it.key(), override);
+        }
+    }
+    return overrides;
+}
+
+void saveIconOverrides(const IconOverrides& overrides)
+{
+    QJsonObject root;
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it)
+    {
+        if (it.value().path.isEmpty())
+        {
+            continue;
+        }
+        QJsonObject value;
+        value.insert(QStringLiteral("icon"), it.value().path);
+        value.insert(QStringLiteral("iconIndex"), it.value().index);
+        root.insert(it.key(), value);
+    }
+    const QString text = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    Settings::instance().setValue(QStringLiteral("actions/iconOverridesV1"), text);
+}
+
+QIcon resolvedActionIcon(const QString& id)
+{
+    const IconOverrides overrides = loadIconOverrides();
+    const auto it = overrides.find(id);
+    if (it != overrides.cend() && !it.value().path.isEmpty())
+    {
+        const QIcon icon = win::loadLibraryIcon(it.value().path, it.value().index, 48);
+        if (!icon.isNull())
+        {
+            return icon;
+        }
+    }
+    return iconForActionId(id);
 }
 
 } // namespace fc::actionIcons

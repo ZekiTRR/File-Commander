@@ -1,3 +1,4 @@
+#include "fccore/Settings.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
@@ -94,6 +95,7 @@ private slots:
     void actionIconsDistinct();
     void newTabButtonMatchesTabBarHeight();
     void contextMenuCustomItemsMatchAndExpand();
+    void actionIconOverridesRoundtrip();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -970,6 +972,33 @@ void PanelWidgetTest::contextMenuCustomItemsMatchAndExpand()
     const QString background = fc::expandContextMenuPlaceholders(
         QStringLiteral("%f|%n"), QStringLiteral("C:/active"), QString(), {}, QStringLiteral("C:/active"));
     QCOMPARE(background, QStringLiteral("C:/active|\"C:/active\""));
+}
+
+void PanelWidgetTest::actionIconOverridesRoundtrip()
+{
+    fc::Settings::instance().initialize();
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QImage image(8, 8, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    const QString pngPath = temp.path() + QStringLiteral("/custom.png");
+    QVERIFY(image.save(pngPath, "PNG"));
+
+    fc::actionIcons::IconOverrides overrides;
+    overrides.insert(QStringLiteral("back"), fc::actionIcons::IconOverride{pngPath, 0});
+    fc::actionIcons::saveIconOverrides(overrides);
+
+    const fc::actionIcons::IconOverrides loaded = fc::actionIcons::loadIconOverrides();
+    QVERIFY(loaded.contains(QStringLiteral("back")));
+    QCOMPARE(loaded.value(QStringLiteral("back")).path, pngPath);
+    QCOMPARE(loaded.value(QStringLiteral("back")).index, 0);
+
+    // Resolved icon prefers the override; other actions keep built-ins.
+    QVERIFY(!fc::actionIcons::resolvedActionIcon(QStringLiteral("back")).isNull());
+    QVERIFY(!fc::actionIcons::resolvedActionIcon(QStringLiteral("forward")).isNull());
+
+    fc::actionIcons::saveIconOverrides({});
+    QVERIFY(fc::actionIcons::loadIconOverrides().isEmpty());
 }
 
 QTEST_MAIN(PanelWidgetTest)

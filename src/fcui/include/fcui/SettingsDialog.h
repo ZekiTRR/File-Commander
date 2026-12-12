@@ -1,11 +1,13 @@
 #pragma once
 
+#include "fcui/ActionIcons.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QDialog>
 #include <QKeySequence>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -35,6 +37,10 @@ public:
     // editor (MainWindow passes its registered actions; without this the
     // built-in default layout ids are used).
     void setToolbarActionIds(const QStringList& ids);
+
+    // (id, label) pairs whose icons can be overridden selectively in the
+    // Toolbars page (MainWindow passes its registered toolbar actions).
+    void setActionIconTargets(const QList<QPair<QString, QString>>& targets);
 
 signals:
     void settingsApplied();
@@ -71,6 +77,11 @@ private:
     void editSelectedContextMenuItem();
     void deleteSelectedContextMenuItem();
     void moveSelectedContextMenuItem(int direction);
+
+    // Action Icons section helpers.
+    void refreshActionIconList();
+    void pickActionIcon();
+    void resetActionIcon();
 
     struct ShortcutRow
     {
@@ -151,6 +162,13 @@ private:
     QPushButton* m_deleteContextMenuButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_moveContextUpButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_moveContextDownButton = nullptr; // NOLINT: Qt-parented widget
+
+    // Action Icons section state.
+    QList<QPair<QString, QString>> m_actionIconTargets;
+    actionIcons::IconOverrides m_actionIconOverrides;
+    QListWidget* m_actionIconList = nullptr;        // NOLINT: Qt-parented widget
+    QPushButton* m_pickActionIconButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_resetActionIconButton = nullptr; // NOLINT: Qt-parented widget
 
     // Set after a successful config import: the imported INI replaces the
     // profile file on disk, but the in-memory QSettings still holds the old

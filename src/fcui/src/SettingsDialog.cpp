@@ -515,6 +515,30 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     toolbarsMainRow->addLayout(toolbarRightLayout, 1);
     toolbarsLayout->addLayout(toolbarsMainRow, 1);
     toolbarsLayout->addWidget(packBox);
+
+    // Selective per-action icons: the toolbar registry actions keep
+    // their built-in icons unless overridden here; per-button icons in
+    // the definitions above still win over these.
+    m_actionIconList = new QListWidget(this);
+    m_pickActionIconButton = new QPushButton(tr("Pick Icon..."), this);
+    m_resetActionIconButton = new QPushButton(tr("Use Built-in Icon"), this);
+    auto* actionIconButtonsRow = new QHBoxLayout();
+    actionIconButtonsRow->addWidget(m_pickActionIconButton);
+    actionIconButtonsRow->addWidget(m_resetActionIconButton);
+    actionIconButtonsRow->addStretch(1);
+    auto* actionIconsBox = new QGroupBox(tr("Action Icons"), this);
+    auto* actionIconsLayout = new QVBoxLayout(actionIconsBox);
+    actionIconsLayout->addWidget(m_actionIconList);
+    actionIconsLayout->addLayout(actionIconButtonsRow);
+    toolbarsLayout->addWidget(actionIconsBox);
+    connect(m_pickActionIconButton, &QPushButton::clicked, this, &SettingsDialog::pickActionIcon);
+    connect(m_resetActionIconButton, &QPushButton::clicked, this, &SettingsDialog::resetActionIcon);
+    connect(m_actionIconList, &QListWidget::currentRowChanged, this, [this](int row) {
+        const bool hasSelection = row >= 0 && row < m_actionIconTargets.size();
+        m_pickActionIconButton->setEnabled(hasSelection);
+        m_resetActionIconButton->setEnabled(
+            hasSelection && m_actionIconOverrides.contains(m_actionIconTargets.at(row).first));
+    });
     toolbarsLayout->addWidget(new QLabel(tr("Toolbar changes are saved when you press OK."), this));
 
     connect(m_settingsToolbarList, &QListWidget::currentRowChanged, this, [this](int row) {
@@ -742,6 +766,85 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     load();
     resize(880, 640);
+}
+
+void SettingsDialog::setActionIconTargets(const QList<QPair<QString, QString>>& targets)
+{
+    m_actionIconTargets = targets;
+    if (m_actionIconList != nullptr)
+    {
+        refreshActionIconList();
+    }
+}
+
+void SettingsDialog::refreshActionIconList()
+{
+    if (m_actionIconList == nullptr)
+    {
+        return;
+    }
+    const int currentRow = m_actionIconList->currentRow();
+    m_actionIconList->clear();
+    for (const auto& [id, label] : m_actionIconTargets)
+    {
+        const auto overrideIt = m_actionIconOverrides.find(id);
+        const bool hasOverride = overrideIt != m_actionIconOverrides.cend();
+        auto* item = new QListWidgetItem(hasOverride ? QStringLiteral("%1  [%2]").arg(label, tr("custom"))
+                                                     : label,
+                                         m_actionIconList);
+        const QIcon icon = hasOverride ? win::loadLibraryIcon(overrideIt.value().path, overrideIt.value().index, 32)
+                                       : actionIcons::iconForActionId(id);
+        if (!icon.isNull())
+        {
+            item->setIcon(icon);
+        }
+    }
+    const bool hasSelection = !m_actionIconTargets.isEmpty();
+    const int row = hasSelection ? qBound(0, currentRow, m_actionIconTargets.size() - 1) : -1;
+    m_actionIconList->setCurrentRow(row);
+    m_pickActionIconButton->setEnabled(hasSelection);
+    m_resetActionIconButton->setEnabled(
+        hasSelection && m_actionIconOverrides.contains(m_actionIconTargets.at(row).first));
+}
+
+void SettingsDialog::pickActionIcon()
+{
+    const int row = m_actionIconList->currentRow();
+    if (row < 0 || row >= m_actionIconTargets.size())
+    {
+        return;
+    }
+    const QString id = m_actionIconTargets.at(row).first;
+    const auto it = m_actionIconOverrides.find(id);
+    IconPickerDialog picker(this);
+    picker.setSelection(it != m_actionIconOverrides.cend() ? it.value().path : QString(),
+                        it != m_actionIconOverrides.cend() ? it.value().index : 0);
+    if (picker.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    if (picker.iconPath().trimmed().isEmpty())
+    {
+        m_actionIconOverrides.remove(id);
+    }
+    else
+    {
+        m_actionIconOverrides.insert(id, actionIcons::IconOverride{picker.iconPath(), picker.iconIndex()});
+    }
+    refreshActionIconList();
+    m_actionIconList->setCurrentRow(row);
+}
+
+void SettingsDialog::resetActionIcon()
+{
+    const int row = m_actionIconList->currentRow();
+    if (row < 0 || row >= m_actionIconTargets.size())
+    {
+        return;
+    }
+    m_actionIconOverrides.remove(m_actionIconTargets.at(row).first);
+    refreshActionIconList();
+    m_actionIconList->setCurrentRow(row);
 }
 
 void SettingsDialog::refreshContextMenuList()
@@ -1011,6 +1114,8 @@ void SettingsDialog::load()
 
     m_contextMenuItems = loadContextMenuCustomItems();
     refreshContextMenuList();
+    m_actionIconOverrides = actionIcons::loadIconOverrides();
+    refreshActionIconList();
     setComboBoxData(m_contextMenuPositionCombo,
                     settings.value(QStringLiteral("contextMenu/customPosition"), QStringLiteral("top")).toString());
 
@@ -1431,6 +1536,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
     saveContextMenuCustomItems(m_contextMenuItems);
+    actionIcons::saveIconOverrides(m_actionIconOverrides);
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());
     settings.setValue(QStringLiteral("search/useIndex"), m_searchUseIndexCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());

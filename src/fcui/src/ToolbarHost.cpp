@@ -234,7 +234,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
             icon = original->icon();
         }
         if (icon.isNull()) {
-            icon = actionIcons::iconForActionId(def.id);
+            icon = actionIcons::resolvedActionIcon(def.id);
         }
         if (icon.isNull()) {
             icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);

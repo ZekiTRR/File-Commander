@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QIcon>
 #include <QString>
 
@@ -11,5 +12,22 @@ namespace fc::actionIcons {
 // Drawn at 96px (device pixel ratio 2) with the palette text colour, so
 // they follow the light/dark theme. Returns a null QIcon for unknown ids.
 [[nodiscard]] QIcon iconForActionId(const QString& id);
+
+// Per-action icon overrides chosen in Settings (pack icon or own image),
+// persisted as JSON in Settings under "actions/iconOverridesV1".
+struct IconOverride
+{
+    QString path;
+    int index = 0; // zero-based index for icon libraries
+};
+
+using IconOverrides = QHash<QString, IconOverride>;
+
+[[nodiscard]] IconOverrides loadIconOverrides();
+void saveIconOverrides(const IconOverrides& overrides);
+
+// The icon an action should actually show: its Settings override when
+// present, otherwise the built-in icon.
+[[nodiscard]] QIcon resolvedActionIcon(const QString& id);
 
 } // namespace fc::actionIcons
