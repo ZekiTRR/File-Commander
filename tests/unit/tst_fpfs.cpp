@@ -398,6 +398,16 @@ void FpfsTest::openedArchiveDoesNotLockFile()
         QVERIFY(!provider->entries().empty());
         QVERIFY2(QFile::remove(archivePath),
                  qPrintable(QStringLiteral("archive stays locked while provider is alive: %1").arg(archivePath)));
+        if (QLatin1String(suffix) == QLatin1String(".zip")) {
+            // The ZIP backend keeps a share-delete handle and the parsed
+            // central directory, so reads still serve the listed snapshot
+            // after the path is unlinked.
+            const ArchiveEntry* root = findEntry(*provider, QStringLiteral("root.txt"));
+            QVERIFY(root != nullptr);
+            const auto rootData = provider->readFile(root->path);
+            QVERIFY(rootData.has_value());
+            QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
+        }
     }
 }
 
