@@ -11,6 +11,7 @@
 #include "fcui/PanelWidget.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/ToolbarDefinitions.h"
+#include "fcui/ToolbarTcBar.h"
 #include "fcui/ViewerWindow.h"
 #include "fpfs/ArchiveProvider.h"
 
@@ -96,6 +97,7 @@ private slots:
     void newTabButtonMatchesTabBarHeight();
     void contextMenuCustomItemsMatchAndExpand();
     void actionIconOverridesRoundtrip();
+    void tcBarImportExportRoundtrip();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -999,6 +1001,49 @@ void PanelWidgetTest::actionIconOverridesRoundtrip()
 
     fc::actionIcons::saveIconOverrides({});
     QVERIFY(fc::actionIcons::loadIconOverrides().isEmpty());
+}
+
+void PanelWidgetTest::tcBarImportExportRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString barPath = temp.path() + QStringLiteral("/test.BAR");
+    {
+        QFile file(barPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("[Buttonbar]\n"
+                   "Buttoncount=4\n"
+                   "button1=wcmicons.dll,62\n"
+                   "cmd1=cm_Copy\n"
+                   "button2=C:\\Tools\\mytool.exe,3\n"
+                   "cmd2=C:\\Tools\\mytool.exe\n"
+                   "param2=--flag \"%P\"\n"
+                   "button3=\n"
+                   "cmd3=\n"
+                   "button4=wcmicons.dll,64\n"
+                   "cmd4=cm_Delete\n");
+    }
+
+    const fc::TcBarImportResult imported = fc::importTcBarFile(barPath);
+    QCOMPARE(imported.toolbars.size(), 1);
+    const fc::ToolbarDef& bar = imported.toolbars.first();
+    QCOMPARE(bar.buttons.size(), 4);
+    QCOMPARE(bar.buttons.at(0).type, fc::ToolbarButtonType::Action);
+    QCOMPARE(bar.buttons.at(0).id, QStringLiteral("copy"));
+    QCOMPARE(bar.buttons.at(1).type, fc::ToolbarButtonType::Program);
+    QCOMPARE(bar.buttons.at(1).command, QStringLiteral("C:\\Tools\\mytool.exe"));
+    QCOMPARE(bar.buttons.at(2).type, fc::ToolbarButtonType::Separator);
+    QCOMPARE(bar.buttons.at(3).type, fc::ToolbarButtonType::Action);
+    QCOMPARE(bar.buttons.at(3).id, QStringLiteral("delete"));
+
+    const QString exportPath = temp.path() + QStringLiteral("/export.BAR");
+    QString error;
+    QVERIFY2(fc::exportTcBarFile(imported.toolbars, exportPath, &error), qPrintable(error));
+    const fc::TcBarImportResult roundTripped = fc::importTcBarFile(exportPath);
+    QCOMPARE(roundTripped.toolbars.size(), 1);
+    QCOMPARE(roundTripped.toolbars.first().buttons.size(), 4);
+    QCOMPARE(roundTripped.toolbars.first().buttons.at(0).id, QStringLiteral("copy"));
+    QCOMPARE(roundTripped.toolbars.first().buttons.at(3).id, QStringLiteral("delete"));
 }
 
 QTEST_MAIN(PanelWidgetTest)

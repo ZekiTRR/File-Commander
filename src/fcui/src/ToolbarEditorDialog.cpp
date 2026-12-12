@@ -1,6 +1,7 @@
 #include "fcui/ToolbarEditorDialog.h"
 
 #include "fcui/IconPickerDialog.h"
+#include "fcui/ToolbarTcBar.h"
 #include "fcwin/IconLibrary.h"
 
 #include <QCheckBox>
@@ -168,6 +169,65 @@ void ToolbarEditorDialog::buildUi()
     settingsForm->addRow(QString(), m_movableCheck);
     m_floatableCheck = new QCheckBox(tr("Floatable (detachable palette)"), settingsBox);
     settingsForm->addRow(QString(), m_floatableCheck);
+
+    auto* importTcButton = new QPushButton(tr("Import TC .BAR..."), this);
+    auto* exportTcButton = new QPushButton(tr("Export first toolbar to TC .BAR..."), this);
+    auto* tcBarRow = new QHBoxLayout();
+    tcBarRow->addWidget(importTcButton);
+    tcBarRow->addWidget(exportTcButton);
+    tcBarRow->addStretch(1);
+    outerLayout->addLayout(tcBarRow);
+    connect(importTcButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Import Total Commander Button Bar"), QString(),
+            tr("Total Commander bars (*.bar);;wincmd.ini (wincmd.ini);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        const TcBarImportResult result = importTcBarFile(path);
+        if (result.toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Import .BAR"),
+                                 tr("No toolbars could be imported from:\n%1\n\n%2")
+                                     .arg(path, result.warnings.join(u'\n')));
+            return;
+        }
+        commitSettings();
+        const int firstImported = m_toolbars.size();
+        for (ToolbarDef imported : result.toolbars)
+        {
+            imported.name = uniqueToolbarName(imported.name);
+            imported.breakBefore = true;
+            m_toolbars.append(imported);
+        }
+        m_currentIndex = firstImported;
+        refreshToolbarList();
+    });
+    connect(exportTcButton, &QPushButton::clicked, this, [this] {
+        commitSettings();
+        if (m_toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Export .BAR"), tr("There is no toolbar to export."));
+            return;
+        }
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export Total Commander Button Bar"), QStringLiteral("exported.BAR"),
+            tr("Total Commander bars (*.bar);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        QString error;
+        if (exportTcBarFile(m_toolbars, path, &error))
+        {
+            QMessageBox::information(this, tr("Export .BAR"), tr("Exported to:\n%1").arg(path));
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Export .BAR"), error);
+        }
+    });
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
     outerLayout->addWidget(buttons);

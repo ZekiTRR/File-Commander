@@ -20,6 +20,7 @@ add_library(fcui STATIC
     include/fcui/IconPickerDialog.h
     include/fcui/ToolbarDefinitions.h
     include/fcui/ToolbarEditorDialog.h
+    include/fcui/ToolbarTcBar.h
     include/fcui/ToolbarHost.h
     include/fcui/TreeExportDialog.h
     include/fcui/ExternalPreviewer.h
@@ -76,6 +77,7 @@ add_library(fcui STATIC
     src/IconPickerDialog.cpp
     src/ToolbarDefinitions.cpp
     src/ToolbarEditorDialog.cpp
+    src/ToolbarTcBar.cpp
     src/ToolbarHost.cpp
     src/TreeExportDialog.cpp
     src/ExternalPreviewer.cpp

@@ -6,6 +6,7 @@
 #include "fcui/IconPickerDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ToolbarEditorDialog.h"
+#include "fcui/ToolbarTcBar.h"
 #include "fcwin/IconLibrary.h"
 
 #include <QCheckBox>
@@ -551,6 +552,66 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     actionIconsLayout->addWidget(m_actionIconList);
     actionIconsLayout->addLayout(actionIconButtonsRow);
     toolbarsLayout->addWidget(actionIconsBox);
+
+    auto* importTcButton = new QPushButton(tr("Import TC .BAR..."), this);
+    auto* exportTcButton = new QPushButton(tr("Export first toolbar to TC .BAR..."), this);
+    auto* tcBarButtonsRow = new QHBoxLayout();
+    tcBarButtonsRow->addWidget(importTcButton);
+    tcBarButtonsRow->addWidget(exportTcButton);
+    tcBarButtonsRow->addStretch(1);
+    toolbarsLayout->addLayout(tcBarButtonsRow);
+    connect(importTcButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Import Total Commander Button Bar"), QString(),
+            tr("Total Commander bars (*.bar);;wincmd.ini (wincmd.ini);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        const TcBarImportResult result = importTcBarFile(path);
+        if (result.toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Import .BAR"),
+                                 tr("No toolbars could be imported from:\n%1\n\n%2")
+                                     .arg(path, result.warnings.join(u'\n')));
+            return;
+        }
+        commitToolbarSettings();
+        const int firstImported = m_toolbars.size();
+        for (ToolbarDef imported : result.toolbars)
+        {
+            imported.name = uniqueSettingsToolbarName(imported.name);
+            imported.breakBefore = true;
+            m_toolbars.append(imported);
+        }
+        refreshSettingsToolbarList();
+        m_currentSettingsToolbar = firstImported;
+        refreshSettingsToolbarList();
+    });
+    connect(exportTcButton, &QPushButton::clicked, this, [this] {
+        commitToolbarSettings();
+        if (m_toolbars.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Export .BAR"), tr("There is no toolbar to export."));
+            return;
+        }
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export Total Commander Button Bar"), QStringLiteral("exported.BAR"),
+            tr("Total Commander bars (*.bar);;All Files (*.*)"));
+        if (path.isEmpty())
+        {
+            return;
+        }
+        QString error;
+        if (exportTcBarFile(m_toolbars, path, &error))
+        {
+            QMessageBox::information(this, tr("Export .BAR"), tr("Exported to:\n%1").arg(path));
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Export .BAR"), error);
+        }
+    });
     connect(m_pickActionIconButton, &QPushButton::clicked, this, &SettingsDialog::pickActionIcon);
     connect(m_resetActionIconButton, &QPushButton::clicked, this, &SettingsDialog::resetActionIcon);
     connect(m_actionIconList, &QListWidget::currentRowChanged, this, [this](int row) {
