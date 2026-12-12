@@ -7,6 +7,8 @@
 #include <QDialog>
 #include <QHash>
 #include <QKeySequence>
+
+#include <array>
 #include <QList>
 #include <QPair>
 #include <QString>
@@ -46,6 +48,8 @@ public:
 
 signals:
     void settingsApplied();
+    // Live preview of in-memory toolbar edits (not yet persisted).
+    void toolbarsPreview(const QList<ToolbarDef>& defs);
 
 private:
     void load();
@@ -82,6 +86,10 @@ private:
     void deleteSelectedContextMenuItem();
     void moveSelectedContextMenuItem(int direction);
 
+    void refreshCustomPlacesList();
+    void saveCustomPlacesNow();
+    bool editCustomPlaceDialog(QString& name, QString& path);
+
     // Action Icons section helpers.
     void refreshActionIconList();
     void pickActionIcon();
@@ -104,6 +112,9 @@ private:
     QString m_accentColor;
 
     QSpinBox* m_fontZoomSpin = nullptr;
+    QCheckBox* m_synchronizeZoomCheck = nullptr;
+    QPushButton* m_resetZoomButton = nullptr;
+    bool m_zoomResetPending = false;
 
     QCheckBox* m_showHiddenCheck = nullptr;
     QCheckBox* m_confirmDeleteCheck = nullptr;
@@ -178,6 +189,25 @@ private:
     QPushButton* m_deleteContextMenuButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_moveContextUpButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_moveContextDownButton = nullptr; // NOLINT: Qt-parented widget
+
+    // Live-preview snapshot (keys + toolbars as they were when the
+    // dialog opened); restored on Cancel.
+    QHash<QString, QVariant> m_previewSnapshot;
+    QList<ToolbarDef> m_snapshotToolbars;
+    bool m_previewEnabled = false;
+    void previewSetValue(const QString& key, const QVariant& value);
+    void restorePreviewSnapshot();
+    void emitToolbarsPreview();
+
+    // Places page state.
+    std::array<QCheckBox*, 9> m_placeSectionChecks{};
+    QComboBox* m_placesDensityCombo = nullptr;     // NOLINT: Qt-parented widget
+    QSpinBox* m_placesIndentationSpin = nullptr;   // NOLINT: Qt-parented widget
+    QSpinBox* m_placesRecentSpin = nullptr;        // NOLINT: Qt-parented widget
+    QCheckBox* m_placesShowIconsCheck = nullptr;   // NOLINT: Qt-parented widget
+    QComboBox* m_placesModeCombo = nullptr;        // NOLINT: Qt-parented widget
+    QListWidget* m_customPlacesList = nullptr;     // NOLINT: Qt-parented widget
+    QList<QPair<QString, QString>> m_customPlaces; // (name, path)
 
     // Action Icons section state.
     QList<QPair<QString, QString>> m_actionIconTargets;

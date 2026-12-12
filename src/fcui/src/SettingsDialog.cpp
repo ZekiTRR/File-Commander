@@ -26,6 +26,9 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequenceEdit>
 #include <QAbstractItemModel>
 #include <QLabel>
@@ -190,11 +193,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         if (chosen.isValid()) {
             m_accentColor = chosen.name(QColor::HexRgb);
             updateAccentColorUi();
+            previewSetValue(QStringLiteral("appearance/accentColor"), m_accentColor);
         }
     });
     connect(m_accentColorResetButton, &QPushButton::clicked, this, [this] {
         m_accentColor.clear();
         updateAccentColorUi();
+        previewSetValue(QStringLiteral("appearance/accentColor"), m_accentColor);
     });
 
     auto* appearancePage = new QWidget(this);
@@ -203,6 +208,24 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     appearanceForm->addRow(tr("Font:"), m_fontCombo);
     appearanceForm->addRow(tr("Font size:"), m_fontSizeSpin);
     appearanceForm->addRow(tr("Interface zoom:"), m_fontZoomSpin);
+    m_synchronizeZoomCheck = new QCheckBox(tr("Synchronize zoom between panels"), this);
+    appearanceForm->addRow(m_synchronizeZoomCheck);
+    m_resetZoomButton = new QPushButton(tr("Reset Zoom (font + panel icons + Places)"), this);
+    appearanceForm->addRow(QString(), m_resetZoomButton);
+    connect(m_resetZoomButton, &QPushButton::clicked, this, [this] {
+        Settings& settings = Settings::instance();
+        for (int paneIndex = 0; paneIndex < 4; ++paneIndex)
+        {
+            settings.remove(QStringLiteral("view/fontZoomPane%1").arg(paneIndex));
+        }
+        settings.remove(QStringLiteral("view/placesFontZoom"));
+        settings.remove(QStringLiteral("view/iconSizePx"));
+        settings.setValue(QStringLiteral("view/fontZoom"), 100);
+        m_fontZoomSpin->setValue(100);
+        m_iconSizeSpin->setValue(48);
+        m_zoomResetPending = true;
+        emit settingsApplied();
+    });
     appearanceForm->addRow(tr("Accent color:"), accentRow);
 
     m_showHiddenCheck = new QCheckBox(tr("Show hidden and system files"), this);
@@ -908,9 +931,147 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         }
     });
 
+    // Places page: sections/density/custom places; controls write their
+    // keys immediately (live preview, reverted on Cancel via snapshot).
+    auto* placesPage = new QWidget(this);
+    auto* placesLayout = new QVBoxLayout(placesPage);
+    placesLayout->addWidget(new QLabel(tr("Places panel (applies immediately):"), this));
+    const struct PlaceSectionDef
+    {
+        const char* id;
+        const char* label;
+    } placeSections[] = {
+        {"quickAccess", "Quick Access"}, {"custom", "Custom"},          {"pinned", "Pinned"},
+        {"drives", "Drives"},           {"recent", "Recent"},          {"system", "System"},
+        {"remote", "Remote"},           {"smart", "Smart Folders"},    {"collections", "Collections"},
+    };
+    for (std::size_t i = 0; i < std::size(placeSections); ++i)
+    {
+        auto* check = new QCheckBox(tr(placeSections[i].label), this);
+        m_placeSectionChecks[i] = check;
+        placesLayout->addWidget(check);
+        const QString key = QStringLiteral("places/sections/%1").arg(QLatin1String(placeSections[i].id));
+        connect(check, &QCheckBox::toggled, this, [this, key](bool checked) { previewSetValue(key, checked); });
+    }
+    m_placesDensityCombo = new QComboBox(this);
+    m_placesDensityCombo->addItem(tr("Comfortable"), QStringLiteral("comfortable"));
+    m_placesDensityCombo->addItem(tr("Compact"), QStringLiteral("compact"));
+    m_placesDensityCombo->addItem(tr("Minimal"), QStringLiteral("minimal"));
+    connect(m_placesDensityCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        previewSetValue(QStringLiteral("places/density"), m_placesDensityCombo->currentData().toString());
+    });
+    m_placesModeCombo = new QComboBox(this);
+    m_placesModeCombo->addItem(tr("Places list"), QStringLiteral("places"));
+    m_placesModeCombo->addItem(tr("Directory tree"), QStringLiteral("tree"));
+    m_placesModeCombo->addItem(tr("Both (tree above places)"), QStringLiteral("both"));
+    connect(m_placesModeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        previewSetValue(QStringLiteral("places/mode"), m_placesModeCombo->currentData().toString());
+    });
+    m_placesIndentationSpin = new QSpinBox(this);
+    m_placesIndentationSpin->setRange(0, 40);
+    m_placesIndentationSpin->setSuffix(tr(" px"));
+    m_placesIndentationSpin->setToolTip(tr("0 = automatic per density"));
+    connect(m_placesIndentationSpin, &QSpinBox::valueChanged, this,
+            [this](int value) { previewSetValue(QStringLiteral("places/indentation"), value); });
+    m_placesRecentSpin = new QSpinBox(this);
+    m_placesRecentSpin->setRange(0, 50);
+    connect(m_placesRecentSpin, &QSpinBox::valueChanged, this,
+            [this](int value) { previewSetValue(QStringLiteral("places/recentCount"), value); });
+    m_placesShowIconsCheck = new QCheckBox(tr("Show icons in Places"), this);
+    connect(m_placesShowIconsCheck, &QCheckBox::toggled, this,
+            [this](bool checked) { previewSetValue(QStringLiteral("places/showIcons"), checked); });
+
+    auto* placesForm = new QFormLayout();
+    placesForm->addRow(tr("Density:"), m_placesDensityCombo);
+    placesForm->addRow(tr("Mode:"), m_placesModeCombo);
+    placesForm->addRow(tr("Indentation:"), m_placesIndentationSpin);
+    placesForm->addRow(tr("Recent entries:"), m_placesRecentSpin);
+    placesForm->addRow(m_placesShowIconsCheck);
+    placesLayout->addLayout(placesForm);
+    placesLayout->addWidget(new QLabel(
+        tr("In Tree/Both mode the directory tree follows the active panel's current folder."), this));
+
+    m_customPlacesList = new QListWidget(this);
+    auto* addPlaceButton = new QPushButton(tr("Add Place..."), this);
+    auto* editPlaceButton = new QPushButton(tr("Edit..."), this);
+    auto* deletePlaceButton = new QPushButton(tr("Delete"), this);
+    auto* movePlaceUpButton = new QPushButton(tr("Move Up"), this);
+    auto* movePlaceDownButton = new QPushButton(tr("Move Down"), this);
+    auto* customPlacesButtons = new QHBoxLayout();
+    customPlacesButtons->addWidget(addPlaceButton);
+    customPlacesButtons->addWidget(editPlaceButton);
+    customPlacesButtons->addWidget(deletePlaceButton);
+    customPlacesButtons->addWidget(movePlaceUpButton);
+    customPlacesButtons->addWidget(movePlaceDownButton);
+    customPlacesButtons->addStretch(1);
+    placesLayout->addWidget(new QLabel(tr("Custom places:"), this));
+    placesLayout->addWidget(m_customPlacesList, 1);
+    placesLayout->addLayout(customPlacesButtons);
+
+    connect(addPlaceButton, &QPushButton::clicked, this, [this] {
+        QString name;
+        QString path;
+        if (editCustomPlaceDialog(name, path))
+        {
+            m_customPlaces.append({name, path});
+            saveCustomPlacesNow();
+            refreshCustomPlacesList();
+            m_customPlacesList->setCurrentRow(m_customPlaces.size() - 1);
+        }
+    });
+    connect(editPlaceButton, &QPushButton::clicked, this, [this] {
+        const int row = m_customPlacesList->currentRow();
+        if (row < 0 || row >= m_customPlaces.size())
+        {
+            return;
+        }
+        QString name = m_customPlaces.at(row).first;
+        QString path = m_customPlaces.at(row).second;
+        if (editCustomPlaceDialog(name, path))
+        {
+            m_customPlaces[row] = {name, path};
+            saveCustomPlacesNow();
+            refreshCustomPlacesList();
+            m_customPlacesList->setCurrentRow(row);
+        }
+    });
+    connect(deletePlaceButton, &QPushButton::clicked, this, [this] {
+        const int row = m_customPlacesList->currentRow();
+        if (row < 0 || row >= m_customPlaces.size())
+        {
+            return;
+        }
+        m_customPlaces.removeAt(row);
+        saveCustomPlacesNow();
+        refreshCustomPlacesList();
+    });
+    connect(movePlaceUpButton, &QPushButton::clicked, this, [this] {
+        const int row = m_customPlacesList->currentRow();
+        if (row > 0 && row < m_customPlaces.size())
+        {
+            m_customPlaces.swapItemsAt(row, row - 1);
+            saveCustomPlacesNow();
+            refreshCustomPlacesList();
+            m_customPlacesList->setCurrentRow(row - 1);
+        }
+    });
+    connect(movePlaceDownButton, &QPushButton::clicked, this, [this] {
+        const int row = m_customPlacesList->currentRow();
+        if (row >= 0 && row + 1 < m_customPlaces.size())
+        {
+            m_customPlaces.swapItemsAt(row, row + 1);
+            saveCustomPlacesNow();
+            refreshCustomPlacesList();
+            m_customPlacesList->setCurrentRow(row + 1);
+        }
+    });
+    connect(m_customPlacesList, &QListWidget::itemDoubleClicked, this,
+            [this, editPlaceButton](QListWidgetItem*) { emit editPlaceButton->clicked(); });
+
     auto* tabs = new QTabWidget(this);
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(panelsPage, tr("Panels"));
+    tabs->addTab(placesPage, tr("Places"));
     tabs->addTab(toolbarsPage, tr("Toolbars & Icons"));
     tabs->addTab(contextMenuPage, tr("Context Menu"));
     tabs->addTab(searchPage, tr("Search"));
@@ -924,11 +1085,80 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         save();
         accept();
     });
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::rejected, this, [this] {
+        restorePreviewSnapshot();
+        reject();
+    });
 
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(tabs);
     layout->addWidget(buttons);
+
+    // Live preview: widget changes write their Settings key immediately
+    // and re-apply (guarded by m_previewEnabled during load()). Cancel
+    // restores the snapshot taken in load().
+    const auto connectCombo = [this](QComboBox* combo, const QString& key) {
+        connect(combo, &QComboBox::currentIndexChanged, this, [this, combo, key](int) {
+            previewSetValue(key, combo->currentData());
+        });
+    };
+    const auto connectSpin = [this](QSpinBox* spin, const QString& key) {
+        connect(spin, &QSpinBox::valueChanged, this, [this, spin, key](int value) {
+            previewSetValue(key, value);
+        });
+    };
+    const auto connectCheck = [this](QCheckBox* check, const QString& key) {
+        connect(check, &QCheckBox::toggled, this, [this, check, key](bool) {
+            previewSetValue(key, check->isChecked());
+        });
+    };
+    connectCombo(m_themeCombo, QLatin1String(settingsKey::appearanceTheme));
+    connect(m_fontCombo, &QFontComboBox::currentFontChanged, this,
+            [this](const QFont& font) { previewSetValue(QLatin1String(settingsKey::appearanceFontFamily), font.family()); });
+    connectSpin(m_fontSizeSpin, QLatin1String(settingsKey::appearanceFontSize));
+    connectSpin(m_fontZoomSpin, QStringLiteral("view/fontZoom"));
+    connectCheck(m_synchronizeZoomCheck, QStringLiteral("view/synchronizeZoom"));
+    connectCheck(m_showHiddenCheck, QLatin1String(settingsKey::behaviorShowHidden));
+    connectCheck(m_confirmDeleteCheck, QLatin1String(settingsKey::behaviorConfirmPermanentDelete));
+    connectCheck(m_indexFilesCheck, QLatin1String(settingsKey::behaviorIndexFiles));
+    connectCheck(m_countFolderSizesCheck, QLatin1String(settingsKey::behaviorCountFolderSizes));
+    connectCheck(m_smartWorkspaceCheck, QStringLiteral("behavior/smartWorkspaceRestore"));
+    connectCheck(m_thumbnailsCheck, QStringLiteral("behavior/thumbnails"));
+    connectCheck(m_previewPaneCheck, QStringLiteral("behavior/previewPane"));
+    connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
+    connect(m_iconSizeSpin, &QSpinBox::valueChanged, this, [this](int value) {
+        if (!m_zoomResetPending)
+        {
+            previewSetValue(QStringLiteral("view/iconSizePx"), value);
+        }
+    });
+    connectCombo(m_orientationCombo, QStringLiteral("layout/orientation"));
+    connectCombo(m_paneCountCombo, QStringLiteral("layout/paneCount"));
+    connectCheck(m_searchUseIndexCheck, QStringLiteral("search/useIndex"));
+    connect(m_previewCommandEdit, &QLineEdit::editingFinished, this, [this] {
+        previewSetValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
+    });
+    connect(m_unrarPathEdit, &QLineEdit::editingFinished, this, [this] {
+        previewSetValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
+    });
+    connectSpin(m_maxParallelSpin, QStringLiteral("operations/maxParallel"));
+    connectSpin(m_retryCountSpin, QStringLiteral("operations/retryCount"));
+    connectSpin(m_retryDelaySpin, QStringLiteral("operations/retryDelayMs"));
+    connectCombo(m_conflictPolicyCombo, QStringLiteral("operations/defaultConflictPolicy"));
+    connectCheck(m_verifyAfterCopyCheck, QStringLiteral("operations/verifyAfterCopy"));
+    connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
+    connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
+    connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
+    for (const ShortcutRow& row : m_shortcutRows)
+    {
+        if (row.edit != nullptr)
+        {
+            const QString id = row.id;
+            QKeySequenceEdit* edit = row.edit;
+            connect(edit, &QKeySequenceEdit::editingFinished, this,
+                    [this, id, edit] { previewSetValue(QStringLiteral("shortcuts/%1").arg(id), edit->keySequence().toString()); });
+        }
+    }
 
     load();
     resize(880, 640);
@@ -997,6 +1227,11 @@ void SettingsDialog::pickActionIcon()
     {
         m_actionIconOverrides.insert(id, actionIcons::IconOverride{picker.iconPath(), picker.iconIndex()});
     }
+    if (m_previewEnabled)
+    {
+        actionIcons::saveIconOverrides(m_actionIconOverrides);
+        emit settingsApplied();
+    }
     refreshActionIconList();
     m_actionIconList->setCurrentRow(row);
 }
@@ -1009,6 +1244,11 @@ void SettingsDialog::resetActionIcon()
         return;
     }
     m_actionIconOverrides.remove(m_actionIconTargets.at(row).first);
+    if (m_previewEnabled)
+    {
+        actionIcons::saveIconOverrides(m_actionIconOverrides);
+        emit settingsApplied();
+    }
     refreshActionIconList();
     m_actionIconList->setCurrentRow(row);
 }
@@ -1053,6 +1293,10 @@ void SettingsDialog::refreshContextMenuList()
     m_deleteContextMenuButton->setEnabled(hasSelection);
     m_moveContextUpButton->setEnabled(hasSelection && row > 0);
     m_moveContextDownButton->setEnabled(hasSelection && row + 1 < m_contextMenuItems.size());
+    if (m_previewEnabled)
+    {
+        saveContextMenuCustomItems(m_contextMenuItems);
+    }
 }
 
 bool SettingsDialog::editContextMenuItem(ContextMenuCustomItem& item)
@@ -1262,6 +1506,52 @@ void SettingsDialog::moveSelectedContextMenuItem(int direction)
 void SettingsDialog::load()
 {
     const Settings& settings = Settings::instance();
+
+    // Snapshot every key the live preview can touch, for Cancel revert.
+    m_previewSnapshot.clear();
+    const QStringList snapshotKeys = {
+        QLatin1String(settingsKey::appearanceTheme), QLatin1String(settingsKey::appearanceFontFamily),
+        QLatin1String(settingsKey::appearanceFontSize), QStringLiteral("appearance/accentColor"),
+        QStringLiteral("view/fontZoom"), QStringLiteral("view/synchronizeZoom"),
+        QLatin1String(settingsKey::behaviorShowHidden),
+        QLatin1String(settingsKey::behaviorConfirmPermanentDelete),
+        QLatin1String(settingsKey::behaviorIndexFiles),
+        QLatin1String(settingsKey::behaviorCountFolderSizes),
+        QStringLiteral("behavior/smartWorkspaceRestore"), QStringLiteral("behavior/thumbnails"),
+        QStringLiteral("behavior/previewPane"), QStringLiteral("view/iconSizePx"),
+        QStringLiteral("view/modeV2"), QStringLiteral("layout/orientation"),
+        QStringLiteral("layout/paneCount"), QStringLiteral("search/useIndex"),
+        QLatin1String(settingsKey::previewCommand), QStringLiteral("archives/unrarPath"),
+        QStringLiteral("operations/maxParallel"), QStringLiteral("operations/retryCount"),
+        QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
+        QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("toolbars/driveBar"),
+        QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
+        QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
+        QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
+        QStringLiteral("places/density"), QStringLiteral("places/indentation"),
+        QStringLiteral("places/recentCount"), QStringLiteral("places/showIcons"),
+        QStringLiteral("places/mode"), QStringLiteral("places/customPlaces"),
+        QStringLiteral("view/placesFontZoom"),
+    };
+    for (const QString& key : snapshotKeys)
+    {
+        m_previewSnapshot.insert(key, settings.value(key));
+    }
+    for (const ShortcutRow& row : m_shortcutRows)
+    {
+        const QString key = QStringLiteral("shortcuts/%1").arg(row.id);
+        m_previewSnapshot.insert(key, settings.value(key));
+    }
+    const QStringList sectionIds = {QStringLiteral("quickAccess"), QStringLiteral("custom"),
+                                    QStringLiteral("pinned"),       QStringLiteral("drives"),
+                                    QStringLiteral("recent"),       QStringLiteral("system"),
+                                    QStringLiteral("remote"),       QStringLiteral("smart"),
+                                    QStringLiteral("collections")};
+    for (const QString& id : sectionIds)
+    {
+        const QString key = QStringLiteral("places/sections/%1").arg(id);
+        m_previewSnapshot.insert(key, settings.value(key));
+    }
     const QString theme =
         settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("system")).toString();
     m_themeCombo->setCurrentIndex(std::max(0, m_themeCombo->findData(theme)));
@@ -1273,6 +1563,7 @@ void SettingsDialog::load()
         settings.value(QLatin1String(settingsKey::appearanceFontSize), currentFont.pointSize()).toInt());
     m_fontZoomSpin->setValue(
         std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250));
+    m_synchronizeZoomCheck->setChecked(settings.value(QStringLiteral("view/synchronizeZoom"), false).toBool());
     m_accentColor = settings.value(QStringLiteral("appearance/accentColor")).toString();
     updateAccentColorUi();
 
@@ -1314,6 +1605,45 @@ void SettingsDialog::load()
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
     m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), false).toBool());
+
+    for (std::size_t i = 0; i < m_placeSectionChecks.size(); ++i)
+    {
+        static const char* const sectionIds[] = {"quickAccess", "custom", "pinned", "drives", "recent",
+                                                 "system",      "remote", "smart",  "collections"};
+        if (m_placeSectionChecks[i] != nullptr)
+        {
+            m_placeSectionChecks[i]->setChecked(
+                settings.value(QStringLiteral("places/sections/%1").arg(QLatin1String(sectionIds[i])), true)
+                    .toBool());
+        }
+    }
+    setComboBoxData(m_placesDensityCombo,
+                    settings.value(QStringLiteral("places/density"), QStringLiteral("comfortable")).toString());
+    setComboBoxData(m_placesModeCombo,
+                    settings.value(QStringLiteral("places/mode"), QStringLiteral("places")).toString());
+    m_placesIndentationSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("places/indentation"), 0).toInt(), 0, 40));
+    m_placesRecentSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("places/recentCount"), 10).toInt(), 0, 50));
+    m_placesShowIconsCheck->setChecked(settings.value(QStringLiteral("places/showIcons"), true).toBool());
+    {
+        const QString customText = settings.value(QStringLiteral("places/customPlaces")).toString();
+        const QJsonDocument customDoc = QJsonDocument::fromJson(customText.toUtf8());
+        m_customPlaces.clear();
+        if (customDoc.isArray())
+        {
+            for (const QJsonValue& value : customDoc.array())
+            {
+                const QJsonObject object = value.toObject();
+                const QString path = object.value(QStringLiteral("path")).toString();
+                if (!path.isEmpty())
+                {
+                    m_customPlaces.append({object.value(QStringLiteral("name")).toString(), path});
+                }
+            }
+        }
+        refreshCustomPlacesList();
+    }
     m_iconPackEdit->setText(settings.value(QStringLiteral("toolbar/iconPackPath")).toString());
     {
         const int packCount = win::iconLibraryCount(m_iconPackEdit->text().trimmed());
@@ -1353,6 +1683,8 @@ void SettingsDialog::load()
     }
     m_currentSettingsToolbar = m_toolbars.isEmpty() ? -1 : 0;
     refreshSettingsToolbarList();
+    m_snapshotToolbars = m_toolbars;
+    m_previewEnabled = true;
 }
 
 void SettingsDialog::setToolbarActionIds(const QStringList& ids)
@@ -1363,6 +1695,126 @@ void SettingsDialog::setToolbarActionIds(const QStringList& ids)
 void SettingsDialog::setToolbarActionCategories(const QHash<QString, QString>& categories)
 {
     m_toolbarActionCategories = categories;
+}
+
+void SettingsDialog::previewSetValue(const QString& key, const QVariant& value)
+{
+    if (!m_previewEnabled || m_configImported)
+    {
+        return;
+    }
+    Settings::instance().setValue(key, value);
+    if (key.startsWith(QStringLiteral("appearance/")))
+    {
+        ThemeManager::applyFromSettings();
+    }
+    emit settingsApplied();
+}
+
+void SettingsDialog::restorePreviewSnapshot()
+{
+    if (!m_previewEnabled || m_configImported)
+    {
+        return;
+    }
+    Settings& settings = Settings::instance();
+    for (auto it = m_previewSnapshot.cbegin(); it != m_previewSnapshot.cend(); ++it)
+    {
+        if (it.value().isValid())
+        {
+            settings.setValue(it.key(), it.value());
+        }
+        else
+        {
+            settings.remove(it.key());
+        }
+    }
+    ThemeManager::applyFromSettings();
+    emit toolbarsPreview(m_snapshotToolbars);
+    emit settingsApplied();
+}
+
+void SettingsDialog::emitToolbarsPreview()
+{
+    if (m_previewEnabled)
+    {
+        emit toolbarsPreview(m_toolbars);
+    }
+}
+
+void SettingsDialog::refreshCustomPlacesList()
+{
+    const int currentRow = m_customPlacesList->currentRow();
+    m_customPlacesList->clear();
+    for (const auto& [name, path] : m_customPlaces)
+    {
+        m_customPlacesList->addItem(name.isEmpty() ? path : QStringLiteral("%1  —  %2").arg(name, path));
+    }
+    if (!m_customPlaces.isEmpty())
+    {
+        m_customPlacesList->setCurrentRow(qBound(0, currentRow, m_customPlaces.size() - 1));
+    }
+}
+
+void SettingsDialog::saveCustomPlacesNow()
+{
+    QJsonArray array;
+    for (const auto& [name, path] : m_customPlaces)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("name"), name);
+        object.insert(QStringLiteral("path"), path);
+        array.append(object);
+    }
+    Settings::instance().setValue(
+        QStringLiteral("places/customPlaces"),
+        QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+}
+
+bool SettingsDialog::editCustomPlaceDialog(QString& name, QString& path)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Place"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* nameEdit = new QLineEdit(name, &dialog);
+    nameEdit->setPlaceholderText(tr("Blank = folder/file name"));
+    auto* pathEdit = new QLineEdit(path, &dialog);
+    auto* browseButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* pathRow = new QHBoxLayout();
+    pathRow->addWidget(pathEdit, 1);
+    pathRow->addWidget(browseButton);
+    connect(browseButton, &QPushButton::clicked, &dialog, [this, pathEdit] {
+        const QString selected = QFileDialog::getExistingDirectory(
+            this, tr("Select Folder"), QFileInfo(pathEdit->text()).absolutePath());
+        if (!selected.isEmpty())
+        {
+            pathEdit->setText(QDir::toNativeSeparators(selected));
+        }
+    });
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Name:"), nameEdit);
+    form->addRow(tr("Path:"), pathRow);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [pathEdit, &dialog] {
+        if (pathEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Place"), tr("A path is required."));
+            return;
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    name = nameEdit->text().trimmed();
+    path = QDir::cleanPath(pathEdit->text().trimmed());
+    return true;
 }
 
 void SettingsDialog::commitToolbarSettings()
@@ -1391,6 +1843,7 @@ void SettingsDialog::commitToolbarSettings()
     def.reportErrors = m_toolbarReportErrorsCheck->isChecked();
     def.movable = m_toolbarMovableCheck->isChecked();
     def.floatable = m_toolbarFloatableCheck->isChecked();
+    emitToolbarsPreview();
 }
 
 void SettingsDialog::loadToolbarSettingsForCurrent()
@@ -1480,6 +1933,7 @@ void SettingsDialog::refreshSettingsButtonList()
             }
         }
     }
+    emitToolbarsPreview();
     m_addActionButton->setEnabled(hasToolbar);
     m_addProgramButton->setEnabled(hasToolbar);
     m_addScriptButton->setEnabled(hasToolbar);
@@ -1810,6 +2264,7 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::appearanceFontSize), m_fontSizeSpin->value());
     settings.setValue(QStringLiteral("appearance/accentColor"), m_accentColor);
     settings.setValue(QStringLiteral("view/fontZoom"), m_fontZoomSpin->value());
+    settings.setValue(QStringLiteral("view/synchronizeZoom"), m_synchronizeZoomCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowHidden), m_showHiddenCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), m_confirmDeleteCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorIndexFiles), m_indexFilesCheck->isChecked());
@@ -1818,7 +2273,15 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("behavior/smartWorkspaceRestore"), m_smartWorkspaceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/thumbnails"), m_thumbnailsCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/previewPane"), m_previewPaneCheck->isChecked());
-    settings.setValue(QStringLiteral("view/iconSizePx"), m_iconSizeSpin->value());
+    if (m_zoomResetPending)
+    {
+        // Reset Zoom removed the override; do not resurrect it from the spin.
+        settings.remove(QStringLiteral("view/iconSizePx"));
+    }
+    else
+    {
+        settings.setValue(QStringLiteral("view/iconSizePx"), m_iconSizeSpin->value());
+    }
     settings.setValue(QStringLiteral("layout/orientation"), m_orientationCombo->currentData().toInt());
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());

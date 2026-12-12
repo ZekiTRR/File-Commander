@@ -68,6 +68,7 @@ ToolbarEditorDialog::ToolbarEditorDialog(const QStringList& knownActionIds, QWid
     }
     m_currentIndex = m_toolbars.isEmpty() ? -1 : 0;
     refreshToolbarList();
+    m_previewEnabled = true;
     resize(780, 540);
 }
 
@@ -409,6 +410,10 @@ void ToolbarEditorDialog::commitSettings()
     def.reportErrors = m_reportErrorsCheck->isChecked();
     def.movable = m_movableCheck->isChecked();
     def.floatable = m_floatableCheck->isChecked();
+    if (m_previewEnabled)
+    {
+        emit previewChanged(m_toolbars);
+    }
 }
 
 void ToolbarEditorDialog::loadSettingsForCurrent()
@@ -487,6 +492,10 @@ void ToolbarEditorDialog::refreshButtonList()
     m_duplicateButtonButton->setEnabled(false);
     m_moveUpButton->setEnabled(false);
     m_moveDownButton->setEnabled(false);
+    if (m_previewEnabled && !m_loading)
+    {
+        emit previewChanged(m_toolbars);
+    }
 }
 
 QString ToolbarEditorDialog::buttonDisplayText(const ToolbarButtonDef& def) const

@@ -4,12 +4,17 @@
 #include <QWidget>
 
 class QLabel;
+class QPushButton;
 class QShowEvent;
+class QSplitter;
+class QStackedWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QVBoxLayout;
 
 namespace fc {
 
+class DirectoryTree;
 class IconService;
 
 // Compact sidebar listing pinned folders, mounted drives, recent locations
@@ -31,6 +36,9 @@ public:
 
 public slots:
     void refreshPlaces();
+    // Directory Opus-style tree following: syncs the embedded directory
+    // tree to the active panel's directory (local paths only).
+    void setActiveDirectory(const QString& path);
 
 signals:
     void pathRequested(const QString& path);
@@ -43,6 +51,7 @@ private:
     void refreshIcons();
     [[nodiscard]] int iconPixelSize() const;
     void populateQuickAccess();
+    void populateCustom();
     void populatePinned();
     void populateDrives();
     void populateRecent();
@@ -54,10 +63,25 @@ private:
     void removeBookmark(const QString& path);
     void pinFile(const QString& path);
     void unpinFile(const QString& path);
+    void applyMode();
+    void applyDensity();
+    void addCustomPlace();
+    void editCustomPlace(const QString& path);
+    void removeCustomPlace(const QString& path);
+    bool editCustomPlaceDialog(QString& name, QString& path);
 
     QTreeWidget* m_tree = nullptr;
     QLabel* m_titleLabel = nullptr;
     IconService* m_icons = nullptr;
+    QStackedWidget* m_placesStack = nullptr;  // NOLINT: Qt-parented widget
+    DirectoryTree* m_dirTree = nullptr;       // NOLINT: Qt-parented widget
+    QSplitter* m_bothSplitter = nullptr;      // NOLINT: Qt-parented widget
+    QPushButton* m_modePlacesButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_modeTreeButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_modeBothButton = nullptr;   // NOLINT: Qt-parented widget
+    QVBoxLayout* m_placesPageLayout = nullptr; // NOLINT: Qt-owned layout
+    QVBoxLayout* m_treePageLayout = nullptr;   // NOLINT: Qt-owned layout
+    QString m_activeDirectory;
     int m_zoomPercent = 100;
 };
 

@@ -183,6 +183,7 @@ private:
     ToolbarHost* m_toolbarHost = nullptr;
     QHash<QString, QAction*> m_hotkeyActions;
     int m_fontZoom = 100;
+    bool m_zoomSyncState = false;
     int m_wheelZoomAccum = 0;
     QHash<QString, QAction*> m_toolbarActions;
     QListWidget* m_stagingList = nullptr;

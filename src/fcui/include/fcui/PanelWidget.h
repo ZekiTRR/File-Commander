@@ -79,6 +79,8 @@ public:
         BranchMode = 10
     };
     void setIconPixelSize(int pixels);
+    // Clears the user icon-size override (natural per-mode sizes return).
+    void resetIconPixelSize();
     [[nodiscard]] int iconPixelSize() const;
     [[nodiscard]] int currentViewMode() const;
     // Font zoom for Details/List/Tree renderings (50..250, persisted).
@@ -107,6 +109,8 @@ public slots:
 
 signals:
     void pathChanged(const QString& path, int itemCount);
+    // Emitted synchronously in navigate() before the async load finishes.
+    void navigationStarted(const QString& path);
     void switchPanelRequested();
     // clickedPaths is empty for a click on the directory background (no
     // item under the cursor); directoryPath is the panel's current path.

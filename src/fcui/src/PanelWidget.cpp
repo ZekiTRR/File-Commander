@@ -1888,6 +1888,7 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
         }
     }
     m_currentPath = path;
+    emit navigationStarted(path);
     m_pathEdit->setText((win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme)
                              ? path
                              : QDir::toNativeSeparators(path))
@@ -2343,6 +2344,16 @@ void PanelWidget::setIconPixelSize(int pixels)
     }
 }
 
+void PanelWidget::resetIconPixelSize()
+{
+    m_iconPixelSize = 48;
+    m_iconSizeUserSet = false;
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_listView)
+    {
+        applyListMetrics(m_currentViewMode);
+    }
+}
+
 int PanelWidget::iconPixelSize() const
 {
     return m_iconPixelSize;
@@ -2398,7 +2409,9 @@ void PanelWidget::setFontZoomPercent(int percent)
         return;
     }
     m_fontZoom = clamped;
-    Settings::instance().setValue(QStringLiteral("view/fontZoom"), m_fontZoom);
+    // NOTE: deliberately does not write the global view/fontZoom key —
+    // per-panel zoom must not contaminate it. MainWindow::setFontZoomAll
+    // owns the global key; per-pane callers persist fontZoomPane<N>.
     applyFontZoom();
 }
 

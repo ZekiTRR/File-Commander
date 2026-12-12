@@ -47,6 +47,8 @@ public:
 
 signals:
     void changed();
+    // Live preview of in-memory edits (not yet persisted until Save).
+    void previewChanged(const QList<ToolbarDef>& defs);
 
 private:
     void buildUi();
@@ -76,6 +78,7 @@ private:
     QList<ToolbarDef> m_toolbars;
     int m_currentIndex = -1;
     bool m_loading = false;
+    bool m_previewEnabled = false;
 
     QListWidget* m_toolbarList = nullptr;             // NOLINT: Qt-parented widget
     QListWidget* m_buttonList = nullptr;              // NOLINT: Qt-parented widget

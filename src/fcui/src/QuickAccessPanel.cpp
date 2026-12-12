@@ -2,6 +2,7 @@
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
+#include "fcui/DirectoryTree.h"
 #include "fcui/FindDialog.h"
 #include "fcui/IconService.h"
 #include "fcui/NetworkConnectDialog.h"
@@ -10,20 +11,32 @@
 #include "fcwin/VfsProvider.h"
 
 #include <QAction>
+#include <QButtonGroup>
 #include <QClipboard>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
+#include <QFormLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QLocale>
 #include <QMenu>
+#include <QPushButton>
 #include <QShowEvent>
+#include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QStyle>
@@ -58,8 +71,80 @@ enum class ItemKind
     SmartGroup,
     CollectionGroup,
     SmartFolderItem,
-    CollectionItem
+    CollectionItem,
+    CustomGroup,
+    CustomPlace
 };
+
+bool sectionVisible(const char* id)
+{
+    return Settings::instance().value(QStringLiteral("places/sections/%1").arg(QLatin1String(id)), true).toBool();
+}
+
+bool placeIconsShown()
+{
+    return Settings::instance().value(QStringLiteral("places/showIcons"), true).toBool();
+}
+
+// Row height for the current density (places/density); -1 = default.
+int densityRowHeight()
+{
+    const QString density =
+        Settings::instance().value(QStringLiteral("places/density"), QStringLiteral("comfortable")).toString();
+    if (density == QStringLiteral("compact"))
+    {
+        return 22;
+    }
+    if (density == QStringLiteral("minimal"))
+    {
+        return 18;
+    }
+    return -1;
+}
+
+struct CustomPlace
+{
+    QString name;
+    QString path;
+};
+
+QList<CustomPlace> loadCustomPlaces()
+{
+    QList<CustomPlace> places;
+    const QString text = Settings::instance().value(QStringLiteral("places/customPlaces")).toString();
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
+    if (!document.isArray())
+    {
+        return places;
+    }
+    for (const QJsonValue& value : document.array())
+    {
+        const QJsonObject object = value.toObject();
+        CustomPlace place;
+        place.name = object.value(QStringLiteral("name")).toString();
+        place.path = object.value(QStringLiteral("path")).toString();
+        if (!place.path.isEmpty())
+        {
+            places.append(place);
+        }
+    }
+    return places;
+}
+
+void saveCustomPlaces(const QList<CustomPlace>& places)
+{
+    QJsonArray array;
+    for (const CustomPlace& place : places)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("name"), place.name);
+        object.insert(QStringLiteral("path"), place.path);
+        array.append(object);
+    }
+    Settings::instance().setValue(
+        QStringLiteral("places/customPlaces"),
+        QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+}
 
 QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title, ItemKind kind = ItemKind::Group)
 {
@@ -71,6 +156,10 @@ QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title, ItemKind kind
     group->setFont(0, font);
     group->setFlags(Qt::ItemIsEnabled);
     group->setExpanded(true);
+    if (const int rowHeight = densityRowHeight(); rowHeight > 0)
+    {
+        group->setSizeHint(0, QSize(0, rowHeight));
+    }
     return group;
 }
 
@@ -79,7 +168,14 @@ QTreeWidgetItem* addPathItem(QTreeWidgetItem* group, const QString& path, const 
 {
     auto* item = new QTreeWidgetItem(group);
     item->setText(0, label);
-    item->setIcon(0, icon);
+    if (placeIconsShown())
+    {
+        item->setIcon(0, icon);
+    }
+    if (const int rowHeight = densityRowHeight(); rowHeight > 0)
+    {
+        item->setSizeHint(0, QSize(0, rowHeight));
+    }
     item->setData(0, pathRole, path);
     item->setData(0, kindRole, static_cast<int>(kind));
     item->setToolTip(0, (win::isVfsPath(path) || isVirtualFolderPath(path))
@@ -168,6 +264,24 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     header->addWidget(m_titleLabel);
     header->addStretch(1);
 
+    auto* modeGroup = new QButtonGroup(this);
+    modeGroup->setExclusive(true);
+    const auto makeModeButton = [this, modeGroup, &header](const QString& text, const char* mode) {
+        auto* button = new QPushButton(text, this);
+        button->setCheckable(true);
+        button->setFlat(true);
+        modeGroup->addButton(button);
+        header->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, mode] {
+            Settings::instance().setValue(QStringLiteral("places/mode"), QString::fromLatin1(mode));
+            applyMode();
+        });
+        return button;
+    };
+    m_modePlacesButton = makeModeButton(tr("Places"), "places");
+    m_modeTreeButton = makeModeButton(tr("Tree"), "tree");
+    m_modeBothButton = makeModeButton(tr("Both"), "both");
+
     auto* refreshButton = new QToolButton(this);
     refreshButton->setObjectName(QStringLiteral("quickAccessRefreshButton"));
     refreshButton->setAutoRaise(true);
@@ -204,7 +318,37 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     }
     m_tree->setFont(compactFont);
 
-    layout->addWidget(m_tree, 1);
+    // Pages: Places list / directory tree (follows the active panel,
+    // Directory Opus style) / both stacked in a splitter.
+    m_placesStack = new QStackedWidget(this);
+    auto* placesPage = new QWidget(this);
+    m_placesPageLayout = new QVBoxLayout(placesPage);
+    m_placesPageLayout->setContentsMargins(0, 0, 0, 0);
+    m_placesPageLayout->setSpacing(0);
+    m_placesPageLayout->addWidget(m_tree);
+
+    m_dirTree = new DirectoryTree(this);
+    connect(m_dirTree, &DirectoryTree::pathActivated, this,
+            [this](const QString& path) { emit pathRequested(path); });
+    auto* treePage = new QWidget(this);
+    m_treePageLayout = new QVBoxLayout(treePage);
+    m_treePageLayout->setContentsMargins(0, 0, 0, 0);
+    m_treePageLayout->setSpacing(0);
+    m_treePageLayout->addWidget(m_dirTree);
+
+    auto* bothPage = new QWidget(this);
+    auto* bothLayout = new QVBoxLayout(bothPage);
+    bothLayout->setContentsMargins(0, 0, 0, 0);
+    bothLayout->setSpacing(0);
+    m_bothSplitter = new QSplitter(Qt::Vertical, bothPage);
+    bothLayout->addWidget(m_bothSplitter);
+
+    m_placesStack->addWidget(placesPage);
+    m_placesStack->addWidget(treePage);
+    m_placesStack->addWidget(bothPage);
+    layout->addWidget(m_placesStack, 1);
+    applyMode();
+    applyDensity();
 
     connect(refreshButton, &QToolButton::clicked, this, &QuickAccessPanel::refresh);
     connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
@@ -225,6 +369,17 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
             || key == QStringLiteral("virtual/smartFolders") || key == QStringLiteral("virtual/collections")
             || key == QStringLiteral("network/connections"))
         {
+            refresh();
+        }
+        else if (key == QStringLiteral("view/placesFontZoom"))
+        {
+            const QVariant stored = Settings::instance().value(key);
+            setZoomPercent(stored.isValid() ? stored.toInt() : 100);
+        }
+        else if (key.startsWith(QStringLiteral("places/")))
+        {
+            applyDensity();
+            applyMode();
             refresh();
         }
     });
@@ -265,9 +420,79 @@ void QuickAccessPanel::setZoomPercent(int percent)
     refreshIcons();
 }
 
+void QuickAccessPanel::applyMode()
+{
+    if (m_placesStack == nullptr || m_tree == nullptr || m_dirTree == nullptr)
+    {
+        return;
+    }
+    const QString mode =
+        Settings::instance().value(QStringLiteral("places/mode"), QStringLiteral("places")).toString();
+    const bool both = mode == QStringLiteral("both");
+    const bool treeOnly = mode == QStringLiteral("tree");
+
+    m_tree->setParent(nullptr);
+    m_dirTree->setParent(nullptr);
+    if (both)
+    {
+        m_bothSplitter->addWidget(m_dirTree);
+        m_bothSplitter->addWidget(m_tree);
+        m_placesStack->setCurrentIndex(2);
+    }
+    else if (treeOnly)
+    {
+        m_treePageLayout->addWidget(m_dirTree);
+        m_placesStack->setCurrentIndex(1);
+    }
+    else
+    {
+        m_placesPageLayout->addWidget(m_tree);
+        m_placesStack->setCurrentIndex(0);
+    }
+    if (m_modePlacesButton != nullptr)
+    {
+        m_modePlacesButton->setChecked(!both && !treeOnly);
+        m_modeTreeButton->setChecked(treeOnly);
+        m_modeBothButton->setChecked(both);
+    }
+}
+
+void QuickAccessPanel::applyDensity()
+{
+    if (m_tree == nullptr)
+    {
+        return;
+    }
+    const QString density =
+        Settings::instance().value(QStringLiteral("places/density"), QStringLiteral("comfortable")).toString();
+    int indentation = Settings::instance().value(QStringLiteral("places/indentation"), 0).toInt();
+    if (indentation <= 0)
+    {
+        indentation = density == QStringLiteral("compact") ? 10 : density == QStringLiteral("minimal") ? 6 : 12;
+    }
+    m_tree->setIndentation(indentation);
+    m_tree->setUniformRowHeights(density == QStringLiteral("comfortable"));
+}
+
+void QuickAccessPanel::setActiveDirectory(const QString& path)
+{
+    if (path.isEmpty() || win::isVfsPath(path) || isVirtualFolderPath(path)
+        || path.startsWith(QStringLiteral("archive://")))
+    {
+        return; // local directories only; keep the last local directory
+    }
+    const QString clean = QDir::cleanPath(path);
+    if (clean == m_activeDirectory || m_dirTree == nullptr)
+    {
+        return;
+    }
+    m_activeDirectory = clean;
+    m_dirTree->setCurrentPath(clean);
+}
+
 void QuickAccessPanel::refreshIcons()
 {
-    if (m_icons == nullptr || m_tree == nullptr)
+    if (m_icons == nullptr || m_tree == nullptr || !placeIconsShown())
     {
         return;
     }
@@ -309,15 +534,66 @@ void QuickAccessPanel::refreshPlaces()
 void QuickAccessPanel::refresh()
 {
     m_tree->clear();
-    populateQuickAccess();
-    populatePinned();
-    populateDrives();
-    populateRecent();
-    populateSystem();
-    populateRemote();
-    populateVirtual();
+    if (sectionVisible("quickAccess"))
+    {
+        populateQuickAccess();
+    }
+    if (sectionVisible("custom"))
+    {
+        populateCustom();
+    }
+    if (sectionVisible("pinned"))
+    {
+        populatePinned();
+    }
+    if (sectionVisible("drives"))
+    {
+        populateDrives();
+    }
+    if (sectionVisible("recent"))
+    {
+        populateRecent();
+    }
+    if (sectionVisible("system"))
+    {
+        populateSystem();
+    }
+    if (sectionVisible("remote"))
+    {
+        populateRemote();
+    }
+    if (sectionVisible("smart") || sectionVisible("collections"))
+    {
+        populateVirtual();
+    }
+    // Drop group headers that ended up empty.
+    for (int i = m_tree->topLevelItemCount() - 1; i >= 0; --i)
+    {
+        QTreeWidgetItem* group = m_tree->topLevelItem(i);
+        if (group->childCount() == 0)
+        {
+            delete m_tree->takeTopLevelItem(i);
+        }
+    }
     m_tree->expandAll();
     refreshIcons();
+}
+
+void QuickAccessPanel::populateCustom()
+{
+    const QList<CustomPlace> places = loadCustomPlaces();
+    if (places.isEmpty())
+    {
+        return;
+    }
+    QTreeWidgetItem* group = addGroup(m_tree, tr("Custom"), ItemKind::CustomGroup);
+    for (const CustomPlace& place : places)
+    {
+        const QIcon icon = style()->standardIcon(QFileInfo(place.path).isDir() ? QStyle::SP_DirIcon
+                                                                               : QStyle::SP_FileIcon);
+        const QString label = place.name.isEmpty() ? labelForPath(place.path) : place.name;
+        addPathItem(group, place.path, label, icon, ItemKind::CustomPlace);
+    }
 }
 
 void QuickAccessPanel::populateQuickAccess()
@@ -379,10 +655,12 @@ void QuickAccessPanel::populateRecent()
                                    .value(QLatin1String(settingsKey::navigationRecent))
                                    .toStringList();
     const QIcon icon = style()->standardIcon(QStyle::SP_FileDialogListView);
+    const int recentLimit =
+        std::clamp(Settings::instance().value(QStringLiteral("places/recentCount"), 10).toInt(), 0, 50);
     int shown = 0;
     for (const QString& path : uniquePaths(recent))
     {
-        if (shown >= 10)
+        if (shown >= recentLimit)
         {
             break;
         }
@@ -467,18 +745,24 @@ void QuickAccessPanel::populateVirtual()
     const QIcon folderIcon = style()->standardIcon(QStyle::SP_DirIcon);
     const QIcon listIcon = style()->standardIcon(QStyle::SP_FileDialogListView);
 
-    QTreeWidgetItem* smartGroup = addGroup(m_tree, tr("Smart Folders"), ItemKind::SmartGroup);
-    for (const SmartFolderDef& definition : loadSmartFolders())
+    if (sectionVisible("smart"))
     {
-        addPathItem(smartGroup, smartFolderPath(definition.name), definition.name, folderIcon,
-                    ItemKind::SmartFolderItem);
+        QTreeWidgetItem* smartGroup = addGroup(m_tree, tr("Smart Folders"), ItemKind::SmartGroup);
+        for (const SmartFolderDef& definition : loadSmartFolders())
+        {
+            addPathItem(smartGroup, smartFolderPath(definition.name), definition.name, folderIcon,
+                        ItemKind::SmartFolderItem);
+        }
     }
 
-    QTreeWidgetItem* collectionGroup = addGroup(m_tree, tr("Collections"), ItemKind::CollectionGroup);
-    for (const FileCollectionDef& definition : loadCollections())
+    if (sectionVisible("collections"))
     {
-        addPathItem(collectionGroup, collectionPath(definition.name), definition.name, listIcon,
-                    ItemKind::CollectionItem);
+        QTreeWidgetItem* collectionGroup = addGroup(m_tree, tr("Collections"), ItemKind::CollectionGroup);
+        for (const FileCollectionDef& definition : loadCollections())
+        {
+            addPathItem(collectionGroup, collectionPath(definition.name), definition.name, listIcon,
+                        ItemKind::CollectionItem);
+        }
     }
 }
 
@@ -574,6 +858,14 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
             menu.exec(m_tree->viewport()->mapToGlobal(position));
             return;
         }
+        if (groupKind == ItemKind::CustomGroup)
+        {
+            QMenu menu(this);
+            QAction* addAction = menu.addAction(tr("Add Place..."));
+            connect(addAction, &QAction::triggered, this, &QuickAccessPanel::addCustomPlace);
+            menu.exec(m_tree->viewport()->mapToGlobal(position));
+            return;
+        }
         if (groupKind == ItemKind::RemoteGroup)
         {
             QMenu menu(this);
@@ -610,7 +902,15 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
 
     QMenu menu(this);
     const ItemKind kind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
-    if (kind == ItemKind::Bookmark)
+    if (kind == ItemKind::CustomPlace)
+    {
+        QAction* editAction = menu.addAction(tr("Edit Place..."));
+        connect(editAction, &QAction::triggered, this, [this, path] { editCustomPlace(path); });
+        QAction* removeAction = menu.addAction(tr("Remove Place"));
+        connect(removeAction, &QAction::triggered, this, [this, path] { removeCustomPlace(path); });
+        menu.addSeparator();
+    }
+    else if (kind == ItemKind::Bookmark)
     {
         QAction* removeAction = menu.addAction(tr("Remove"));
         connect(removeAction, &QAction::triggered, this, [this, path] { removeBookmark(path); });
@@ -753,6 +1053,100 @@ void QuickAccessPanel::unpinFile(const QString& path)
     }
     settings.setValue(QLatin1String(pinnedFilesKey), kept);
     refresh();
+}
+
+bool QuickAccessPanel::editCustomPlaceDialog(QString& name, QString& path)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Place"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    auto* nameEdit = new QLineEdit(name, &dialog);
+    nameEdit->setPlaceholderText(tr("Blank = folder/file name"));
+    auto* pathEdit = new QLineEdit(path, &dialog);
+    auto* browseButton = new QPushButton(tr("Browse..."), &dialog);
+    auto* pathRow = new QHBoxLayout();
+    pathRow->addWidget(pathEdit, 1);
+    pathRow->addWidget(browseButton);
+    connect(browseButton, &QPushButton::clicked, &dialog, [this, pathEdit] {
+        const QString selected = QFileDialog::getExistingDirectory(
+            this, tr("Select Folder"), QFileInfo(pathEdit->text()).absolutePath());
+        if (!selected.isEmpty())
+        {
+            pathEdit->setText(QDir::toNativeSeparators(selected));
+        }
+    });
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(tr("Name:"), nameEdit);
+    form->addRow(tr("Path:"), pathRow);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [pathEdit, &dialog] {
+        if (pathEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, tr("Place"), tr("A path is required."));
+            return;
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return false;
+    }
+    name = nameEdit->text().trimmed();
+    path = QDir::cleanPath(pathEdit->text().trimmed());
+    return true;
+}
+
+void QuickAccessPanel::addCustomPlace()
+{
+    QString name;
+    QString path;
+    if (!editCustomPlaceDialog(name, path))
+    {
+        return;
+    }
+    QList<CustomPlace> places = loadCustomPlaces();
+    places.append(CustomPlace{name, path});
+    saveCustomPlaces(places);
+}
+
+void QuickAccessPanel::editCustomPlace(const QString& path)
+{
+    QList<CustomPlace> places = loadCustomPlaces();
+    for (CustomPlace& place : places)
+    {
+        if (QDir::cleanPath(place.path) == QDir::cleanPath(path))
+        {
+            QString name = place.name;
+            QString placePath = place.path;
+            if (editCustomPlaceDialog(name, placePath))
+            {
+                place.name = name;
+                place.path = placePath;
+                saveCustomPlaces(places);
+            }
+            return;
+        }
+    }
+}
+
+void QuickAccessPanel::removeCustomPlace(const QString& path)
+{
+    QList<CustomPlace> places = loadCustomPlaces();
+    const int before = places.size();
+    places.erase(std::remove_if(places.begin(), places.end(),
+                                [&path](const CustomPlace& place) {
+                                    return QDir::cleanPath(place.path) == QDir::cleanPath(path);
+                                }),
+                 places.end());
+    if (places.size() != before)
+    {
+        saveCustomPlaces(places);
+    }
 }
 
 } // namespace fc

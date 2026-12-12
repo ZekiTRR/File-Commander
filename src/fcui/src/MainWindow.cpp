@@ -211,6 +211,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // windows are excluded by the window() check in eventFilter).
     qApp->installEventFilter(this);
     m_fontZoom = std::clamp(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
+    m_zoomSyncState = Settings::instance().value(QStringLiteral("view/synchronizeZoom"), false).toBool();
     if (m_fontZoom != 100)
     {
         QFont scaled = QGuiApplication::font();
@@ -397,6 +398,16 @@ void MainWindow::connectPanel(PanelWidget* panel)
         if (panel == m_activePanel)
         {
             updateWindowTitle();
+            if (m_quickAccess != nullptr)
+            {
+                m_quickAccess->setActiveDirectory(panel->currentPath());
+            }
+        }
+    });
+    connect(panel, &PanelWidget::navigationStarted, this, [this, panel](const QString& path) {
+        if (panel == m_activePanel && m_quickAccess != nullptr)
+        {
+            m_quickAccess->setActiveDirectory(path);
         }
     });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
@@ -511,6 +522,10 @@ void MainWindow::setActivePanel(PanelWidget* panel)
     m_activePanel = panel;
     m_activeTabs = tabsForPanel(panel);
     updateWindowTitle();
+    if (m_quickAccess != nullptr && panel != nullptr)
+    {
+        m_quickAccess->setActiveDirectory(panel->currentPath());
+    }
 }
 
 PanelTabs* MainWindow::tabsForPanel(PanelWidget* panel) const
@@ -1059,7 +1074,7 @@ void MainWindow::setFontZoomAll(int percent)
     {
         if (pane != nullptr)
         {
-            if (PanelWidget* panel = pane->currentPanel())
+            for (PanelWidget* panel : pane->panels())
             {
                 panel->setFontZoomPercent(m_fontZoom);
             }
@@ -1086,14 +1101,32 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
         setFontZoomAll(m_fontZoom + direction * 10);
         return;
     }
+    const bool synchronizeZoom =
+        Settings::instance().value(QStringLiteral("view/synchronizeZoom"), false).toBool();
     const int mode = target->currentViewMode();
     const bool iconMode = mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode;
     if (iconMode)
     {
-        // Icon size is per-panel: only the zoomed panel changes.
+        // Icon size is per-panel unless zoom synchronization is enabled.
         const int next =
             std::clamp(qRound(target->iconPixelSize() * (direction > 0 ? 1.25 : 0.8)), 16, 256);
-        target->setIconPixelSize(next);
+        if (synchronizeZoom)
+        {
+            for (PanelTabs* pane : m_panes)
+            {
+                if (pane != nullptr)
+                {
+                    for (PanelWidget* panel : pane->panels())
+                    {
+                        panel->setIconPixelSize(next);
+                    }
+                }
+            }
+        }
+        else
+        {
+            target->setIconPixelSize(next);
+        }
         if (m_toolbarHost != nullptr)
         {
             const QPointer<PanelWidget> targetGuard(target);
@@ -1105,6 +1138,11 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
                 }
             });
         }
+        return;
+    }
+    if (synchronizeZoom)
+    {
+        setFontZoomAll(std::clamp(target->fontZoomPercent() + direction * 10, 50, 250));
         return;
     }
     // Font zoom is per-panel too (persisted per pane index); the global
@@ -1133,13 +1171,32 @@ void MainWindow::zoomOut()
 
 void MainWindow::zoomReset()
 {
+    const bool synchronizeZoom =
+        Settings::instance().value(QStringLiteral("view/synchronizeZoom"), false).toBool();
+    if (synchronizeZoom)
+    {
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                for (PanelWidget* panel : pane->panels())
+                {
+                    panel->resetIconPixelSize();
+                }
+            }
+        }
+        Settings::instance().remove(QStringLiteral("view/iconSizePx"));
+        setFontZoomAll(100);
+        return;
+    }
     PanelWidget* target = m_activePanel;
     if (target != nullptr)
     {
         const int mode = target->currentViewMode();
         if (mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode)
         {
-            target->setIconPixelSize(48);
+            target->resetIconPixelSize();
+            Settings::instance().remove(QStringLiteral("view/iconSizePx"));
             return;
         }
         target->setFontZoomPercent(100);
@@ -1148,7 +1205,7 @@ void MainWindow::zoomReset()
             const int paneIndex = paneIndexOf(tabs);
             if (paneIndex >= 0)
             {
-                Settings::instance().setValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex), 100);
+                Settings::instance().remove(QStringLiteral("view/fontZoomPane%1").arg(paneIndex));
             }
         }
         return;
@@ -1871,7 +1928,25 @@ void MainWindow::customizeToolbars()
                                    m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
         }
     });
-    dialog.exec();
+    connect(&dialog, &ToolbarEditorDialog::previewChanged, this,
+            [this](const QList<ToolbarDef>& defs) {
+                QTimer::singleShot(0, this, [this, defs] {
+                    if (m_toolbarHost != nullptr)
+                    {
+                        m_toolbarHost->rebuild(this, defs,
+                                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
+                                                             : 24);
+                        fixMiddleSplitter();
+                    }
+                });
+            });
+    if (dialog.exec() != QDialog::Accepted && m_toolbarHost != nullptr)
+    {
+        // Cancelled: revert the live preview from the saved file.
+        m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
+                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        fixMiddleSplitter();
+    }
 }
 
 void MainWindow::openSyncDialog()
@@ -4060,8 +4135,9 @@ void MainWindow::restoreSession()
             }
         }
     }
-    // Per-pane font zoom overrides (independent panel scaling).
-    for (int index = 0; index < m_paneCount; ++index)
+    // Per-pane font zoom overrides (independent panel scaling); skipped
+    // while zoom synchronization is on (every panel uses the global).
+    for (int index = 0; !m_zoomSyncState && index < m_paneCount; ++index)
     {
         const QVariant stored = settings.value(QStringLiteral("view/fontZoomPane%1").arg(index));
         if (stored.isValid() && m_panes[static_cast<std::size_t>(index)] != nullptr)
@@ -4167,6 +4243,18 @@ void MainWindow::openSettings()
               });
     dialog.setActionIconTargets(iconTargets);
     connect(&dialog, &SettingsDialog::settingsApplied, this, &MainWindow::applySettings);
+    connect(&dialog, &SettingsDialog::toolbarsPreview, this,
+            [this](const QList<ToolbarDef>& defs) {
+                QTimer::singleShot(0, this, [this, defs] {
+                    if (m_toolbarHost != nullptr)
+                    {
+                        m_toolbarHost->rebuild(this, defs,
+                                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
+                                                             : 24);
+                        fixMiddleSplitter();
+                    }
+                });
+            });
     dialog.exec();
 }
 
@@ -4176,6 +4264,33 @@ void MainWindow::applySettings()
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
 
     const int savedZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
+    const bool synchronizeZoom = settings.value(QStringLiteral("view/synchronizeZoom"), false).toBool();
+    if (synchronizeZoom != m_zoomSyncState)
+    {
+        if (synchronizeZoom)
+        {
+            for (int paneIndex = 0; paneIndex < 4; ++paneIndex)
+            {
+                settings.remove(QStringLiteral("view/fontZoomPane%1").arg(paneIndex));
+            }
+            setFontZoomAll(savedZoom); // converge every panel on the global zoom
+        }
+        else
+        {
+            for (int paneIndex = 0; paneIndex < m_paneCount; ++paneIndex)
+            {
+                if (m_panes[static_cast<std::size_t>(paneIndex)] != nullptr)
+                {
+                    if (PanelWidget* panel = m_panes[static_cast<std::size_t>(paneIndex)]->currentPanel())
+                    {
+                        settings.setValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex),
+                                          panel->fontZoomPercent());
+                    }
+                }
+            }
+        }
+        m_zoomSyncState = synchronizeZoom;
+    }
     if (savedZoom != m_fontZoom)
     {
         setFontZoomAll(savedZoom);
@@ -4195,9 +4310,30 @@ void MainWindow::applySettings()
         m_fourPanesAction->setChecked(paneCount == 4);
     }
 
+    const QVariant modeValue = settings.value(QStringLiteral("view/modeV2"));
+    if (modeValue.isValid())
+    {
+        const int defaultMode = std::clamp(modeValue.toInt(), 0, 10);
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane == nullptr)
+            {
+                continue;
+            }
+            for (PanelWidget* panel : pane->panels())
+            {
+                if (panel->currentViewMode() != defaultMode)
+                {
+                    panel->restoreViewMode(defaultMode);
+                }
+            }
+        }
+    }
+
     const bool showHidden =
         settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
-    const int iconPixels = std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
+    const QVariant iconSizeValue = settings.value(QStringLiteral("view/iconSizePx"));
+    const int iconPixels = std::clamp(iconSizeValue.toInt(), 16, 256);
     for (PanelTabs* pane : m_panes)
     {
         if (pane == nullptr)
@@ -4207,7 +4343,15 @@ void MainWindow::applySettings()
         for (PanelWidget* panel : pane->panels())
         {
             panel->model()->setShowHidden(showHidden);
-            panel->setIconPixelSize(iconPixels);
+            if (iconSizeValue.isValid())
+            {
+                panel->setIconPixelSize(iconPixels);
+            }
+            else
+            {
+                // No stored override: natural per-mode sizes (Gallery/Thumbnails).
+                panel->resetIconPixelSize();
+            }
             panel->refresh();
         }
     }
