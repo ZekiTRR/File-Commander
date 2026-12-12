@@ -170,6 +170,26 @@ void ToolbarHost::setMiddleBarHorizontal(bool horizontal)
     }
 }
 
+void ToolbarHost::applyMiddleBarOrientation(bool horizontal)
+{
+    m_middleHorizontal = horizontal;
+    if (m_middleLayout != nullptr)
+    {
+        m_middleLayout->setDirection(middleLayoutDirection(horizontal));
+    }
+    for (const QPointer<QToolBar>& toolbarPtr : std::as_const(m_toolbars))
+    {
+        QToolBar* toolbar = toolbarPtr.data();
+        if (toolbar == nullptr || toolbar->parentWidget() != m_middleHost)
+        {
+            continue;
+        }
+        toolbar->setOrientation(horizontal ? Qt::Horizontal : Qt::Vertical);
+        toolbar->setSizePolicy(horizontal ? QSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding)
+                                         : QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred));
+    }
+}
+
 bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
 {
     if (m_driveDropHandler && watched != nullptr && watched->property("driveRoot").isValid())

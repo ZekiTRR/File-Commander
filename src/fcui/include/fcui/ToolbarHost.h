@@ -89,6 +89,11 @@ public:
     // between the panels instead of a QMainWindow toolbar area.
     void setMiddleBarHost(QWidget* host, QBoxLayout* layout);
     void setMiddleBarHorizontal(bool horizontal); // true when panels are stacked
+    // Re-orients already built middle toolbars (splitter orientation may
+    // change after construction, e.g. restored session) WITHOUT rebuilding
+    // anything: a full rebuild while the restored window is being shown
+    // crashes QtWidgets' layout activation.
+    void applyMiddleBarOrientation(bool horizontal);
 
     // Icon size used for toolbars whose def has iconSize == 0 ("auto").
     void setBaseIconSize(int pixels);

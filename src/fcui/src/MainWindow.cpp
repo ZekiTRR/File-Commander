@@ -422,16 +422,16 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // The restored splitter state may predate the middle bar (or carry a
     // stale middle size), and restoreSession() may have changed the
     // splitter orientation after createActions() synced the middle bar.
-    // Re-sync here, but DEFER the rebuild to the event loop: rebuilding
-    // (which shows/hides the middle host) re-enters layout activation
-    // while restoreState's own visibility changes are still settling,
-    // which fast-fails the release build (0xC0000409) on saved sessions.
+    // Only re-orient the existing middle bars here: rebuilding toolbars
+    // while the restored window is being shown re-enters QtWidgets' layout
+    // activation and crashes it (verified release/debug reproduced only in
+    // the optimized build when a saved window/state was restored).
     if (m_toolbarHost != nullptr)
     {
-        m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
-                                              && m_outerSplitter->orientation() == Qt::Vertical);
+        m_toolbarHost->applyMiddleBarOrientation(m_outerSplitter != nullptr
+                                                && m_outerSplitter->orientation() == Qt::Vertical);
     }
-    QTimer::singleShot(0, this, [this] { rebuildToolbar(); });
+    fixMiddleSplitter();
 
     if (m_primary
         && Settings::instance().value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool())
@@ -5150,8 +5150,9 @@ void MainWindow::restoreSession()
     if (!windowState.isEmpty())
     {
         // Version 2: v1 blobs (saved before the terminal dock / middle-bar
-        // rework) crash QtWidgets' restore on this build — the version
-        // check rejects them before anything is applied.
+        // rework) are rejected by Qt's version check before anything is
+        // applied. The post-restore middle-bar re-orientation below is
+        // deliberately NOT a toolbar rebuild (that crashed layout).
         restoreState(windowState, 2); // docks and toolbars
     }
     // A saved geometry can be a pathological wide-short "strip" (e.g. a
@@ -5582,6 +5583,7 @@ void MainWindow::fixMiddleSplitter()
     {
         return;
     }
+
     QList<int> sizes = m_outerSplitter->sizes();
     if (sizes.size() != 3)
     {
