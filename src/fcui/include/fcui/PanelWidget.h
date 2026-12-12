@@ -130,6 +130,10 @@ private:
     void applyColumnProfile(const QString& profileName, bool applyWidths = false);
     void showFilterDialog();
     void updateStatusSelection();
+    void toggleFlatView();
+    void exitFlatToCursorItem();
+    void selectFirstEntryRow();
+    void selectPathRow(const QString& path);
     void enterFlatListing(const QString& rootPath);
     void exitFlatListing();
     void syncTreeListRoot();
@@ -198,6 +202,10 @@ private:
     QToolButton* m_filterButton = nullptr;
     bool m_flatActive = false;
     QString m_flatRoot;
+    int m_modeBeforeFlat = DetailsMode;
+    bool m_flatCursorToTopPending = false;
+    bool m_flatAtTop = false;
+    QString m_pendingSelectPath;
     int m_iconPixelSize = 48;
     bool m_iconSizeUserSet = false;
     int m_fontZoom = 100;

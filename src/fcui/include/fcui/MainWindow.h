@@ -42,6 +42,12 @@ public:
 
     void openPath(const QString& path);
 
+signals:
+    // Emitted when the primary window closes; main() quits the app on it
+    // (quitOnLastWindowClosed is disabled because dialogs and secondary
+    // windows must never quit the application).
+    void primaryWindowClosed();
+
 protected:
     void closeEvent(QCloseEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;

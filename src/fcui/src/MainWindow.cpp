@@ -3906,6 +3906,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.sync();
 
     QMainWindow::closeEvent(event);
+    emit primaryWindowClosed();
 }
 
 void MainWindow::restoreSession()

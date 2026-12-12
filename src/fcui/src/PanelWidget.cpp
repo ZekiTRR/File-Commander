@@ -1131,6 +1131,16 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     escapeShortcut->setContext(Qt::WidgetShortcut);
     connect(escapeShortcut, &QShortcut::activated, this, &PanelWidget::hideQuickFilter);
 
+    auto* flatShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+B")), this);
+    connect(flatShortcut, &QShortcut::activated, this, &PanelWidget::toggleFlatView);
+    connect(m_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
+            [this](const QModelIndex&, const QModelIndex&) {
+                if (m_flatActive && !m_flatCursorToTopPending)
+                {
+                    m_flatAtTop = false;
+                }
+            });
+
     auto* treeShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
     treeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(treeShortcut, &QShortcut::activated, this, [this] { setTreeVisible(!m_tree->isVisible()); });
@@ -1878,9 +1888,10 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
         }
     }
     m_currentPath = path;
-    m_pathEdit->setText(win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme)
-                              ? path
-                              : QDir::toNativeSeparators(path));
+    m_pathEdit->setText((win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme)
+                             ? path
+                             : QDir::toNativeSeparators(path))
+                        + (m_flatActive ? tr("  [Flat: %1]").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{}));
     m_pathEdit->hide();
     m_breadcrumbBar->show();
     updateBreadcrumbs();
@@ -2464,6 +2475,7 @@ void PanelWidget::setViewMode(int mode)
     if (!enteringFlat && m_flatActive)
     {
         m_flatActive = false;
+        m_flatAtTop = false;
         m_flatRoot.clear();
         if (!m_currentPath.isEmpty() && !isArchivePath())
         {
@@ -2532,8 +2544,110 @@ void PanelWidget::setViewMode(int mode)
         const QSignalBlocker blocker(m_viewModeCombo);
         m_viewModeCombo->setCurrentIndex(comboIndex);
     }
+    if (m_pathEdit != nullptr && !m_currentPath.isEmpty())
+    {
+        m_pathEdit->setText((win::isVfsPath(m_currentPath) || fc::isVirtualFolderPath(m_currentPath)
+                                 || m_currentPath.startsWith(archiveScheme)
+                                 ? m_currentPath
+                                 : QDir::toNativeSeparators(m_currentPath))
+                            + (m_flatActive ? tr("  [Flat: %1]").arg(QDir::toNativeSeparators(m_flatRoot))
+                                            : QString{}));
+    }
+    updateStatusSelection();
+
     Settings::instance().setValue(QStringLiteral("view/modeV2"), requested);
     Settings::instance().setValue(QStringLiteral("view/mode"), requested); // legacy key mirror
+}
+
+void PanelWidget::toggleFlatView()
+{
+    if (isArchivePath() || win::isVfsPath(m_currentPath) || isVirtualFolderPath() || m_currentPath.isEmpty())
+    {
+        return;
+    }
+    if (m_flatActive)
+    {
+        exitFlatToCursorItem();
+        return;
+    }
+    m_modeBeforeFlat = m_currentViewMode;
+    m_flatCursorToTopPending = true;
+    setViewMode(FlatMode);
+}
+
+void PanelWidget::exitFlatToCursorItem()
+{
+    const QString itemPath = m_flatAtTop ? QString{} : currentItemPath();
+    const int returnMode =
+        (m_modeBeforeFlat == FlatMode || m_modeBeforeFlat == BranchMode) ? DetailsMode : m_modeBeforeFlat;
+    m_flatAtTop = false;
+    setViewMode(returnMode);
+    if (itemPath.isEmpty())
+    {
+        return;
+    }
+    const QFileInfo info(itemPath);
+    if (info.isDir())
+    {
+        navigateTo(itemPath);
+    }
+    else
+    {
+        m_pendingSelectPath = itemPath;
+        navigateTo(info.absolutePath());
+    }
+}
+
+void PanelWidget::selectFirstEntryRow()
+{
+    if (m_view == nullptr || m_model == nullptr)
+    {
+        return;
+    }
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+        if (m_model->entryAt(index) != nullptr)
+        {
+            m_view->setCurrentIndex(index);
+            if (m_view->selectionModel() != nullptr)
+            {
+                m_view->selectionModel()->select(index,
+                                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            }
+            m_view->scrollToTop();
+            return;
+        }
+    }
+}
+
+void PanelWidget::selectPathRow(const QString& path)
+{
+    if (m_view == nullptr || m_model == nullptr)
+    {
+        return;
+    }
+    const QString targetName = QFileInfo(path).fileName();
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+        const Entry* entry = m_model->entryAt(index);
+        if (entry == nullptr)
+        {
+            continue;
+        }
+        if (m_model->nameView(index).compare(targetName, Qt::CaseInsensitive) == 0)
+        {
+            m_view->setCurrentIndex(index);
+            if (m_view->selectionModel() != nullptr)
+            {
+                m_view->selectionModel()->select(index,
+                                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            }
+            m_view->scrollTo(index, QAbstractItemView::EnsureVisible);
+            return;
+        }
+    }
 }
 
 void PanelWidget::enterFlatListing(const QString& rootPath)
@@ -2678,17 +2792,20 @@ void PanelWidget::updateStatusSelection()
         }
     }
 
+    const QString flatPrefix =
+        m_flatActive ? tr("Flat ▸ %1 — ").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{};
     if (selectedCount == 0)
     {
-        m_statusLabel->setText(tr("%n item(s)", nullptr, m_model->rowCount()));
+        m_statusLabel->setText(flatPrefix + tr("%n item(s)", nullptr, m_model->rowCount()));
         return;
     }
     const QString sizeText = formatSizeForStatus(total);
-    m_statusLabel->setText(pendingFolders > 0
-                               ? tr("%1 selected, total size at least %2 (computing folders...)")
-                                     .arg(selectedCount)
-                                     .arg(sizeText)
-                               : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText));
+    m_statusLabel->setText(flatPrefix
+                           + (pendingFolders > 0
+                                  ? tr("%1 selected, total size at least %2 (computing folders...)")
+                                        .arg(selectedCount)
+                                        .arg(sizeText)
+                                  : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText)));
 }
 
 void PanelWidget::showFilterDialog()
@@ -2952,6 +3069,19 @@ void PanelWidget::loadDirectory(const QString& path)
             emit pathChanged(m_currentPath, m_model->rowCount());
 
             m_tree->setCurrentPath(m_currentPath);
+
+            if (m_flatCursorToTopPending)
+            {
+                m_flatCursorToTopPending = false;
+                selectFirstEntryRow();
+                m_flatAtTop = true;
+            }
+            if (!m_pendingSelectPath.isEmpty())
+            {
+                const QString target = m_pendingSelectPath;
+                m_pendingSelectPath.clear();
+                selectPathRow(target);
+            }
 
             if (m_watchedPath != m_currentPath)
             {

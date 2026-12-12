@@ -20,6 +20,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QStorageInfo>
+#include <QTimer>
 #include <QProcess>
 #include <QSet>
 #include <QStatusBar>
@@ -727,7 +728,15 @@ bool ToolbarHost::persistAndRebuild()
         }
         return false;
     }
-    rebuild(m_window.data(), m_lastDefs, m_baseIconSize);
+    // Deferred: callers run inside QMenu::exec() on the stack above us;
+    // deleting/recreating toolbars synchronously here would destroy
+    // objects the menu machinery still references.
+    QTimer::singleShot(0, this, [this] {
+        if (m_window != nullptr)
+        {
+            rebuild(m_window.data(), m_lastDefs, m_baseIconSize);
+        }
+    });
     return true;
 }
 
@@ -903,7 +912,11 @@ void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)
         }
     }
 
-    QMenu menu(toolbar);
+    // Parent the menu to the main window, not the toolbar: a rebuild
+    // triggered from a menu item deletes toolbars, and a menu parented
+    // to one of them would be destroyed while its exec() loop is still
+    // running.
+    QMenu menu(m_window.data());
     const bool hasButton =
         foundMapping != nullptr && buttonIndex >= 0
         && buttonIndex < m_lastDefs.at(foundMapping->defIndex).buttons.size();
@@ -1022,9 +1035,17 @@ void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)
         QStringList knownIds = m_actions.keys();
         std::sort(knownIds.begin(), knownIds.end());
         ToolbarEditorDialog dialog(knownIds, m_window.data());
-        dialog.exec();
-        // The editor saves toolbars.xml itself; reload and rebuild.
-        rebuild(m_window.data(), ToolbarDefinitions::load(), m_baseIconSize);
+        // Rebuild only when the editor saved (Accepted), and defer it out
+        // of this menu's exec() frame (see persistAndRebuild).
+        if (dialog.exec() == QDialog::Accepted)
+        {
+            QTimer::singleShot(0, this, [this] {
+                if (m_window != nullptr)
+                {
+                    rebuild(m_window.data(), ToolbarDefinitions::load(), m_baseIconSize);
+                }
+            });
+        }
     });
 
     menu.exec(globalPosition);

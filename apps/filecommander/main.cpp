@@ -7,10 +7,15 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QIcon>
 
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+    // Dialogs and secondary windows must never quit the application when
+    // they close; only the primary window closing quits (connected below).
+    app.setQuitOnLastWindowClosed(false);
+    app.setWindowIcon(QIcon(QStringLiteral(":/resources/file_commander.png")));
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
@@ -31,6 +36,7 @@ int main(int argc, char* argv[])
     fc::ThemeManager::applyFromSettings();
 
     fc::MainWindow window;
+    QObject::connect(&window, &fc::MainWindow::primaryWindowClosed, &app, &QCoreApplication::quit);
     window.show();
 
     const QStringList args = QCoreApplication::arguments();
