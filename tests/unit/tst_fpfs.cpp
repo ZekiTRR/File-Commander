@@ -111,6 +111,7 @@ private slots:
     void multiMemberGzip();
     void misnamedArchiveOpensByContent();
     void openedArchiveDoesNotLockFile();
+    void paxLongNameRoundTrip();
     void isoRockRidge();
     void spannedCabinet();
 };
@@ -408,6 +409,45 @@ void FpfsTest::openedArchiveDoesNotLockFile()
             QVERIFY(rootData.has_value());
             QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
         }
+    }
+}
+
+void FpfsTest::paxLongNameRoundTrip()
+{
+    // A 124-char file name cannot fit ustar (name field 100, prefix split
+    // needs the leaf to fit 100), so the writer must emit a PAX extended
+    // header and the reader must reconstruct the full path.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = temp.path() + QStringLiteral("/src");
+    QVERIFY(QDir().mkpath(sourceDir));
+    const QString longLeaf = QString(120, u'a') + QStringLiteral(".txt");
+    const QString longPath = sourceDir + u'/' + longLeaf;
+    QVERIFY(writeTextFile(longPath, QByteArrayLiteral("long name payload")));
+    const QString expectedEntry = QStringLiteral("src/") + longLeaf;
+
+    for (const auto& testCase : {std::pair{CreateArchiveOptions::Format::Tar, QStringLiteral("long.tar")},
+                                 std::pair{CreateArchiveOptions::Format::TarGz, QStringLiteral("long.tar.gz")}})
+    {
+        const QString archivePath = temp.path() + u'/' + testCase.second;
+        CreateArchiveOptions options;
+        options.format = testCase.first;
+        options.compressionLevel = 6;
+        QVERIFY2(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": create failed")));
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY2(opened.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": ")
+                            + (opened ? QString{} : opened.error())));
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        const ArchiveEntry* entry = findEntry(*provider, longLeaf);
+        QVERIFY2(entry != nullptr, qPrintable(testCase.second + QStringLiteral(": long-named entry missing")));
+        QCOMPARE(entry->path, expectedEntry);
+        const auto data = provider->readFile(entry->path);
+        QVERIFY(data.has_value());
+        QCOMPARE(*data, QByteArrayLiteral("long name payload"));
+        QVERIFY(provider->verify().has_value());
     }
 }
 

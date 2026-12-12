@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -214,6 +215,21 @@ void putOctal(char* field, std::size_t fieldSize, std::uint64_t value)
                   static_cast<unsigned long long>(value));
 }
 
+bool tarNameFits(const QString& archiveName);
+
+void finalizeTarHeader(std::array<char, 512>& header)
+{
+    // The chksum field holds spaces while summing (set by the caller).
+    std::uint32_t sum = 0;
+    for (const char ch : header)
+    {
+        sum += static_cast<unsigned char>(ch);
+    }
+    std::snprintf(header.data() + 148, 8, "%06o", sum);
+    header[154] = '\0';
+    header[155] = ' ';
+}
+
 std::array<char, 512> makeTarHeader(const SourceFile& file)
 {
     std::array<char, 512> header{};
@@ -222,16 +238,18 @@ std::array<char, 512> makeTarHeader(const SourceFile& file)
     const QByteArray nameUtf8 = file.archiveName.toUtf8();
     QString prefix;
     QString shortName = file.archiveName;
-    if (nameUtf8.size() > 100)
+    if (nameUtf8.size() > 100 && tarNameFits(file.archiveName))
     {
         const qsizetype slash = file.archiveName.lastIndexOf(u'/', static_cast<qsizetype>(file.archiveName.size()) - 2);
         if (slash <= 0)
         {
-            return header; // caller validates lengths beforehand
+            return header;
         }
         prefix = file.archiveName.left(slash);
         shortName = file.archiveName.mid(slash + 1);
     }
+    // Names that do not fit ustar keep a truncated header name; the real
+    // name travels in the preceding PAX extended header (see below).
     std::memcpy(header.data(), shortName.toUtf8().constData(),
                 std::min<qsizetype>(shortName.toUtf8().size(), 100));
     putOctal(header.data() + 100, 8, file.isDirectory ? 0755 : 0644); // mode
@@ -255,15 +273,74 @@ std::array<char, 512> makeTarHeader(const SourceFile& file)
         std::memcpy(header.data() + 345, prefixUtf8.constData(),
                     std::min<qsizetype>(prefixUtf8.size(), 155));
     }
-    std::uint32_t sum = 0;
-    for (const char ch : header)
-    {
-        sum += static_cast<unsigned char>(ch);
-    }
-    std::snprintf(header.data() + 148, 8, "%06o", sum);
-    header[154] = '\0';
-    header[155] = ' ';
+    finalizeTarHeader(header);
     return header;
+}
+
+QByteArray paxRecord(const QByteArray& content)
+{
+    // "<len> <content>\n" where len counts the whole record including itself.
+    qsizetype length = content.size() + 2;
+    while (true)
+    {
+        const qsizetype total = QString::number(length).size() + 1 + content.size() + 1;
+        if (total == length)
+        {
+            break;
+        }
+        length = total;
+    }
+    return QByteArray::number(length) + ' ' + content + '\n';
+}
+
+struct PaxExtendedHeader
+{
+    std::array<char, 512> header{};
+    QByteArray data;
+};
+
+// PAX extended header (typeflag 'x') carrying the full path (and fractional
+// mtime) for entries whose names do not fit the ustar name/prefix fields.
+std::optional<PaxExtendedHeader> makePaxExtendedHeader(const SourceFile& file)
+{
+    if (tarNameFits(file.archiveName))
+    {
+        return std::nullopt;
+    }
+    PaxExtendedHeader result;
+    result.data = paxRecord(QByteArrayLiteral("path=") + file.archiveName.toUtf8());
+    const QDateTime modified = QFileInfo(file.diskPath).lastModified();
+    qint64 mtimeSeconds = 0;
+    if (modified.isValid())
+    {
+        const qint64 msecs = modified.toMSecsSinceEpoch();
+        mtimeSeconds = std::max<qint64>(msecs / 1000, 0);
+        const qint64 millis = std::max<qint64>(msecs - mtimeSeconds * 1000, 0);
+        const QByteArray mtimeValue =
+            QStringLiteral("%1.%2").arg(mtimeSeconds).arg(millis, 3, 10, QLatin1Char('0')).toLatin1();
+        result.data += paxRecord(QByteArrayLiteral("mtime=") + mtimeValue);
+    }
+
+    std::array<char, 512>& header = result.header;
+    header.fill('\0');
+    const QString leaf = QFileInfo(file.archiveName).fileName();
+    const QByteArray paxName = (QStringLiteral("PaxHeaders/") + leaf).toUtf8();
+    std::memcpy(header.data(), paxName.constData(), std::min<qsizetype>(paxName.size(), 100));
+    putOctal(header.data() + 100, 8, 0644);
+    putOctal(header.data() + 108, 8, 0);
+    putOctal(header.data() + 116, 8, 0);
+    putOctal(header.data() + 124, 12, static_cast<std::uint64_t>(result.data.size()));
+    putOctal(header.data() + 136, 12, static_cast<std::uint64_t>(mtimeSeconds));
+    std::memset(header.data() + 148, ' ', 8);
+    header[156] = 'x';
+    std::memcpy(header.data() + 257, "ustar", 5);
+    header[262] = '\0';
+    header[263] = '0';
+    header[264] = '0';
+    putOctal(header.data() + 329, 8, 0);
+    putOctal(header.data() + 337, 8, 0);
+    finalizeTarHeader(header);
+    return result;
 }
 
 bool tarNameFits(const QString& archiveName)
@@ -313,13 +390,8 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
             return result;
         }
     }
-    for (const SourceFile& file : files)
-    {
-        if (!tarNameFits(file.archiveName))
-        {
-            return std::unexpected(QStringLiteral("Path too long for TAR (ustar): %1").arg(file.archiveName));
-        }
-    }
+    // Names that do not fit ustar are carried by PAX extended headers
+    // (makePaxExtendedHeader), so no length rejection is needed here.
 
     QFile out(toWin32Path(archivePath));
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
@@ -331,6 +403,25 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
     const std::array<char, 512> zeroBlock{};
     for (const SourceFile& file : files)
     {
+        if (const std::optional<PaxExtendedHeader> pax = makePaxExtendedHeader(file))
+        {
+            if (auto result = sink.write(QByteArray(pax->header.data(), pax->header.size())); !result)
+            {
+                return result;
+            }
+            if (auto result = sink.write(pax->data); !result)
+            {
+                return result;
+            }
+            const qsizetype paxPadding = (512 - (pax->data.size() % 512)) % 512;
+            if (paxPadding > 0)
+            {
+                if (auto result = sink.write(QByteArray(paxPadding, '\0')); !result)
+                {
+                    return result;
+                }
+            }
+        }
         const std::array<char, 512> header = makeTarHeader(file);
         if (auto result = sink.write(QByteArray(header.data(), header.size())); !result)
         {
