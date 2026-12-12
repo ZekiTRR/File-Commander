@@ -47,6 +47,7 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/IconLibrary.h"
 #include "fcwin/FileLocks.h"
+#include "fcwin/JumpList.h"
 #include "fcwin/LinkCreator.h"
 #include "fcwin/SendToItems.h"
 #include "fcwin/VolumeWatcher.h"
@@ -350,6 +351,13 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         m_smartWorkspaceTimer->start();
     }
     updateTrayIcon();
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QLatin1String(settingsKey::navigationRecent))
+        {
+            updateJumpListFromSettings();
+        }
+    });
+    updateJumpListFromSettings();
 }
 
 void MainWindow::openPath(const QString& path, bool inOtherPanel)
@@ -4557,6 +4565,17 @@ void MainWindow::applyHotkeys()
         }
         it.value()->setShortcut(QKeySequence(stored.toString()));
     }
+}
+
+void MainWindow::updateJumpListFromSettings()
+{
+    if (!m_primary)
+    {
+        return;
+    }
+    const QStringList recent =
+        Settings::instance().value(QLatin1String(settingsKey::navigationRecent)).toStringList();
+    win::updateJumpList(recent);
 }
 
 void MainWindow::updateTrayIcon()

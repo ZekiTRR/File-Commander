@@ -2,6 +2,7 @@ add_library(fcwin STATIC
     include/fcwin/ClipboardFiles.h
     include/fcwin/CrashDump.h
     include/fcwin/DirectoryChangeWatcher.h
+    include/fcwin/JumpList.h
     include/fcwin/FileLocks.h
     include/fcwin/FileMetadata.h
     include/fcwin/FileSecurityInfo.h
@@ -24,6 +25,7 @@ add_library(fcwin STATIC
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
     src/DirectoryChangeWatcher.cpp
+    src/JumpList.cpp
     src/DirectoryReader.cpp
     src/FileLocks.cpp
     src/FileMetadata.cpp

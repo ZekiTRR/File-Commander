@@ -1,5 +1,6 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/DirectoryChangeWatcher.h"
+#include "fcwin/JumpList.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/IconLibrary.h"
@@ -87,6 +88,7 @@ private slots:
     void registryProviderRoundtrip();
     void iconLibraryFormats();
     void directoryWatcherReportsChanges();
+    void jumpListUpdateIsSafe();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -671,6 +673,21 @@ void FcwinTest::directoryWatcherReportsChanges()
 
     watcher.stopWatching();
     QVERIFY(!watcher.isWatching());
+}
+
+void FcwinTest::jumpListUpdateIsSafe()
+{
+    // No taskbar is guaranteed in the test session, so only the contract
+    // matters here: setting the AUMID and publishing folders (including
+    // nonexistent ones, which are filtered) must not crash or hang.
+    fc::win::setExplicitAppUserModelId();
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const bool published = fc::win::updateJumpList(
+        {temp.path(), temp.path() + QStringLiteral("/missing"), temp.path()});
+    (void)published;
+    const bool cleared = fc::win::updateJumpList({});
+    (void)cleared;
 }
 
 QTEST_MAIN(FcwinTest)

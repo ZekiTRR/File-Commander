@@ -172,6 +172,7 @@ private:
                                                                   const QString& cursorOverride = {}) const;
     void saveSmartWorkspace();
     void updateTrayIcon();
+    void updateJumpListFromSettings();
     [[nodiscard]] QMenu* buildFileTagsMenu(const QStringList& paths, int dataOffset);
     void showFileTagsMenu(const QPoint& position, const QStringList& paths, PanelWidget* panel);
     void applyFileTagChoice(int index, const QStringList& paths, PanelWidget* panel);

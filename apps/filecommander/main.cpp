@@ -2,6 +2,7 @@
 
 #include "fccore/Settings.h"
 #include "fcwin/CrashDump.h"
+#include "fcwin/JumpList.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/ThemeManager.h"
 
@@ -34,6 +35,7 @@ void openPaths(fc::MainWindow& window, const QStringList& paths)
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+    fc::win::setExplicitAppUserModelId();
     // Dialogs and secondary windows must never quit the application when
     // they close; only the primary window closing quits (connected below).
     app.setQuitOnLastWindowClosed(false);
