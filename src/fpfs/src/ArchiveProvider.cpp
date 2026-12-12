@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QRegularExpression>
 #include <QStringView>
 #include <QTemporaryDir>
 
@@ -47,6 +48,16 @@ std::expected<void, QString> writeFileContents(const QString& destination, const
     return {};
 }
 
+// True for multi-volume 7z file names such as "vol.7z.001" (the regex
+// \.7z\.\d{3}$, case-insensitive, applied to the file name only). Only the
+// first volume (".001") is a usable entry point; 7z.exe follows the rest.
+bool isSevenZipVolumeFileName(const QString& filePath)
+{
+    static const QRegularExpression sevenZipVolumePattern(QStringLiteral(R"(\.7z\.\d{3}$)"),
+                                                          QRegularExpression::CaseInsensitiveOption);
+    return sevenZipVolumePattern.match(QFileInfo(filePath).fileName()).hasMatch();
+}
+
 // True when at least one entry lives below `path`, i.e. the path is (at least)
 // an implicit directory even without an explicit directory record.
 bool hasChildEntries(const std::vector<ArchiveEntry>& entries, const QString& path)
@@ -71,7 +82,8 @@ bool ArchiveProvider::isSupportedArchive(const QString& filePath)
     return suffix == QStringLiteral("zip") || suffix == QStringLiteral("tar") || suffix == QStringLiteral("gz") ||
            suffix == QStringLiteral("tgz") || suffix == QStringLiteral("xz") || suffix == QStringLiteral("bz2") ||
            suffix == QStringLiteral("lzma") || suffix == QStringLiteral("7z") || suffix == QStringLiteral("iso") ||
-           suffix == QStringLiteral("udf") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar");
+           suffix == QStringLiteral("udf") || suffix == QStringLiteral("cab") || suffix == QStringLiteral("rar") ||
+           isSevenZipVolumeFileName(filePath);
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
@@ -118,11 +130,14 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
         }
     }
 
-    // Encrypted 7z content cannot be decrypted by libarchive; route it
-    // through 7z.exe when available.
+    // Encrypted 7z content cannot be decrypted by libarchive, and libarchive
+    // cannot read multi-volume 7z sets at all; route both through 7z.exe
+    // when available. Composite volumes (".7z.001") qualify even without a
+    // password (sevenZipMagic alone would otherwise sniff as libarchive).
     const bool preferExternalSevenZip =
-        !password.isEmpty() && (suffix == QStringLiteral("7z") || sevenZipMagic)
-        && !detail::findSevenZipExecutable().isEmpty();
+        !detail::findSevenZipExecutable().isEmpty()
+        && (isSevenZipVolumeFileName(absolutePath)
+            || (!password.isEmpty() && (suffix == QStringLiteral("7z") || sevenZipMagic)));
 
     std::expected<detail::OpenedArchive, QString> opened =
         preferExternalSevenZip
@@ -402,7 +417,7 @@ ArchiveInfo ArchiveProvider::info() const
     const QString suffix = QFileInfo(m_impl->archivePath).suffix().toLower();
     if (suffix == QStringLiteral("zip")) {
         info.format = QStringLiteral("ZIP");
-    } else if (suffix == QStringLiteral("7z")) {
+    } else if (suffix == QStringLiteral("7z") || isSevenZipVolumeFileName(m_impl->archivePath)) {
         info.format = QStringLiteral("7Z");
     } else if (suffix == QStringLiteral("tar")) {
         info.format = QStringLiteral("TAR");
@@ -479,7 +494,9 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
         return detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
                                         options.recursive);
     case CreateArchiveOptions::Format::SevenZip:
-        if (!options.password.isEmpty())
+        // libarchive cannot write split 7z volumes, so multi-volume (and
+        // encrypted) creation goes through 7z.exe even without a password.
+        if (!options.password.isEmpty() || options.volumeSizeBytes > 0)
         {
             return detail::createSevenZipArchive(archivePath, sourcePaths, options);
         }

@@ -46,6 +46,13 @@ struct CreateArchiveOptions
     int compressionLevel = -1; // -1 = default, 0 = store, 1..9 (zip/tar.gz); clamped per format
     QString password; // empty = no encryption (ZIP only for now)
     bool recursive = true;
+    // Multi-volume split size in bytes for 7Z (0 = single volume). When > 0
+    // with Format::SevenZip, creation is routed through 7z.exe with
+    // "-v<bytes>" even without a password, appending ".001", ".002", ... to
+    // archivePath (e.g. "vol.7z" -> "vol.7z.001"; archivePath itself is not
+    // written). Ignored by other formats (libarchive cannot write split
+    // 7z volumes).
+    std::uint64_t volumeSizeBytes = 0;
 };
 
 // Archive browser for ZIP, TAR, GZIP, ISO9660, CAB, RAR, 7Z, XZ and BZIP2
@@ -55,11 +62,12 @@ struct CreateArchiveOptions
 // library itself; GZIP is inflated with miniz; ISO9660 is parsed directly; CAB
 // uses the Windows FDI API; RAR requires unrar64.dll/unrar.dll next to the
 // executable or on PATH (or a configured path); 7Z is read through vendored
-// libarchive, except AES-encrypted content which needs 7z.exe (when found
-// on PATH or in the usual install locations); XZ/BZIP2 are single-stream
-// decompressors (liblzma/bzip2). ZIP, TAR and TAR.GZ can be written (see
-// createArchive); 7Z creation goes through libarchive, or 7z.exe when a
-// password is set.
+// libarchive, except AES-encrypted or multi-volume (".7z.001", ...) content
+// which needs 7z.exe (when found on PATH or in the usual install locations);
+// XZ/BZIP2 are single-stream decompressors (liblzma/bzip2). ZIP, TAR and
+// TAR.GZ can be written (see createArchive); 7Z creation goes through
+// libarchive, or 7z.exe when a password is set or volumes are requested
+// (CreateArchiveOptions::volumeSizeBytes > 0).
 //
 // Thread safety: an ArchiveProvider instance is not thread-safe; use it from
 // one thread at a time. Separate instances may be used in parallel from
@@ -77,7 +85,8 @@ public:
     ArchiveProvider& operator=(const ArchiveProvider&) = delete;
 
     // ".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".iso", ".cab", ".rar",
-    // ".7z" (case-insensitive).
+    // ".7z" and multi-volume 7z first-volume names ".7z.001" style
+    // (case-insensitive).
     static bool isSupportedArchive(const QString& filePath);
     static std::expected<std::shared_ptr<ArchiveProvider>, QString> open(const QString& archivePath);
     // Same, with a password for encrypted archives (ZIP/RAR/7Z). The password

@@ -108,6 +108,7 @@ private slots:
     void damagedZipDetected();
     void xzBzip2Streams();
     void encryptedSevenZip();
+    void multiVolumeSevenZip();
     void multiMemberGzip();
     void misnamedArchiveOpensByContent();
     void openedArchiveDoesNotLockFile();
@@ -329,6 +330,51 @@ void FpfsTest::encryptedSevenZip()
     const auto createdData = (*unlockedCreated)->readFile(entry->path);
     QVERIFY(createdData.has_value());
     QCOMPARE(*createdData, QByteArrayLiteral("classified"));
+}
+
+void FpfsTest::multiVolumeSevenZip()
+{
+    if (find7z().isEmpty())
+    {
+        QSKIP("7z.exe not available to create/read multi-volume 7z archives");
+    }
+    QVERIFY(ArchiveProvider::isSupportedArchive(QStringLiteral("vol.7z.001")));
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    // ~200 KiB of deterministic pseudo-random bytes (LCG): no compression
+    // benefit, so a 48 KiB volume size must produce several volumes.
+    QByteArray payload;
+    payload.resize(200 * 1024);
+    quint32 state = 0x12345678u;
+    for (qsizetype index = 0; index < payload.size(); ++index)
+    {
+        state = state * 1664525u + 1013904223u;
+        payload[index] = static_cast<char>((state >> 24) & 0xFFu);
+    }
+    const QString sourcePath = temp.path() + QStringLiteral("/payload.bin");
+    QVERIFY(writeTextFile(sourcePath, payload));
+
+    const QString archivePath = temp.path() + QStringLiteral("/vol.7z");
+    CreateArchiveOptions options;
+    options.format = CreateArchiveOptions::Format::SevenZip;
+    options.volumeSizeBytes = 48 * 1024;
+    const auto created = ArchiveProvider::createArchive(archivePath, {sourcePath}, options);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    QVERIFY(QFileInfo::exists(temp.path() + QStringLiteral("/vol.7z.001")));
+    QVERIFY(QFileInfo::exists(temp.path() + QStringLiteral("/vol.7z.002")));
+
+    // Opening the first volume goes through 7z.exe (libarchive cannot read
+    // volumes) and reads across the volume set.
+    auto opened = ArchiveProvider::open(temp.path() + QStringLiteral("/vol.7z.001"));
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const ArchiveEntry* entry = findEntry(**opened, QStringLiteral("payload.bin"));
+    QVERIFY(entry != nullptr);
+    const auto data = (*opened)->readFile(entry->path);
+    QVERIFY2(data.has_value(), qPrintable(data ? QString{} : data.error()));
+    QCOMPARE(*data, payload);
+    QVERIFY((*opened)->verify().has_value());
 }
 
 void FpfsTest::multiMemberGzip()

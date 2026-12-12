@@ -162,7 +162,8 @@ std::expected<OpenedArchive, QString> openSevenZipArchive(const QString& archive
     const QString exe = findSevenZipExecutable();
     if (exe.isEmpty())
     {
-        return std::unexpected(QStringLiteral("7z.exe not found (needed for encrypted 7z archives)"));
+        return std::unexpected(
+            QStringLiteral("7z.exe not found (needed for encrypted or multi-volume 7z archives)"));
     }
 
     QStringList arguments{QStringLiteral("l"), QStringLiteral("-slt"), QStringLiteral("-y")};
@@ -220,19 +221,24 @@ std::expected<void, QString> createSevenZipArchive(const QString& archivePath, c
     const QString exe = findSevenZipExecutable();
     if (exe.isEmpty())
     {
-        return std::unexpected(QStringLiteral("7z.exe not found (needed to create encrypted 7z archives)"));
-    }
-    if (options.password.isEmpty())
-    {
-        return std::unexpected(QStringLiteral("7z creation through 7z.exe requires a password"));
+        return std::unexpected(
+            QStringLiteral("7z.exe not found (needed to create encrypted or multi-volume 7z archives)"));
     }
     if (sourcePaths.isEmpty())
     {
         return std::unexpected(QStringLiteral("Nothing to archive"));
     }
     const QString commonParent = commonParentOf(sourcePaths);
-    QStringList arguments{QStringLiteral("a"), QStringLiteral("-y"), QStringLiteral("-mhe=on")};
-    arguments += passwordArgs(options.password);
+    QStringList arguments{QStringLiteral("a"), QStringLiteral("-y")};
+    if (!options.password.isEmpty())
+    {
+        arguments.append(QStringLiteral("-mhe=on"));
+        arguments += passwordArgs(options.password);
+    }
+    if (options.volumeSizeBytes > 0)
+    {
+        arguments.append(QStringLiteral("-v") + QString::number(options.volumeSizeBytes));
+    }
     if (!options.recursive)
     {
         arguments.append(QStringLiteral("-r0"));

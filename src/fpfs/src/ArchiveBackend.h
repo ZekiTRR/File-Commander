@@ -71,7 +71,9 @@ struct OpenedArchive
 [[nodiscard]] QString findSevenZipExecutable();
 [[nodiscard]] std::expected<OpenedArchive, QString> openSevenZipArchive(const QString& archivePath,
                                                                         const QString& password);
-// Encrypted 7Z creation through 7z.exe (requires options.password).
+// 7Z creation through 7z.exe: for encrypted archives (-p/-mhe=on only when
+// options.password is non-empty) and/or multi-volume archives
+// (-v<volumeSizeBytes> when options.volumeSizeBytes > 0).
 [[nodiscard]] std::expected<void, QString> createSevenZipArchive(const QString& archivePath,
                                                                  const QStringList& sourcePaths,
                                                                  const CreateArchiveOptions& options);
