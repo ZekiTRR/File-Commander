@@ -37,6 +37,10 @@ public:
     void refreshAll();
 
     void closeTab(int index);
+    // Reopens the most recently closed tab (Ctrl+digit selects tabs
+    // directly). Returns false when nothing is on the closed-tab stack.
+    bool reopenClosedTab();
+    [[nodiscard]] bool hasClosedTabs() const;
     // Removes the tab (bypassing the pinned-close guard) and returns its
     // path for reopening elsewhere; empty when nothing was detached.
     QString detachTab(int index);
@@ -65,6 +69,7 @@ signals:
 
 private:
     PanelWidget* createTab(const QString& path, int index);
+    void closeTabInternal(int index, bool recordClosed);
     void updateTabTitle(PanelWidget* panel);
     void positionNewTabButton();
     void scheduleNewTabButtonPosition();
@@ -74,6 +79,7 @@ private:
 
     IconService* m_icons = nullptr;
     QTabWidget* m_tabs = nullptr;
+    QStringList m_closedTabPaths;
     QToolButton* m_newTabButton = nullptr; // NOLINT: Qt-parented widget
     bool m_newTabButtonFixScheduled = false;
 };

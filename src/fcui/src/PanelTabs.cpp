@@ -154,6 +154,8 @@ protected:
         auto* closeAction = menu.addAction(tr("Close Tab"));
         auto* detachAction = menu.addAction(tr("Detach to New Window"));
         detachAction->setEnabled(m_owner->tabCount() > 1);
+        auto* reopenAction = menu.addAction(tr("Reopen Closed Tab"));
+        reopenAction->setEnabled(m_owner->hasClosedTabs());
         QAction* chosen = menu.exec(event->globalPos());
         if (chosen == pinAction)
         {
@@ -182,6 +184,10 @@ protected:
         else if (chosen == detachAction)
         {
             m_owner->detachTab(index);
+        }
+        else if (chosen == reopenAction)
+        {
+            m_owner->reopenClosedTab();
         }
         event->accept();
     }
@@ -363,6 +369,15 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
             m_tabs->setCurrentIndex((m_tabs->currentIndex() + 1) % m_tabs->count());
         }
     });
+    for (int digit = 1; digit <= 9; ++digit)
+    {
+        addShortcut(QKeySequence(QStringLiteral("Ctrl+%1").arg(digit)), [this, digit] {
+            if (m_tabs->count() >= digit)
+            {
+                m_tabs->setCurrentIndex(digit - 1);
+            }
+        });
+    }
 }
 
 void PanelTabs::positionNewTabButton()
@@ -480,7 +495,7 @@ void PanelTabs::removeTabByPath(const QString& path)
     {
         if (tabPathAt(index) == path)
         {
-            closeTab(index);
+            closeTabInternal(index, false); // a drag-move is not a close
             return;
         }
     }
@@ -616,6 +631,11 @@ QString PanelTabs::detachTab(int index)
 
 void PanelTabs::closeTab(int index)
 {
+    closeTabInternal(index, true);
+}
+
+void PanelTabs::closeTabInternal(int index, bool recordClosed)
+{
     if (m_tabs->count() <= 1 || index < 0)
     {
         return; // always keep one tab
@@ -625,8 +645,32 @@ void PanelTabs::closeTab(int index)
         return; // pinned tabs survive closing (unlock by unpinning first)
     }
     QWidget* widget = m_tabs->widget(index);
+    if (recordClosed)
+    {
+        m_closedTabPaths.append(static_cast<PanelWidget*>(widget)->currentPath());
+        while (m_closedTabPaths.size() > 20)
+        {
+            m_closedTabPaths.removeFirst();
+        }
+    }
     m_tabs->removeTab(index);
     widget->deleteLater();
+}
+
+bool PanelTabs::reopenClosedTab()
+{
+    if (m_closedTabPaths.isEmpty())
+    {
+        return false;
+    }
+    const QString path = m_closedTabPaths.takeLast();
+    addTab(path);
+    return true;
+}
+
+bool PanelTabs::hasClosedTabs() const
+{
+    return !m_closedTabPaths.isEmpty();
 }
 
 void PanelTabs::updateTabTitle(PanelWidget* panel)

@@ -107,6 +107,7 @@ private slots:
     void hexEditorRejectsOversizedFile();
     void tabPinAndLock();
     void tabDetachRemovesTab();
+    void reopenClosedTabRoundtrip();
     void minimizeToTrayHidesInsteadOfClosing();
     void fileTagsRoundtrip();
     void gitStatusColumnReflectsRepo();
@@ -994,6 +995,34 @@ void PanelWidgetTest::tabDetachRemovesTab()
     QCOMPARE(tabs.tabCount(), count - 1);
     QCOMPARE(detachedSpy.count(), 1);
     QCOMPARE(detachedSpy.first().at(0).toString(), QDir::cleanPath(dirB));
+}
+
+void PanelWidgetTest::reopenClosedTabRoundtrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString dirA = temp.path() + QStringLiteral("/alpha");
+    const QString dirB = temp.path() + QStringLiteral("/beta");
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons);
+    tabs.addTab(dirA);
+    tabs.addTab(dirB);
+    const int count = tabs.tabCount();
+    QVERIFY(count >= 2);
+    QVERIFY(!tabs.hasClosedTabs());
+    QVERIFY(!tabs.reopenClosedTab());
+
+    tabs.closeTab(tabs.currentIndex());
+    QCOMPARE(tabs.tabCount(), count - 1);
+    QVERIFY(tabs.hasClosedTabs());
+
+    QVERIFY(tabs.reopenClosedTab());
+    QCOMPARE(tabs.tabCount(), count);
+    QCOMPARE(tabs.currentPanel()->currentPath(), QDir::cleanPath(dirB));
+    QVERIFY(!tabs.hasClosedTabs());
 }
 
 void PanelWidgetTest::viewerOpensImageInImageMode()
