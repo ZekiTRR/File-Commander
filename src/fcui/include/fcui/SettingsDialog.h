@@ -56,6 +56,11 @@ public:
     // Non-owning: the caller keeps the store alive.
     void setMasterPasswordStore(win::MasterPasswordStore* store);
 
+protected:
+    // Persists the dialog geometry (arbitrary user-chosen size) to
+    // Settings before closing, on both OK and Cancel paths.
+    void done(int result) override;
+
 signals:
     void settingsApplied();
     // Live preview of in-memory toolbar edits (not yet persisted).
@@ -105,6 +110,15 @@ private:
     void refreshCustomPlacesList();
     void saveCustomPlacesNow();
     bool editCustomPlaceDialog(QString& name, QString& path);
+
+    // Plugins page helpers (WDX/WLX live hosts; WCX/WFX probe-only).
+    // Actions apply immediately on the shared PluginManager and persist
+    // through fc::Settings (exe-local INI).
+    void refreshPluginList();
+    void updatePluginInfo();
+    void addPluginFromFile();
+    void removeSelectedPlugin();
+    void toggleSelectedPlugin();
 
     // Action Icons section helpers.
     void refreshActionIconList();
@@ -246,6 +260,14 @@ private:
     QComboBox* m_placesModeCombo = nullptr;        // NOLINT: Qt-parented widget
     QListWidget* m_customPlacesList = nullptr;     // NOLINT: Qt-parented widget
     QList<QPair<QString, QString>> m_customPlaces; // (name, path)
+
+    // Plugins page state.
+    QListWidget* m_pluginList = nullptr;        // NOLINT: Qt-parented widget
+    QComboBox* m_pluginKindCombo = nullptr;     // NOLINT: Qt-parented widget
+    QPushButton* m_addPluginButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_removePluginButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_togglePluginButton = nullptr; // NOLINT: Qt-parented widget
+    QLabel* m_pluginInfoLabel = nullptr;         // NOLINT: Qt-parented widget
 
     // Action Icons section state.
     QList<QPair<QString, QString>> m_actionIconTargets;

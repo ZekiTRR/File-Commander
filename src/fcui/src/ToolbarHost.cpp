@@ -489,7 +489,14 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         }
         action->setToolTip(tooltip);
         if (!def.shortcut.isEmpty()) {
-            action->setShortcut(QKeySequence(def.shortcut));
+            const QKeySequence sequence(def.shortcut);
+            // Per-button hotkey from toolbars.xml: apply it to the clone
+            // only when it does not merely duplicate the original
+            // action's own shortcut (which would double-trigger).
+            if (original == nullptr || !original->shortcuts().contains(sequence))
+            {
+                action->setShortcut(sequence);
+            }
         }
 
         if (original != nullptr) {

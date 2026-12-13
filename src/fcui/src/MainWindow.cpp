@@ -5236,10 +5236,12 @@ void MainWindow::createViewMenu()
     });
 
     auto* compactAction = new QAction(tr("Compact Mode"), this);
+    compactAction->setShortcut(QKeySequence(QStringLiteral("Alt+C")));
     compactAction->setCheckable(true);
     connect(compactAction, &QAction::toggled, this, &MainWindow::setCompactMode);
 
     auto* customizeToolbarsAction = new QAction(tr("Customize Toolbars..."), this);
+    customizeToolbarsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+U")));
     connect(customizeToolbarsAction, &QAction::triggered, this, &MainWindow::customizeToolbars);
 
     // Icon size presets for the icon-based view modes.
@@ -5277,6 +5279,7 @@ void MainWindow::createViewMenu()
     });
 
     auto* fileColorsAction = new QAction(tr("File Type Colors..."), this);
+    fileColorsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+O")));
     connect(fileColorsAction, &QAction::triggered, this, [this] {
         FileColorsDialog dialog(this);
         dialog.setRules(FileColorsDialog::loadFromSettings());
@@ -6170,6 +6173,14 @@ void MainWindow::createActions()
     embeddedTerminalAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+`")));
     connect(embeddedTerminalAction, &QAction::triggered, this, &MainWindow::toggleTerminalDock);
 
+    auto* gitBashAction = new QAction(tr("Open Git Bash Here"), this);
+    connect(gitBashAction, &QAction::triggered, this, [this] {
+        if (m_activePanel != nullptr)
+        {
+            openGitBashIn(m_activePanel->currentPath());
+        }
+    });
+
     // No Ctrl+Q shortcut: it toggles the viewer (see toggleViewerAction).
     auto* quitAction = new QAction(tr("Quit"), this);
     connect(quitAction, &QAction::triggered, this, [this] {
@@ -6316,6 +6327,7 @@ void MainWindow::createActions()
     toolsMenu->addAction(renameInArchiveAction);
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(convertImagesAction);
+    toolsMenu->addAction(gitBashAction);
     toolsMenu->addAction(lanTransferAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
@@ -6455,6 +6467,9 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("copyBaseNames"), copyBaseNamesAction);
     registerToolbarAction(QStringLiteral("pastePath"), pastePathAction);
     registerToolbarAction(QStringLiteral("terminal"), terminalAction);
+    registerToolbarAction(QStringLiteral("gitBash"), gitBashAction);
+    registerToolbarAction(QStringLiteral("convertImages"), convertImagesAction);
+    registerToolbarAction(QStringLiteral("lanTransfer"), lanTransferAction);
     registerToolbarAction(QStringLiteral("embeddedTerminal"), embeddedTerminalAction);
     registerToolbarAction(QStringLiteral("quit"), quitAction);
     registerToolbarAction(QStringLiteral("newWindow"), newWindowAction);
@@ -6503,6 +6518,77 @@ void MainWindow::createActions()
         {QStringLiteral("diskAnalyzer"), diskAnalyzerAction},
         {QStringLiteral("developerTools"), developerToolsAction},
         {QStringLiteral("userMenu"), userMenuAction},
+        // Extended registry: every other permanent action gets a
+        // rebindable row on the Hotkeys settings page. Defaults for
+        // actions without a baked-in shortcut live in applyHotkeys().
+        {QStringLiteral("copyMultiple"), copyMultipleAction},
+        {QStringLiteral("addToCollection"), addToCollectionAction},
+        {QStringLiteral("permanentDelete"), permanentDeleteAction},
+        {QStringLiteral("newFile"), newFileAction},
+        {QStringLiteral("openWith"), openWithAction},
+        {QStringLiteral("properties"), propertiesAction},
+        {QStringLiteral("selectMask"), selectMaskAction},
+        {QStringLiteral("selectRegex"), selectRegexAction},
+        {QStringLiteral("compareDirs"), compareAction},
+        {QStringLiteral("undo"), undoAction},
+        {QStringLiteral("redo"), redoAction},
+        {QStringLiteral("commandPalette"), commandPaletteAction},
+        {QStringLiteral("copyPath"), copyPathAction},
+        {QStringLiteral("copyNames"), copyNamesAction},
+        {QStringLiteral("copyBaseNames"), copyBaseNamesAction},
+        {QStringLiteral("pastePath"), pastePathAction},
+        {QStringLiteral("copyFiles"), copyFilesAction},
+        {QStringLiteral("cutFiles"), cutFilesAction},
+        {QStringLiteral("pasteFiles"), pasteFilesAction},
+        {QStringLiteral("shortcut"), shortcutAction},
+        {QStringLiteral("attributes"), attributesAction},
+        {QStringLiteral("runas"), runAsAdminAction},
+        {QStringLiteral("embeddedTerminal"), embeddedTerminalAction},
+        {QStringLiteral("gitBash"), gitBashAction},
+        {QStringLiteral("convertImages"), convertImagesAction},
+        {QStringLiteral("lanTransfer"), lanTransferAction},
+        {QStringLiteral("newWindow"), newWindowAction},
+        {QStringLiteral("settings"), settingsAction},
+        {QStringLiteral("address"), addressAction},
+        {QStringLiteral("focusCommandLine"), focusCommandLineAction},
+        {QStringLiteral("orientation"), orientationAction},
+        {QStringLiteral("fourPanes"), m_fourPanesAction},
+        {QStringLiteral("createArchive"), createArchiveAction},
+        {QStringLiteral("testArchive"), testArchiveAction},
+        {QStringLiteral("archiveProperties"), archivePropertiesAction},
+        {QStringLiteral("replaceInArchive"), replaceInArchiveAction},
+        {QStringLiteral("addFilesToArchive"), addFilesToArchiveAction},
+        {QStringLiteral("deleteFromArchive"), deleteFromArchiveAction},
+        {QStringLiteral("renameInArchive"), renameInArchiveAction},
+        {QStringLiteral("export"), exportAction},
+        {QStringLiteral("diskTools"), diskToolsAction},
+        {QStringLiteral("folderIntelligence"), folderIntelligenceAction},
+        {QStringLiteral("sync"), syncAction},
+        {QStringLiteral("gitHistory"), gitHistoryAction},
+        {QStringLiteral("gitPull"), gitPullAction},
+        {QStringLiteral("gitPush"), gitPushAction},
+        {QStringLiteral("perfMonitor"), perfMonitorAction},
+        {QStringLiteral("treeExport"), treeExportAction},
+        {QStringLiteral("createSymlink"), createSymlinkAction},
+        {QStringLiteral("createJunction"), createJunctionAction},
+        {QStringLiteral("createHardLink"), createHardLinkAction},
+        {QStringLiteral("locking"), lockingAction},
+        {QStringLiteral("compareFiles"), compareFilesAction},
+        {QStringLiteral("history"), historyAction},
+        {QStringLiteral("wipe"), wipeAction},
+        {QStringLiteral("split"), splitAction},
+        {QStringLiteral("combine"), combineAction},
+        {QStringLiteral("streams"), streamsAction},
+        {QStringLiteral("profiles"), profilesAction},
+        {QStringLiteral("about"), aboutAction},
+        {QStringLiteral("keyboardShortcuts"), keyboardShortcutsAction},
+        {QStringLiteral("indexFiles"), indexFilesAction},
+        {QStringLiteral("folderSizes"), folderSizesAction},
+        {QStringLiteral("saveWorkspace"), saveWorkspaceAction},
+        {QStringLiteral("operationsDock"),
+         m_operationsDock != nullptr ? m_operationsDock->toggleViewAction() : nullptr},
+        {QStringLiteral("stagingDock"),
+         m_stagingDock != nullptr ? m_stagingDock->toggleViewAction() : nullptr},
     };
     applyHotkeys();
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
@@ -6591,34 +6677,38 @@ void MainWindow::createActions()
 
 void MainWindow::showKeyboardShortcuts()
 {
-    // Data-driven list of the default bindings actually defined in code
-    // (MainWindow actions, PanelWidget/PanelTabs shortcuts, and the
-    // viewer-local Ctrl+S). A few bindings can be remapped in Settings.
-    const QList<std::pair<QString, QString>> shortcuts = {
-        {QStringLiteral("F3"), tr("View selected file")},
-        {QStringLiteral("F5"), tr("Copy to other panel")},
-        {QStringLiteral("F6"), tr("Move to other panel")},
-        {QStringLiteral("F7"), tr("New folder")},
-        {QStringLiteral("F8 / Delete"), tr("Delete to Recycle Bin")},
-        {QStringLiteral("F2"), tr("Rename")},
-        {QStringLiteral("Shift+F4"), tr("New file")},
-        {QStringLiteral("F9"), tr("User menu")},
-        {QStringLiteral("Tab"), tr("Switch panel focus")},
-        {QStringLiteral("Shift+F6"), tr("Cycle panel focus (previous pane)")},
-        {QStringLiteral("Ctrl+Tab"), tr("Next tab in panel")},
-        {QStringLiteral("Ctrl+1..9"), tr("Select tab 1-9 in panel")},
-        {QStringLiteral("Ctrl+T"), tr("New tab")},
-        {QStringLiteral("Ctrl+W"), tr("Close tab")},
-        {QStringLiteral("Ctrl+Q"), tr("Toggle viewer (quick view)")},
-        {QStringLiteral("Ctrl+B"), tr("Flat view")},
-        {QStringLiteral("Ctrl+Shift+T"), tr("Directory tree")},
-        {QStringLiteral("Space"), tr("Preview current item in panel view")},
-        {QStringLiteral("Alt+D / Ctrl+L"), tr("Focus address bar")},
-        {QStringLiteral("Ctrl+K"), tr("Focus command line")},
-        {QStringLiteral("Ctrl+`"), tr("Toggle embedded terminal")},
-        {QStringLiteral("Ctrl+Alt+T"), tr("Open terminal here")},
-        {QStringLiteral("Ctrl+S"), tr("Save (in viewer/editor only)")},
-    };
+    // Generated from the live hotkey registry (so the list can never
+    // drift from the actual bindings), plus the fixed QShortcut-only
+    // panel/tab/viewer bindings that have no QAction.
+    QList<std::pair<QString, QString>> shortcuts;
+    for (auto it = m_hotkeyActions.constBegin(); it != m_hotkeyActions.constEnd(); ++it)
+    {
+        if (it.value() == nullptr || it.value()->shortcuts().isEmpty())
+        {
+            continue;
+        }
+        QStringList parts;
+        for (const QKeySequence& sequence : it.value()->shortcuts())
+        {
+            parts.append(sequence.toString(QKeySequence::NativeText));
+        }
+        QString label = it.value()->text();
+        label.replace(QStringLiteral("&&"), QChar(u'\x01'));
+        label.remove(QLatin1Char('&'));
+        label.replace(QChar(u'\x01'), QLatin1Char('&'));
+        shortcuts.append({parts.join(QStringLiteral(", ")), label});
+    }
+    std::sort(shortcuts.begin(), shortcuts.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    shortcuts.append({QStringLiteral("Tab"), tr("Switch panel focus")});
+    shortcuts.append({QStringLiteral("Shift+F6"), tr("Cycle panel focus (previous pane)")});
+    shortcuts.append({QStringLiteral("Ctrl+Tab"), tr("Next tab in panel")});
+    shortcuts.append({QStringLiteral("Ctrl+1..9"), tr("Select tab 1-9 in panel")});
+    shortcuts.append({QStringLiteral("Ctrl+Shift+T"), tr("Directory tree")});
+    shortcuts.append({QStringLiteral("Ctrl+F"), tr("Quick filter in panel")});
+    shortcuts.append({QStringLiteral("Ctrl+D"), tr("Add bookmark")});
+    shortcuts.append({QStringLiteral("Space"), tr("Preview current item in panel view")});
+    shortcuts.append({QStringLiteral("Backspace"), tr("Up one level (in panels)")});
+    shortcuts.append({QStringLiteral("Ctrl+S"), tr("Save (in viewer/editor only)")});
 
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Keyboard Shortcuts"));
@@ -6655,13 +6745,71 @@ void MainWindow::showKeyboardShortcuts()
 
 void MainWindow::applyHotkeys()
 {
+    // Defaults for actions that were created without a baked-in shortcut
+    // (see docs/HOTKEYS-FC-AUDIT.md §3; collision-checked against every
+    // existing binding). A stored shortcuts/<id> value always wins.
+    static const QHash<QString, QKeySequence> kDefaultHotkeys = {
+        {QStringLiteral("copyMultiple"), QKeySequence(QStringLiteral("Ctrl+Alt+M"))},
+        {QStringLiteral("addToCollection"), QKeySequence(QStringLiteral("Ctrl+Shift+J"))},
+        {QStringLiteral("openWith"), QKeySequence(QStringLiteral("Ctrl+Shift+O"))},
+        {QStringLiteral("createArchive"), QKeySequence(QStringLiteral("Alt+A"))},
+        {QStringLiteral("testArchive"), QKeySequence(QStringLiteral("Alt+Shift+E"))},
+        {QStringLiteral("archiveProperties"), QKeySequence(QStringLiteral("Alt+Shift+P"))},
+        {QStringLiteral("replaceInArchive"), QKeySequence(QStringLiteral("Ctrl+Alt+E"))},
+        {QStringLiteral("addFilesToArchive"), QKeySequence(QStringLiteral("Alt+Shift+A"))},
+        {QStringLiteral("deleteFromArchive"), QKeySequence(QStringLiteral("Alt+Shift+D"))},
+        {QStringLiteral("renameInArchive"), QKeySequence(QStringLiteral("Ctrl+Alt+R"))},
+        {QStringLiteral("convertImages"), QKeySequence(QStringLiteral("Ctrl+Shift+I"))},
+        {QStringLiteral("lanTransfer"), QKeySequence(QStringLiteral("Ctrl+Alt+L"))},
+        {QStringLiteral("export"), QKeySequence(QStringLiteral("Ctrl+Shift+E"))},
+        {QStringLiteral("diskAnalyzer"), QKeySequence(QStringLiteral("Ctrl+Shift+G"))},
+        {QStringLiteral("diskTools"), QKeySequence(QStringLiteral("Ctrl+Shift+K"))},
+        {QStringLiteral("folderIntelligence"), QKeySequence(QStringLiteral("Alt+Shift+I"))},
+        {QStringLiteral("sync"), QKeySequence(QStringLiteral("Alt+Shift+Y"))},
+        {QStringLiteral("gitHistory"), QKeySequence(QStringLiteral("Alt+Shift+H"))},
+        {QStringLiteral("gitPull"), QKeySequence(QStringLiteral("Alt+Shift+U"))},
+        {QStringLiteral("gitPush"), QKeySequence(QStringLiteral("Ctrl+Alt+U"))},
+        {QStringLiteral("perfMonitor"), QKeySequence(QStringLiteral("Alt+Shift+F"))},
+        {QStringLiteral("treeExport"), QKeySequence(QStringLiteral("Alt+Shift+T"))},
+        {QStringLiteral("createSymlink"), QKeySequence(QStringLiteral("Alt+Shift+L"))},
+        {QStringLiteral("createJunction"), QKeySequence(QStringLiteral("Alt+Shift+J"))},
+        {QStringLiteral("createHardLink"), QKeySequence(QStringLiteral("Ctrl+Alt+H"))},
+        {QStringLiteral("locking"), QKeySequence(QStringLiteral("Alt+Shift+K"))},
+        {QStringLiteral("compareFiles"), QKeySequence(QStringLiteral("Ctrl+Alt+F"))},
+        {QStringLiteral("history"), QKeySequence(QStringLiteral("Ctrl+Shift+Y"))},
+        {QStringLiteral("wipe"), QKeySequence(QStringLiteral("Ctrl+Shift+W"))},
+        {QStringLiteral("split"), QKeySequence(QStringLiteral("Alt+Shift+S"))},
+        {QStringLiteral("combine"), QKeySequence(QStringLiteral("Alt+Shift+B"))},
+        {QStringLiteral("streams"), QKeySequence(QStringLiteral("Ctrl+Alt+S"))},
+        {QStringLiteral("copyBaseNames"), QKeySequence(QStringLiteral("Ctrl+Alt+B"))},
+        {QStringLiteral("pastePath"), QKeySequence(QStringLiteral("Ctrl+Alt+V"))},
+        {QStringLiteral("shortcut"), QKeySequence(QStringLiteral("Ctrl+Shift+S"))},
+        {QStringLiteral("profiles"), QKeySequence(QStringLiteral("Alt+Shift+R"))},
+        {QStringLiteral("about"), QKeySequence(QStringLiteral("Ctrl+Alt+A"))},
+        {QStringLiteral("keyboardShortcuts"), QKeySequence(Qt::Key_F1)},
+        {QStringLiteral("indexFiles"), QKeySequence(QStringLiteral("Ctrl+Alt+I"))},
+        {QStringLiteral("folderSizes"), QKeySequence(QStringLiteral("Alt+Shift+G"))},
+        {QStringLiteral("saveWorkspace"), QKeySequence(QStringLiteral("Alt+Shift+W"))},
+        {QStringLiteral("gitBash"), QKeySequence(QStringLiteral("Ctrl+Shift+B"))},
+        {QStringLiteral("operationsDock"), QKeySequence(QStringLiteral("Alt+Shift+O"))},
+        {QStringLiteral("stagingDock"), QKeySequence(QStringLiteral("Ctrl+Alt+J"))},
+    };
     for (auto it = m_hotkeyActions.constBegin(); it != m_hotkeyActions.constEnd(); ++it)
     {
+        if (it.value() == nullptr)
+        {
+            continue;
+        }
         const QVariant stored =
             Settings::instance().value(QStringLiteral("shortcuts/%1").arg(it.key()));
         if (!stored.isValid())
         {
-            continue; // keep the built-in default from createActions()
+            const auto defaultIt = kDefaultHotkeys.constFind(it.key());
+            if (defaultIt != kDefaultHotkeys.constEnd())
+            {
+                it.value()->setShortcut(defaultIt.value());
+            }
+            continue; // otherwise keep the built-in default from createActions()
         }
         if (it.key() == QStringLiteral("delete"))
         {

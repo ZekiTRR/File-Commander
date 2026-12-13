@@ -1,0 +1,7 @@
+[plugininstall]
+description=Updated unrar.dll 6.24, closing critical security issue (32-bit+64-bit+32-bit compiled for Windows 9x)              Note: If installation fails, close and re-open Total Commander, then try again.
+descriptiondeu=Aktualisierte unrar.dll 6.24, schließt kritische Sicherheitslücke (32-Bit+64-Bit+32-Bit kompiliert für Windows 9x)              Hinweis: Wenn die Installation fehlschlägt, schließen Sie Total Commander und öffnen Sie ihn erneut, und versuchen Sie es nochmals.
+type=prg
+defaultdir=
+file=unrar.dll
+version=6.24

@@ -11,6 +11,7 @@
 #include "fcui/VfsCredentialsDialog.h"
 #include "fcwin/IconLibrary.h"
 #include "fcwin/MasterPasswordStore.h"
+#include "fcwin/PluginSdk.h"
 
 #include <QCheckBox>
 #include <QColor>
@@ -87,9 +88,77 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"invertSelection", "Invert Selection", "Ctrl+I"},
     {"multiRename", "Multi Rename...", "Ctrl+M"},
     {"hashDialog", "Calculate Hashes...", "Ctrl+Shift+H"},
-    {"diskAnalyzer", "Disk Analyzer...", ""},
+    {"diskAnalyzer", "Disk Analyzer...", "Ctrl+Shift+G"},
     {"developerTools", "Developer Tools...", "Ctrl+F3"},
     {"userMenu", "User Menu...", "F9"},
+    // Extended registry (docs/HOTKEYS-FC-AUDIT.md): previously baked-in
+    // bindings plus defaults for actions that had none.
+    {"permanentDelete", "Delete Permanently", "Shift+Delete"},
+    {"newFile", "New File", "Shift+F4"},
+    {"properties", "Properties", "Alt+Return"},
+    {"selectMask", "Select by Mask...", "Ctrl+Shift+M"},
+    {"selectRegex", "Select by Regular Expression...", "Ctrl+Shift+R"},
+    {"compareDirs", "Compare Directories...", "Ctrl+Shift+C"},
+    {"undo", "Undo Last Operation", "Ctrl+Z"},
+    {"redo", "Redo Last Operation", "Ctrl+Y"},
+    {"commandPalette", "Command Palette...", "Ctrl+Shift+P"},
+    {"copyPath", "Copy Path", "Ctrl+Alt+C"},
+    {"copyNames", "Copy Names", "Ctrl+Alt+N"},
+    {"copyFiles", "Copy Files to Clipboard", "Ctrl+C"},
+    {"cutFiles", "Cut Files to Clipboard", "Ctrl+X"},
+    {"pasteFiles", "Paste Files from Clipboard", "Ctrl+V"},
+    {"attributes", "Change Attributes...", "Ctrl+Shift+A"},
+    {"runas", "Run as Administrator", "Ctrl+Shift+Return"},
+    {"embeddedTerminal", "Toggle Embedded Terminal", "Ctrl+`"},
+    {"newWindow", "New Window", "Ctrl+N"},
+    {"settings", "Settings...", "Ctrl+,"},
+    {"address", "Focus Address Bar", "Ctrl+L"},
+    {"focusCommandLine", "Focus Command Line", "Ctrl+K"},
+    {"orientation", "Toggle Panel Arrangement", "Ctrl+Shift+L"},
+    {"fourPanes", "Four Panels", "Ctrl+Shift+Q"},
+    {"copyMultiple", "Copy to Multiple Targets...", "Ctrl+Alt+M"},
+    {"addToCollection", "Add Selected to Collection...", "Ctrl+Shift+J"},
+    {"openWith", "Open With...", "Ctrl+Shift+O"},
+    {"createArchive", "Create Archive from Selected...", "Alt+A"},
+    {"testArchive", "Test Archive", "Alt+Shift+E"},
+    {"archiveProperties", "Archive Properties...", "Alt+Shift+P"},
+    {"replaceInArchive", "Replace in Archive...", "Ctrl+Alt+E"},
+    {"addFilesToArchive", "Add Files to Archive...", "Alt+Shift+A"},
+    {"deleteFromArchive", "Delete from Archive", "Alt+Shift+D"},
+    {"renameInArchive", "Rename in Archive", "Ctrl+Alt+R"},
+    {"convertImages", "Convert Images...", "Ctrl+Shift+I"},
+    {"lanTransfer", "Send via LAN...", "Ctrl+Alt+L"},
+    {"export", "Export Listing...", "Ctrl+Shift+E"},
+    {"diskTools", "Disk Tools...", "Ctrl+Shift+K"},
+    {"folderIntelligence", "Folder Intelligence...", "Alt+Shift+I"},
+    {"sync", "Synchronize Directories...", "Alt+Shift+Y"},
+    {"gitHistory", "Git History...", "Alt+Shift+H"},
+    {"gitPull", "Git Pull", "Alt+Shift+U"},
+    {"gitPush", "Git Push", "Ctrl+Alt+U"},
+    {"perfMonitor", "Performance Monitor...", "Alt+Shift+F"},
+    {"treeExport", "Export Directory Tree...", "Alt+Shift+T"},
+    {"createSymlink", "Create Symbolic Link...", "Alt+Shift+L"},
+    {"createJunction", "Create Junction...", "Alt+Shift+J"},
+    {"createHardLink", "Create Hard Link...", "Ctrl+Alt+H"},
+    {"locking", "Show Locking Processes...", "Alt+Shift+K"},
+    {"compareFiles", "Compare Files...", "Ctrl+Alt+F"},
+    {"history", "Operation History...", "Ctrl+Shift+Y"},
+    {"wipe", "Wipe...", "Ctrl+Shift+W"},
+    {"split", "Split File...", "Alt+Shift+S"},
+    {"combine", "Combine Parts", "Alt+Shift+B"},
+    {"streams", "Data Streams...", "Ctrl+Alt+S"},
+    {"copyBaseNames", "Copy Names Without Extension", "Ctrl+Alt+B"},
+    {"pastePath", "Paste Path from Clipboard", "Ctrl+Alt+V"},
+    {"shortcut", "Create Shortcut...", "Ctrl+Shift+S"},
+    {"profiles", "Profiles...", "Alt+Shift+R"},
+    {"about", "About FileCommander", "Ctrl+Alt+A"},
+    {"keyboardShortcuts", "Keyboard Shortcuts", "F1"},
+    {"indexFiles", "Index Files", "Ctrl+Alt+I"},
+    {"folderSizes", "Calculate Folder Sizes", "Alt+Shift+G"},
+    {"saveWorkspace", "Save Workspace...", "Alt+Shift+W"},
+    {"gitBash", "Open Git Bash Here", "Ctrl+Shift+B"},
+    {"operationsDock", "Toggle Operations Panel", "Alt+Shift+O"},
+    {"stagingDock", "Toggle Staging Panel", "Ctrl+Alt+J"},
 };
 
 void setComboBoxData(QComboBox* combo, const QVariant& data)
@@ -164,6 +233,10 @@ bool sameFilePath(const QString& lhs, const QString& rhs)
 SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 {
     setWindowTitle(tr("Settings"));
+    // Freely resizable to any size (within a sane minimum); the chosen
+    // geometry is restored on the next open (see done()).
+    setMinimumSize(560, 420);
+    setMaximumSize(QSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX));
 
     m_themeCombo = new QComboBox(this);
     m_themeCombo->addItem(tr("System"), QStringLiteral("system"));
@@ -621,6 +694,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     // including per-button custom icons from packs or own image files.
     m_settingsToolbarList = new QListWidget(this);
     m_settingsButtonList = new QListWidget(this);
+    m_settingsButtonList->setIconSize(QSize(32, 32)); // taller rows: easier to configure
     m_settingsButtonList->setDragDropMode(QAbstractItemView::InternalMove);
     m_settingsButtonList->setDefaultDropAction(Qt::MoveAction);
     connect(m_settingsButtonList->model(), &QAbstractItemModel::rowsMoved, this,
@@ -1345,21 +1419,90 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_vaultConfirmEdit->setAccessibleName(tr("Confirm master password"));
     m_vaultStatusLabel->setAccessibleName(tr("Vault status"));
 
+    // Plugins page: WDX/WLX hosts are loaded live through the shared
+    // PluginManager (enable/disable applies immediately, persisted in
+    // the exe-local INI); WCX/WFX entries are probe-only (no runtime
+    // host yet) and are shown with their probe result.
+    m_pluginKindCombo = new QComboBox(this);
+    for (const auto kind :
+         {win::PluginKind::Wdx, win::PluginKind::Wlx, win::PluginKind::Wcx, win::PluginKind::Wfx})
+    {
+        m_pluginKindCombo->addItem(win::pluginKindName(kind), static_cast<int>(kind));
+    }
+    m_pluginList = new QListWidget(this);
+    m_addPluginButton = new QPushButton(tr("Add..."), this);
+    m_removePluginButton = new QPushButton(tr("Remove"), this);
+    m_togglePluginButton = new QPushButton(tr("Enable/Disable"), this);
+    m_pluginInfoLabel = new QLabel(this);
+    m_pluginInfoLabel->setWordWrap(true);
+    m_pluginInfoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto* pluginButtonsRow = new QHBoxLayout();
+    pluginButtonsRow->addWidget(m_addPluginButton);
+    pluginButtonsRow->addWidget(m_removePluginButton);
+    pluginButtonsRow->addWidget(m_togglePluginButton);
+    pluginButtonsRow->addStretch(1);
+    auto* pluginKindRow = new QHBoxLayout();
+    pluginKindRow->addWidget(new QLabel(tr("Type:"), this));
+    pluginKindRow->addWidget(m_pluginKindCombo);
+    pluginKindRow->addStretch(1);
+    auto* pluginsPage = new QWidget(this);
+    auto* pluginsLayout = new QVBoxLayout(pluginsPage);
+    pluginsLayout->addLayout(pluginKindRow);
+    pluginsLayout->addWidget(m_pluginList, 1);
+    pluginsLayout->addLayout(pluginButtonsRow);
+    pluginsLayout->addWidget(new QLabel(
+        tr("WDX content and WLX viewer plugins are loaded at runtime (x64 only). "
+           "WCX packers and WFX filesystems are probe-only for now."),
+        this));
+    pluginsLayout->addWidget(m_pluginInfoLabel);
+    connect(m_pluginKindCombo, &QComboBox::currentIndexChanged, this, [this](int) { refreshPluginList(); });
+    connect(m_pluginList, &QListWidget::currentRowChanged, this, [this](int) { updatePluginInfo(); });
+    connect(m_addPluginButton, &QPushButton::clicked, this, [this] { addPluginFromFile(); });
+    connect(m_removePluginButton, &QPushButton::clicked, this, [this] { removeSelectedPlugin(); });
+    connect(m_togglePluginButton, &QPushButton::clicked, this, [this] { toggleSelectedPlugin(); });
+    m_pluginList->setAccessibleName(tr("Plugins"));
+    m_pluginKindCombo->setAccessibleName(tr("Plugin type"));
+    m_addPluginButton->setAccessibleName(tr("Add plugin"));
+    m_removePluginButton->setAccessibleName(tr("Remove plugin"));
+    m_togglePluginButton->setAccessibleName(tr("Enable or disable plugin"));
+
     auto* tabs = new QTabWidget(this);
     tabs->setAccessibleName(tr("Settings pages"));
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(panelsPage, tr("Panels"));
     tabs->addTab(placesPage, tr("Places"));
-    tabs->addTab(toolbarsPage, tr("Toolbars & Icons"));
+    tabs->addTab(toolbarsPage, tr("Toolbars && Icons"));
     tabs->addTab(contextMenuPage, tr("Context Menu"));
     tabs->addTab(searchPage, tr("Search"));
     tabs->addTab(previewPage, tr("Preview"));
     tabs->addTab(operationsPage, tr("Operations"));
     tabs->addTab(hotkeysPage, tr("Hotkeys"));
+    tabs->addTab(pluginsPage, tr("Plugins"));
     tabs->addTab(configPage, tr("Config"));
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        // Reject duplicate shortcut assignments instead of silently
+        // leaving one of the actions unreachable.
+        QHash<QString, QString> seenShortcuts;
+        for (const ShortcutRow& row : m_shortcutRows)
+        {
+            if (row.edit == nullptr || row.edit->keySequence().isEmpty())
+            {
+                continue;
+            }
+            const QString sequence = row.edit->keySequence().toString();
+            const auto existing = seenShortcuts.constFind(sequence);
+            if (existing != seenShortcuts.constEnd())
+            {
+                QMessageBox::warning(this, tr("Keyboard shortcuts"),
+                                     tr("Shortcut %1 is assigned to both \"%2\" and \"%3\". "
+                                        "Clear one of them before applying.")
+                                         .arg(sequence, existing.value(), row.label));
+                return;
+            }
+            seenShortcuts.insert(sequence, row.label);
+        }
         save();
         accept();
     });
@@ -1454,7 +1597,17 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     }
 
     load();
-    resize(880, 640);
+    refreshPluginList();
+    if (!restoreGeometry(Settings::instance().value(QStringLiteral("settingsDialog/geometry")).toByteArray()))
+    {
+        resize(880, 640);
+    }
+}
+
+void SettingsDialog::done(int result)
+{
+    Settings::instance().setValue(QStringLiteral("settingsDialog/geometry"), saveGeometry());
+    QDialog::done(result);
 }
 
 void SettingsDialog::setActionIconTargets(const QList<QPair<QString, QString>>& targets)
@@ -2059,6 +2212,168 @@ void SettingsDialog::refreshVaultUi()
     m_vaultHintLabel->setVisible(exists);
 }
 
+namespace {
+win::PluginKind pluginKindOf(const QListWidgetItem* item)
+{
+    return item != nullptr ? static_cast<win::PluginKind>(item->data(Qt::UserRole + 1).toInt())
+                           : win::PluginKind::Wdx;
+}
+} // namespace
+
+void SettingsDialog::refreshPluginList()
+{
+    if (m_pluginList == nullptr || m_pluginKindCombo == nullptr)
+    {
+        return;
+    }
+    const auto kind = static_cast<win::PluginKind>(m_pluginKindCombo->currentData().toInt());
+    QString previousPath;
+    if (const QListWidgetItem* current = m_pluginList->currentItem(); current != nullptr)
+    {
+        previousPath = current->data(Qt::UserRole).toString();
+    }
+    m_pluginList->clear();
+    win::PluginManager& manager = win::sharedPluginManager();
+    for (const win::PluginEntry& entry : manager.configuredPlugins(kind, true))
+    {
+        QString text = QStringLiteral("%1 (%2)").arg(entry.name, win::pluginKindName(entry.kind));
+        text += entry.enabled ? tr(" — enabled") : tr(" — disabled");
+        if (entry.loaded)
+        {
+            text += tr(" (loaded)");
+        }
+        if (!entry.error.isEmpty())
+        {
+            text += QStringLiteral(" — ") + entry.error;
+        }
+        auto* item = new QListWidgetItem(text, m_pluginList);
+        item->setData(Qt::UserRole, entry.dllPath);
+        item->setData(Qt::UserRole + 1, static_cast<int>(entry.kind));
+        item->setData(Qt::UserRole + 2, entry.enabled);
+        if (!previousPath.isEmpty() && entry.dllPath == previousPath)
+        {
+            m_pluginList->setCurrentItem(item);
+        }
+    }
+    updatePluginInfo();
+}
+
+void SettingsDialog::updatePluginInfo()
+{
+    if (m_pluginList == nullptr || m_pluginInfoLabel == nullptr)
+    {
+        return;
+    }
+    const QListWidgetItem* item = m_pluginList->currentItem();
+    const bool hasSelection = item != nullptr;
+    m_removePluginButton->setEnabled(hasSelection);
+    m_togglePluginButton->setEnabled(hasSelection);
+    if (!hasSelection)
+    {
+        m_pluginInfoLabel->setText(tr("No plugin selected."));
+        m_togglePluginButton->setText(tr("Enable/Disable"));
+        return;
+    }
+    const QString dllPath = item->data(Qt::UserRole).toString();
+    const auto kind = pluginKindOf(item);
+    const bool enabled = item->data(Qt::UserRole + 2).toBool();
+    m_togglePluginButton->setText(enabled ? tr("Disable") : tr("Enable"));
+    const win::PluginProbeResult probe = win::probePlugin(dllPath, kind);
+    QStringList lines;
+    lines.append(tr("Path: %1").arg(QDir::toNativeSeparators(dllPath)));
+    lines.append(enabled ? tr("State: enabled") : tr("State: disabled"));
+    if (probe.pe.isPe)
+    {
+        lines.append(tr("Machine: %1%2")
+                         .arg(probe.pe.machineName,
+                              probe.pe.is64Bit ? tr(" (64-bit)") : tr(" (32-bit)")));
+    }
+    if (!probe.pe.error.isEmpty())
+    {
+        lines.append(tr("PE: %1").arg(probe.pe.error));
+    }
+    if (!probe.error.isEmpty())
+    {
+        lines.append(tr("Probe: %1").arg(probe.error));
+    }
+    else if (!probe.missingExports.isEmpty())
+    {
+        lines.append(tr("Missing exports: %1").arg(probe.missingExports.join(QStringLiteral(", "))));
+    }
+    else if (probe.hasRequiredExports)
+    {
+        lines.append(tr("Required exports: present"));
+    }
+    m_pluginInfoLabel->setText(lines.join(u'\n'));
+}
+
+void SettingsDialog::addPluginFromFile()
+{
+    if (m_pluginKindCombo == nullptr)
+    {
+        return;
+    }
+    const auto kind = static_cast<win::PluginKind>(m_pluginKindCombo->currentData().toInt());
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Add %1 plugin").arg(win::pluginKindName(kind)), QString{}, tr("Plugin DLL (*.dll)"));
+    if (path.isEmpty())
+    {
+        return;
+    }
+    win::PluginManager& manager = win::sharedPluginManager();
+    manager.addPluginPath(kind, path, true);
+    QString error;
+    if (!manager.setPluginEnabledAndApply(kind, path, true, &error))
+    {
+        QMessageBox::warning(this, tr("Plugins"),
+                             tr("Plugin added but could not be loaded:\n%1").arg(error));
+    }
+    refreshPluginList();
+    for (int row = 0; row < m_pluginList->count(); ++row)
+    {
+        if (m_pluginList->item(row)->data(Qt::UserRole).toString() == path)
+        {
+            m_pluginList->setCurrentRow(row);
+            break;
+        }
+    }
+}
+
+void SettingsDialog::removeSelectedPlugin()
+{
+    const QListWidgetItem* item = m_pluginList != nullptr ? m_pluginList->currentItem() : nullptr;
+    if (item == nullptr)
+    {
+        return;
+    }
+    const QString dllPath = item->data(Qt::UserRole).toString();
+    if (QMessageBox::question(this, tr("Remove plugin"),
+                              tr("Remove plugin from the list?\n%1").arg(QDir::toNativeSeparators(dllPath)))
+        != QMessageBox::Yes)
+    {
+        return;
+    }
+    win::sharedPluginManager().removePluginPath(pluginKindOf(item), dllPath);
+    refreshPluginList();
+}
+
+void SettingsDialog::toggleSelectedPlugin()
+{
+    const QListWidgetItem* item = m_pluginList != nullptr ? m_pluginList->currentItem() : nullptr;
+    if (item == nullptr)
+    {
+        return;
+    }
+    const QString dllPath = item->data(Qt::UserRole).toString();
+    const bool enable = !item->data(Qt::UserRole + 2).toBool();
+    QString error;
+    if (!win::sharedPluginManager().setPluginEnabledAndApply(pluginKindOf(item), dllPath, enable, &error))
+    {
+        QMessageBox::warning(this, tr("Plugins"), error);
+    }
+    refreshPluginList();
+}
+
 void SettingsDialog::previewSetValue(const QString& key, const QVariant& value)
 {
     if (!m_previewEnabled || m_configImported)
@@ -2279,6 +2594,7 @@ void SettingsDialog::refreshSettingsButtonList()
         {
             const ToolbarButtonDef& def = buttons.at(buttonIndex);
             auto* item = new QListWidgetItem(settingsButtonText(def), m_settingsButtonList);
+            item->setSizeHint(QSize(0, 48)); // ~2x default row height for easier editing
             item->setData(Qt::UserRole, buttonIndex);
             QIcon icon;
             if (!def.iconPath.isEmpty())
