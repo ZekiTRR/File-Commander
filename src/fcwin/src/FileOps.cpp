@@ -3,6 +3,7 @@
 #include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
 
+#include <QByteArray>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -25,6 +27,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlobj_core.h>
+#include <shobjidl_core.h>
 #include <shobjidl.h>
 
 namespace fc::win {
@@ -110,6 +113,19 @@ DWORD CALLBACK moveProgressRoutine(LARGE_INTEGER totalFileSize,
     return (*moveContext->progress)(transferred, total) ? PROGRESS_CONTINUE : PROGRESS_CANCEL;
 }
 
+// Clears only the read-only bit (hidden/system/etc. are preserved).
+// Returns false when the entry is not read-only or clearing failed; callers
+// treat that as "nothing changed" and surface the original removal error.
+bool clearReadOnlyAttribute(const QString& win32Path, DWORD attributes)
+{
+    if ((attributes & FILE_ATTRIBUTE_READONLY) == 0)
+    {
+        return false;
+    }
+    return SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()),
+                              attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY)) != 0;
+}
+
 std::expected<void, FileOpError> deleteRecursive(const QString& path, const ProgressFunction& progress, std::uint64_t& deleted)
 {
     const QString win32Path = toWin32Path(path);
@@ -120,7 +136,10 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
     }
 
     // Reparse points (junctions/symlinks): remove the link itself only,
-    // never recurse through it into the target tree.
+    // never recurse through it into the target tree. The link entry is
+    // removed regardless of the target's own attributes, and clearing
+    // attributes through a reparse point could hit the target instead, so
+    // there is deliberately no read-only retry on this branch.
     if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     {
         const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -151,18 +170,15 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
         if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
         {
             const DWORD error = GetLastError();
-            if (error == ERROR_ACCESS_DENIED)
+            if (error == ERROR_ACCESS_DENIED && clearReadOnlyAttribute(win32Path, attributes)
+                && DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0)
             {
-                SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), FILE_ATTRIBUTE_NORMAL);
-                if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0)
+                deleted += size;
+                if (!progress(deleted, 0))
                 {
-                    deleted += size;
-                    if (!progress(deleted, 0))
-                    {
-                        return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
-                    }
-                    return {};
+                    return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
                 }
+                return {};
             }
             return std::unexpected(makeFileOpError(static_cast<long>(error), path));
         }
@@ -174,12 +190,17 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
         return {};
     }
 
+    // Read-only directory: entries cannot be removed from inside it, so
+    // clear the bit up front (best effort; removal below reports failures).
+    (void)clearReadOnlyAttribute(win32Path, attributes);
+
     {
         const QString pattern = win32Path + QStringLiteral("\\*");
         WIN32_FIND_DATAW data{};
         HANDLE handle = FindFirstFileW(reinterpret_cast<LPCWSTR>(pattern.utf16()), &data);
         if (handle != INVALID_HANDLE_VALUE)
         {
+            DWORD enumError = ERROR_SUCCESS;
             do
             {
                 if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
@@ -193,13 +214,48 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
                     return result;
                 }
             } while (FindNextFileW(handle, &data) != 0);
+            enumError = GetLastError();
             FindClose(handle);
+            if (enumError != ERROR_NO_MORE_FILES)
+            {
+                return std::unexpected(makeFileOpError(static_cast<long>(enumError), path));
+            }
+        }
+        else
+        {
+            // An empty directory makes FindFirstFile fail with
+            // ERROR_FILE_NOT_FOUND; anything else is a real listing error
+            // and must not fall through to a misleading "not empty" from
+            // RemoveDirectoryW.
+            const DWORD firstError = GetLastError();
+            if (firstError != ERROR_FILE_NOT_FOUND)
+            {
+                return std::unexpected(makeFileOpError(static_cast<long>(firstError), path));
+            }
         }
     }
 
-    if (RemoveDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
+    const auto removeDirectory = [&win32Path]() -> DWORD {
+        if (RemoveDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0)
+        {
+            return ERROR_SUCCESS;
+        }
+        return GetLastError();
+    };
+    DWORD removeError = removeDirectory();
+    if (removeError == ERROR_ACCESS_DENIED)
     {
-        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+        // Analogous to the file branch: a read-only directory that became
+        // (or stayed) read-only gets one retry after clearing the bit.
+        const DWORD freshAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
+        if (freshAttributes != INVALID_FILE_ATTRIBUTES && clearReadOnlyAttribute(win32Path, freshAttributes))
+        {
+            removeError = removeDirectory();
+        }
+    }
+    if (removeError != ERROR_SUCCESS)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(removeError), path));
     }
     if (!progress(deleted, 0))
     {
@@ -401,6 +457,97 @@ bool comVariantToDateTime(const VARIANT& value, QDateTime& out)
     const std::int64_t millis = static_cast<std::int64_t>((value.date + 25569.0) * 86400000.0);
     out = QDateTime::fromMSecsSinceEpoch(millis);
     return out.isValid();
+}
+
+std::uint64_t readLittleEndian64(const QByteArray& data, qsizetype offset)
+{
+    std::uint64_t value = 0;
+    for (qsizetype index = 0; index < 8; ++index)
+    {
+        value |= static_cast<std::uint64_t>(static_cast<unsigned char>(data.at(offset + index))) << (index * 8);
+    }
+    return value;
+}
+
+// Parses one Recycle Bin $I* sidecar (the info file next to its $R* data
+// file). Layout, all little-endian: int64 version (1 or 2), int64 original
+// file size, FILETIME deletion time, then (v2 only) a uint32 item count,
+// then the original path as a NUL-terminated UTF-16LE string. Everything is
+// validated before use: version, header/path bounds, an even path byte
+// count, no embedded NULs, a sane absolute path. Returns true only when a
+// valid original path was extracted; `dateDeleted` is filled only then and
+// only when the caller has no deletion date yet.
+bool readRecycleBinInfoFile(const QString& infoPath, QString& originalPath, QDateTime& dateDeleted)
+{
+    constexpr qsizetype maxInfoFileBytes = 1024 * 1024;
+    constexpr qsizetype headerSizeV1 = 24;
+    constexpr qsizetype headerSizeV2 = 28;
+
+    QFile file(infoPath);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return false;
+    }
+    const qsizetype fileSize = file.size();
+    if (fileSize < headerSizeV1 || fileSize > maxInfoFileBytes)
+    {
+        return false;
+    }
+    const QByteArray data = file.readAll();
+    if (data.size() != fileSize)
+    {
+        return false;
+    }
+
+    const std::uint64_t version = readLittleEndian64(data, 0);
+    if (version != 1 && version != 2)
+    {
+        return false;
+    }
+    const qsizetype headerSize = version == 2 ? headerSizeV2 : headerSizeV1;
+    qsizetype pathBytes = data.size() - headerSize;
+    pathBytes -= pathBytes % 2;
+    if (pathBytes < 2)
+    {
+        return false;
+    }
+
+    std::vector<char16_t> units(static_cast<std::size_t>(pathBytes / 2));
+    std::memcpy(units.data(), data.constData() + headerSize, static_cast<std::size_t>(pathBytes));
+    while (!units.empty() && units.back() == 0)
+    {
+        units.pop_back();
+    }
+    if (units.empty() || units.size() > 32767)
+    {
+        return false;
+    }
+    for (const char16_t unit : units)
+    {
+        if (unit == 0)
+        {
+            return false;
+        }
+    }
+
+    const QString parsed = QDir::cleanPath(
+        QDir::fromNativeSeparators(QString::fromUtf16(units.data(), static_cast<qsizetype>(units.size()))));
+    if (parsed.isEmpty() || parsed == QStringLiteral(".") || !QFileInfo(parsed).isAbsolute())
+    {
+        return false;
+    }
+
+    originalPath = parsed;
+    if (!dateDeleted.isValid())
+    {
+        const auto ticks = static_cast<std::int64_t>(readLittleEndian64(data, 16));
+        const QDateTime deleted = fileTimeToDateTime(ticks);
+        if (deleted.isValid())
+        {
+            dateDeleted = deleted;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -664,8 +811,8 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     }
     QFile::remove(journalDisplay);
 
-    const DWORD preserveMask = ~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE
-                                 | FILE_ATTRIBUTE_TEMPORARY);
+    const DWORD preserveMask = static_cast<DWORD>(~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+                                                    | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_TEMPORARY));
     SetFileAttributesW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), sourceData.dwFileAttributes & preserveMask);
     {
         FileHandle targetHandle(CreateFileW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), FILE_WRITE_ATTRIBUTES, 0,
@@ -1005,8 +1152,12 @@ bool isTransientError(unsigned long code)
 // the original file name is the item's normal display name. This is the
 // documented shell approach (Raymond Chen, "How can I get information
 // about the items in the Recycle Bin?") and is verified by tst_fcwin on a
-// real session, so the $I* sidecar-parsing fallback is not implemented: it
-// would also be unable to produce parsing names without the shell anyway.
+// real session. The $I* sidecar is only a fallback for the original path
+// (and date) when the shell properties yield neither: it cannot produce
+// parsing names without the shell (those still come from the shell item),
+// is parsed strictly (see readRecycleBinInfoFile), and when it also fails
+// the listing returns an explicit error instead of an item whose
+// originalPath silently degrades to a bare leaf name or ".".
 std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
 {
     ComApartment com;
@@ -1157,7 +1308,8 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
 
         QString originalPath;
         const QString itemNameNative = QDir::fromNativeSeparators(itemName);
-        if (QFileInfo(itemNameNative).isAbsolute())
+        const bool nameIsAbsolute = QFileInfo(itemNameNative).isAbsolute();
+        if (nameIsAbsolute)
         {
             originalPath = itemNameNative;
         }
@@ -1176,6 +1328,40 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
             originalPath = itemName;
         }
         item.originalPath = QDir::cleanPath(QDir::fromNativeSeparators(originalPath));
+
+        // Neither the displaced-from property nor an absolute display name
+        // gave an original path: the value above is at best a bare leaf
+        // name (QDir::cleanPath("") is "."). Try the item's $I* sidecar,
+        // located next to the $R* data file behind SIGDN_FILESYSPATH;
+        // if that also fails, report an explicit error rather than
+        // inventing a path (restore would otherwise aim at a bogus place).
+        bool resolvedByInfoFile = false;
+        if (originalFolder.isEmpty() && !nameIsAbsolute && shellItem != nullptr)
+        {
+            const QString filesystemPath =
+                QDir::fromNativeSeparators(shellItemDisplayName(shellItem.Get(), SIGDN_FILESYSPATH));
+            const qsizetype slash = filesystemPath.lastIndexOf(u'/');
+            const QString leaf = slash >= 0 ? filesystemPath.mid(slash + 1) : filesystemPath;
+            const QString parentPath = slash >= 0 ? filesystemPath.left(slash) : QString{};
+            if (slash > 0 && leaf.startsWith(QStringLiteral("$R"), Qt::CaseInsensitive)
+                && parentPath.contains(QStringLiteral("$Recycle.Bin"), Qt::CaseInsensitive))
+            {
+                const QString infoPath = parentPath + u'/' + QStringLiteral("$I") + leaf.mid(2);
+                QString infoOriginalPath;
+                resolvedByInfoFile = readRecycleBinInfoFile(infoPath, infoOriginalPath, item.dateDeleted);
+                if (resolvedByInfoFile)
+                {
+                    item.originalPath = infoOriginalPath;
+                }
+            }
+        }
+        if (originalFolder.isEmpty() && !nameIsAbsolute && !resolvedByInfoFile)
+        {
+            return std::unexpected(FileOpError{
+                ERROR_INVALID_DATA,
+                (!item.parsingName.isEmpty() ? item.parsingName : itemName)
+                    + QStringLiteral(": original path unavailable for recycle bin item")});
+        }
 
         items.push_back(std::move(item));
         CoTaskMemFree(child);

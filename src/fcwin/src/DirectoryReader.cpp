@@ -3,9 +3,13 @@
 #include "fccore/PathUtils.h"
 
 #include <QDebug>
+#include <QFileInfo>
+#include <QSet>
 
 #include <array>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include <windows.h>
 
@@ -76,6 +80,39 @@ bool isDotEntry(const wchar_t* name) noexcept
     return name[1] == L'.' && name[2] == L'\0';
 }
 
+// Identity key for cycle detection when reparse points are followed: the
+// target directory's FILE_ID (volume serial + file index) obtained through
+// a handle opened without FILE_FLAG_OPEN_REPARSE_POINT, so a junction and
+// its target share one key. Falls back to the canonical path when no usable
+// FILE_ID exists (some network filesystems report a zero index). Empty when
+// neither is available; callers then simply cannot deduplicate that path.
+QString directoryIdentity(const QString& path)
+{
+    const QString win32Path = toWin32Path(path);
+    HANDLE raw = CreateFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16()),
+                             0,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr,
+                             OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS,
+                             nullptr);
+    if (raw != INVALID_HANDLE_VALUE)
+    {
+        BY_HANDLE_FILE_INFORMATION info{};
+        const BOOL ok = GetFileInformationByHandle(raw, &info);
+        CloseHandle(raw);
+        if (ok != FALSE && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0))
+        {
+            return QStringLiteral("id:%1:%2:%3")
+                .arg(info.dwVolumeSerialNumber)
+                .arg(info.nFileIndexHigh)
+                .arg(info.nFileIndexLow);
+        }
+    }
+    const QString canonical = QFileInfo(path).canonicalFilePath();
+    return canonical.isEmpty() ? QString{} : QStringLiteral("path:") + canonical.toLower();
+}
+
 } // namespace
 
 std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& directory)
@@ -132,20 +169,32 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& direc
     return std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
 }
 
-std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory,
-                                                                       const CancelToken& cancel)
+std::expected<RecursiveReadResult, WinError> readDirectoryRecursiveDetailed(const QString& directory,
+                                                                               const CancelToken& cancel,
+                                                                               const RecursiveReadOptions& options)
 {
-    // Safety bound so a pathological tree (or a junction loop through plain
-    // directories) cannot grow the snapshot without limit.
-    constexpr std::size_t maxTotalEntries = 250000;
-
     std::vector<Entry> entries;
     std::vector<char16_t> names;
     std::vector<std::pair<QString, QString>> pending; // (absolute path, relative prefix)
     pending.emplace_back(directory, QString{});
 
+    // Cycle guard, only needed when reparse points are followed: a junction
+    // back to an ancestor (or two junctions to one target) must not walk
+    // the same directory twice. The explicitly requested root is always
+    // read; its identity seeds the set.
+    QSet<QString> visited;
+    if (options.followReparsePoints)
+    {
+        const QString rootIdentity = directoryIdentity(directory);
+        if (!rootIdentity.isEmpty())
+        {
+            visited.insert(rootIdentity);
+        }
+    }
+
+    bool truncated = false;
     bool isRoot = true;
-    while (!pending.empty())
+    while (!pending.empty() && !truncated)
     {
         if (cancel.isCancelled())
         {
@@ -159,7 +208,7 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QStri
         {
             if (isRoot)
             {
-                return level;
+                return std::unexpected(level.error());
             }
             continue; // unreadable subdirectory: skip its subtree
         }
@@ -168,8 +217,9 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QStri
         const DirectorySnapshotPtr snapshot = *level;
         for (const Entry& source : snapshot->entries())
         {
-            if (entries.size() >= maxTotalEntries)
+            if (options.maxTotalEntries > 0 && entries.size() >= options.maxTotalEntries)
             {
+                truncated = true;
                 break;
             }
             const QString leaf = snapshot->name(source).toString();
@@ -181,22 +231,58 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QStri
             names.insert(names.end(), relativeName.utf16(), relativeName.utf16() + relativeName.size());
             entries.push_back(entry);
 
-            // FILE_ATTRIBUTE_REPARSE_POINT (0x400): listed but not descended
-            // into (matches the header contract; also prevents cycles).
-            if (entry.kind == EntryKind::Directory && (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            // FILE_ATTRIBUTE_REPARSE_POINT (0x400): listed but descended
+            // into only under the explicit follow policy. Without it no
+            // cycles are possible (real directories form a tree); with it
+            // the visited set drops identities already walked.
+            const bool isReparsePoint = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (entry.kind == EntryKind::Directory && (!isReparsePoint || options.followReparsePoints))
             {
-                pending.emplace_back(joinPath(currentPath, leaf), relativeName + u'/');
+                const QString childPath = joinPath(currentPath, leaf);
+                if (options.followReparsePoints)
+                {
+                    const QString identity = directoryIdentity(childPath);
+                    if (!identity.isEmpty())
+                    {
+                        if (visited.contains(identity))
+                        {
+                            continue;
+                        }
+                        visited.insert(identity);
+                    }
+                }
+                pending.emplace_back(childPath, relativeName + u'/');
             }
         }
-        if (entries.size() >= maxTotalEntries)
+        if (!truncated && options.maxTotalEntries > 0 && entries.size() >= options.maxTotalEntries
+            && !pending.empty())
         {
-            qWarning() << "readDirectoryRecursive: entry cap reached for" << directory
-                       << "- snapshot is truncated";
-            break;
+            // Cap reached exactly at a directory boundary, but unread
+            // subdirectories remain: their contents are missing.
+            truncated = true;
         }
     }
 
-    return std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
+    RecursiveReadResult result;
+    result.snapshot = std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names));
+    result.truncated = truncated;
+    return result;
+}
+
+std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(const QString& directory,
+                                                                       const CancelToken& cancel)
+{
+    auto result = readDirectoryRecursiveDetailed(directory, cancel);
+    if (!result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (result->truncated)
+    {
+        qWarning() << "readDirectoryRecursive: entry cap reached for" << directory
+                   << "- snapshot is truncated (use readDirectoryRecursiveDetailed for the flag)";
+    }
+    return result->snapshot;
 }
 
 } // namespace fc::win

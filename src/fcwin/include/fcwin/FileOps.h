@@ -47,6 +47,10 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
 std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress);
 
 // Recursively deletes a file or directory (permanent, clears read-only).
+// Reparse points (junctions/directory symlinks) are removed as links only:
+// the target tree is never entered or modified. The progress callback is
+// consulted after every removed entry; returning false aborts the walk and
+// propagates as ERROR_REQUEST_ABORTED (entries already removed stay removed).
 std::expected<void, FileOpError> deletePath(const QString& path, const ProgressFunction& progress);
 
 // Sends the paths to the Recycle Bin through IFileOperation (STA thread).
@@ -86,7 +90,11 @@ struct RecycledItem
     QDateTime dateDeleted;
 };
 
-// Lists Recycle Bin items (shell property store; see FileOps.cpp).
+// Lists Recycle Bin items (shell property store; see FileOps.cpp). When the
+// shell cannot report an item's original path, a strictly validated $I*
+// sidecar fallback is tried; if the original path still cannot be determined
+// the whole listing fails with an explicit error instead of returning an
+// item with a fabricated path.
 std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems();
 
 // Restores the given Recycle Bin items (identified by parsingName) to the

@@ -35,6 +35,7 @@ struct DirectoryChangeWatcher::Impl
     HANDLE directory = nullptr;
     HANDLE stopEvent = nullptr;
     HANDLE dataEvent = nullptr;
+    HANDLE armedEvent = nullptr; // signaled once the first async read is issued
     QThread* thread = nullptr;
     std::atomic_bool watching{false};
 
@@ -55,6 +56,7 @@ struct DirectoryChangeWatcher::Impl
             {
                 break;
             }
+            SetEvent(armedEvent);
             const DWORD waitResult = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (waitResult == WAIT_OBJECT_0)
             {
@@ -113,11 +115,13 @@ bool DirectoryChangeWatcher::startWatching(const QString& path)
     }
     HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE dataEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stopEvent == nullptr || dataEvent == nullptr)
+    HANDLE armedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (stopEvent == nullptr || dataEvent == nullptr || armedEvent == nullptr)
     {
         closeHandle(directory);
         closeHandle(stopEvent);
         closeHandle(dataEvent);
+        closeHandle(armedEvent);
         return false;
     }
 
@@ -125,9 +129,18 @@ bool DirectoryChangeWatcher::startWatching(const QString& path)
     m_impl->directory = directory;
     m_impl->stopEvent = stopEvent;
     m_impl->dataEvent = dataEvent;
+    m_impl->armedEvent = armedEvent;
     m_impl->watching.store(true, std::memory_order_relaxed);
     m_impl->thread = QThread::create([this] { m_impl->runLoop(this); });
     m_impl->thread->start();
+    // Do not return until the first ReadDirectoryChangesW is armed, so a
+    // change made immediately after startWatching() cannot be lost in the
+    // window before the worker thread issues its first read.
+    if (WaitForSingleObject(armedEvent, 5000) != WAIT_OBJECT_0)
+    {
+        stopWatching();
+        return false;
+    }
     return true;
 }
 
@@ -143,6 +156,7 @@ void DirectoryChangeWatcher::stopWatching()
     closeHandle(m_impl->directory);
     closeHandle(m_impl->stopEvent);
     closeHandle(m_impl->dataEvent);
+    closeHandle(m_impl->armedEvent);
     m_impl->path.clear();
     m_impl->watching.store(false, std::memory_order_relaxed);
 }

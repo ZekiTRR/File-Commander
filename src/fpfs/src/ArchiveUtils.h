@@ -17,9 +17,21 @@ namespace fc::detail {
 // yields an empty string when allowEmpty is set (archive root), else nullopt.
 [[nodiscard]] std::optional<QString> normalizeArchivePath(const QString& rawPath, bool allowEmpty = false);
 
-// Decodes a raw archive name: UTF-8 when valid, otherwise the local 8-bit code
-// page used by legacy ZIP/TAR tools.
+// Decodes a raw archive name using the CP437 code page: bytes 0x80-0xFF map
+// through the CP437 -> Unicode table, plain ASCII passes through unchanged.
+// This is the ZIP interpretation for names without the UTF-8 flag
+// (general-purpose bit 11); it does not depend on the system locale.
+[[nodiscard]] QString decodeCp437Name(QByteArrayView raw);
+
+// Decodes a raw archive name when the container carries no explicit UTF-8
+// flag (TAR, RAR, ISO, CAB and legacy ZIP entries): valid UTF-8 is decoded
+// as UTF-8 (TAR/Rock Ridge writers emit UTF-8), anything else falls back
+// to CP437 instead of the system locale (QString::fromLocal8Bit).
 [[nodiscard]] QString decodeArchiveName(QByteArrayView raw);
+
+// Flag-aware decoding: with the UTF-8 flag set the name is UTF-8 (as
+// before); without it the name is CP437, per the ZIP specification.
+[[nodiscard]] QString decodeArchiveName(QByteArrayView raw, bool utf8NameFlag);
 
 // Converts Unix epoch seconds to FILETIME ticks; 0 when out of range.
 [[nodiscard]] std::int64_t filetimeTicksFromUnixSeconds(std::int64_t seconds) noexcept;

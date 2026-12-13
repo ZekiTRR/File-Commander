@@ -5,7 +5,79 @@
 namespace fc {
 namespace {
 
+// Below MAX_PATH (260 including the terminator) with headroom for a
+// component appended later; used for both drive and UNC paths.
 constexpr qsizetype longPathThreshold = 248;
+
+bool startsWithCi(const QString& text, const QString& prefix)
+{
+    return text.startsWith(prefix, Qt::CaseInsensitive);
+}
+
+// The helpers below take native-separator paths.
+bool hasExtendedPrefixNative(const QString& native)
+{
+    return startsWithCi(native, QStringLiteral("\\\\?\\"));
+}
+
+bool isDevicePathNative(const QString& native)
+{
+    return native.startsWith(QStringLiteral("\\\\.\\"));
+}
+
+bool isNtPathNative(const QString& native)
+{
+    return startsWithCi(native, QStringLiteral("\\??\\"));
+}
+
+bool isUncNative(const QString& native)
+{
+    return native.startsWith(QStringLiteral("\\\\")) && !isDevicePathNative(native)
+        && !hasExtendedPrefixNative(native);
+}
+
+bool isDriveAbsoluteNative(const QString& native)
+{
+    if (native.size() < 3 || native[1] != u':')
+    {
+        return false;
+    }
+    const QChar letter = native[0];
+    const bool asciiLetter = (letter >= u'A' && letter <= u'Z') || (letter >= u'a' && letter <= u'z');
+    return asciiLetter && native[2] == u'\\';
+}
+
+bool needsExtendedPrefixNative(const QString& native)
+{
+    if (native.isEmpty() || hasExtendedPrefixNative(native) || isDevicePathNative(native)
+        || isNtPathNative(native))
+    {
+        return false;
+    }
+    if (!isDriveAbsoluteNative(native) && !isUncNative(native))
+    {
+        return false;
+    }
+    return native.size() > longPathThreshold;
+}
+
+QString toExtendedNative(const QString& native)
+{
+    if (native.isEmpty() || hasExtendedPrefixNative(native) || isDevicePathNative(native)
+        || isNtPathNative(native))
+    {
+        return native;
+    }
+    if (isUncNative(native))
+    {
+        return QStringLiteral("\\\\?\\UNC\\") + native.mid(2);
+    }
+    if (isDriveAbsoluteNative(native))
+    {
+        return QStringLiteral("\\\\?\\") + native;
+    }
+    return native;
+}
 
 } // namespace
 
@@ -18,25 +90,39 @@ std::wstring_view wideView(const QString& text) noexcept
 
 QString toWin32Path(const QString& path)
 {
-    QString native = QDir::toNativeSeparators(path);
-    if (native.startsWith(QStringLiteral("\\\\?\\")))
+    const QString native = QDir::toNativeSeparators(path);
+    if (needsExtendedPrefixNative(native))
     {
-        return native;
+        return toExtendedNative(native);
     }
+    return native;
+}
 
-    if (native.startsWith(QStringLiteral("\\\\")))
+QString toExtendedWin32Path(const QString& path)
+{
+    return toExtendedNative(QDir::toNativeSeparators(path));
+}
+
+bool needsWin32ExtendedPrefix(const QString& path)
+{
+    return needsExtendedPrefixNative(QDir::toNativeSeparators(path));
+}
+
+bool hasWin32ExtendedPrefix(const QString& path)
+{
+    return hasExtendedPrefixNative(QDir::toNativeSeparators(path));
+}
+
+QString stripWin32ExtendedPrefix(const QString& path)
+{
+    const QString native = QDir::toNativeSeparators(path);
+    if (startsWithCi(native, QStringLiteral("\\\\?\\UNC\\")))
     {
-        const QString withoutPrefix = native.mid(2);
-        if (withoutPrefix.size() + 6 > longPathThreshold)
-        {
-            return QStringLiteral("\\\\?\\UNC\\") + withoutPrefix;
-        }
-        return native;
+        return QStringLiteral("\\\\") + native.mid(8);
     }
-
-    if (native.size() > longPathThreshold)
+    if (hasExtendedPrefixNative(native))
     {
-        return QStringLiteral("\\\\?\\") + native;
+        return native.mid(4);
     }
     return native;
 }
@@ -57,7 +143,7 @@ QString joinPath(const QString& directory, const QString& name)
 
 bool isRootPath(const QString& path)
 {
-    const QString p = QDir::fromNativeSeparators(path);
+    const QString p = QDir::fromNativeSeparators(stripWin32ExtendedPrefix(path));
     if (p == QStringLiteral("/"))
     {
         return true;
@@ -85,7 +171,7 @@ bool isRootPath(const QString& path)
 
 QString rootPathOf(const QString& path)
 {
-    const QString p = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    const QString p = QDir::cleanPath(QDir::fromNativeSeparators(stripWin32ExtendedPrefix(path)));
     if (p.size() >= 2 && p[1] == u':')
     {
         return p.left(2) + u'/';
@@ -105,7 +191,7 @@ QString rootPathOf(const QString& path)
 
 QString parentDirectory(const QString& path)
 {
-    QString p = QDir::fromNativeSeparators(path);
+    QString p = QDir::fromNativeSeparators(stripWin32ExtendedPrefix(path));
     if (p.isEmpty())
     {
         return {};

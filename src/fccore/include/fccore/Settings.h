@@ -30,19 +30,20 @@ inline constexpr char previewCommand[] = "preview/command";
 
 // Application settings in INI format.
 //
-// Portable mode is used automatically when a FileCommander.ini file exists next
-// to the executable. Portable mode takes priority over configuration profiles
-// and always uses the "Default" profile stored in that file next to the
-// executable; profile.txt is ignored in portable mode.
+// File Commander is fully portable: ALL of its data -- settings, profiles
+// and mutable data files -- lives in the executable directory (or
+// subdirectories of it). Nothing is ever read from or written to
+// %APPDATA%/%LOCALAPPDATA% (no per-user standard config/data locations),
+// and there is no migration from any historical AppData-based layout:
+// the exe-local layout starts from a clean slate.
 //
-// Configuration profiles (non-portable mode only): settings live in
-// QStandardPaths::AppConfigLocation. The "Default" profile uses
-// FileCommander.ini there (backward compatible with existing installations);
-// any other profile uses FileCommander-<sanitized name>.ini. The active profile
-// is bootstrapped from profile.txt in the same directory (first line = profile
-// name; a missing or empty file selects "Default"). Switching profiles only
-// writes profile.txt: the new profile's settings are loaded on the next
-// application start, so FileCommander must be restarted to apply a change.
+// Profiles are INI files next to the executable: FileCommander.ini for the
+// "Default" profile and FileCommander-<sanitized name>.ini for any other.
+// The active profile is bootstrapped from profile.txt in the same directory
+// (first line = profile name; a missing or empty file selects "Default").
+// Switching profiles only writes profile.txt: the new profile's settings
+// are loaded on the next application start, so FileCommander must be
+// restarted to apply a change.
 class Settings final : public QObject
 {
     Q_OBJECT
@@ -59,18 +60,19 @@ public:
     [[nodiscard]] QStringList keys(const QString& group) const;
     void sync();
 
-    // Name of the currently configured profile ("Default" when nothing else is
-    // selected, and always "Default" in portable mode).
+    // Name of the currently configured profile ("Default" when profile.txt
+    // next to the executable is missing or empty).
     [[nodiscard]] QString activeProfile() const;
 
-    // "Default" plus every profile INI file found in AppConfigLocation.
+    // "Default" plus every FileCommander*.ini profile file found next to
+    // the executable.
     [[nodiscard]] QStringList availableProfiles() const;
 
     // Writes profile.txt. The change takes effect after an application
     // restart; settings already loaded in this session are not replaced.
     void setActiveProfile(const QString& name);
 
-    // AppConfigLocation/profile.txt, the small bootstrap file that stores the
+    // <exe dir>/profile.txt, the small bootstrap file that stores the
     // active profile name.
     [[nodiscard]] static QString profileBootstrapPath();
 
@@ -83,13 +85,15 @@ public:
     // becomes "Default".
     [[nodiscard]] static QString sanitizeProfileName(const QString& name);
 
-    // INI file for a profile: FileCommander.ini for "Default" and
-    // FileCommander-<sanitized name>.ini otherwise, both in AppConfigLocation.
-    // In portable mode the "Default" profile resolves to the
-    // FileCommander.ini next to the executable.
+    // INI file for a profile, always next to the executable:
+    // FileCommander.ini for "Default" and FileCommander-<sanitized name>.ini
+    // otherwise.
     [[nodiscard]] static QString profileSettingsPath(const QString& name);
 
-    // True when a FileCommander.ini exists next to the executable.
+    // Always true. File Commander is fully portable by contract (everything
+    // lives in the executable directory), so this legacy predicate no longer
+    // detects anything. It is retained for existing callers only; do not use
+    // it to gate profile selection.
     [[nodiscard]] static bool isPortableMode();
 
 signals:
@@ -101,8 +105,10 @@ private:
     std::unique_ptr<QSettings> m_settings;
     QString m_activeProfile;
     // Guards m_settings/m_activeProfile: value() is called from worker
-    // threads (e.g. RarBackend) while the GUI thread writes constantly.
-    // Recursive because changed() slots may re-enter value()/setValue().
+    // threads (e.g. RarBackend) while the GUI thread writes constantly, and
+    // QSettings itself must not be touched concurrently. The mutex is
+    // recursive, and changed() is emitted after unlocking (see setValue()),
+    // so slots may safely re-enter value()/setValue().
     mutable std::recursive_mutex m_mutex;
 };
 

@@ -5,7 +5,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSettings>
-#include <QStandardPaths>
 
 #include <algorithm>
 #include <memory>
@@ -23,11 +22,6 @@ QString configDirectory()
 {
     // Portable layout: profiles and bootstrap live next to the executable.
     return QCoreApplication::applicationDirPath();
-}
-
-QString portableSettingsPath()
-{
-    return QDir(QCoreApplication::applicationDirPath()).filePath(QLatin1String(settingsFileName));
 }
 
 // Reads the first line of profile.txt. Missing or empty bootstrap files select
@@ -50,10 +44,9 @@ QString readBootstrapProfile()
 
 QString resolvedActiveProfile()
 {
-    if (Settings::isPortableMode())
-    {
-        return QString::fromLatin1(defaultProfileName);
-    }
+    // The application is always exe-local (see isPortableMode()); that no
+    // longer forces the "Default" profile. profile.txt next to the
+    // executable selects the active profile, missing/empty means "Default".
     return readBootstrapProfile();
 }
 
@@ -148,10 +141,13 @@ QString Settings::activeProfile() const
 
 QStringList Settings::availableProfiles() const
 {
+    // Stateless apart from the filesystem scan, but locked like every other
+    // instance entry point so the threading contract stays uniform.
+    const std::lock_guard lock(m_mutex);
     QStringList profiles{QString::fromLatin1(defaultProfileName)};
     const QDir directory(configDirectory());
     const QStringList files =
-        directory.entryList(QStringList{QStringLiteral("*.ini")}, QDir::Files, QDir::Name);
+        directory.entryList(QStringList{QStringLiteral("FileCommander*.ini")}, QDir::Files, QDir::Name);
     for (const QString& file : files)
     {
         const QString baseName = QFileInfo(file).completeBaseName();
@@ -161,7 +157,7 @@ QStringList Settings::availableProfiles() const
             continue;
         }
         QString name = baseName;
-        if (baseName.startsWith(QLatin1String(profileFilePrefix)))
+        if (baseName.startsWith(QLatin1String(profileFilePrefix), Qt::CaseInsensitive))
         {
             name = baseName.mid(QLatin1String(profileFilePrefix).size());
         }
@@ -197,14 +193,9 @@ void Settings::setActiveProfile(const QString& name)
     }
     file.write(profile.toUtf8() + '\n');
 
-    // In portable mode profile.txt has no effect: the Default profile next to
-    // the executable is always used. Otherwise remember the configured name so
-    // the UI can show it as active; the settings themselves are reloaded after
-    // the next restart.
-    if (!isPortableMode())
-    {
-        m_activeProfile = profile;
-    }
+    // Remember the configured name so the UI can show it as active; the
+    // settings themselves are reloaded after the next restart.
+    m_activeProfile = profile;
 }
 
 QString Settings::profileBootstrapPath()
@@ -234,13 +225,12 @@ QString Settings::sanitizeProfileName(const QString& name)
 
 QString Settings::profileSettingsPath(const QString& name)
 {
+    // Always exe-local: FileCommander.ini for "Default" and
+    // FileCommander-<sanitized name>.ini otherwise, both next to the
+    // executable. Nothing is read from or written to %APPDATA% etc.
     const QString profile = sanitizeProfileName(name);
     if (profile.compare(QLatin1String(defaultProfileName), Qt::CaseInsensitive) == 0)
     {
-        if (isPortableMode())
-        {
-            return portableSettingsPath();
-        }
         return QDir(configDirectory()).filePath(QLatin1String(settingsFileName));
     }
     return QDir(configDirectory())
@@ -249,7 +239,13 @@ QString Settings::profileSettingsPath(const QString& name)
 
 bool Settings::isPortableMode()
 {
-    return QFileInfo::exists(portableSettingsPath());
+    // File Commander is fully portable by contract: all of its data lives
+    // in the executable directory. This legacy predicate therefore always
+    // returns true and no longer detects anything (previously it reported
+    // whether FileCommander.ini existed next to the executable). Callers
+    // must not use it to gate profile selection any more; it is retained
+    // only so existing call sites keep compiling.
+    return true;
 }
 
 QString Settings::dataDirectory()
