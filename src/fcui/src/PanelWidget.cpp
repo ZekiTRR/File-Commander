@@ -2349,6 +2349,14 @@ void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewpor
     {
         if (index.isValid())
         {
+            // Mirror the flat-view fixup below: menu actions must act
+            // on the clicked node, not on a stale selection.
+            view->setCurrentIndex(index);
+            if (view->selectionModel() != nullptr)
+            {
+                view->selectionModel()->select(index,
+                                                QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            }
             const QString path = QDir::cleanPath(m_treeListModel->pathForIndex(index));
             if (!path.isEmpty())
             {

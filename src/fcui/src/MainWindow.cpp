@@ -706,6 +706,16 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 {
                     // No shell menu (archive/virtual paths): fall back to
                     // FileCommander's own actions plus the custom items.
+                    // Builtin actions fire during exec() and act on the
+                    // active panel, so activate the clicked panel first.
+                    if (panel != m_activePanel)
+                    {
+                        setActivePanel(panel);
+                    }
+                    const bool localDirectory =
+                        !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
+                        && !isVirtualFolderPath(directoryPath)
+                        && !directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
                     QMenu fallbackMenu(this);
                     const auto addBuiltin = [&fallbackMenu, this](const char* id) {
                         QAction* action = m_toolbarActions.value(QString::fromLatin1(id));
@@ -721,10 +731,6 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     if (clickedPaths.isEmpty())
                     {
                         addBuiltin("pastefiles");
-                        const bool localDirectory =
-                            !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
-                            && !isVirtualFolderPath(directoryPath)
-                            && !directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
                         if (localDirectory)
                         {
                             addBuiltin("newFolder");
@@ -750,11 +756,21 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         addBuiltin("attributes");
                         addBuiltin("runas");
                         addBuiltin("shortcut");
+                        if (localDirectory)
+                        {
+                            fallbackMenu.addSeparator();
+                            addBuiltin("newFolder");
+                            addBuiltin("newFile");
+                            addBuiltin("terminal");
+                        }
                     }
                     QMenu* tagsMenu = nullptr;
+                    const int tagCount = FileTags::definitions().size() + 1; // incl. "New Tag..."
                     if (tagsAvailable)
                     {
-                        tagsMenu = buildFileTagsMenu(clickedPaths, -1);
+                        // Negative data namespace (custom items use >= 0):
+                        // tag actions encode -tagCount + i, decoded below.
+                        tagsMenu = buildFileTagsMenu(clickedPaths, -tagCount);
                         tagsMenu->setTitle(tr("Tags"));
                         fallbackMenu.addMenu(tagsMenu);
                     }
@@ -787,7 +803,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         const int pickedData = picked->data().toInt();
                         if (pickedData < 0)
                         {
-                            pickedTagIndex = -1 - pickedData;
+                            pickedTagIndex = pickedData + tagCount;
                         }
                         else
                         {
@@ -801,13 +817,23 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     }
                 }
 
+                // Creation/terminal actions target the clicked folder
+                // (or the clicked file's parent), not necessarily the
+                // panel root — relevant in tree-list and Flat views.
+                const QString targetDirectory =
+                    clickedPaths.isEmpty()
+                        ? directoryPath
+                        : (QFileInfo(clickedPaths.first()).isDir()
+                               ? clickedPaths.first()
+                               : QFileInfo(clickedPaths.first()).absolutePath());
+
                 if (outcome.createFolderRequested)
                 {
                     if (panel != m_activePanel)
                     {
                         setActivePanel(panel);
                     }
-                    createFolder();
+                    createFolderIn(targetDirectory);
                 }
                 else if (!outcome.shellVerb.isEmpty())
                 {
@@ -847,13 +873,13 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     switch (chosen - builtinBase)
                     {
                     case 0:
-                        createFolder();
+                        createFolderIn(targetDirectory);
                         break;
                     case 1:
-                        createFile();
+                        createFileIn(targetDirectory);
                         break;
                     default:
-                        openTerminal();
+                        openTerminalIn(targetDirectory);
                         break;
                     }
                 }
@@ -1548,24 +1574,101 @@ void MainWindow::deleteSelected(bool permanent)
     m_queue->enqueue(std::move(request));
 }
 
+namespace {
+
+// Validates a user-entered new file/folder name. Returns the cleaned
+// name, or an empty string with errorOut set to the rejection reason.
+QString validatedNewItemName(const QString& raw, QString* errorOut)
+{
+    QString name = raw.trimmed();
+    while (name.endsWith(u'.') || name.endsWith(u' '))
+    {
+        name.chop(1);
+    }
+    if (name.isEmpty())
+    {
+        *errorOut = QCoreApplication::translate("MainWindow", "Name cannot be empty.");
+        return {};
+    }
+    if (name == QStringLiteral(".") || name == QStringLiteral(".."))
+    {
+        *errorOut = QCoreApplication::translate("MainWindow", "Name must not be \".\" or \"..\".");
+        return {};
+    }
+    if (name.contains(u'/') || name.contains(u'\\'))
+    {
+        *errorOut = QCoreApplication::translate("MainWindow", "Name must not contain path separators.");
+        return {};
+    }
+    for (const QChar ch : name)
+    {
+        if (ch.unicode() < 32 || QStringLiteral("<>:\"|?*").contains(ch))
+        {
+            *errorOut = QCoreApplication::translate("MainWindow", "Name contains invalid characters.");
+            return {};
+        }
+    }
+    return name;
+}
+
+// Asks for a new item name, re-prompting with the reason on invalid
+// input. Returns an empty string when cancelled.
+QString promptNewItemName(QWidget* parent, const QString& title, const QString& defaultName)
+{
+    QString entered = defaultName;
+    while (true)
+    {
+        bool accepted = false;
+        const QString raw = QInputDialog::getText(
+            parent, title, QCoreApplication::translate("MainWindow", "Name:"), QLineEdit::Normal, entered,
+            &accepted);
+        if (!accepted)
+        {
+            return {};
+        }
+        QString error;
+        const QString cleaned = validatedNewItemName(raw, &error);
+        if (!cleaned.isEmpty())
+        {
+            return cleaned;
+        }
+        QMessageBox::warning(parent, title, error);
+        entered = raw;
+    }
+}
+
+} // namespace
+
 void MainWindow::createFolder()
 {
-    if (!m_activePanel)
+    if (m_activePanel != nullptr)
+    {
+        createFolderIn(m_activePanel->currentPath());
+    }
+}
+
+void MainWindow::createFolderIn(const QString& directory)
+{
+    if (directory.isEmpty())
     {
         return;
     }
-    bool accepted = false;
-    const QString name = QInputDialog::getText(
-        this, tr("New Folder"), tr("Name:"), QLineEdit::Normal, tr("New folder"), &accepted);
-    if (!accepted || name.isEmpty())
+    const QString name = promptNewItemName(this, tr("New Folder"), tr("New folder"));
+    if (name.isEmpty())
     {
+        return;
+    }
+    const bool vfs = win::isVfsPath(directory);
+    const QString target = vfs ? joinPath(directory, name) : QDir::cleanPath(directory + u'/' + name);
+    if (!vfs && QFileInfo::exists(target))
+    {
+        QMessageBox::warning(this, tr("New Folder"),
+                             tr("Already exists:\n%1").arg(QDir::toNativeSeparators(target)));
         return;
     }
     OperationRequest request;
     request.type = OperationType::CreateDirectory;
-    const QString current = m_activePanel->currentPath();
-    request.sources = {win::isVfsPath(current) ? joinPath(current, name)
-                                               : QDir::cleanPath(current + u'/' + name)};
+    request.sources = {target};
     m_queue->enqueue(std::move(request));
 }
 
@@ -1637,20 +1740,26 @@ void MainWindow::renameSelected()
 
 void MainWindow::createFile()
 {
-    if (!m_activePanel)
+    if (m_activePanel != nullptr)
+    {
+        createFileIn(m_activePanel->currentPath());
+    }
+}
+
+void MainWindow::createFileIn(const QString& directory)
+{
+    if (directory.isEmpty() || m_activePanel == nullptr)
     {
         return;
     }
-    bool accepted = false;
-    const QString name = QInputDialog::getText(
-        this, tr("New File"), tr("Name:"), QLineEdit::Normal, QString(), &accepted);
-    if (!accepted || name.isEmpty())
+    const QString name = promptNewItemName(this, tr("New File"), tr("New file.txt"));
+    if (name.isEmpty())
     {
         return;
     }
-    if (win::isVfsPath(m_activePanel->currentPath()))
+    if (win::isVfsPath(directory))
     {
-        const QString vfsPath = joinPath(m_activePanel->currentPath(), name);
+        const QString vfsPath = joinPath(directory, name);
         const auto [authority, remainder] = win::splitVfsPath(vfsPath);
         Q_UNUSED(authority);
         std::shared_ptr<win::VfsProvider> provider = m_activePanel->currentVfsProvider();
@@ -1682,9 +1791,16 @@ void MainWindow::createFile()
             }));
         return;
     }
-    const QString path = QDir::cleanPath(m_activePanel->currentPath() + u'/' + name);
+    const QString path = QDir::cleanPath(directory + u'/' + name);
+    if (QFileInfo::exists(path))
+    {
+        QMessageBox::warning(
+            this, tr("New File"), tr("Already exists:\n%1").arg(QDir::toNativeSeparators(path)));
+        return;
+    }
     QFile file(path);
-    if (!file.open(QIODevice::WriteOnly))
+    // NewOnly: never truncate an existing file that appeared meanwhile.
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     {
         QMessageBox::warning(
             this, tr("New File"), tr("Could not create:\n%1").arg(QDir::toNativeSeparators(path)));
@@ -3653,14 +3769,34 @@ void MainWindow::openTerminal()
     {
         return;
     }
-    const QString directory = QDir::toNativeSeparators(m_activePanel->currentPath());
-    const QString windowsTerminal = QStandardPaths::findExecutable(QStringLiteral("wt.exe"));
-    if (!windowsTerminal.isEmpty())
+    openTerminalIn(m_activePanel->currentPath());
+}
+
+void MainWindow::openTerminalIn(const QString& directory)
+{
+    if (directory.isEmpty())
     {
-        QProcess::startDetached(windowsTerminal, {QStringLiteral("-d"), directory});
         return;
     }
-    QProcess::startDetached(QStringLiteral("cmd.exe"), {}, directory);
+    if (win::isVfsPath(directory) || isVirtualFolderPath(directory)
+        || directory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("Terminal is only available in local folders"), 3000);
+        return;
+    }
+    const QString nativeDirectory = QDir::toNativeSeparators(directory);
+    const QString windowsTerminal = QStandardPaths::findExecutable(QStringLiteral("wt.exe"));
+    if (!windowsTerminal.isEmpty()
+        && QProcess::startDetached(windowsTerminal, {QStringLiteral("-d"), nativeDirectory}))
+    {
+        return;
+    }
+    if (QProcess::startDetached(QStringLiteral("cmd.exe"), {}, nativeDirectory))
+    {
+        return;
+    }
+    QMessageBox::warning(this, tr("Terminal"),
+                         tr("Could not start a terminal in:\n%1").arg(nativeDirectory));
 }
 
 void MainWindow::wipeSelected()

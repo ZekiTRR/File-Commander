@@ -147,6 +147,10 @@ private:
     void deleteSelected(bool permanent);
     void createFolder();
     void createFile();
+    // Explicit-directory variants (context menu builtins on a clicked
+    // folder/file act in that folder, not necessarily the panel root).
+    void createFolderIn(const QString& directory);
+    void createFileIn(const QString& directory);
     void openWithSelected();
     void showProperties();
     void renameSelected();
@@ -193,6 +197,7 @@ private:
     void copySelectedNames();
     void copySelectedNamesWithoutExtension();
     void openTerminal();
+    void openTerminalIn(const QString& directory);
     void pastePathFromClipboard();
     void openDiskTools();
     void openSyncDialog();
