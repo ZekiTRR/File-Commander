@@ -1,5 +1,7 @@
 #include "fcwin/WdxHost.h"
 
+#include "fcwin/PluginSdk.h"
+
 #include <QByteArray>
 #include <QDateTime>
 #include <QDir>
@@ -205,11 +207,30 @@ void WdxPluginHost::unload()
 
 bool WdxPluginHost::load(const QString& dllPath, QString* error)
 {
+    return load(dllPath, QString{}, error);
+}
+
+bool WdxPluginHost::load(const QString& dllPath, const QString& iniPath, QString* error)
+{
     unload();
 
     if (dllPath.isEmpty())
     {
         setLoadError(error, QStringLiteral("WDX plugin path is empty"));
+        return false;
+    }
+    if (!QFileInfo::exists(dllPath))
+    {
+        setLoadError(error, QStringLiteral("WDX plugin '%1' does not exist").arg(dllPath));
+        return false;
+    }
+
+    // Reject wrong-bitness / non-DLL files with a plain reason before
+    // LoadLibraryExW runs any plugin code.
+    QString bitnessError;
+    if (!checkPluginBitness(dllPath, &bitnessError))
+    {
+        setLoadError(error, QStringLiteral("WDX plugin rejected before load: %1").arg(bitnessError));
         return false;
     }
 
@@ -262,11 +283,15 @@ bool WdxPluginHost::load(const QString& dllPath, QString* error)
         WdxContentDefaultParamStruct params{};
         params.size = static_cast<int>(sizeof(params));
         params.pluginInterfaceVersion = kWdxPluginInterfaceVersion;
-        const QFileInfo info(dllPath);
-        const QString iniPath = info.absolutePath().isEmpty()
-                                    ? info.baseName() + QStringLiteral(".ini")
-                                    : QDir(info.absolutePath()).filePath(info.baseName() + QStringLiteral(".ini"));
-        const QByteArray iniLocal = QDir::toNativeSeparators(iniPath).toLocal8Bit();
+        QString effectiveIniPath = iniPath;
+        if (effectiveIniPath.isEmpty())
+        {
+            const QFileInfo info(dllPath);
+            effectiveIniPath = info.absolutePath().isEmpty()
+                                   ? info.baseName() + QStringLiteral(".ini")
+                                   : QDir(info.absolutePath()).filePath(info.baseName() + QStringLiteral(".ini"));
+        }
+        const QByteArray iniLocal = QDir::toNativeSeparators(effectiveIniPath).toLocal8Bit();
         const qsizetype copyLength = qMin<qsizetype>(iniLocal.size(), static_cast<qsizetype>(sizeof(params.defaultIniName) - 1));
         std::memcpy(params.defaultIniName, iniLocal.constData(), static_cast<size_t>(copyLength));
         params.defaultIniName[copyLength] = '\0';

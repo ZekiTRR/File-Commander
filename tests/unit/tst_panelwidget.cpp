@@ -1,6 +1,7 @@
 #include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
 #include "fcui/ActionIcons.h"
+#include "fcui/CommandLineBar.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/GitGraphLayout.h"
@@ -167,6 +168,8 @@ private slots:
     void embeddedTerminalEchoes();
     void globalIndexWatcherUpdates();
     void taskbarIconAssociates();
+    void commandLineExpandCommand();
+    void commandLineBarActiveContext();
 };
 
 void PanelWidgetTest::nameColumnDragResizesNormally()
@@ -1565,9 +1568,10 @@ void PanelWidgetTest::viewerImageEditingRoundtrip()
 
 void PanelWidgetTest::viewerOpensPdfAsRawBytes()
 {
-    // There is no dedicated Pdf page anymore: PDFs open as raw bytes
-    // on the Text/Hex pages (read-only), with exactly four modes in
-    // the combo (Text=0/Hex=1/Image=2/PE=3).
+    // PDFs land on the dedicated Pdf stub page (metadata + external
+    // open; a WLX plugin may replace it when configured). The raw
+    // bytes remain on the Text/Hex pages (read-only). Modes in the
+    // combo: Text=0/Hex=1/Image=2/PE=3/Pdf=4/Media=5/Plugin=6.
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString path = temp.path() + QStringLiteral("/document.pdf");
@@ -1583,12 +1587,12 @@ void PanelWidgetTest::viewerOpensPdfAsRawBytes()
 
     auto* stack = viewer.findChild<QStackedWidget*>();
     QVERIFY(stack != nullptr);
-    QCOMPARE(stack->count(), 4);
+    QCOMPARE(stack->count(), 7);
     auto* combo = viewer.findChild<QComboBox*>();
     QVERIFY(combo != nullptr);
-    QCOMPARE(combo->count(), 4);
-    // The stub PDF content is text-like, so it lands read-only on Text.
-    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 0; }, 5000));
+    QCOMPARE(combo->count(), 7);
+    // No WLX plugin is configured in tests, so the Pdf stub page lands.
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 4; }, 5000));
     auto* textEdit = qobject_cast<QPlainTextEdit*>(stack->widget(0));
     QVERIFY(textEdit != nullptr);
     QVERIFY(textEdit->isReadOnly());
@@ -3049,6 +3053,122 @@ void PanelWidgetTest::taskbarIconAssociates()
     fc::MainWindow window;
     QVERIFY(!window.windowIcon().isNull());
     QVERIFY(!window.windowIcon().pixmap(32, 32).isNull());
+}
+
+void PanelWidgetTest::commandLineExpandCommand()
+{
+    using fc::CommandLineBar;
+    const QString left = QStringLiteral("C:/left");
+    const QString right = QStringLiteral("D:/right");
+    const QStringList selected = {QStringLiteral("C:/left/a.txt"), QStringLiteral("C:/left/b.txt")};
+    const QString cursor = QStringLiteral("C:/left/cursor.txt");
+
+    // %f (selection, space-joined), %p/%t (active/other), %a/%d (first
+    // effective file / its directory), %% literal percent.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f"), left, right, selected, true, cursor),
+             QStringLiteral("C:/left/a.txt C:/left/b.txt"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%p|%t"), left, right, selected, true, cursor),
+             QStringLiteral("C:/left|D:/right"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%a"), left, right, selected, true, cursor),
+             QStringLiteral("C:/left/a.txt"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right, selected, true, cursor),
+             QStringLiteral("C:/left"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("100%% done"), left, right, selected, true, cursor),
+             QStringLiteral("100% done"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("copy %f %t\\"), left, right, selected, true, cursor),
+             QStringLiteral("copy C:/left/a.txt C:/left/b.txt D:/right\\"));
+    // The 4-argument form defaults to active = left, no cursor file.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%p %f"), left, right, selected),
+             QStringLiteral("C:/left C:/left/a.txt C:/left/b.txt"));
+
+    // Unknown tokens (including uppercase) and a trailing '%' pass through.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%x %F"), left, right, selected, true, cursor),
+             QStringLiteral("%x %F"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("end%"), left, right, selected, true, cursor),
+             QStringLiteral("end%"));
+
+    // Effective-list fallback: with no selection the cursor file feeds
+    // %f/%a/%d.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f %a %d"), left, right, {}, true, cursor),
+             QStringLiteral("C:/left/cursor.txt C:/left/cursor.txt C:/left"));
+
+    // No effective file at all: %f expands to nothing, %a to an empty
+    // quoted argument, %d falls back to the active panel path.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("[%f]"), left, right, {}, true),
+             QStringLiteral("[]"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%a"), left, right, {}, true),
+             QStringLiteral("\"\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right, {}, true), left);
+
+    // Active-panel swap (setActiveIsLeft(false) semantics, pure form):
+    // %p/%t trade places and the %d fallback follows the active (right)
+    // panel.
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%p|%t"), left, right, selected, false, cursor),
+             QStringLiteral("D:/right|C:/left"));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right, {}, false), right);
+
+    // %d edge cases: a bare file name has no directory -> active panel;
+    // a drive-root file keeps the root ("C:/").
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right, {}, true,
+                                           QStringLiteral("bare.txt")),
+             left);
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right, {}, true,
+                                           QStringLiteral("C:/file.txt")),
+             QStringLiteral("C:/"));
+
+    // Quoting: values containing a space, tab or quote are wrapped in
+    // double quotes; embedded quotes are backslash-escaped and a trailing
+    // backslash is doubled so it cannot escape the closing quote.
+    const QString spacedLeft = QStringLiteral("C:/Left Dir");
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%p"), spacedLeft, right, selected, true, cursor),
+             QStringLiteral("\"C:/Left Dir\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f"), left, right,
+                                           {QStringLiteral("C:/My Dir/a file.txt")}, true),
+             QStringLiteral("\"C:/My Dir/a file.txt\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%d"), left, right,
+                                           {QStringLiteral("C:/My Dir/a file.txt")}, true),
+             QStringLiteral("\"C:/My Dir\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f"), left, right,
+                                           {QStringLiteral("a\"b.txt")}, true),
+             QStringLiteral("\"a\\\"b.txt\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f"), left, right, {QStringLiteral("a\tb.txt")}, true),
+             QStringLiteral("\"a\tb.txt\""));
+    QCOMPARE(CommandLineBar::expandCommand(QStringLiteral("%f"), left, right,
+                                           {QStringLiteral("C:/My Dir/sub\\")}, true),
+             QStringLiteral("\"C:/My Dir/sub\\\\\""));
+
+    QCOMPARE(CommandLineBar::supportedPlaceholders(),
+             QStringList({QStringLiteral("%f"), QStringLiteral("%p"), QStringLiteral("%t"),
+                          QStringLiteral("%d"), QStringLiteral("%a"), QStringLiteral("%%")}));
+}
+
+void PanelWidgetTest::commandLineBarActiveContext()
+{
+    // Widget-level semantics: the bar stores the pushed panel context,
+    // defaults to active = left, swaps %p/%t with setActiveIsLeft(false),
+    // and expandedText() expands the raw line against that context.
+    fc::CommandLineBar bar;
+    QVERIFY(bar.activeIsLeft()); // documented default
+    bar.setContextPaths(QStringLiteral("C:/left"), QStringLiteral("D:/right"),
+                        {QStringLiteral("C:/left/selected.txt")}, QStringLiteral("C:/left/cursor.txt"));
+    QCOMPARE(bar.leftPath(), QStringLiteral("C:/left"));
+    QCOMPARE(bar.rightPath(), QStringLiteral("D:/right"));
+    QCOMPARE(bar.selectedFiles(), QStringList{QStringLiteral("C:/left/selected.txt")});
+    QCOMPARE(bar.cursorFile(), QStringLiteral("C:/left/cursor.txt"));
+
+    bar.setText(QStringLiteral("go %p %t %f %a"));
+    QCOMPARE(bar.text(), QStringLiteral("go %p %t %f %a")); // raw text intact
+    QCOMPARE(bar.expandedText(),
+             QStringLiteral("go C:/left D:/right C:/left/selected.txt C:/left/selected.txt"));
+
+    bar.setActiveIsLeft(false);
+    QVERIFY(!bar.activeIsLeft());
+    QCOMPARE(bar.expandedText(),
+             QStringLiteral("go D:/right C:/left C:/left/selected.txt C:/left/selected.txt"));
+
+    // With the selection cleared, the cursor file becomes effective.
+    bar.setContextPaths(QStringLiteral("C:/left"), QStringLiteral("D:/right"), {}, QStringLiteral("C:/left/cursor.txt"));
+    QCOMPARE(bar.expandedText(), QStringLiteral("go D:/right C:/left C:/left/cursor.txt C:/left/cursor.txt"));
 }
 
 QTEST_MAIN(PanelWidgetTest)

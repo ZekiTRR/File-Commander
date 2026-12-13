@@ -1,6 +1,10 @@
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/DirectoryChangeWatcher.h"
 #include "fcwin/JumpList.h"
+#include "fcwin/MasterPasswordStore.h"
+#include "fcwin/SmbProvider.h"
+#include "fcwin/VfsProvider.h"
+#include "fcwin/WslProvider.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/IconLibrary.h"
@@ -95,6 +99,8 @@ private slots:
     void directoryWatcherReportsChanges();
     void jumpListUpdateIsSafe();
     void wdxHostLoadsStubPlugin();
+    void masterPasswordStoreRoundtrip();
+    void vfsSchemeAndAuthorityParsing();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -832,6 +838,146 @@ void FcwinTest::wdxHostLoadsStubPlugin()
 
     // The stub reports FT_NOSUCHFIELD for unknown indices.
     QVERIFY(!host.valueForFile(stubPath, 99).has_value());
+}
+
+void FcwinTest::masterPasswordStoreRoundtrip()
+{
+    // Explicit vault path inside a temp dir (constructor with a path, see
+    // MasterPasswordStore.h): the test never touches the default
+    // <exe>/config/vault.dat. The config/ subdirectory does not exist yet,
+    // which also exercises persistLocked()'s directory creation.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString vaultPath = temp.path() + QStringLiteral("/config/vault.dat");
+    const QString password = QStringLiteral("test-master-password");
+
+    fc::win::MasterPasswordStore store(vaultPath);
+    QCOMPARE(store.vaultPath(), vaultPath);
+    QVERIFY(!store.isUnlocked());
+
+    // Locked store: every entry operation is an explicit error, and an
+    // empty master password never opens (nor creates) a vault.
+    QVERIFY(!store.getEntry(QStringLiteral("id")).has_value());
+    QVERIFY(!store.setEntry(QStringLiteral("id"), QStringLiteral("secret")).has_value());
+    QVERIFY(!store.removeEntry(QStringLiteral("id")).has_value());
+    QVERIFY(!store.unlock(QStringLiteral()));
+    QVERIFY(!store.isUnlocked());
+    QVERIFY(!store.lastError().isEmpty());
+    QVERIFY(!QFileInfo::exists(vaultPath));
+
+    // First unlock creates the vault file under this password.
+    QVERIFY2(store.unlock(password), qPrintable(store.lastError()));
+    QVERIFY(store.isUnlocked());
+    QVERIFY(QFileInfo::exists(vaultPath));
+
+    QVERIFY(store.setEntry(QStringLiteral("ftp://example.com"), QStringLiteral("s3cret-value")).has_value());
+    QVERIFY(store.setEntry(QStringLiteral("empty-secret"), QString()).has_value());
+    QVERIFY(!store.setEntry(QString(), QStringLiteral("x")).has_value()); // empty id
+
+    const auto secret = store.getEntry(QStringLiteral("ftp://example.com"));
+    QVERIFY(secret.has_value());
+    QCOMPARE(*secret, QStringLiteral("s3cret-value"));
+    const auto emptySecret = store.getEntry(QStringLiteral("empty-secret"));
+    QVERIFY(emptySecret.has_value());
+    QVERIFY(emptySecret->isEmpty());
+    QVERIFY(!store.getEntry(QStringLiteral("missing")).has_value());
+
+    // Neither the secret nor the master password may appear in the vault
+    // file in plaintext (AES-256-GCM ciphertext only).
+    QFile vaultFile(vaultPath);
+    QVERIFY(vaultFile.open(QIODevice::ReadOnly));
+    const QByteArray vaultBytes = vaultFile.readAll();
+    vaultFile.close();
+    QVERIFY(!vaultBytes.contains("s3cret-value"));
+    QVERIFY(!vaultBytes.contains(password.toUtf8()));
+
+    // Overwrite and remove round-trip through the persisted file.
+    QVERIFY(store.setEntry(QStringLiteral("ftp://example.com"), QStringLiteral("rotated-value")).has_value());
+    QCOMPARE(*store.getEntry(QStringLiteral("ftp://example.com")), QStringLiteral("rotated-value"));
+    QVERIFY(!store.removeEntry(QStringLiteral("missing")).has_value());
+    QVERIFY(store.removeEntry(QStringLiteral("empty-secret")).has_value());
+    QVERIFY(!store.getEntry(QStringLiteral("empty-secret")).has_value());
+
+    // lock() wipes the key/entries: operations fail as locked again and
+    // lastError() is cleared (documented lock() behaviour).
+    store.lock();
+    QVERIFY(!store.isUnlocked());
+    QVERIFY(store.lastError().isEmpty());
+    QVERIFY(!store.getEntry(QStringLiteral("ftp://example.com")).has_value());
+    QVERIFY(!store.setEntry(QStringLiteral("id"), QStringLiteral("secret")).has_value());
+
+    // A wrong password must not open the existing vault, and must leave
+    // the store locked with an explanation.
+    fc::win::MasterPasswordStore wrongStore(vaultPath);
+    QVERIFY(!wrongStore.unlock(QStringLiteral("not-the-password")));
+    QVERIFY(!wrongStore.isUnlocked());
+    QVERIFY(!wrongStore.lastError().isEmpty());
+    QVERIFY(!wrongStore.getEntry(QStringLiteral("ftp://example.com")).has_value());
+
+    // The correct password reopens a fresh instance and sees the values
+    // persisted before lock() (removal included).
+    fc::win::MasterPasswordStore reopened(vaultPath);
+    QVERIFY2(reopened.unlock(password), qPrintable(reopened.lastError()));
+    QVERIFY(reopened.isUnlocked());
+    const auto persisted = reopened.getEntry(QStringLiteral("ftp://example.com"));
+    QVERIFY(persisted.has_value());
+    QCOMPARE(*persisted, QStringLiteral("rotated-value"));
+    QVERIFY(!reopened.getEntry(QStringLiteral("empty-secret")).has_value());
+    reopened.lock();
+    QVERIFY(!reopened.isUnlocked());
+}
+
+void FcwinTest::vfsSchemeAndAuthorityParsing()
+{
+    // Public scheme contract of vfsSchemeOf()/isVfsPath(): local paths and
+    // archive:// paths are not VFS schemes, known schemes are lowercased.
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("smb://server/share/dir")), QStringLiteral("smb"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("wsl://Ubuntu/home/user")), QStringLiteral("wsl"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("libraries://Pictures")), QStringLiteral("libraries"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("ftps://example.com:990/dir")), QStringLiteral("ftps"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("FTP://example.com/dir")), QStringLiteral("ftp"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("webdavs://example.com/dir")), QStringLiteral("webdavs"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("sftp://example.com/dir")), QStringLiteral("sftp"));
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("gopher://example.com/dir")), QString());
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("archive://C:/a.zip/inner")), QString());
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("C:/local/dir")), QString());
+    QCOMPARE(fc::win::vfsSchemeOf(QStringLiteral("smb:/single-slash")), QString());
+    QVERIFY(fc::win::isVfsPath(QStringLiteral("smb://server/share")));
+    QVERIFY(fc::win::isVfsPath(QStringLiteral("wsl://Ubuntu")));
+    QVERIFY(fc::win::isVfsPath(QStringLiteral("ftps://example.com")));
+    QVERIFY(!fc::win::isVfsPath(QStringLiteral("C:/local/dir")));
+    QVERIFY(!fc::win::isVfsPath(QStringLiteral("archive://C:/a.zip")));
+
+    // splitVfsPath(): authority vs provider-relative remainder.
+    const auto [smbAuthority, smbRemainder] =
+        fc::win::splitVfsPath(QStringLiteral("smb://server/share/dir/file.txt"));
+    QCOMPARE(smbAuthority, QStringLiteral("smb://server"));
+    QCOMPARE(smbRemainder, QStringLiteral("/share/dir/file.txt"));
+    const auto [wslAuthority, wslRemainder] = fc::win::splitVfsPath(QStringLiteral("wsl://Ubuntu/home/user"));
+    QCOMPARE(wslAuthority, QStringLiteral("wsl://Ubuntu"));
+    QCOMPARE(wslRemainder, QStringLiteral("/home/user"));
+    const auto [ftpsAuthority, ftpsRemainder] = fc::win::splitVfsPath(QStringLiteral("ftps://example.com:990/dir"));
+    QCOMPARE(ftpsAuthority, QStringLiteral("ftps://example.com:990"));
+    QCOMPARE(ftpsRemainder, QStringLiteral("/dir"));
+    const auto [bareAuthority, bareRemainder] = fc::win::splitVfsPath(QStringLiteral("libraries://Pictures"));
+    QCOMPARE(bareAuthority, QStringLiteral("libraries://Pictures"));
+    QCOMPARE(bareRemainder, QStringLiteral("/"));
+
+    // SMB/WSL providers have no public pure path<->UNC converter (the
+    // mapping helpers live in an anonymous namespace in the .cpp files);
+    // the observable public contract is the authority parsing exposed via
+    // server()/distro(). Construction performs no I/O.
+    QCOMPARE(fc::win::SmbProvider(QStringLiteral("smb://server")).server(), QStringLiteral("server"));
+    QCOMPARE(fc::win::SmbProvider(QStringLiteral("smb://user@server:445")).server(), QStringLiteral("server"));
+    QCOMPARE(fc::win::SmbProvider(QStringLiteral("smb://[2001:db8::1]:445")).server(),
+             QStringLiteral("[2001:db8::1]"));
+    QCOMPARE(fc::win::SmbProvider(QStringLiteral("smb://")).server(), QString());
+    QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl://Ubuntu")).distro(), QStringLiteral("Ubuntu"));
+    // Distribution names with spaces are taken verbatim (documented).
+    QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl://Ubuntu 24.04 LTS")).distro(),
+             QStringLiteral("Ubuntu 24.04 LTS"));
+    QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl:///Ubuntu/home")).distro(), QStringLiteral("Ubuntu"));
+    QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl://")).distro(), QString());
 }
 
 QTEST_MAIN(FcwinTest)

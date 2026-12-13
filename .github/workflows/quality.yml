@@ -1,0 +1,263 @@
+name: quality
+
+# Complements build.yml (which is intentionally left unchanged): runs
+# clang-tidy over the first-party sources and builds the parser fuzz
+# harness with AddressSanitizer, executing the seed corpus in
+# tests/fuzz/corpus. The corpus run is deterministic (one process per
+# file, like scripts/fuzz.ps1) -- it is a crash/smoke check, not a
+# long-running fuzzing campaign.
+
+"on":
+  push:
+  pull_request:
+  schedule:
+    # Weekly re-run catches toolchain/runner drift on an unchanged tree.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clang-tidy:
+    name: clang-tidy (msvc-ci compile database)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          # Same Qt version as build.yml (root CMakeLists requires >= 6.6).
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+
+      - name: Locate Ninja
+        shell: pwsh
+        run: |
+          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+          if ($ninjaCmd) {
+            $ninjaExe = $ninjaCmd.Source
+          } else {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Ninja" }
+            $ninjaExe = "C:\ProgramData\chocolatey\bin\ninja.exe"
+            if (-not (Test-Path $ninjaExe)) {
+              $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+              if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+            }
+          }
+          if (-not $ninjaExe -or -not (Test-Path $ninjaExe)) {
+            throw "Ninja executable not found"
+          }
+          & $ninjaExe --version
+          "NINJA_EXE=$ninjaExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure (msvc-ci preset, compile database on)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Same preset override dance as build.yml: the "base" preset
+          # hardcodes the local dev machine Qt/Ninja paths, which do not
+          # exist on the runner, so command-line -D values (which take
+          # precedence over preset cacheVariables) point at CI installs.
+          # CMAKE_EXPORT_COMPILE_COMMANDS=ON is added because clang-tidy
+          # needs compile_commands.json and no preset enables it.
+          $qtPrefix = $env:QT_ROOT_DIR
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            if ($env:Qt6_DIR) {
+              $qtPrefix = (Resolve-Path (Join-Path $env:Qt6_DIR "../../..")).Path
+            }
+          }
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            throw "Qt prefix not found (QT_ROOT_DIR=$env:QT_ROOT_DIR Qt6_DIR=$env:Qt6_DIR)"
+          }
+          Write-Host "Using Qt prefix: $qtPrefix"
+          Write-Host "Using Ninja: $env:NINJA_EXE"
+          cmake --preset msvc-ci "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE" "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+      - name: Ensure clang-tidy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tidyCmd = Get-Command clang-tidy -ErrorAction SilentlyContinue
+          if (-not $tidyCmd) {
+            choco install llvm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install LLVM (clang-tidy)" }
+            $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+            if (Test-Path (Join-Path $llvmBin "clang-tidy.exe")) {
+              $env:PATH = "$llvmBin;$env:PATH"
+              "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+              $tidyCmd = Get-Command clang-tidy -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $tidyCmd) { throw "clang-tidy not found after install attempt" }
+          & $tidyCmd.Source --version
+
+      - name: Run clang-tidy (scripts/tidy.ps1)
+        shell: pwsh
+        run: |
+          # tidy.ps1 collects src/**/*.cpp, runs clang-tidy with the
+          # msvc-ci compile database and the repo .clang-tidy config
+          # (WarningsAsErrors is empty there, so this job fails on tidy
+          # errors rather than on every warning finding).
+          .\scripts\tidy.ps1 -BuildDir build\msvc-ci
+          if ($LASTEXITCODE -ne 0) { throw "clang-tidy failed" }
+
+  asan-fuzz:
+    name: ASan parser fuzz corpus (msvc-asan)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          # Same Qt version as build.yml (root CMakeLists requires >= 6.6).
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+
+      - name: Locate Ninja
+        shell: pwsh
+        run: |
+          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+          if ($ninjaCmd) {
+            $ninjaExe = $ninjaCmd.Source
+          } else {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Ninja" }
+            $ninjaExe = "C:\ProgramData\chocolatey\bin\ninja.exe"
+            if (-not (Test-Path $ninjaExe)) {
+              $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+              if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+            }
+          }
+          if (-not $ninjaExe -or -not (Test-Path $ninjaExe)) {
+            throw "Ninja executable not found"
+          }
+          & $ninjaExe --version
+          "NINJA_EXE=$ninjaExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure (msvc-asan preset, fuzz harness on)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Same preset override dance as build.yml (see clang-tidy job).
+          # msvc-asan adds /fsanitize=address; FC_BUILD_FUZZ=ON pulls in
+          # tests/fuzz (declared in the root CMakeLists.txt).
+          $qtPrefix = $env:QT_ROOT_DIR
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            if ($env:Qt6_DIR) {
+              $qtPrefix = (Resolve-Path (Join-Path $env:Qt6_DIR "../../..")).Path
+            }
+          }
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            throw "Qt prefix not found (QT_ROOT_DIR=$env:QT_ROOT_DIR Qt6_DIR=$env:Qt6_DIR)"
+          }
+          Write-Host "Using Qt prefix: $qtPrefix"
+          Write-Host "Using Ninja: $env:NINJA_EXE"
+          cmake --preset msvc-asan "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE" -DFC_BUILD_FUZZ=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+      - name: Build fuzz_parsers
+        shell: pwsh
+        run: |
+          cmake --build --preset msvc-asan --target fuzz_parsers
+          if ($LASTEXITCODE -ne 0) { throw "Build of fuzz_parsers failed" }
+
+      - name: Run seed corpus (one process per file)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # scripts/fuzz.ps1 does the same thing locally but hardcodes
+          # the dev-machine vcvars/Qt paths, so CI uses this inline loop:
+          # every corpus file runs in its own process (--one) with a
+          # timeout, target derived from the parent directory name
+          # (pe/cab/iso/gzip/archive:<ext>). Leak reports at exit would
+          # mark clean parses as failures, so detect_leaks=0 (triage by
+          # crash only), matching fuzz.ps1.
+          $env:ASAN_OPTIONS = "detect_leaks=0"
+          if ($env:QT_ROOT_DIR) {
+            $env:PATH = "$env:QT_ROOT_DIR\bin;$env:PATH"
+          }
+          $exe = Join-Path $PWD "build/msvc-asan/tests/fuzz/fuzz_parsers.exe"
+          if (-not (Test-Path $exe)) {
+            $found = Get-ChildItem (Join-Path $PWD "build/msvc-asan") -Recurse -Filter "fuzz_parsers.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $exe = $found.FullName } else { throw "fuzz_parsers.exe not found under build/msvc-asan" }
+          }
+          $corpusDir = Join-Path $PWD "tests/fuzz/corpus"
+          $files = Get-ChildItem $corpusDir -Recurse -File | Sort-Object FullName
+          if (-not $files) { throw "No corpus files under $corpusDir" }
+          $okCount = 0; $failCount = 0; $skipCount = 0
+          foreach ($file in $files) {
+            $area = $file.Directory.Name.ToLowerInvariant()
+            $target = $null
+            if ($area -eq "pe") { $target = "pe" }
+            elseif ($area -eq "cab") { $target = "cab" }
+            elseif ($area -eq "iso") { $target = "iso" }
+            elseif ($area -eq "gzip") { $target = "gzip" }
+            elseif ($area -eq "archive") {
+              $ext = $file.Extension.TrimStart('.').ToLowerInvariant()
+              if ($ext -in @("zip","7z","tar","tgz","gz","xz","bz2","rar","cab","iso")) {
+                $target = "archive:$ext"
+              } else {
+                $target = "archive:zip"
+              }
+            }
+            if ($null -eq $target) {
+              $skipCount++
+              Write-Host "SKIP (unknown corpus area '$area') $($file.FullName)"
+              continue
+            }
+            $outFile = Join-Path $env:TEMP "fuzz-out-$([guid]::NewGuid().ToString('N')).log"
+            $errFile = Join-Path $env:TEMP "fuzz-err-$([guid]::NewGuid().ToString('N')).log"
+            $proc = Start-Process -FilePath $exe -ArgumentList @("--one", $target, "`"$($file.FullName)`"") `
+              -NoNewWindow -PassThru `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $null = $proc.Handle
+            $timedOut = -not $proc.WaitForExit(20000)
+            if ($timedOut) {
+              $proc.Kill(); $proc.WaitForExit()
+              $exitCode = "timeout"
+            } else {
+              $exitCode = $proc.ExitCode
+            }
+            $childOut = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { "" }
+            $childErr = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+            Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue -Force
+            if ($childOut -match '(?m)^SKIP ') {
+              $skipCount++
+              Write-Host "SKIP $target $($file.FullName)"
+            } elseif ($timedOut -or $exitCode -ne 0) {
+              $failCount++
+              Write-Host "FAIL $target $($file.FullName) exit=$exitCode timeout=$timedOut"
+              Write-Host "--- stdout ---`n$childOut"
+              Write-Host "--- stderr ---`n$childErr"
+            } else {
+              $okCount++
+              Write-Host "OK   $target $($file.FullName)"
+            }
+          }
+          Write-Host "Done: ok=$okCount fail=$failCount skip=$skipCount total=$($files.Count)"
+          if ($failCount -gt 0) { throw "$failCount corpus file(s) crashed or timed out under ASan" }

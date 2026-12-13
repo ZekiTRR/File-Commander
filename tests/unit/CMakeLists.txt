@@ -1,10 +1,23 @@
+# Qt runtime directory derived from the Qt6 package the root CMakeLists
+# already located via find_package(Qt6 ...) (<prefix>/lib/cmake/Qt6 ->
+# <prefix>/bin). No machine-local Qt path is hardcoded here: CI overrides
+# CMAKE_PREFIX_PATH with its own Qt install and the derived bin directory
+# follows it. Test executables need the Qt DLLs on PATH at runtime because
+# (unlike the app) they get no windeployqt step next to the exe.
+set(_fc_qt_bin_dir "")
+if(Qt6_DIR)
+    get_filename_component(_fc_qt_bin_dir "${Qt6_DIR}/../../../bin" ABSOLUTE)
+endif()
+
 function(fc_add_qt_test name)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE fccore Qt6::Test ${ARGN})
     fc_set_project_options(${name})
     add_test(NAME ${name} COMMAND ${name})
-    set_tests_properties(${name} PROPERTIES
-        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:E:/Qt/6.12.0/msvc2022_64/bin")
+    if(_fc_qt_bin_dir AND IS_DIRECTORY "${_fc_qt_bin_dir}")
+        set_tests_properties(${name} PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_fc_qt_bin_dir}")
+    endif()
 endfunction()
 
 fc_add_qt_test(tst_naturalcompare)

@@ -3,6 +3,7 @@ add_library(fcwin STATIC
     include/fcwin/CrashDump.h
     include/fcwin/DirectoryChangeWatcher.h
     include/fcwin/JumpList.h
+    include/fcwin/LanTransfer.h
     include/fcwin/FileLocks.h
     include/fcwin/FileMetadata.h
     include/fcwin/FileSecurityInfo.h
@@ -14,6 +15,7 @@ add_library(fcwin STATIC
     include/fcwin/MasterPasswordStore.h
     include/fcwin/MtpProvider.h
     include/fcwin/PeInspector.h
+    include/fcwin/PluginSdk.h
     include/fcwin/RegistryProvider.h
     include/fcwin/SendToItems.h
     include/fcwin/SftpProvider.h
@@ -26,12 +28,14 @@ add_library(fcwin STATIC
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
     include/fcwin/WdxHost.h
+    include/fcwin/WlxHost.h
     include/fcwin/WslProvider.h
     include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
     src/DirectoryChangeWatcher.cpp
     src/JumpList.cpp
+    src/LanTransfer.cpp
     src/LibrariesProvider.cpp
     src/MasterPasswordStore.cpp
     src/DirectoryReader.cpp
@@ -43,6 +47,7 @@ add_library(fcwin STATIC
     src/IconLibrary.cpp
     src/LinkCreator.cpp
     src/PeInspector.cpp
+    src/PluginSdk.cpp
     src/RegistryProvider.cpp
     src/SendToItems.cpp
     src/SftpProvider.cpp
@@ -59,6 +64,7 @@ add_library(fcwin STATIC
     src/WicImage.cpp
     src/WebDavProvider.cpp
     src/WdxHost.cpp
+    src/WlxHost.cpp
     src/WslProvider.cpp)
 
 # FTP/MTP provider sources land from their subagents; pick them up when present.

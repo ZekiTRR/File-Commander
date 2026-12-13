@@ -61,6 +61,14 @@ struct KeyDeleter
 
 using KeyHandle = std::unique_ptr<void, KeyDeleter>;
 
+// BCrypt keeps using the caller-provided key object buffer for the whole
+// lifetime of the key handle, so the buffer must travel with the handle.
+struct AesKeyHandle
+{
+    KeyHandle handle;
+    std::vector<unsigned char> object;
+};
+
 QString bcryptError(const QString& context, NTSTATUS status)
 {
     return QStringLiteral("%1 failed (BCrypt status 0x%2)")
@@ -154,32 +162,26 @@ void wipeBytes(QByteArray& bytes)
             bcryptError(QStringLiteral("setting the AES chaining mode to GCM"), status)));
     }
 
-    BCRYPT_AUTH_TAG_LENGTHS_STRUCT tagLengths{};
-    status = BCryptGetProperty(algorithm.get(),
-                               BCRYPT_AUTH_TAG_LENGTH,
-                               reinterpret_cast<PUCHAR>(&tagLengths),
-                               sizeof(tagLengths),
-                               nullptr,
-                               0);
-    if (status < 0 || tagLengths.dwMinLength > static_cast<DWORD>(tagBytes) ||
-        tagLengths.dwMaxLength < static_cast<DWORD>(tagBytes) ||
-        (tagLengths.dwIncrement != 0 &&
-         (static_cast<DWORD>(tagBytes) - tagLengths.dwMinLength) % tagLengths.dwIncrement != 0))
-    {
-        return std::unexpected(QStringLiteral("AES-GCM is unavailable on this system: %1").arg(
-            bcryptError(QStringLiteral("querying the AES-GCM authentication tag length"), status)));
-    }
+    // Note: BCryptGetProperty(BCRYPT_AUTH_TAG_LENGTH) returns
+    // STATUS_INVALID_PARAMETER on some Windows builds when asked on the
+    // algorithm handle before a key exists, so the 16-byte tag support is
+    // negotiated at encrypt/decrypt time instead: BCryptEncrypt with a
+    // 16-byte authentication tag fails explicitly where AES-GCM is
+    // unsupported -- still no fallback cipher, by design.
+    (void)tagBytes;
     return algorithm;
 }
 
-[[nodiscard]] std::expected<KeyHandle, QString> aesKeyFromKey(const AlgorithmHandle& algorithm, const QByteArray& key)
+[[nodiscard]] std::expected<AesKeyHandle, QString> aesKeyFromKey(const AlgorithmHandle& algorithm,
+                                                                   const QByteArray& key)
 {
     DWORD objectLength = 0;
+    DWORD propertyLength = 0;
     NTSTATUS status = BCryptGetProperty(algorithm.get(),
                                         BCRYPT_OBJECT_LENGTH,
                                         reinterpret_cast<PUCHAR>(&objectLength),
                                         sizeof(objectLength),
-                                        nullptr,
+                                        &propertyLength,
                                         0);
     if (status < 0 || objectLength == 0)
     {
@@ -198,7 +200,7 @@ void wipeBytes(QByteArray& bytes)
     {
         return std::unexpected(bcryptError(QStringLiteral("Creating the AES-GCM key"), status));
     }
-    return KeyHandle(rawKey);
+    return AesKeyHandle{KeyHandle(rawKey), std::move(keyObject)};
 }
 
 struct AesGcmResult
@@ -236,7 +238,7 @@ struct AesGcmResult
     authInfo.cbTag = static_cast<ULONG>(result.tag.size());
 
     DWORD cipherLength = 0;
-    const NTSTATUS status = BCryptEncrypt(aesKey->get(),
+    const NTSTATUS status = BCryptEncrypt(aesKey->handle.get(),
                                           reinterpret_cast<PUCHAR>(const_cast<char*>(plainText.constData())),
                                           static_cast<ULONG>(plainText.size()),
                                           &authInfo,
@@ -283,7 +285,7 @@ struct AesGcmResult
     authInfo.cbTag = static_cast<ULONG>(tag.size());
 
     DWORD plainLength = 0;
-    const NTSTATUS status = BCryptDecrypt(aesKey->get(),
+    const NTSTATUS status = BCryptDecrypt(aesKey->handle.get(),
                                           reinterpret_cast<PUCHAR>(const_cast<char*>(cipherText.constData())),
                                           static_cast<ULONG>(cipherText.size()),
                                           &authInfo,
@@ -317,7 +319,7 @@ struct VaultReader
     const QByteArray& data;
     qsizetype pos = 0;
 
-    [[nodiscard]] bool readU32(std::uint32_t& value) const
+    [[nodiscard]] bool readU32(std::uint32_t& value)
     {
         if (pos + 4 > data.size())
         {
@@ -327,8 +329,7 @@ struct VaultReader
             return static_cast<std::uint32_t>(static_cast<unsigned char>(data.at(index)));
         };
         value = byteAt(pos) | (byteAt(pos + 1) << 8) | (byteAt(pos + 2) << 16) | (byteAt(pos + 3) << 24);
-        auto mutablePos = const_cast<qsizetype&>(pos);
-        mutablePos += 4;
+        pos += 4;
         return true;
     }
 
@@ -480,7 +481,7 @@ bool MasterPasswordStore::unlock(const QString& password)
                           && reader.readBytes(nonce, static_cast<qsizetype>(nonceSize));
     if (!headerOk)
     {
-        m_lastError = QStringLiteral("Vault file %1 is corrupted or has an unsupported format")
+        m_lastError = QStringLiteral("Vault file %1 is corrupted or has an unsupported format (bad header)")
                           .arg(QDir::toNativeSeparators(m_vaultPath));
         return false;
     }
@@ -494,7 +495,7 @@ bool MasterPasswordStore::unlock(const QString& password)
                         && reader.pos == vaultBytes.size();
     if (!bodyOk)
     {
-        m_lastError = QStringLiteral("Vault file %1 is corrupted or has an unsupported format")
+        m_lastError = QStringLiteral("Vault file %1 is corrupted or has an unsupported format (bad body)")
                           .arg(QDir::toNativeSeparators(m_vaultPath));
         return false;
     }
@@ -514,24 +515,27 @@ bool MasterPasswordStore::unlock(const QString& password)
     }
 
     const QJsonDocument document = QJsonDocument::fromJson(*plainText);
-    wipeBytes(const_cast<QByteArray&>(*plainText));
     if (document.isNull() || !document.isObject())
     {
+        wipeBytes(const_cast<QByteArray&>(*plainText));
         wipeBytes(*key);
         m_lastError = QStringLiteral("Vault contents are corrupted (not a JSON object)");
         return false;
     }
     std::map<QString, QString> entries;
-    for (auto it = document.object().begin(); it != document.object().end(); ++it)
+    const QJsonObject object = document.object();
+    for (auto it = object.begin(); it != object.end(); ++it)
     {
         if (!it.value().isString())
         {
+            wipeBytes(const_cast<QByteArray&>(*plainText));
             wipeBytes(*key);
             m_lastError = QStringLiteral("Vault contents are corrupted (non-string secret for id '%1')").arg(it.key());
             return false;
         }
         entries[it.key()] = it.value().toString();
     }
+    wipeBytes(const_cast<QByteArray&>(*plainText));
 
     m_key = *key;
     wipeBytes(*key);

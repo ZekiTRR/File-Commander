@@ -111,15 +111,29 @@ public:
     WdxPluginHost& operator=(WdxPluginHost&&) = delete;
 
     // Loads the plugin at `dllPath` (replacing any previously loaded
-    // plugin). Dependencies of the plugin are resolved from the plugin's
-    // own folder (LOAD_WITH_ALTERED_SEARCH_PATH). On success returns true
-    // and, when exported, ContentSetDefaultParams has been called once
-    // with kWdxPluginInterfaceVersion and an .ini path next to the DLL.
-    // A plugin exporting neither ContentGetValueW nor ContentGetValue is
-    // rejected. 32-bit plugins cannot load into this 64-bit process; the
-    // Win32 error (e.g. ERROR_BAD_EXE_FORMAT) is reported via `error`.
-    // Blocking: runs arbitrary plugin DllMain / init code on this thread.
+    // plugin), with the plugin INI placed next to the DLL (the TC
+    // convention). See the three-argument overload.
     [[nodiscard]] bool load(const QString& dllPath, QString* error = nullptr);
+
+    // Loads the plugin at `dllPath` (replacing any previously loaded
+    // plugin). Dependencies of the plugin are resolved from the plugin's
+    // own folder (LOAD_WITH_ALTERED_SEARCH_PATH). The PE bitness is
+    // verified (see fcwin/PluginSdk.h checkPluginBitness) before
+    // LoadLibraryExW runs any plugin code, so a 32-bit plugin in this
+    // 64-bit process is rejected with a plain reason instead of a raw
+    // ERROR_BAD_EXE_FORMAT. On success returns true and, when exported,
+    // ContentSetDefaultParams has been called once with
+    // kWdxPluginInterfaceVersion and `iniPath` (an empty iniPath means
+    // "<dll base name>.ini" next to the DLL; pass an exe-local path to
+    // keep the plugin portable when its folder is read-only). A plugin
+    // exporting neither ContentGetValueW nor ContentGetValue is
+    // rejected. Blocking: runs arbitrary plugin DllMain / init code.
+    [[nodiscard]] bool load(const QString& dllPath, const QString& iniPath, QString* error = nullptr);
+
+    // Unloads the plugin (FreeLibrary) and forgets its exports. This is
+    // the disable path for PluginManager; the destructor calls it too.
+    // Must not race supportedFields()/valueForFile() calls.
+    void unload();
 
     [[nodiscard]] bool isLoaded() const noexcept
     {
@@ -163,8 +177,6 @@ private:
     using GetValueAFn = int(__stdcall*)(void* fileHandle, const char* fileName, int field, int unit,
                                         void* fieldValue, int maxLen, int flags);
     using SetDefaultParamsFn = void(__stdcall*)(WdxContentDefaultParamStruct* params);
-
-    void unload();
 
     void* m_module = nullptr; // HMODULE, kept void* to avoid <windows.h> here
     SupportedFieldWFn m_supportedFieldW = nullptr;
