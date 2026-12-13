@@ -48,6 +48,7 @@
 #include "fcui/QuickAccessPanel.h"
 #include "fcui/SettingsDialog.h"
 #include "fcui/TerminalWidget.h"
+#include "fcui/VfsCredentialsDialog.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
@@ -59,6 +60,7 @@
 #include "fcwin/SendToItems.h"
 #include "fcwin/VolumeWatcher.h"
 #include "fcwin/VfsProvider.h"
+#include "fcwin/MasterPasswordStore.h"
 #include "fcwin/FileOps.h"
 #include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
@@ -455,6 +457,13 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     {
         resize(1200, 800);
     }
+    // Shared master-password vault (single process-wide instance, see
+    // sharedMasterPasswordStore()): point this window at it and, for
+    // the primary window only, unlock it before the session is
+    // restored so restored VFS panels can use vault credentials
+    // instead of prompting per authority.
+    m_masterPasswordStore = &sharedMasterPasswordStore();
+    unlockMasterPasswordAtStartup();
     restoreSession();
     // The restored splitter state may predate the middle bar (or carry a
     // stale middle size), and restoreSession() may have changed the
@@ -6878,9 +6887,42 @@ void MainWindow::fixMiddleSplitter()
     }
 }
 
+void MainWindow::unlockMasterPasswordAtStartup()
+{
+    if (!m_primary || m_masterPasswordStore == nullptr)
+    {
+        return;
+    }
+    if (!Settings::instance().value(QStringLiteral("vault/enabled"), false).toBool())
+    {
+        return;
+    }
+    if (m_masterPasswordStore->isUnlocked()
+        || !QFileInfo::exists(m_masterPasswordStore->vaultPath()))
+    {
+        return;
+    }
+    bool ok = false;
+    const QString password = QInputDialog::getText(
+        this, tr("Master password"),
+        tr("Unlock the master password vault (%1):")
+            .arg(QDir::toNativeSeparators(m_masterPasswordStore->vaultPath())),
+        QLineEdit::Password, QString(), &ok);
+    if (!ok || password.isEmpty())
+    {
+        return; // stay locked; the vault can be unlocked later in Settings
+    }
+    if (!m_masterPasswordStore->unlock(password))
+    {
+        QMessageBox::warning(this, tr("Master password"),
+                             tr("Could not unlock the vault:\n%1").arg(m_masterPasswordStore->lastError()));
+    }
+}
+
 void MainWindow::openSettings()
 {
     SettingsDialog dialog(this);
+    dialog.setMasterPasswordStore(m_masterPasswordStore);
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
     dialog.setToolbarActionIds(knownIds);

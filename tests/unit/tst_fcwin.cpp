@@ -923,8 +923,21 @@ void FcwinTest::masterPasswordStoreRoundtrip()
     QVERIFY(persisted.has_value());
     QCOMPARE(*persisted, QStringLiteral("rotated-value"));
     QVERIFY(!reopened.getEntry(QStringLiteral("empty-secret")).has_value());
+
+    // changePassword() re-encrypts under a new password while unlocked:
+    // the old password stops working, the new one opens the same entries.
+    QVERIFY(reopened.changePassword(QStringLiteral("new-master-password")));
+    QVERIFY(reopened.isUnlocked());
+    QCOMPARE(*reopened.getEntry(QStringLiteral("ftp://example.com")), QStringLiteral("rotated-value"));
     reopened.lock();
     QVERIFY(!reopened.isUnlocked());
+    QVERIFY(!reopened.changePassword(QStringLiteral("another-password"))); // locked
+    fc::win::MasterPasswordStore oldPasswordStore(vaultPath);
+    QVERIFY(!oldPasswordStore.unlock(password));
+    fc::win::MasterPasswordStore newPasswordStore(vaultPath);
+    QVERIFY2(newPasswordStore.unlock(QStringLiteral("new-master-password")), qPrintable(newPasswordStore.lastError()));
+    QCOMPARE(*newPasswordStore.getEntry(QStringLiteral("ftp://example.com")), QStringLiteral("rotated-value"));
+    newPasswordStore.lock();
 }
 
 void FcwinTest::vfsSchemeAndAuthorityParsing()

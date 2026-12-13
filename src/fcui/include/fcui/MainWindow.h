@@ -53,6 +53,7 @@ using ArchiveEditOperation =
 
 namespace win {
 class DirectoryChangeWatcher;
+class MasterPasswordStore;
 class VolumeWatcher;
 } // namespace win
 
@@ -131,6 +132,11 @@ private:
     void cyclePanelFocus(int direction);
     void showKeyboardShortcuts();
     void updateWindowTitle();
+    // Asks for the master password once at startup and unlocks the
+    // shared vault, but only for the primary window, only when the
+    // vault/enabled setting is on and a vault file already exists.
+    // Cancelling simply leaves the vault locked for this session.
+    void unlockMasterPasswordAtStartup();
     void openSettings();
     void applySettings();
     // Global live index maintenance: keeps m_liveIndex/m_liveIndexWatcher
@@ -297,6 +303,14 @@ private:
     QTimer* m_smartWorkspaceTimer = nullptr;
     ToolbarHost* m_toolbarHost = nullptr;
     QHash<QString, QAction*> m_hotkeyActions;
+    // Non-owning pointer to the process-wide shared master-password
+    // vault (sharedMasterPasswordStore() in VfsCredentialsDialog.h,
+    // whose function-local static owns the storage). One instance per
+    // process is deliberate: the vault file is single, and panels in
+    // every window must observe the same unlocked state. The primary
+    // window unlocks it at startup; Settings and the VFS credential
+    // prompt consume the same instance.
+    win::MasterPasswordStore* m_masterPasswordStore = nullptr;
     int m_fontZoom = 100;
     bool m_zoomSyncState = false;
     int m_wheelZoomAccum = 0;

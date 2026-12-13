@@ -29,6 +29,10 @@ class QTableWidget;
 
 namespace fc {
 
+namespace win {
+class MasterPasswordStore;
+} // namespace win
+
 class SettingsDialog final : public QDialog
 {
     Q_OBJECT
@@ -46,6 +50,12 @@ public:
     void setActionIconTargets(const QList<QPair<QString, QString>>& targets);
     void setToolbarActionCategories(const QHash<QString, QString>& categories);
 
+    // The master-password vault shown in the vault section (MainWindow
+    // passes its shared store; without this the process-wide
+    // sharedMasterPasswordStore() from VfsCredentialsDialog.h is used).
+    // Non-owning: the caller keeps the store alive.
+    void setMasterPasswordStore(win::MasterPasswordStore* store);
+
 signals:
     void settingsApplied();
     // Live preview of in-memory toolbar edits (not yet persisted).
@@ -57,6 +67,12 @@ private:
     void exportConfig();
     void importConfig();
     void updateAccentColorUi();
+
+    // Master password (vault) section helpers (Config page). The vault
+    // store is shared with the rest of the app (see
+    // setMasterPasswordStore); unlock/lock act on it immediately.
+    [[nodiscard]] win::MasterPasswordStore& vaultStore() const;
+    void refreshVaultUi();
 
     // Toolbars page helpers. Edits are in-memory until save() persists
     // them through ToolbarDefinitions::save().
@@ -141,6 +157,17 @@ private:
     QSpinBox* m_viewerCacheSpin = nullptr;
     QSpinBox* m_slideshowIntervalSpin = nullptr;
     QComboBox* m_profileCombo = nullptr;
+    // Master password (vault) section state (Config page).
+    QCheckBox* m_vaultEnabledCheck = nullptr;
+    QLineEdit* m_vaultPasswordEdit = nullptr;
+    QLineEdit* m_vaultConfirmEdit = nullptr;
+    QLabel* m_vaultStatusLabel = nullptr;
+    QLabel* m_vaultHintLabel = nullptr;
+    QPushButton* m_vaultSetChangeButton = nullptr;
+    QPushButton* m_vaultUnlockButton = nullptr;
+    QPushButton* m_vaultLockButton = nullptr;
+    win::MasterPasswordStore* m_masterPasswordStore = nullptr; // NOLINT: non-owning, caller-owned
+
     QSpinBox* m_maxParallelSpin = nullptr;
     QSpinBox* m_retryCountSpin = nullptr;
     QSpinBox* m_retryDelaySpin = nullptr;

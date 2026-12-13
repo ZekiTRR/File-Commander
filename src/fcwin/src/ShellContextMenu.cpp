@@ -29,7 +29,7 @@ thread_local Microsoft::WRL::ComPtr<IContextMenu2> activeMenu2;
 thread_local Microsoft::WRL::ComPtr<IContextMenu3> activeMenu3;
 
 // Diagnostics, off unless FC_SHELLMENU_LOG is set in the environment.
-// Appends to %TEMP%\filecommander-shellmenu.log.
+// Appends to <exe directory>/temp/filecommander-shellmenu.log.
 bool shellMenuLogEnabled()
 {
     static const bool enabled = qEnvironmentVariableIsSet("FC_SHELLMENU_LOG");

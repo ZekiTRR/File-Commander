@@ -388,6 +388,51 @@ void MasterPasswordStore::wipeLocked()
     m_unlocked = false;
 }
 
+bool MasterPasswordStore::changePassword(const QString& newPassword)
+{
+    const std::lock_guard lock(m_mutex);
+    if (!m_unlocked)
+    {
+        m_lastError = QStringLiteral("Master password store is locked");
+        return false;
+    }
+    if (newPassword.isEmpty())
+    {
+        m_lastError = QStringLiteral("Master password must not be empty");
+        return false;
+    }
+    const auto salt = randomBytes(saltBytes);
+    if (!salt)
+    {
+        m_lastError = salt.error();
+        return false;
+    }
+    auto newKey = deriveKey(newPassword.toUtf8(), *salt, m_iterations);
+    if (!newKey)
+    {
+        m_lastError = newKey.error();
+        return false;
+    }
+    QByteArray oldKey = m_key;
+    QByteArray oldSalt = m_salt;
+    m_key = *newKey;
+    wipeBytes(*newKey);
+    m_salt = *salt;
+    if (const auto persisted = persistLocked(); !persisted)
+    {
+        // Roll back to the old key/salt; the previous vault file is
+        // untouched because persistLocked replaces it atomically.
+        wipeBytes(m_key);
+        m_key = oldKey;
+        m_salt = oldSalt;
+        m_lastError = persisted.error();
+        return false;
+    }
+    wipeBytes(oldKey);
+    m_lastError.clear();
+    return true;
+}
+
 void MasterPasswordStore::lock()
 {
     const std::lock_guard lock(m_mutex);

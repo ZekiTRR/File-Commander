@@ -8,7 +8,9 @@
 #include "fcui/ToolbarEditorDialog.h"
 #include "fcui/ToolbarTcBar.h"
 #include "fcui/ToolbarDcBar.h"
+#include "fcui/VfsCredentialsDialog.h"
 #include "fcwin/IconLibrary.h"
+#include "fcwin/MasterPasswordStore.h"
 
 #include <QCheckBox>
 #include <QColor>
@@ -500,6 +502,120 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     configForm->addRow(profilePathLabel);
     configForm->addRow(configButtonsRow);
     configForm->addRow(importHint);
+
+    // Master password (vault) section: the shared win::MasterPasswordStore
+    // (<exe>/config/vault.dat). Unlock/lock, creating the first password
+    // and changing it (while unlocked, via changePassword) act
+    // immediately on the shared store; they are not part of the
+    // OK/Cancel preview cycle (a typed password cannot be "un-typed"
+    // on Cancel).
+    m_vaultEnabledCheck = new QCheckBox(tr("Ask for master password at startup (when a vault exists)"), this);
+    m_vaultEnabledCheck->setToolTip(tr("Takes effect on the next start"));
+    m_vaultPasswordEdit = new QLineEdit(this);
+    m_vaultPasswordEdit->setEchoMode(QLineEdit::Password);
+    m_vaultConfirmEdit = new QLineEdit(this);
+    m_vaultConfirmEdit->setEchoMode(QLineEdit::Password);
+    m_vaultStatusLabel = new QLabel(this);
+    m_vaultStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_vaultHintLabel = new QLabel(
+        tr("To change the master password: unlock the vault, type the new password twice above and press "
+           "\"Change password\". The vault is re-encrypted with a fresh salt; stored entries stay unchanged."),
+        this);
+    m_vaultHintLabel->setWordWrap(true);
+    m_vaultSetChangeButton = new QPushButton(tr("Set password"), this);
+    m_vaultUnlockButton = new QPushButton(tr("Unlock"), this);
+    m_vaultLockButton = new QPushButton(tr("Lock"), this);
+    auto* vaultButtonsRow = new QHBoxLayout();
+    vaultButtonsRow->addWidget(m_vaultSetChangeButton);
+    vaultButtonsRow->addWidget(m_vaultUnlockButton);
+    vaultButtonsRow->addWidget(m_vaultLockButton);
+    vaultButtonsRow->addStretch(1);
+
+    connect(m_vaultSetChangeButton, &QPushButton::clicked, this, [this] {
+        win::MasterPasswordStore& store = vaultStore();
+        const QString password = m_vaultPasswordEdit->text();
+        if (password.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Master password"), tr("Master password must not be empty."));
+            return;
+        }
+        if (password != m_vaultConfirmEdit->text())
+        {
+            QMessageBox::warning(this, tr("Master password"), tr("The passwords do not match."));
+            return;
+        }
+        // Existing unlocked vault: re-encrypt under the typed new
+        // password instead of creating a new vault.
+        if (store.isUnlocked() && QFileInfo::exists(store.vaultPath()))
+        {
+            if (!store.changePassword(password))
+            {
+                QMessageBox::critical(this, tr("Master password"),
+                                      tr("Could not change the master password:\n%1").arg(store.lastError()));
+                refreshVaultUi();
+                return;
+            }
+            m_vaultPasswordEdit->clear();
+            m_vaultConfirmEdit->clear();
+            refreshVaultUi();
+            QMessageBox::information(this, tr("Master password"), tr("Master password changed."));
+            return;
+        }
+        // unlock() on a missing vault file creates it under this
+        // password and persists it immediately.
+        if (!store.unlock(password))
+        {
+            QMessageBox::critical(this, tr("Master password"),
+                                  tr("Could not create the vault:\n%1").arg(store.lastError()));
+            refreshVaultUi();
+            return;
+        }
+        m_vaultPasswordEdit->clear();
+        m_vaultConfirmEdit->clear();
+        if (!m_vaultEnabledCheck->isChecked())
+        {
+            m_vaultEnabledCheck->setChecked(true);
+            previewSetValue(QStringLiteral("vault/enabled"), true);
+        }
+        refreshVaultUi();
+        QMessageBox::information(this, tr("Master password"),
+                                 tr("Vault created and unlocked: %1")
+                                     .arg(QDir::toNativeSeparators(store.vaultPath())));
+    });
+    connect(m_vaultUnlockButton, &QPushButton::clicked, this, [this] {
+        win::MasterPasswordStore& store = vaultStore();
+        if (m_vaultPasswordEdit->text().isEmpty())
+        {
+            QMessageBox::warning(this, tr("Master password"), tr("Enter the master password first."));
+            return;
+        }
+        // Note: unlock() re-derives from the typed password; a wrong
+        // attempt leaves the store locked (previous unlocked state, if
+        // any, is discarded by the store itself).
+        if (!store.unlock(m_vaultPasswordEdit->text()))
+        {
+            QMessageBox::critical(this, tr("Master password"),
+                                  tr("Could not unlock the vault:\n%1").arg(store.lastError()));
+        }
+        m_vaultPasswordEdit->clear();
+        refreshVaultUi();
+    });
+    connect(m_vaultLockButton, &QPushButton::clicked, this, [this] {
+        vaultStore().lock();
+        m_vaultPasswordEdit->clear();
+        m_vaultConfirmEdit->clear();
+        refreshVaultUi();
+    });
+
+    auto* vaultBox = new QGroupBox(tr("Master password (vault)"), this);
+    auto* vaultForm = new QFormLayout(vaultBox);
+    vaultForm->addRow(m_vaultEnabledCheck);
+    vaultForm->addRow(tr("Master password:"), m_vaultPasswordEdit);
+    vaultForm->addRow(tr("Confirm:"), m_vaultConfirmEdit);
+    vaultForm->addRow(tr("Status:"), m_vaultStatusLabel);
+    vaultForm->addRow(vaultButtonsRow);
+    vaultForm->addRow(m_vaultHintLabel);
+    configForm->addRow(vaultBox);
 
     // Toolbars page: full in-memory editing of toolbars.xml (saved on OK),
     // including per-button custom icons from packs or own image files.
@@ -1224,6 +1340,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_hotPathsBarCombo->setAccessibleName(tr("Hot paths bar"));
     m_contextMenuList->setAccessibleName(tr("Custom context menu items"));
     m_contextMenuPositionCombo->setAccessibleName(tr("Insert custom items at"));
+    m_vaultEnabledCheck->setAccessibleName(tr("Ask for master password at startup"));
+    m_vaultPasswordEdit->setAccessibleName(tr("Master password"));
+    m_vaultConfirmEdit->setAccessibleName(tr("Confirm master password"));
+    m_vaultStatusLabel->setAccessibleName(tr("Vault status"));
 
     auto* tabs = new QTabWidget(this);
     tabs->setAccessibleName(tr("Settings pages"));
@@ -1287,6 +1407,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_verifySftpHostKeysCheck, QStringLiteral("sftp/verifyHostKeys"));
     connectCheck(m_singleInstanceCheck, QStringLiteral("behavior/singleInstance"));
     connectCheck(m_minimizeToTrayCheck, QStringLiteral("behavior/minimizeToTray"));
+    connectCheck(m_vaultEnabledCheck, QStringLiteral("vault/enabled"));
     connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
     connect(m_iconSizeSpin, &QSpinBox::valueChanged, this, [this](int value) {
         if (!m_zoomResetPending)
@@ -1705,6 +1826,7 @@ void SettingsDialog::load()
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
         QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
+        QStringLiteral("vault/enabled"),
         QStringLiteral("places/density"), QStringLiteral("places/indentation"),
         QStringLiteral("places/recentCount"), QStringLiteral("places/showIcons"),
         QStringLiteral("places/mode"), QStringLiteral("places/customPlaces"),
@@ -1797,6 +1919,8 @@ void SettingsDialog::load()
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
     m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), false).toBool());
+    m_vaultEnabledCheck->setChecked(settings.value(QStringLiteral("vault/enabled"), false).toBool());
+    refreshVaultUi();
 
     for (std::size_t i = 0; i < m_placeSectionChecks.size(); ++i)
     {
@@ -1896,6 +2020,43 @@ void SettingsDialog::setToolbarActionIds(const QStringList& ids)
 void SettingsDialog::setToolbarActionCategories(const QHash<QString, QString>& categories)
 {
     m_toolbarActionCategories = categories;
+}
+
+void SettingsDialog::setMasterPasswordStore(win::MasterPasswordStore* store)
+{
+    m_masterPasswordStore = store;
+    refreshVaultUi();
+}
+
+win::MasterPasswordStore& SettingsDialog::vaultStore() const
+{
+    return m_masterPasswordStore != nullptr ? *m_masterPasswordStore : sharedMasterPasswordStore();
+}
+
+void SettingsDialog::refreshVaultUi()
+{
+    if (m_vaultStatusLabel == nullptr || m_vaultSetChangeButton == nullptr)
+    {
+        return; // section widgets are built in the constructor before load()
+    }
+    win::MasterPasswordStore& store = vaultStore();
+    const bool exists = QFileInfo::exists(store.vaultPath());
+    const bool unlocked = store.isUnlocked();
+    const QString path = QDir::toNativeSeparators(store.vaultPath());
+    m_vaultStatusLabel->setText(!exists ? tr("No vault (locked): %1").arg(path)
+                                       : unlocked ? tr("Unlocked: %1").arg(path)
+                                                  : tr("Locked: %1").arg(path));
+    m_vaultSetChangeButton->setText(exists ? tr("Change password") : tr("Set password"));
+    m_vaultSetChangeButton->setEnabled(!exists || unlocked);
+    m_vaultSetChangeButton->setToolTip(
+        exists && unlocked ? tr("Re-encrypts the unlocked vault under the typed new password")
+                           : exists ? tr("Unlock the vault first, then type the new password twice")
+                                    : QString());
+    m_vaultUnlockButton->setEnabled(exists && !unlocked);
+    m_vaultLockButton->setEnabled(unlocked);
+    m_vaultPasswordEdit->setEnabled(true);
+    m_vaultConfirmEdit->setEnabled(!exists || unlocked);
+    m_vaultHintLabel->setVisible(exists);
 }
 
 void SettingsDialog::previewSetValue(const QString& key, const QVariant& value)
@@ -2478,6 +2639,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("sftp/verifyHostKeys"), m_verifySftpHostKeysCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/singleInstance"), m_singleInstanceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/minimizeToTray"), m_minimizeToTrayCheck->isChecked());
+    settings.setValue(QStringLiteral("vault/enabled"), m_vaultEnabledCheck->isChecked());
     if (m_zoomResetPending)
     {
         // Reset Zoom removed the override; do not resurrect it from the spin.

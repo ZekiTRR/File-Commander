@@ -82,6 +82,13 @@ public:
     // back to plaintext.
     [[nodiscard]] bool unlock(const QString& password);
 
+    // Re-encrypts the (already unlocked) vault under a new master
+    // password with a fresh salt; entries stay in memory unchanged. On
+    // any failure the previous key/salt and vault file are left intact
+    // and the store remains unlocked under the old password.
+    // lastError() explains failures.
+    [[nodiscard]] bool changePassword(const QString& newPassword);
+
     // Wipes key material and decrypted entries; isUnlocked() becomes false.
     void lock();
 
