@@ -1,26 +1,37 @@
 #include "fcui/DiskAnalyzerDialog.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QAbstractTableModel>
+#include <QApplication>
+#include <QClipboard>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRectF>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStandardPaths>
 #include <QTableView>
+#include <QTabWidget>
 #include <QTimer>
 #include <QToolTip>
 #include <QUrl>
@@ -31,12 +42,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -96,17 +111,124 @@ bool sizeGreater(const AnalyzedFile& left, const AnalyzedFile& right) noexcept
     return left.size > right.size;
 }
 
+// Lowercase extension with dot ("" when none), WinDirStat-style.
+QString extensionOf(QStringView name)
+{
+    const qsizetype dot = name.lastIndexOf(u'.');
+    if (dot <= 0 || dot == name.size() - 1)
+    {
+        return {};
+    }
+    return QString(name.sliced(dot)).toLower();
+}
+
+// WinDirStat equalized cushion palette (TreeMap.h DefaultCushionColors
+// passed through MakeBrightColor(c, 0.6)): ranks 0..17 by extension
+// bytes descending, everything beyond shares the last (grey) color.
+const QColor kExtensionPalette[] = {
+    QColor(QStringLiteral("#6565FF")), QColor(QStringLiteral("#FF6565")), QColor(QStringLiteral("#65FF65")),
+    QColor(QStringLiteral("#E5E500")), QColor(QStringLiteral("#00E5E5")), QColor(QStringLiteral("#E500E5")),
+    QColor(QStringLiteral("#FFC10A")), QColor(QStringLiteral("#2C9EFF")), QColor(QStringLiteral("#FF2C9E")),
+    QColor(QStringLiteral("#9EFF2C")), QColor(QStringLiteral("#C10AFF")), QColor(QStringLiteral("#2CFF9E")),
+    QColor(QStringLiteral("#FF0AC1")), QColor(QStringLiteral("#0AC1FF")), QColor(QStringLiteral("#FF9E2C")),
+    QColor(QStringLiteral("#0AFFC1")), QColor(QStringLiteral("#9E2CFF")), QColor(QStringLiteral("#999999")),
+};
+constexpr std::size_t extensionPaletteCount = std::size(kExtensionPalette);
+
+// WinDirStat folder-branch palette (first 6 of its 8-color cycle are
+// enough for sibling assignment at one level).
+const QColor kFolderPalette[] = {
+    QColor(QStringLiteral("#4F9DE8")), QColor(QStringLiteral("#47AD80")), QColor(QStringLiteral("#E69F00")),
+    QColor(QStringLiteral("#D55E00")), QColor(QStringLiteral("#A887E0")), QColor(QStringLiteral("#56B4E9")),
+    QColor(QStringLiteral("#CC79A7")), QColor(QStringLiteral("#E6CD46")),
+};
+
+QString findGitBashExecutable()
+{
+    QString exe = QStandardPaths::findExecutable(QStringLiteral("git-bash.exe"));
+    if (!exe.isEmpty())
+    {
+        return exe;
+    }
+    const QString gitExe = QStandardPaths::findExecutable(QStringLiteral("git.exe"));
+    if (!gitExe.isEmpty())
+    {
+        const QString candidate =
+            QFileInfo(QFileInfo(gitExe).absolutePath()).absolutePath() + QStringLiteral("/git-bash.exe");
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    const QStringList candidates = {
+        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+            + QStringLiteral("/Programs/Git/git-bash.exe"),
+        QStringLiteral("C:/Program Files/Git/git-bash.exe"),
+        QStringLiteral("C:/Program Files (x86)/Git/git-bash.exe"),
+    };
+    for (const QString& candidate : candidates)
+    {
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+// ';'-separated wildcard masks -> anchored case-insensitive regexes
+// matched against leaf name and full native path (CompareDialog-style).
+std::vector<QRegularExpression> compileExclusionPatterns(const QString& text)
+{
+    std::vector<QRegularExpression> patterns;
+    const QStringList parts = text.split(u';', Qt::SkipEmptyParts);
+    for (const QString& part : parts)
+    {
+        const QString pattern = part.trimmed();
+        if (pattern.isEmpty())
+        {
+            continue;
+        }
+        patterns.push_back(
+            QRegularExpression(QStringLiteral("^(?:") + QRegularExpression::wildcardToRegularExpression(pattern)
+                               + QStringLiteral(")$"),
+                               QRegularExpression::CaseInsensitiveOption));
+    }
+    return patterns;
+}
+
+bool matchesExclusions(const std::vector<QRegularExpression>& patterns, QStringView leafName,
+                       const QString& nativeFullPath, bool* evaluated)
+{
+    *evaluated = !patterns.empty();
+    if (patterns.empty())
+    {
+        return false;
+    }
+    const QString leaf = leafName.toString();
+    for (const QRegularExpression& pattern : patterns)
+    {
+        if (pattern.match(leaf).hasMatch() || pattern.match(nativeFullPath).hasMatch())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
-// Shared between the dialog and the scan task. The worker writes the tree and
-// the counters; the UI thread only reads counters while the scan runs and the
-// tree once the future has finished (the future provides the happens-before).
+// Shared between the dialog and the scan workers. Workers write the
+// tree under mergeMutex (deque elements stay address-stable across
+// push_backs); the UI thread only reads counters while the scan runs
+// and the tree once the future has finished (happens-before via join).
 struct DiskAnalyzerDialog::ScanContext
 {
     struct DirectoryRecord
     {
         QString path;
         std::vector<std::uint32_t> childDirectories;
+        std::vector<AnalyzedFile> topFiles; // largest direct files, bounded
         std::uint64_t totalSize = 0;
         std::uint64_t fileCount = 0;
         std::uint64_t directFileSize = 0;
@@ -114,9 +236,32 @@ struct DiskAnalyzerDialog::ScanContext
         std::uint32_t parent = noDirectory;
     };
 
+    struct ExtensionTotal
+    {
+        std::uint64_t bytes = 0;
+        std::uint64_t count = 0;
+    };
+
+    struct ExtensionLegendEntry
+    {
+        QString extension;
+        QColor color;
+        std::uint64_t bytes = 0;
+        std::uint64_t count = 0;
+    };
+
     QString rootPath;
-    std::vector<DirectoryRecord> directories;
-    std::vector<AnalyzedFile> largestFiles;
+    // deque: element references stay valid across push_back from many
+    // workers (children are always appended after their parent).
+    std::deque<DirectoryRecord> directories;
+    std::vector<AnalyzedFile> largestFiles; // global top-N heap (mergeMutex)
+    std::unordered_map<QString, ExtensionTotal> extensionTotals; // mergeMutex
+    std::unordered_map<QString, QColor> extensionColors;         // finalized
+    std::vector<ExtensionLegendEntry> extensionLegend;           // finalized, bytes desc
+    std::vector<QRegularExpression> excludePatterns;             // read-only during scan
+
+    std::mutex mergeMutex;
+    std::atomic<std::uint64_t> storedTopFiles{0};
 
     std::atomic<bool> cancelled{false};
     std::atomic<std::uint64_t> filesSeen{0};
@@ -128,6 +273,9 @@ struct DiskAnalyzerDialog::ScanContext
     QString currentDirectory;
 };
 
+constexpr std::size_t maxTopFilesPerDirectory = 24;
+constexpr std::uint64_t maxStoredTopFilesTotal = 400000;
+
 // Squarified treemap of the largest children of the current directory.
 // Left click drills into a directory tile, right click goes up one level.
 class TreemapWidget final : public QWidget
@@ -138,21 +286,31 @@ public:
         QString name;
         QString sizeText;
         QString tooltip;
+        QString fullPath;
+        QString extension;
+        QColor color;
         std::uint64_t size = 0;
         int directoryIndex = -1;
+        bool isFile = false;
     };
 
     explicit TreemapWidget(QWidget* parent = nullptr);
 
     void setEntries(std::vector<Entry> entries);
     void setEmptyText(const QString& text);
+    // Empty clears: file tiles not matching are dimmed, matching get
+    // a white outline (WinDirStat extension highlight).
+    void setHighlightExtension(const QString& extension);
 
     std::function<void(int)> onDirectoryActivated;
     std::function<void()> onGoUpRequested;
+    std::function<void(const Entry&, const QPoint&)> onTileContextMenu;
+    std::function<void(const QString&)> onFileActivated;
 
 protected:
     void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void leaveEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
@@ -164,8 +322,12 @@ private:
         QString name;
         QString sizeText;
         QString tooltip;
+        QString fullPath;
+        QString extension;
+        QColor color;
         std::uint64_t size = 0;
         int directoryIndex = -1;
+        bool isFile = false;
     };
 
     void relayout();
@@ -174,6 +336,7 @@ private:
     std::vector<Entry> m_entries;
     std::vector<Tile> m_tiles;
     QString m_emptyText;
+    QString m_highlightExtension;
     int m_hovered = -1;
 };
 
@@ -198,21 +361,49 @@ public:
     {
         beginResetModel();
         m_rows = std::move(rows);
+        rebuildFilter();
         endResetModel();
+    }
+
+    // Legend double-click target. active=false clears the filter;
+    // an active empty extension filters extension-less files.
+    void setExtensionFilter(const QString& extension, bool active = true)
+    {
+        if (extension == m_extensionFilter && active == m_filterActive)
+        {
+            return;
+        }
+        beginResetModel();
+        m_extensionFilter = extension;
+        m_filterActive = active;
+        rebuildFilter();
+        endResetModel();
+    }
+
+    [[nodiscard]] const AnalyzedFile* fileAt(int row) const
+    {
+        if (row < 0 || row >= static_cast<int>(m_filtered.size()))
+        {
+            return nullptr;
+        }
+        return &m_rows[static_cast<std::size_t>(m_filtered[static_cast<std::size_t>(row)])];
     }
 
     [[nodiscard]] QString folderAt(int row) const
     {
-        if (row < 0 || row >= static_cast<int>(m_rows.size()))
-        {
-            return {};
-        }
-        return m_rows[static_cast<std::size_t>(row)].folder;
+        const AnalyzedFile* file = fileAt(row);
+        return file != nullptr ? file->folder : QString{};
+    }
+
+    [[nodiscard]] QString pathAt(int row) const
+    {
+        const AnalyzedFile* file = fileAt(row);
+        return file != nullptr ? joinPath(file->folder, file->name) : QString{};
     }
 
     [[nodiscard]] int rowCount(const QModelIndex& parent = {}) const override
     {
-        return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+        return parent.isValid() ? 0 : static_cast<int>(m_filtered.size());
     }
 
     [[nodiscard]] int columnCount(const QModelIndex& parent = {}) const override
@@ -222,28 +413,28 @@ public:
 
     [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override
     {
-        if (!index.isValid() || index.row() < 0 || index.row() >= static_cast<int>(m_rows.size()))
+        const AnalyzedFile* file = fileAt(index.row());
+        if (!index.isValid() || file == nullptr)
         {
             return {};
         }
-        const AnalyzedFile& file = m_rows[static_cast<std::size_t>(index.row())];
         if (role == Qt::DisplayRole)
         {
             switch (index.column())
             {
             case NameColumn:
-                return file.name;
+                return file->name;
             case FolderColumn:
-                return QDir::toNativeSeparators(file.folder);
+                return QDir::toNativeSeparators(file->folder);
             case SizeColumn:
-                return formatSize(file.size);
+                return formatSize(file->size);
             default:
                 return {};
             }
         }
         if (role == Qt::ToolTipRole)
         {
-            return QDir::toNativeSeparators(joinPath(file.folder, file.name));
+            return QDir::toNativeSeparators(joinPath(file->folder, file->name));
         }
         if (role == Qt::TextAlignmentRole && index.column() == SizeColumn)
         {
@@ -272,7 +463,275 @@ public:
     }
 
 private:
+    void rebuildFilter()
+    {
+        m_filtered.clear();
+        m_filtered.reserve(m_rows.size());
+        for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
+        {
+            if (!m_filterActive
+                || extensionOf(QStringView(m_rows[static_cast<std::size_t>(i)].name)) == m_extensionFilter)
+            {
+                m_filtered.push_back(i);
+            }
+        }
+    }
+
     std::vector<AnalyzedFile> m_rows;
+    std::vector<int> m_filtered;
+    QString m_extensionFilter;
+    bool m_filterActive = false;
+};
+
+// Child-directory table for the directory currently shown in the treemap.
+class DirectoriesModel final : public QAbstractTableModel
+{
+public:
+    enum Column
+    {
+        NameColumn = 0,
+        SizeColumn,
+        PercentColumn,
+        FilesColumn,
+        ColumnCount,
+    };
+
+    struct Row
+    {
+        QString name;
+        QString path;
+        std::uint64_t size = 0;
+        std::uint64_t files = 0;
+        std::uint32_t directoryIndex = 0;
+    };
+
+    explicit DirectoriesModel(QObject* parent = nullptr)
+        : QAbstractTableModel(parent)
+    {
+    }
+
+    void setRows(std::vector<Row> rows, std::uint64_t parentTotalSize)
+    {
+        beginResetModel();
+        m_rows = std::move(rows);
+        m_parentTotalSize = parentTotalSize;
+        endResetModel();
+    }
+
+    [[nodiscard]] QString pathAt(int row) const
+    {
+        if (row < 0 || row >= static_cast<int>(m_rows.size()))
+        {
+            return {};
+        }
+        return m_rows[static_cast<std::size_t>(row)].path;
+    }
+
+    [[nodiscard]] std::uint32_t directoryIndexAt(int row) const
+    {
+        if (row < 0 || row >= static_cast<int>(m_rows.size()))
+        {
+            return 0;
+        }
+        return m_rows[static_cast<std::size_t>(row)].directoryIndex;
+    }
+
+    [[nodiscard]] int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+    }
+
+    [[nodiscard]] int columnCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : ColumnCount;
+    }
+
+    [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= static_cast<int>(m_rows.size()))
+        {
+            return {};
+        }
+        const Row& row = m_rows[static_cast<std::size_t>(index.row())];
+        if (role == Qt::DisplayRole)
+        {
+            switch (index.column())
+            {
+            case NameColumn:
+                return row.name;
+            case SizeColumn:
+                return formatSize(row.size);
+            case PercentColumn:
+                return m_parentTotalSize > 0
+                           ? QString::number(100.0 * static_cast<double>(row.size)
+                                                 / static_cast<double>(m_parentTotalSize),
+                                             'f', 1)
+                                 + QStringLiteral("%")
+                           : QStringLiteral("-");
+            case FilesColumn:
+                return QString::number(static_cast<qulonglong>(row.files));
+            default:
+                return {};
+            }
+        }
+        if (role == Qt::ToolTipRole)
+        {
+            return QDir::toNativeSeparators(row.path);
+        }
+        if (role == Qt::TextAlignmentRole
+            && (index.column() == SizeColumn || index.column() == PercentColumn
+                || index.column() == FilesColumn))
+        {
+            return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
+        }
+        return {};
+    }
+
+    [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+        {
+            return QAbstractTableModel::headerData(section, orientation, role);
+        }
+        switch (section)
+        {
+        case NameColumn:
+            return DiskAnalyzerDialog::tr("Name");
+        case SizeColumn:
+            return DiskAnalyzerDialog::tr("Size");
+        case PercentColumn:
+            return DiskAnalyzerDialog::tr("%");
+        case FilesColumn:
+            return DiskAnalyzerDialog::tr("Files");
+        default:
+            return {};
+        }
+    }
+
+private:
+    std::vector<Row> m_rows;
+    std::uint64_t m_parentTotalSize = 0;
+};
+
+// Extension legend: per-extension totals ranked by bytes (WinDirStat
+// style), colored by rank palette.
+class ExtensionLegendModel final : public QAbstractTableModel
+{
+public:
+    enum Column
+    {
+        ExtensionColumn = 0,
+        SizeColumn,
+        PercentColumn,
+        FilesColumn,
+        ColumnCount,
+    };
+
+    struct Row
+    {
+        QString extension;
+        QColor color;
+        std::uint64_t bytes = 0;
+        std::uint64_t count = 0;
+    };
+
+    explicit ExtensionLegendModel(QObject* parent = nullptr)
+        : QAbstractTableModel(parent)
+    {
+    }
+
+    void setRows(std::vector<Row> rows, std::uint64_t totalBytes)
+    {
+        beginResetModel();
+        m_rows = std::move(rows);
+        m_totalBytes = totalBytes;
+        endResetModel();
+    }
+
+    [[nodiscard]] QString extensionAt(int row) const
+    {
+        if (row < 0 || row >= static_cast<int>(m_rows.size()))
+        {
+            return {};
+        }
+        return m_rows[static_cast<std::size_t>(row)].extension;
+    }
+
+    [[nodiscard]] int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+    }
+
+    [[nodiscard]] int columnCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : ColumnCount;
+    }
+
+    [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= static_cast<int>(m_rows.size()))
+        {
+            return {};
+        }
+        const Row& row = m_rows[static_cast<std::size_t>(index.row())];
+        if (role == Qt::BackgroundRole && index.column() == ExtensionColumn && row.color.isValid())
+        {
+            return QBrush(row.color);
+        }
+        if (role == Qt::DisplayRole)
+        {
+            switch (index.column())
+            {
+            case ExtensionColumn:
+                return row.extension.isEmpty() ? DiskAnalyzerDialog::tr("(no extension)") : row.extension;
+            case SizeColumn:
+                return formatSize(row.bytes);
+            case PercentColumn:
+                return m_totalBytes > 0
+                           ? QString::number(100.0 * static_cast<double>(row.bytes)
+                                                 / static_cast<double>(m_totalBytes),
+                                             'f', 1)
+                                 + QStringLiteral("%")
+                           : QStringLiteral("-");
+            case FilesColumn:
+                return QString::number(static_cast<qulonglong>(row.count));
+            default:
+                return {};
+            }
+        }
+        if (role == Qt::TextAlignmentRole
+            && (index.column() == SizeColumn || index.column() == PercentColumn
+                || index.column() == FilesColumn))
+        {
+            return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
+        }
+        return {};
+    }
+
+    [[nodiscard]] QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+        {
+            return QAbstractTableModel::headerData(section, orientation, role);
+        }
+        switch (section)
+        {
+        case ExtensionColumn:
+            return DiskAnalyzerDialog::tr("Extension");
+        case SizeColumn:
+            return DiskAnalyzerDialog::tr("Size");
+        case PercentColumn:
+            return DiskAnalyzerDialog::tr("%");
+        case FilesColumn:
+            return DiskAnalyzerDialog::tr("Files");
+        default:
+            return {};
+        }
+    }
+
+private:
+    std::vector<Row> m_rows;
+    std::uint64_t m_totalBytes = 0;
 };
 
 std::shared_ptr<DiskAnalyzerDialog::ScanContext> DiskAnalyzerDialog::runScan(std::shared_ptr<ScanContext> context)
@@ -281,22 +740,24 @@ std::shared_ptr<DiskAnalyzerDialog::ScanContext> DiskAnalyzerDialog::runScan(std
     directories.push_back(ScanContext::DirectoryRecord{});
     directories.front().path = context->rootPath;
 
-    std::vector<std::uint32_t> pending;
-    pending.push_back(0);
-
-    std::vector<AnalyzedFile> largest;
-    largest.reserve(maxLargestFiles + 1);
-
-    while (!pending.empty())
+    // Parallel directory workers over a shared LIFO queue (WinDirStat
+    // model): enumeration happens outside the lock, all merges into
+    // the tree/aggregates happen in one short locked section per
+    // directory. Deque element references stay valid across push_backs.
+    struct WorkQueue
     {
-        if (context->cancelled.load(std::memory_order_relaxed))
-        {
-            break;
-        }
-        const std::uint32_t directoryIndex = pending.back();
-        pending.pop_back();
-        const QString directoryPath = directories[directoryIndex].path;
+        std::mutex mutex;
+        std::condition_variable condition;
+        std::vector<std::uint32_t> stack{0};
+        int activeWorkers = 0;
+        bool finished = false;
+    };
+    auto queue = std::make_shared<WorkQueue>();
 
+    const auto cancelled = [&context] { return context->cancelled.load(std::memory_order_relaxed); };
+
+    const auto processDirectory = [&, context](std::uint32_t directoryIndex) {
+        const QString directoryPath = context->directories[directoryIndex].path;
         {
             const std::lock_guard lock(context->currentMutex);
             context->currentDirectory = directoryPath;
@@ -307,16 +768,25 @@ std::shared_ptr<DiskAnalyzerDialog::ScanContext> DiskAnalyzerDialog::runScan(std
         if (!snapshot)
         {
             context->readErrors.fetch_add(1, std::memory_order_relaxed);
-            continue;
+            return;
         }
         const DirectorySnapshotPtr& listing = *snapshot;
 
+        std::vector<ScanContext::DirectoryRecord> newChildren;
+        std::vector<AnalyzedFile> localFiles;
+        std::vector<AnalyzedFile> localTop;
+        std::unordered_map<QString, ScanContext::ExtensionTotal> localExtensions;
+        std::uint64_t directSize = 0;
+        std::uint32_t directCount = 0;
+        const QString nativeDirectoryPath = QDir::toNativeSeparators(directoryPath);
+
         for (const Entry& entry : listing->entries())
         {
-            if (context->cancelled.load(std::memory_order_relaxed))
+            if (cancelled())
             {
                 break;
             }
+            const QStringView leafName = listing->name(entry);
             const bool isReparsePoint = (entry.attributes & reparsePointAttribute) != 0;
             if (entry.kind == EntryKind::Directory)
             {
@@ -324,39 +794,169 @@ std::shared_ptr<DiskAnalyzerDialog::ScanContext> DiskAnalyzerDialog::runScan(std
                 {
                     continue; // Never follow junctions or directory symlinks.
                 }
+                bool excluded = false;
+                if (!context->excludePatterns.empty())
+                {
+                    const QString nativeFull = QDir::toNativeSeparators(joinPath(directoryPath, leafName.toString()));
+                    matchesExclusions(context->excludePatterns, leafName, nativeFull, &excluded);
+                }
+                if (excluded)
+                {
+                    continue;
+                }
                 ScanContext::DirectoryRecord child;
-                child.path = joinPath(directoryPath, listing->name(entry).toString());
+                child.path = joinPath(directoryPath, leafName.toString());
                 child.parent = directoryIndex;
-                const std::uint32_t childIndex = static_cast<std::uint32_t>(directories.size());
-                directories.push_back(std::move(child));
-                directories[directoryIndex].childDirectories.push_back(childIndex);
-                pending.push_back(childIndex);
+                newChildren.push_back(std::move(child));
             }
             else if (entry.kind == EntryKind::File)
             {
-                AnalyzedFile file;
-                file.name = listing->name(entry).toString();
-                file.folder = directoryPath;
-                file.size = entry.size;
-
-                directories[directoryIndex].directFileSize += entry.size;
-                ++directories[directoryIndex].directFileCount;
+                bool excluded = false;
+                if (!context->excludePatterns.empty())
+                {
+                    const QString nativeFull = QDir::toNativeSeparators(joinPath(directoryPath, leafName.toString()));
+                    matchesExclusions(context->excludePatterns, leafName, nativeFull, &excluded);
+                }
+                if (excluded)
+                {
+                    continue;
+                }
+                directSize += entry.size;
+                ++directCount;
                 context->filesSeen.fetch_add(1, std::memory_order_relaxed);
                 context->bytesSeen.fetch_add(entry.size, std::memory_order_relaxed);
 
+                AnalyzedFile file;
+                file.name = leafName.toString();
+                file.folder = directoryPath;
+                file.size = entry.size;
+                ScanContext::ExtensionTotal& totals = localExtensions[extensionOf(leafName)];
+                totals.bytes += entry.size;
+                ++totals.count;
+
+                // Per-directory top-K (bounded heap) for treemap file tiles.
+                if (localTop.size() < maxTopFilesPerDirectory)
+                {
+                    localTop.push_back(file);
+                    std::push_heap(localTop.begin(), localTop.end(), sizeGreater);
+                }
+                else if (!localTop.empty() && file.size > localTop.front().size)
+                {
+                    std::pop_heap(localTop.begin(), localTop.end(), sizeGreater);
+                    localTop.back() = file;
+                    std::push_heap(localTop.begin(), localTop.end(), sizeGreater);
+                }
+                localFiles.push_back(std::move(file));
+            }
+        }
+
+        {
+            const std::lock_guard lock(context->mergeMutex);
+            ScanContext::DirectoryRecord& record = directories[directoryIndex];
+            record.directFileSize += directSize;
+            record.directFileCount += directCount;
+            if (context->storedTopFiles.load(std::memory_order_relaxed) <= maxStoredTopFilesTotal)
+            {
+                record.topFiles = localTop;
+                context->storedTopFiles.fetch_add(localTop.size(), std::memory_order_relaxed);
+            }
+            std::vector<std::uint32_t> newIndexes;
+            newIndexes.reserve(newChildren.size());
+            for (ScanContext::DirectoryRecord& child : newChildren)
+            {
+                const std::uint32_t childIndex = static_cast<std::uint32_t>(directories.size());
+                child.parent = directoryIndex;
+                directories.push_back(std::move(child));
+                directories[directoryIndex].childDirectories.push_back(childIndex);
+                newIndexes.push_back(childIndex);
+            }
+            {
+                // Queue has its own mutex (waited on by workers); lock
+                // order here is mergeMutex -> queue mutex, never reversed.
+                const std::lock_guard queueLock(queue->mutex);
+                for (const std::uint32_t childIndex : newIndexes)
+                {
+                    queue->stack.push_back(childIndex);
+                }
+            }
+            for (const AnalyzedFile& file : localFiles)
+            {
+                auto& largest = context->largestFiles;
                 if (largest.size() < maxLargestFiles)
                 {
-                    largest.push_back(std::move(file));
+                    largest.push_back(file);
                     std::push_heap(largest.begin(), largest.end(), sizeGreater);
                 }
                 else if (!largest.empty() && file.size > largest.front().size)
                 {
                     std::pop_heap(largest.begin(), largest.end(), sizeGreater);
-                    largest.back() = std::move(file);
+                    largest.back() = file;
                     std::push_heap(largest.begin(), largest.end(), sizeGreater);
                 }
             }
+            for (const auto& [extension, totals] : localExtensions)
+            {
+                ScanContext::ExtensionTotal& merged = context->extensionTotals[extension];
+                merged.bytes += totals.bytes;
+                merged.count += totals.count;
+            }
         }
+        queue->condition.notify_all();
+    };
+
+    const auto workerLoop = [&queue, &processDirectory, cancelled] {
+        while (true)
+        {
+            std::uint32_t directoryIndex = 0;
+            {
+                std::unique_lock lock(queue->mutex);
+                queue->condition.wait(lock, [&queue, cancelled] {
+                    return cancelled() || !queue->stack.empty() || queue->finished;
+                });
+                if (cancelled())
+                {
+                    queue->finished = true;
+                    queue->condition.notify_all();
+                    return;
+                }
+                if (queue->stack.empty())
+                {
+                    if (queue->activeWorkers == 0)
+                    {
+                        queue->finished = true;
+                        queue->condition.notify_all();
+                        return;
+                    }
+                    continue;
+                }
+                directoryIndex = queue->stack.back();
+                queue->stack.pop_back();
+                ++queue->activeWorkers;
+            }
+            processDirectory(directoryIndex);
+            {
+                const std::lock_guard lock(queue->mutex);
+                --queue->activeWorkers;
+                if (queue->stack.empty() && queue->activeWorkers == 0)
+                {
+                    queue->finished = true;
+                }
+            }
+            queue->condition.notify_all();
+        }
+    };
+
+    const unsigned hardware = std::thread::hardware_concurrency();
+    const int workerCount = static_cast<int>(std::clamp(hardware == 0 ? 4u : hardware * 2u, 2u, 8u));
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(workerCount));
+    for (int i = 0; i < workerCount; ++i)
+    {
+        workers.emplace_back(workerLoop);
+    }
+    for (std::thread& worker : workers)
+    {
+        worker.join();
     }
 
     // Totals bottom-up: a child is always appended after its parent, so reverse
@@ -375,10 +975,28 @@ std::shared_ptr<DiskAnalyzerDialog::ScanContext> DiskAnalyzerDialog::runScan(std
         record.fileCount = fileCount;
     }
 
-    std::sort(largest.begin(), largest.end(), [](const AnalyzedFile& left, const AnalyzedFile& right) {
-        return left.size > right.size;
+    std::sort(context->largestFiles.begin(), context->largestFiles.end(),
+              [](const AnalyzedFile& left, const AnalyzedFile& right) { return left.size > right.size; });
+
+    // Extension ranking: distinct palette colors for the top-18
+    // extensions by bytes, everything beyond shares the last color.
+    std::vector<ScanContext::ExtensionLegendEntry> legend;
+    legend.reserve(context->extensionTotals.size());
+    for (const auto& [extension, totals] : context->extensionTotals)
+    {
+        legend.push_back(ScanContext::ExtensionLegendEntry{extension, {}, totals.bytes, totals.count});
+    }
+    std::sort(legend.begin(), legend.end(), [](const ScanContext::ExtensionLegendEntry& left,
+                                                const ScanContext::ExtensionLegendEntry& right) {
+        return left.bytes > right.bytes;
     });
-    context->largestFiles = std::move(largest);
+    for (std::size_t rank = 0; rank < legend.size(); ++rank)
+    {
+        const QColor color = kExtensionPalette[std::min(rank, extensionPaletteCount - 1)];
+        legend[rank].color = color;
+        context->extensionColors.insert_or_assign(legend[rank].extension, color);
+    }
+    context->extensionLegend = std::move(legend);
     return context;
 }
 
@@ -404,6 +1022,12 @@ void TreemapWidget::setEmptyText(const QString& text)
     update();
 }
 
+void TreemapWidget::setHighlightExtension(const QString& extension)
+{
+    m_highlightExtension = extension;
+    update();
+}
+
 void TreemapWidget::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
@@ -416,7 +1040,8 @@ void TreemapWidget::relayout()
     m_tiles.reserve(m_entries.size());
     for (const Entry& entry : m_entries)
     {
-        m_tiles.push_back(Tile{QRectF(), entry.name, entry.sizeText, entry.tooltip, entry.size, entry.directoryIndex});
+        m_tiles.push_back(Tile{QRectF(), entry.name, entry.sizeText, entry.tooltip, entry.fullPath, entry.extension,
+                             entry.color, entry.size, entry.directoryIndex, entry.isFile});
     }
     const QRectF bounds = QRectF(rect()).adjusted(2.0, 2.0, -2.0, -2.0);
     if (m_tiles.empty() || bounds.width() <= 0.0 || bounds.height() <= 0.0)
@@ -563,13 +1188,32 @@ void TreemapWidget::paintEvent(QPaintEvent*)
             continue;
         }
         const QRectF inner = tile.rect.adjusted(1.0, 1.0, -1.0, -1.0);
-        const int hue = (static_cast<int>(index) * 53 + 190) % 360;
-        QColor color = QColor::fromHsv(hue, 120, 215);
+        QColor color = tile.color;
+        if (!color.isValid())
+        {
+            const int hue = (static_cast<int>(index) * 53 + 190) % 360;
+            color = QColor::fromHsv(hue, 120, 215);
+        }
+        const bool highlighted =
+            !m_highlightExtension.isEmpty() && tile.isFile && tile.extension == m_highlightExtension;
+        if (!m_highlightExtension.isEmpty() && tile.isFile && !highlighted)
+        {
+            const int gray = (color.red() + color.green() + color.blue()) / 3;
+            color = QColor(static_cast<int>(color.red() * 0.35 + gray * 0.65),
+                           static_cast<int>(color.green() * 0.35 + gray * 0.65),
+                           static_cast<int>(color.blue() * 0.35 + gray * 0.65));
+        }
         if (static_cast<int>(index) == m_hovered)
         {
             color = color.lighter(112);
         }
         painter.fillRect(inner, color);
+        if (highlighted)
+        {
+            QPen outline(Qt::white, 2.0);
+            painter.setPen(outline);
+            painter.drawRect(inner.adjusted(1.0, 1.0, -1.0, -1.0));
+        }
         painter.setPen(palette().color(QPalette::Window));
         painter.drawRect(inner);
 
@@ -604,6 +1248,22 @@ void TreemapWidget::mousePressEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::RightButton)
     {
+        const Tile* tile = tileAt(event->position());
+        if (tile != nullptr && onTileContextMenu)
+        {
+            Entry entry;
+            entry.name = tile->name;
+            entry.sizeText = tile->sizeText;
+            entry.tooltip = tile->tooltip;
+            entry.fullPath = tile->fullPath;
+            entry.extension = tile->extension;
+            entry.color = tile->color;
+            entry.size = tile->size;
+            entry.directoryIndex = tile->directoryIndex;
+            entry.isFile = tile->isFile;
+            onTileContextMenu(entry, event->globalPosition().toPoint());
+            return;
+        }
         if (onGoUpRequested)
         {
             onGoUpRequested();
@@ -617,6 +1277,17 @@ void TreemapWidget::mousePressEvent(QMouseEvent* event)
         return;
     }
     QWidget::mousePressEvent(event);
+}
+
+void TreemapWidget::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    const Tile* tile = tileAt(event->position());
+    if (event->button() == Qt::LeftButton && tile != nullptr && tile->isFile && onFileActivated)
+    {
+        onFileActivated(tile->fullPath);
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
 }
 
 void TreemapWidget::mouseMoveEvent(QMouseEvent* event)
@@ -677,14 +1348,25 @@ DiskAnalyzerDialog::DiskAnalyzerDialog(const QString& rootPath, QWidget* parent)
     m_closeButton = new QPushButton(tr("Close"), this);
 
     m_treemap = new TreemapWidget(this);
+    m_treemap->setObjectName(QStringLiteral("diskTreemap"));
     m_treemap->setEmptyText(tr("No data to display."));
     m_treemap->onDirectoryActivated = [this](int directoryIndex) {
         showDirectory(static_cast<std::uint32_t>(directoryIndex));
     };
     m_treemap->onGoUpRequested = [this] { navigateUp(); };
+    m_treemap->onTileContextMenu = [this](const TreemapWidget::Entry& entry, const QPoint& position) {
+        if (!entry.fullPath.isEmpty())
+        {
+            showItemContextMenu(position, entry.fullPath, !entry.isFile);
+        }
+    };
+    m_treemap->onFileActivated = [this](const QString& path) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    };
 
     m_filesModel = new LargestFilesModel(this);
     m_filesView = new QTableView(this);
+    m_filesView->setObjectName(QStringLiteral("largestFilesView"));
     m_filesView->setModel(m_filesModel);
     m_filesView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_filesView->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -696,10 +1378,104 @@ DiskAnalyzerDialog::DiskAnalyzerDialog(const QString& rootPath, QWidget* parent)
     m_filesView->horizontalHeader()->setSectionResizeMode(LargestFilesModel::FolderColumn, QHeaderView::Stretch);
     m_filesView->horizontalHeader()->setSectionResizeMode(LargestFilesModel::SizeColumn, QHeaderView::ResizeToContents);
     m_filesView->setToolTip(tr("Double-click a file to open its folder."));
+    m_filesView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_filesView, &QTableView::customContextMenuRequested, this, [this](const QPoint& position) {
+        const QModelIndex index = m_filesView->indexAt(position);
+        if (index.isValid())
+        {
+            showItemContextMenu(m_filesView->viewport()->mapToGlobal(position),
+                                m_filesModel->pathAt(index.row()), false);
+        }
+    });
+
+    m_dirsModel = new DirectoriesModel(this);
+    m_dirsView = new QTableView(this);
+    m_dirsView->setObjectName(QStringLiteral("directoriesView"));
+    m_dirsView->setModel(m_dirsModel);
+    m_dirsView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_dirsView->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_dirsView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_dirsView->setAlternatingRowColors(true);
+    m_dirsView->setWordWrap(false);
+    m_dirsView->verticalHeader()->setVisible(false);
+    m_dirsView->horizontalHeader()->setSectionResizeMode(DirectoriesModel::NameColumn, QHeaderView::Stretch);
+    m_dirsView->horizontalHeader()->setSectionResizeMode(DirectoriesModel::SizeColumn,
+                                                        QHeaderView::ResizeToContents);
+    m_dirsView->horizontalHeader()->setSectionResizeMode(DirectoriesModel::PercentColumn,
+                                                        QHeaderView::ResizeToContents);
+    m_dirsView->horizontalHeader()->setSectionResizeMode(DirectoriesModel::FilesColumn,
+                                                        QHeaderView::ResizeToContents);
+    m_dirsView->setToolTip(tr("Double-click a folder to open it in the treemap."));
+    m_dirsView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_dirsView, &QTableView::customContextMenuRequested, this, [this](const QPoint& position) {
+        const QModelIndex index = m_dirsView->indexAt(position);
+        if (index.isValid())
+        {
+            showItemContextMenu(m_dirsView->viewport()->mapToGlobal(position),
+                                m_dirsModel->pathAt(index.row()), true);
+        }
+    });
+    connect(m_dirsView, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        showDirectory(m_dirsModel->directoryIndexAt(index.row()));
+    });
+
+    m_legendModel = new ExtensionLegendModel(this);
+    m_legendView = new QTableView(this);
+    m_legendView->setObjectName(QStringLiteral("extensionLegendView"));
+    m_legendView->setModel(m_legendModel);
+    m_legendView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_legendView->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_legendView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_legendView->setAlternatingRowColors(true);
+    m_legendView->setWordWrap(false);
+    m_legendView->verticalHeader()->setVisible(false);
+    m_legendView->horizontalHeader()->setSectionResizeMode(ExtensionLegendModel::ExtensionColumn,
+                                                          QHeaderView::Stretch);
+    m_legendView->horizontalHeader()->setSectionResizeMode(ExtensionLegendModel::SizeColumn,
+                                                           QHeaderView::ResizeToContents);
+    m_legendView->horizontalHeader()->setSectionResizeMode(ExtensionLegendModel::PercentColumn,
+                                                           QHeaderView::ResizeToContents);
+    m_legendView->horizontalHeader()->setSectionResizeMode(ExtensionLegendModel::FilesColumn,
+                                                           QHeaderView::ResizeToContents);
+    m_legendView->setToolTip(tr("Select an extension to highlight its files in the treemap. "
+                                "Double-click to filter the largest-files table."));
+    connect(m_legendView->selectionModel(), &QItemSelectionModel::currentChanged, this,
+            [this](const QModelIndex& current, const QModelIndex&) {
+                m_treemap->setHighlightExtension(current.isValid() ? m_legendModel->extensionAt(current.row())
+                                                                   : QString{});
+            });
+    connect(m_legendView, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        m_filesModel->setExtensionFilter(m_legendModel->extensionAt(index.row()), true);
+        if (m_bottomTabs != nullptr)
+        {
+            m_bottomTabs->setCurrentWidget(m_filesView);
+        }
+    });
+
+    m_rootEdit = new QLineEdit(this);
+    m_rootEdit->setObjectName(QStringLiteral("diskAnalyzerRootEdit"));
+    m_rootEdit->setText(QDir::toNativeSeparators(m_rootPath));
+    m_browseButton = new QPushButton(tr("Browse..."), this);
+    m_rescanButton = new QPushButton(tr("Rescan"), this);
+    m_excludeEdit = new QLineEdit(this);
+    m_excludeEdit->setObjectName(QStringLiteral("diskAnalyzerExcludeEdit"));
+    m_excludeEdit->setPlaceholderText(tr("Patterns separated by ';', e.g. *.tmp;node_modules"));
+    m_excludeEdit->setToolTip(tr("Directories and files matching these patterns are skipped during scan."));
+    m_excludeEdit->setText(Settings::instance().value(QStringLiteral("diskAnalyzer/excludeDirs")).toString());
 
     auto* navigationLayout = new QHBoxLayout;
     navigationLayout->addWidget(m_upButton);
     navigationLayout->addWidget(m_pathLabel, 1);
+
+    auto* pathLayout = new QHBoxLayout;
+    pathLayout->addWidget(new QLabel(tr("Folder:"), this));
+    pathLayout->addWidget(m_rootEdit, 1);
+    pathLayout->addWidget(m_browseButton);
+    pathLayout->addWidget(m_rescanButton);
+
+    auto* excludeLayout = new QHBoxLayout;
+    excludeLayout->addWidget(new QLabel(tr("Exclude:"), this));
+    excludeLayout->addWidget(m_excludeEdit, 1);
 
     auto* progressLayout = new QHBoxLayout;
     progressLayout->addWidget(m_progress, 2);
@@ -714,18 +1490,28 @@ DiskAnalyzerDialog::DiskAnalyzerDialog(const QString& rootPath, QWidget* parent)
     auto* treemapLayout = new QVBoxLayout(treemapPanel);
     treemapLayout->setContentsMargins(0, 0, 0, 0);
     treemapLayout->addLayout(navigationLayout);
-    treemapLayout->addWidget(m_treemap, 1);
+    auto* treemapRowLayout = new QHBoxLayout;
+    treemapRowLayout->setContentsMargins(0, 0, 0, 0);
+    treemapRowLayout->addWidget(m_treemap, 3);
+    treemapRowLayout->addWidget(m_legendView, 1);
+    treemapLayout->addLayout(treemapRowLayout, 1);
 
-    auto* splitter = new QSplitter(Qt::Vertical, this);
-    splitter->addWidget(treemapPanel);
-    splitter->addWidget(m_filesView);
-    splitter->setStretchFactor(0, 3);
-    splitter->setStretchFactor(1, 1);
+    m_bottomTabs = new QTabWidget(this);
+    m_bottomTabs->addTab(m_filesView, tr("Largest Files"));
+    m_bottomTabs->addTab(m_dirsView, tr("Directories"));
+
+    m_splitter = new QSplitter(Qt::Vertical, this);
+    m_splitter->addWidget(treemapPanel);
+    m_splitter->addWidget(m_bottomTabs);
+    m_splitter->setStretchFactor(0, 3);
+    m_splitter->setStretchFactor(1, 1);
 
     auto* mainLayout = new QVBoxLayout(this);
     mainLayout->addWidget(m_summaryLabel);
+    mainLayout->addLayout(pathLayout);
+    mainLayout->addLayout(excludeLayout);
     mainLayout->addLayout(progressLayout);
-    mainLayout->addWidget(splitter, 1);
+    mainLayout->addWidget(m_splitter, 1);
     mainLayout->addLayout(buttonLayout);
 
     connect(m_upButton, &QPushButton::clicked, this, &DiskAnalyzerDialog::navigateUp);
@@ -734,10 +1520,33 @@ DiskAnalyzerDialog::DiskAnalyzerDialog(const QString& rootPath, QWidget* parent)
     connect(m_filesView, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
         openContainingFolder(index.row());
     });
+    connect(m_browseButton, &QPushButton::clicked, this, [this] {
+        const QString selected = QFileDialog::getExistingDirectory(
+            this, tr("Select Folder"), m_rootEdit->text().trimmed());
+        if (!selected.isEmpty())
+        {
+            m_rootEdit->setText(QDir::toNativeSeparators(selected));
+            restartScan();
+        }
+    });
+    connect(m_rescanButton, &QPushButton::clicked, this, &DiskAnalyzerDialog::restartScan);
+    connect(m_rootEdit, &QLineEdit::editingFinished, this, [this] { restartScan(); });
 
     m_pollTimer = new QTimer(this);
     m_pollTimer->setInterval(200);
     connect(m_pollTimer, &QTimer::timeout, this, &DiskAnalyzerDialog::pollProgress);
+
+    if (const QByteArray geometry = Settings::instance().value(QStringLiteral("diskAnalyzer/geometry")).toByteArray();
+        !geometry.isEmpty())
+    {
+        restoreGeometry(geometry);
+    }
+    if (const QByteArray splitterState =
+            Settings::instance().value(QStringLiteral("diskAnalyzer/splitter")).toByteArray();
+        !splitterState.isEmpty())
+    {
+        m_splitter->restoreState(splitterState);
+    }
 
     startScan();
 }
@@ -749,14 +1558,38 @@ DiskAnalyzerDialog::~DiskAnalyzerDialog()
 
 void DiskAnalyzerDialog::done(int result)
 {
+    Settings::instance().setValue(QStringLiteral("diskAnalyzer/geometry"), saveGeometry());
+    if (m_splitter != nullptr)
+    {
+        Settings::instance().setValue(QStringLiteral("diskAnalyzer/splitter"), m_splitter->saveState());
+    }
     discardScan();
     QDialog::done(result);
 }
 
+void DiskAnalyzerDialog::restartScan()
+{
+    const QString path = QDir::cleanPath(m_rootEdit->text().trimmed());
+    if (path.isEmpty() || !QFileInfo(path).isDir())
+    {
+        m_summaryLabel->setText(tr("Select an existing folder to scan."));
+        return;
+    }
+    m_rootPath = path;
+    startScan();
+}
+
 void DiskAnalyzerDialog::startScan()
 {
+    if (m_context)
+    {
+        m_context->cancelled.store(true, std::memory_order_relaxed);
+    }
     m_context = std::make_shared<ScanContext>();
     m_context->rootPath = m_rootPath;
+    const QString excludeText = m_excludeEdit != nullptr ? m_excludeEdit->text() : QString{};
+    m_context->excludePatterns = compileExclusionPatterns(excludeText);
+    Settings::instance().setValue(QStringLiteral("diskAnalyzer/excludeDirs"), excludeText);
 
     ++m_generation;
     const std::uint64_t generation = m_generation;
@@ -770,7 +1603,11 @@ void DiskAnalyzerDialog::startScan()
     m_summaryLabel->setText(tr("Scanning %1 ...").arg(QDir::toNativeSeparators(m_rootPath)));
     m_currentLabel->clear();
     m_treemap->setEntries({});
+    m_treemap->setHighlightExtension({});
+    m_filesModel->setExtensionFilter({}, false);
     m_filesModel->setRows({});
+    m_dirsModel->setRows({}, 0);
+    m_legendModel->setRows({}, 0);
     m_upButton->setEnabled(false);
 
     m_pollTimer->start();
@@ -873,6 +1710,16 @@ void DiskAnalyzerDialog::onScanFinished(const std::shared_ptr<ScanContext>& cont
     m_summaryLabel->setText(summary);
 
     m_filesModel->setRows(context->largestFiles);
+    {
+        std::vector<ExtensionLegendModel::Row> legendRows;
+        legendRows.reserve(context->extensionLegend.size());
+        for (const ScanContext::ExtensionLegendEntry& entry : context->extensionLegend)
+        {
+            legendRows.push_back(
+                ExtensionLegendModel::Row{entry.extension, entry.color, entry.bytes, entry.count});
+        }
+        m_legendModel->setRows(std::move(legendRows), totalSize);
+    }
     showDirectory(0);
 }
 
@@ -891,37 +1738,98 @@ void DiskAnalyzerDialog::showDirectory(std::uint32_t directoryIndex)
     struct Candidate
     {
         QString name;
+        QString fullPath;
+        QString extension;
+        QColor color;
         std::uint64_t size = 0;
         int directoryIndex = -1;
+        bool isFile = false;
     };
     std::vector<Candidate> candidates;
-    candidates.reserve(directory.childDirectories.size() + 1);
+    candidates.reserve(directory.childDirectories.size() + directory.topFiles.size() + 1);
+
+    // Child directories first (for the folder-branch palette ranks),
+    // then individual largest direct files, then the remaining-files
+    // aggregate ("Files" tile with the leftover direct size).
+    std::vector<Candidate> dirCandidates;
+    dirCandidates.reserve(directory.childDirectories.size());
     for (const std::uint32_t child : directory.childDirectories)
     {
         const QString& childPath = directories[child].path;
         const qsizetype slash = childPath.lastIndexOf(u'/');
-        candidates.push_back(Candidate{slash >= 0 ? childPath.mid(slash + 1) : childPath,
-                                       directories[child].totalSize,
-                                       static_cast<int>(child)});
+        Candidate candidate;
+        candidate.name = slash >= 0 ? childPath.mid(slash + 1) : childPath;
+        candidate.fullPath = childPath;
+        candidate.size = directories[child].totalSize;
+        candidate.directoryIndex = static_cast<int>(child);
+        dirCandidates.push_back(std::move(candidate));
     }
-    if (directory.directFileSize > 0)
+    std::sort(dirCandidates.begin(), dirCandidates.end(),
+              [](const Candidate& left, const Candidate& right) { return left.size > right.size; });
+    for (std::size_t rank = 0; rank < dirCandidates.size(); ++rank)
     {
-        candidates.push_back(Candidate{tr("Files"), directory.directFileSize, -1});
+        Candidate candidate = dirCandidates[rank];
+        candidate.color = kFolderPalette[rank % std::size(kFolderPalette)];
+        candidates.push_back(std::move(candidate));
+    }
+
+    std::vector<DirectoriesModel::Row> dirRows;
+    dirRows.reserve(dirCandidates.size());
+    for (const Candidate& candidate : dirCandidates)
+    {
+        dirRows.push_back(DirectoriesModel::Row{candidate.name, candidate.fullPath, candidate.size,
+                                                 directories[static_cast<std::uint32_t>(candidate.directoryIndex)]
+                                                     .fileCount,
+                                                 static_cast<std::uint32_t>(candidate.directoryIndex)});
+    }
+    m_dirsModel->setRows(std::move(dirRows), directory.totalSize);
+
+    std::uint64_t topFilesSize = 0;
+    for (const AnalyzedFile& file : directory.topFiles)
+    {
+        Candidate candidate;
+        candidate.name = file.name;
+        candidate.fullPath = joinPath(directory.path, file.name);
+        candidate.extension = extensionOf(QStringView(file.name));
+        const auto colorIt = m_context->extensionColors.find(candidate.extension);
+        candidate.color = colorIt != m_context->extensionColors.end() ? colorIt->second
+                                                                      : kExtensionPalette[extensionPaletteCount - 1];
+        candidate.size = file.size;
+        candidate.isFile = true;
+        topFilesSize += file.size;
+        candidates.push_back(std::move(candidate));
+    }
+    if (directory.directFileSize > topFilesSize)
+    {
+        Candidate otherFiles;
+        otherFiles.name = tr("Files");
+        otherFiles.fullPath = directory.path;
+        otherFiles.color = QColor(QStringLiteral("#7F7F7F"));
+        otherFiles.size = directory.directFileSize - topFilesSize;
+        candidates.push_back(std::move(otherFiles));
     }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) {
         return left.size > right.size;
     });
 
     const std::uint64_t levelTotal = std::max<std::uint64_t>(directory.totalSize, 1);
-    const auto makeEntry = [levelTotal](const QString& name, std::uint64_t size, int tileDirectory) {
+    const auto makeEntry = [levelTotal](const Candidate& candidate) {
         TreemapWidget::Entry entry;
-        entry.name = name;
-        entry.size = size;
-        entry.sizeText = formatSize(size);
-        entry.directoryIndex = tileDirectory;
-        const double percent = 100.0 * static_cast<double>(size) / static_cast<double>(levelTotal);
+        entry.name = candidate.name;
+        entry.size = candidate.size;
+        entry.sizeText = formatSize(candidate.size);
+        entry.directoryIndex = candidate.directoryIndex;
+        entry.fullPath = candidate.fullPath;
+        entry.extension = candidate.extension;
+        entry.color = candidate.color;
+        entry.isFile = candidate.isFile;
+        const double percent = 100.0 * static_cast<double>(candidate.size) / static_cast<double>(levelTotal);
         entry.tooltip = DiskAnalyzerDialog::tr("%1\n%2 (%3%)")
-                            .arg(name, formatSize(size), QString::number(percent, 'f', 1));
+                            .arg(candidate.name, formatSize(candidate.size), QString::number(percent, 'f', 1));
+        if (!candidate.fullPath.isEmpty())
+        {
+            entry.tooltip += QLatin1Char(u'\n') + QDir::toNativeSeparators(candidate.fullPath);
+        }
         return entry;
     };
 
@@ -930,8 +1838,7 @@ void DiskAnalyzerDialog::showDirectory(std::uint32_t directoryIndex)
     entries.reserve(shown + 1);
     for (std::size_t index = 0; index < shown; ++index)
     {
-        const Candidate& candidate = candidates[index];
-        entries.push_back(makeEntry(candidate.name, candidate.size, candidate.directoryIndex));
+        entries.push_back(makeEntry(candidates[index]));
     }
     std::uint64_t otherSize = 0;
     for (std::size_t index = shown; index < candidates.size(); ++index)
@@ -940,10 +1847,73 @@ void DiskAnalyzerDialog::showDirectory(std::uint32_t directoryIndex)
     }
     if (otherSize > 0)
     {
-        entries.push_back(makeEntry(tr("Other"), otherSize, -1));
+        TreemapWidget::Entry other = makeEntry(Candidate{});
+        other.name = tr("Other");
+        other.size = otherSize;
+        other.sizeText = formatSize(otherSize);
+        other.directoryIndex = -1;
+        other.fullPath.clear();
+        other.extension.clear();
+        other.color = QColor(QStringLiteral("#7F7F7F"));
+        other.isFile = false;
+        const double percent = 100.0 * static_cast<double>(otherSize) / static_cast<double>(levelTotal);
+        other.tooltip = DiskAnalyzerDialog::tr("%1\n%2 (%3%)")
+                            .arg(other.name, formatSize(otherSize), QString::number(percent, 'f', 1));
+        entries.push_back(std::move(other));
     }
 
     m_treemap->setEntries(std::move(entries));
+}
+
+void DiskAnalyzerDialog::showItemContextMenu(const QPoint& globalPosition, const QString& path, bool isDirectory)
+{
+    if (path.isEmpty())
+    {
+        return;
+    }
+    const QString directoryOf = isDirectory ? path : QFileInfo(path).absolutePath();
+    QMenu menu(this);
+    auto* openAction = menu.addAction(isDirectory ? tr("Open in Explorer") : tr("Open"));
+    connect(openAction, &QAction::triggered, this, [path] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
+    if (!isDirectory)
+    {
+        auto* containing = menu.addAction(tr("Open Containing Folder"));
+        connect(containing, &QAction::triggered, this, [path] {
+            const QString native = QDir::toNativeSeparators(path);
+            if (!QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,") + native}))
+            {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+            }
+        });
+    }
+    auto* terminalAction = menu.addAction(tr("Open Terminal Here"));
+    connect(terminalAction, &QAction::triggered, this, [this, directoryOf] { emit terminalRequested(directoryOf); });
+    if (!findGitBashExecutable().isEmpty())
+    {
+        auto* gitBashAction = menu.addAction(tr("Open Git Bash Here"));
+        connect(gitBashAction, &QAction::triggered, this, [this, directoryOf] {
+            emit gitBashRequested(directoryOf);
+        });
+    }
+    menu.addSeparator();
+    auto* copyPathAction = menu.addAction(tr("Copy Path"));
+    connect(copyPathAction, &QAction::triggered, this, [path] {
+        QApplication::clipboard()->setText(QDir::toNativeSeparators(path));
+    });
+    auto* deleteAction = menu.addAction(tr("Delete to Recycle Bin"));
+    connect(deleteAction, &QAction::triggered, this, [this, path] {
+        const QString nativePath = QDir::toNativeSeparators(path);
+        if (QMessageBox::question(this, tr("Delete to Recycle Bin"),
+                                  tr("Move to the Recycle Bin:\n%1").arg(nativePath))
+            == QMessageBox::Yes)
+        {
+            emit recycleRequested({path});
+            QTimer::singleShot(800, this, [this] { restartScan(); });
+        }
+    });
+    menu.exec(globalPosition);
 }
 
 void DiskAnalyzerDialog::navigateUp()

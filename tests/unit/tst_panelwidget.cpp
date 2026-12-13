@@ -8,6 +8,7 @@
 #include "fcui/SmartWorkspace.h"
 #include "fcui/DirectoryTreeListModel.h"
 #include "fcui/DirectoryTreeModel.h"
+#include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/ImageDecodeService.h"
 #include "fcui/ImageViewerWidget.h"
 #include "fcui/QuickAccessPanel.h"
@@ -143,6 +144,7 @@ private slots:
     void flatViewUpEntryAndExitToCursor();
     void flatViewHotkeyIsRebindable();
     void selectionPreservedAcrossRefresh();
+    void diskAnalyzerShowsLegendAndTables();
     void imageViewerWidgetZoomAndTransform();
     void imageDecodeServiceLoadsAndCaches();
     void viewerNavigatesFolderImages();
@@ -1754,6 +1756,37 @@ void PanelWidgetTest::selectionPreservedAcrossRefresh()
 
     panel.refresh();
     QTRY_VERIFY_WITH_TIMEOUT(panel.currentItemPath() == aPath, 5000);
+}
+
+void PanelWidgetTest::diskAnalyzerShowsLegendAndTables()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const auto makeFile = [&temp](const QString& relative, qsizetype bytes) {
+        const QString path = QDir(temp.path()).filePath(relative);
+        bool ok = QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        ok = ok && file.open(QIODevice::WriteOnly) && file.write(QByteArray(bytes, 'x')) == bytes;
+        return ok;
+    };
+    QVERIFY(makeFile(QStringLiteral("a.txt"), 100));
+    QVERIFY(makeFile(QStringLiteral("b.bin"), 50));
+    QVERIFY(makeFile(QStringLiteral("sub/c.txt"), 10));
+
+    fc::DiskAnalyzerDialog dialog(temp.path());
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+
+    auto* filesView = dialog.findChild<QTableView*>(QStringLiteral("largestFilesView"));
+    auto* dirsView = dialog.findChild<QTableView*>(QStringLiteral("directoriesView"));
+    auto* legendView = dialog.findChild<QTableView*>(QStringLiteral("extensionLegendView"));
+    QVERIFY(filesView != nullptr && dirsView != nullptr && legendView != nullptr);
+    QVERIFY(dialog.findChild<QWidget*>(QStringLiteral("diskTreemap")) != nullptr);
+
+    QTRY_COMPARE_WITH_TIMEOUT(filesView->model()->rowCount(), 3, 10000);
+    // .txt (110 bytes over 2 files) + .bin -- legend has both extensions.
+    QTRY_VERIFY_WITH_TIMEOUT(legendView->model()->rowCount() >= 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(dirsView->model()->rowCount(), 1, 5000);
 }
 
 void PanelWidgetTest::imageViewerWidgetZoomAndTransform()

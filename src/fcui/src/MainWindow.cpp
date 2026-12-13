@@ -3114,6 +3114,18 @@ void MainWindow::openDiskAnalyzer()
     }
     auto* dialog = new DiskAnalyzerDialog(m_activePanel->currentPath(), this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &DiskAnalyzerDialog::recycleRequested, this, [this](const QStringList& paths) {
+        OperationRequest request;
+        request.type = OperationType::Recycle;
+        request.sources = paths;
+        m_queue->enqueue(std::move(request));
+    });
+    connect(dialog, &DiskAnalyzerDialog::terminalRequested, this, [this](const QString& directory) {
+        openTerminalIn(directory);
+    });
+    connect(dialog, &DiskAnalyzerDialog::gitBashRequested, this, [this](const QString& directory) {
+        openGitBashIn(directory);
+    });
     dialog->show();
 }
 
