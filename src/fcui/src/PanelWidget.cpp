@@ -2349,13 +2349,21 @@ void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewpor
     {
         if (index.isValid())
         {
-            // Mirror the flat-view fixup below: menu actions must act
-            // on the clicked node, not on a stale selection.
-            view->setCurrentIndex(index);
-            if (view->selectionModel() != nullptr)
+            // Mirror the flat-view fixup below, but only when the
+            // clicked node is not already part of the selection --
+            // right-clicking one of several selected nodes must not
+            // collapse the multi-selection the menu acts on.
+            const bool alreadySelected = view->selectionModel() != nullptr
+                                         && view->selectionModel()->selectedRows().contains(index);
+            if (!alreadySelected)
             {
-                view->selectionModel()->select(index,
-                                                QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                view->setCurrentIndex(index);
+                if (view->selectionModel() != nullptr)
+                {
+                    view->selectionModel()->select(index,
+                                                    QItemSelectionModel::ClearAndSelect
+                                                        | QItemSelectionModel::Rows);
+                }
             }
             const QString path = QDir::cleanPath(m_treeListModel->pathForIndex(index));
             if (!path.isEmpty())
@@ -2367,13 +2375,15 @@ void PanelWidget::showContextMenu(QAbstractItemView* view, const QPoint& viewpor
     }
     else if (index.isValid())
     {
-        if (!view->selectionModel()->isRowSelected(index.row(), {}))
+        // Group header and ".." rows have no entry: treat them as
+        // background WITHOUT touching the current selection.
+        const bool specialRow = m_model->isGroupRow(index.row()) || m_model->isUpRow(index.row());
+        if (!specialRow && !view->selectionModel()->isRowSelected(index.row(), {}))
         {
             view->setCurrentIndex(index);
             view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         }
-        // Group header rows have no entry: treat them as background.
-        if (!m_model->nameView(index).isEmpty())
+        if (!specialRow && !m_model->nameView(index).isEmpty())
         {
             clickedPaths = selectedPaths();
         }
@@ -2766,6 +2776,11 @@ void PanelWidget::selectFirstEntryRow()
             return;
         }
     }
+}
+
+void PanelWidget::queueSelectPath(const QString& path)
+{
+    m_pendingSelectPath = QDir::cleanPath(path);
 }
 
 void PanelWidget::selectPathRow(const QString& path)

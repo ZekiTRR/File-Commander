@@ -115,6 +115,9 @@ public slots:
     // Toggles Flat view on this panel (MainWindow's rebindable
     // "flatView" hotkey action calls this on the active panel).
     void toggleFlatView();
+    // Selects the row for path after the next directory load finishes
+    // (used after creating a file so it becomes the current row).
+    void queueSelectPath(const QString& path);
 
 signals:
     void pathChanged(const QString& path, int itemCount);

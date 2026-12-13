@@ -101,6 +101,9 @@
 #include <QStorageInfo>
 #include <QUrl>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QSettings>
 #include <QFont>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -609,6 +612,42 @@ namespace {
 
 QStringList imageNavigationPaths(PanelWidget* panel, const QString& selectedPath, int* indexOut);
 
+// Locates git-bash.exe (PATH, next to git.exe, standard install dirs)
+// or returns an empty string when Git for Windows is not installed.
+QString findGitBashExecutable()
+{
+    QString exe = QStandardPaths::findExecutable(QStringLiteral("git-bash.exe"));
+    if (!exe.isEmpty())
+    {
+        return exe;
+    }
+    const QString gitExe = QStandardPaths::findExecutable(QStringLiteral("git.exe"));
+    if (!gitExe.isEmpty())
+    {
+        // <root>/bin/git.exe or <root>/cmd/git.exe -> <root>/git-bash.exe
+        const QString candidate =
+            QFileInfo(QFileInfo(gitExe).absolutePath()).absolutePath() + QStringLiteral("/git-bash.exe");
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    const QStringList candidates = {
+        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+            + QStringLiteral("/Programs/Git/git-bash.exe"),
+        QStringLiteral("C:/Program Files/Git/git-bash.exe"),
+        QStringLiteral("C:/Program Files (x86)/Git/git-bash.exe"),
+    };
+    for (const QString& candidate : candidates)
+    {
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 void MainWindow::connectPanel(PanelWidget* panel)
@@ -685,7 +724,11 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     shellItems.append(win::ShellContextMenuCustomItem{tr("New Folder"), true});
                     shellItems.append(win::ShellContextMenuCustomItem{tr("New File"), false});
                     shellItems.append(win::ShellContextMenuCustomItem{tr("Open Terminal Here"), false});
-                    builtinCount = 3;
+                    if (!findGitBashExecutable().isEmpty())
+                    {
+                        shellItems.append(win::ShellContextMenuCustomItem{tr("Open Git Bash Here"), false});
+                    }
+                    builtinCount = static_cast<int>(shellItems.size()) - builtinBase;
                 }
                 const int tagsPseudoIndex = tagsAvailable ? matching.size() + builtinCount : -1;
                 if (tagsAvailable)
@@ -712,10 +755,20 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     {
                         setActivePanel(panel);
                     }
-                    const bool localDirectory =
-                        !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
-                        && !isVirtualFolderPath(directoryPath)
-                        && !directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive);
+                    // Creation/terminal actions bind to the clicked
+                    // folder (or clicked file's parent), not the panel
+                    // root -- relevant in tree-list and Flat views.
+                    const QString fallbackTargetDirectory =
+                        clickedPaths.isEmpty()
+                            ? directoryPath
+                            : (QFileInfo(clickedPaths.first()).isDir()
+                                   ? clickedPaths.first()
+                                   : QFileInfo(clickedPaths.first()).absolutePath());
+                    const bool localTargetDirectory =
+                        !fallbackTargetDirectory.isEmpty() && !win::isVfsPath(fallbackTargetDirectory)
+                        && !isVirtualFolderPath(fallbackTargetDirectory)
+                        && !fallbackTargetDirectory.startsWith(QStringLiteral("archive://"),
+                                                               Qt::CaseInsensitive);
                     QMenu fallbackMenu(this);
                     const auto addBuiltin = [&fallbackMenu, this](const char* id) {
                         QAction* action = m_toolbarActions.value(QString::fromLatin1(id));
@@ -728,14 +781,30 @@ void MainWindow::connectPanel(PanelWidget* panel)
                             fallbackMenu.addAction(action);
                         }
                     };
+                    const auto addCreationActions = [&fallbackMenu, this, &fallbackTargetDirectory]() {
+                        auto* newFolder = fallbackMenu.addAction(tr("New Folder"));
+                        connect(newFolder, &QAction::triggered, this,
+                                [this, fallbackTargetDirectory] { createFolderIn(fallbackTargetDirectory); });
+                        auto* newFile = fallbackMenu.addAction(tr("New File"));
+                        connect(newFile, &QAction::triggered, this, [this, fallbackTargetDirectory] {
+                            createFileIn(fallbackTargetDirectory);
+                        });
+                        auto* terminal = fallbackMenu.addAction(tr("Open Terminal Here"));
+                        connect(terminal, &QAction::triggered, this,
+                                [this, fallbackTargetDirectory] { openTerminalIn(fallbackTargetDirectory); });
+                        if (!findGitBashExecutable().isEmpty())
+                        {
+                            auto* gitBash = fallbackMenu.addAction(tr("Open Git Bash Here"));
+                            connect(gitBash, &QAction::triggered, this,
+                                    [this, fallbackTargetDirectory] { openGitBashIn(fallbackTargetDirectory); });
+                        }
+                    };
                     if (clickedPaths.isEmpty())
                     {
                         addBuiltin("pastefiles");
-                        if (localDirectory)
+                        if (localTargetDirectory)
                         {
-                            addBuiltin("newFolder");
-                            addBuiltin("newFile");
-                            addBuiltin("terminal");
+                            addCreationActions();
                         }
                     }
                     else
@@ -756,12 +825,10 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         addBuiltin("attributes");
                         addBuiltin("runas");
                         addBuiltin("shortcut");
-                        if (localDirectory)
+                        if (localTargetDirectory)
                         {
                             fallbackMenu.addSeparator();
-                            addBuiltin("newFolder");
-                            addBuiltin("newFile");
-                            addBuiltin("terminal");
+                            addCreationActions();
                         }
                     }
                     QMenu* tagsMenu = nullptr;
@@ -844,7 +911,22 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         setActivePanel(panel);
                     }
                     const QString& verb = outcome.shellVerb;
-                    if (verb == QStringLiteral("rename"))
+                    if (verb.startsWith(u'.'))
+                    {
+                        if (verb == QStringLiteral(".lnk"))
+                        {
+                            createShortcutSelected();
+                        }
+                        else
+                        {
+                            createTemplatedFileIn(targetDirectory, verb);
+                        }
+                    }
+                    else if (verb == QStringLiteral("link"))
+                    {
+                        createShortcutSelected();
+                    }
+                    else if (verb == QStringLiteral("rename"))
                     {
                         renameSelected();
                     }
@@ -878,8 +960,13 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     case 1:
                         createFileIn(targetDirectory);
                         break;
-                    default:
+                    case 2:
                         openTerminalIn(targetDirectory);
+                        break;
+                    case 3:
+                        openGitBashIn(targetDirectory);
+                        break;
+                    default:
                         break;
                     }
                 }
@@ -892,6 +979,10 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     const placeholders::Context ctx = placeholderContextForPanel(
                         panel, clickedPaths, clickedPaths.isEmpty() ? directoryPath : QString{});
                     runContextMenuCustomItem(matching.at(chosen), ctx, this);
+                }
+                if (outcome.invokeFailed)
+                {
+                    statusBar()->showMessage(tr("The shell command could not be completed"), 5000);
                 }
                 panel->refresh(); // the menu may have renamed, moved or deleted files
             });
@@ -1807,6 +1898,177 @@ void MainWindow::createFileIn(const QString& directory)
         return;
     }
     file.close();
+    m_activePanel->queueSelectPath(path);
+    m_activePanel->refresh();
+}
+
+void MainWindow::createTemplatedFileIn(const QString& directory, const QString& extension)
+{
+    if (directory.isEmpty() || m_activePanel == nullptr)
+    {
+        return;
+    }
+    if (win::isVfsPath(directory) || directory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("New files are only available in local folders"), 3000);
+        return;
+    }
+    QString defaultName = tr("New file") + extension;
+    if (extension == QStringLiteral(".txt"))
+    {
+        defaultName = tr("New text document.txt");
+    }
+    const QString name = promptNewItemName(this, tr("New File"), defaultName);
+    if (name.isEmpty())
+    {
+        return;
+    }
+    const QString path = QDir::cleanPath(directory + u'/' + name);
+    if (QFileInfo::exists(path))
+    {
+        QMessageBox::warning(
+            this, tr("New File"), tr("Already exists:\n%1").arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    // ShellNew content by the standard priority FileName > Data >
+    // NullFile, probed at HKCR\<ext>\ShellNew first and then at
+    // HKCR\<ProgID>\ShellNew (the extension key's default value,
+    // e.g. txtfilelegacy on Windows 11).
+    QByteArray content;
+    const auto readRegistryValue = [](HKEY root, const QString& subKey, const wchar_t* valueName, DWORD* typeOut,
+                                      QByteArray* bytesOut) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, reinterpret_cast<PCWSTR>(subKey.utf16()), 0, KEY_QUERY_VALUE, &key)
+            != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        DWORD type = 0;
+        DWORD bytes = 0;
+        LONG ok = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes);
+        if (ok != ERROR_SUCCESS)
+        {
+            RegCloseKey(key);
+            return false;
+        }
+        QByteArray buffer;
+        buffer.resize(static_cast<qsizetype>(bytes));
+        ok = RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()), &bytes);
+        RegCloseKey(key);
+        if (ok != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        buffer.resize(static_cast<qsizetype>(bytes));
+        *typeOut = type;
+        *bytesOut = buffer;
+        return true;
+    };
+    const auto readRegistryString = [&readRegistryValue](const QString& subKey, const wchar_t* valueName) {
+        DWORD type = 0;
+        QByteArray bytes;
+        if (!readRegistryValue(HKEY_CLASSES_ROOT, subKey, valueName, &type, &bytes)
+            || (type != REG_SZ && type != REG_EXPAND_SZ))
+        {
+            return QString{};
+        }
+        return QString::fromWCharArray(reinterpret_cast<const wchar_t*>(bytes.constData()),
+                                        bytes.size() / static_cast<qsizetype>(sizeof(wchar_t)));
+    };
+    const auto expandEnvVars = [](QString text) {
+        static const QRegularExpression envVarPattern(QStringLiteral("%([^%]+)%"));
+        const QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        QString expanded;
+        int pos = 0;
+        while (true)
+        {
+            const QRegularExpressionMatch match = envVarPattern.match(text, pos);
+            if (!match.hasMatch())
+            {
+                expanded += text.mid(pos);
+                break;
+            }
+            expanded += text.mid(pos, match.capturedStart() - pos);
+            expanded += environment.value(match.captured(1));
+            pos = match.capturedEnd();
+        }
+        return expanded;
+    };
+    QStringList probeKeys = {extension + QStringLiteral("\\ShellNew")};
+    const QString progId = readRegistryString(extension, nullptr);
+    if (!progId.isEmpty() && progId.compare(extension, Qt::CaseInsensitive) != 0)
+    {
+        probeKeys.append(progId + QStringLiteral("\\ShellNew"));
+    }
+    const QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    bool resolved = false;
+    for (const QString& key : probeKeys)
+    {
+        const QString fileName = readRegistryString(key, L"FileName");
+        if (!fileName.isEmpty())
+        {
+            const QString expanded = expandEnvVars(fileName);
+            QStringList candidates;
+            if (QFileInfo(expanded).isAbsolute())
+            {
+                candidates.append(expanded);
+            }
+            else
+            {
+                const QStringList searchDirs = {
+                    environment.value(QStringLiteral("USERPROFILE")) + QStringLiteral("/Templates"),
+                    environment.value(QStringLiteral("ALLUSERSPROFILE")) + QStringLiteral("/Templates"),
+                    environment.value(QStringLiteral("SystemRoot")) + QStringLiteral("/ShellNew"),
+                };
+                for (const QString& dir : searchDirs)
+                {
+                    if (!dir.isEmpty())
+                    {
+                        candidates.append(dir + u'/' + expanded);
+                        candidates.append(dir + u'/' + QFileInfo(expanded).fileName());
+                    }
+                }
+            }
+            for (const QString& candidate : candidates)
+            {
+                QFile templateFile(QDir::toNativeSeparators(candidate));
+                if (templateFile.open(QIODevice::ReadOnly) && templateFile.size() <= 16 * 1024 * 1024)
+                {
+                    content = templateFile.readAll();
+                    resolved = true;
+                    break;
+                }
+            }
+            if (resolved)
+            {
+                break;
+            }
+        }
+        DWORD dataType = 0;
+        QByteArray dataBytes;
+        if (readRegistryValue(HKEY_CLASSES_ROOT, key, L"Data", &dataType, &dataBytes) && dataType == REG_BINARY)
+        {
+            content = dataBytes;
+            resolved = true;
+            break;
+        }
+        if (readRegistryValue(HKEY_CLASSES_ROOT, key, L"NullFile", &dataType, &dataBytes))
+        {
+            content.clear();
+            resolved = true;
+            break;
+        }
+    }
+    Q_UNUSED(resolved); // unresolved ShellNew types create an empty file
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) || file.write(content) != content.size())
+    {
+        QMessageBox::warning(
+            this, tr("New File"), tr("Could not create:\n%1").arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    file.close();
+    m_activePanel->queueSelectPath(path);
     m_activePanel->refresh();
 }
 
@@ -3797,6 +4059,32 @@ void MainWindow::openTerminalIn(const QString& directory)
     }
     QMessageBox::warning(this, tr("Terminal"),
                          tr("Could not start a terminal in:\n%1").arg(nativeDirectory));
+}
+
+void MainWindow::openGitBashIn(const QString& directory)
+{
+    if (directory.isEmpty())
+    {
+        return;
+    }
+    if (win::isVfsPath(directory) || isVirtualFolderPath(directory)
+        || directory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
+    {
+        statusBar()->showMessage(tr("Terminal is only available in local folders"), 3000);
+        return;
+    }
+    const QString gitBash = findGitBashExecutable();
+    if (gitBash.isEmpty())
+    {
+        statusBar()->showMessage(tr("Git Bash not found"), 3000);
+        return;
+    }
+    const QString nativeDirectory = QDir::toNativeSeparators(directory);
+    if (!QProcess::startDetached(gitBash, {QStringLiteral("--cd=") + nativeDirectory}))
+    {
+        QMessageBox::warning(this, tr("Git Bash"),
+                             tr("Could not start Git Bash in:\n%1").arg(nativeDirectory));
+    }
 }
 
 void MainWindow::wipeSelected()
