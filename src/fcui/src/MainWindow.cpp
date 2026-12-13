@@ -26,6 +26,7 @@
 #include "fcui/DeveloperToolsDialog.h"
 #include "fcui/FileCompareDialog.h"
 #include "fcui/ArchiveDialog.h"
+#include "fcui/CommandLineBar.h"
 #include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
@@ -366,14 +367,36 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     centralLayout->setContentsMargins(0, 0, 0, 0);
     centralLayout->setSpacing(0);
     centralLayout->addWidget(m_outerSplitter, 1);
+    // Visible command line under the panes (expanded %f/%p/%t on Enter).
+    // Created before the backing QLineEdit below so that lookups by the
+    // shared "Command line" accessible name find the bar's edit first.
+    m_commandLineBar = new CommandLineBar(central);
+    m_commandLineBar->setVisible(
+        Settings::instance().value(QStringLiteral("behavior/showCommandLine"), true).toBool());
+    connect(m_commandLineBar, &CommandLineBar::commandEntered, this, [this](const QString& expandedText) {
+        // Already expanded by the bar -- do not expand again. Reuse the
+        // existing panel command runner (cd/cls navigate or clear, anything
+        // else runs detached through cmd.exe in the active panel folder).
+        if (m_commandLineEdit == nullptr)
+        {
+            return;
+        }
+        m_commandLineEdit->setText(expandedText);
+        runPanelCommand();
+    });
+    connect(m_commandLineBar, &CommandLineBar::textChanged, this,
+            [this](const QString&) { updateCommandLineContext(); });
+    centralLayout->addWidget(m_commandLineBar);
+    updateCommandLineContext();
+    // Hidden backing store for runPanelCommand()/applySettings() history
+    // compat; commands arrive here via commandEntered above.
     m_commandLineEdit = new QLineEdit(central);
     m_commandLineEdit->setPlaceholderText(tr("Command line (runs in the active panel folder; cd <path> navigates)"));
     m_commandLineEdit->setToolTip(tr("Command line (Ctrl+K)"));
     m_commandLineEdit->setAccessibleName(tr("Command line"));
-    m_commandLineEdit->setVisible(Settings::instance().value(QStringLiteral("behavior/showCommandLine"), true).toBool());
+    m_commandLineEdit->setVisible(false);
     connect(m_commandLineEdit, &QLineEdit::returnPressed, this, &MainWindow::runPanelCommand);
     m_commandLineEdit->installEventFilter(this);
-    centralLayout->addWidget(m_commandLineEdit);
     setCentralWidget(central);
 
     createActions();
@@ -618,9 +641,11 @@ void MainWindow::connectPanel(PanelWidget* panel)
     panel->model()->setCutPaths(m_clipboardIsMove ? m_clipboardPaths : QStringList{});
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString& path, int count) {
         statusBar()->showMessage(tr("%n item(s)", nullptr, count));
+        updateCommandLineContext();
         if (panel == m_activePanel)
         {
             updateWindowTitle();
+            syncTerminalToPanel(panel);
             updateLiveIndexForPath(path);
             if (m_quickAccess != nullptr)
             {
@@ -636,6 +661,10 @@ void MainWindow::connectPanel(PanelWidget* panel)
     });
     // Ctrl+Q quick view follows the cursor in the active panel.
     connect(panel, &PanelWidget::currentFileChanged, this, [this, panel](const QString& path) {
+        if (panel == m_activePanel)
+        {
+            updateCommandLineContext();
+        }
         if (panel != m_activePanel || m_quickView == nullptr)
         {
             return;
@@ -644,6 +673,36 @@ void MainWindow::connectPanel(PanelWidget* panel)
         m_quickView->setNavigationContext(imageNavigationPaths(panel, path, &navIndex), navIndex);
         m_quickView->setPath(path);
     });
+    // In-panel navigation gestures on a locked tab: ask once, unlock and
+    // retry the same navigation a single time. PanelTabs::navigateTo has
+    // its own callback (see connectPane); after unlocking here the retry
+    // cannot re-emit this signal.
+    connect(panel, &PanelWidget::lockedNavigationRefused, this,
+            [this, panel](const QString& requestedPath) {
+                PanelTabs* tabs = tabsForPanel(panel);
+                if (tabs == nullptr)
+                {
+                    return;
+                }
+                const int index = tabs->panels().indexOf(panel);
+                if (index < 0 || !tabs->isTabLocked(index))
+                {
+                    return;
+                }
+                const QString shownPath =
+                    requestedPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive)
+                        ? requestedPath
+                        : QDir::toNativeSeparators(requestedPath);
+                if (QMessageBox::question(this, tr("Locked Tab"),
+                                          tr("This tab is locked. Unlock it and go to %1?").arg(shownPath),
+                                          QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                    != QMessageBox::Yes)
+                {
+                    return;
+                }
+                tabs->setTabLocked(index, false);
+                panel->navigateTo(requestedPath);
+            });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
     connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
     connect(panel, &PanelWidget::dropLinkRequested, this, &MainWindow::handleDropLink);
@@ -707,6 +766,9 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     // No shell menu (archive/virtual paths): fall back to
                     // FileCommander's own actions plus the custom items.
                     QMenu fallbackMenu(this);
+                    const bool archiveContext =
+                        directoryPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive)
+                        && parseArchivePath(directoryPath).isArchive;
                     const auto addBuiltin = [&fallbackMenu, this](const char* id) {
                         QAction* action = m_toolbarActions.value(QString::fromLatin1(id));
                         if (action == nullptr)
@@ -721,6 +783,10 @@ void MainWindow::connectPanel(PanelWidget* panel)
                     if (clickedPaths.isEmpty())
                     {
                         addBuiltin("pastefiles");
+                        if (archiveContext)
+                        {
+                            addBuiltin("addFilesToArchive");
+                        }
                         const bool localDirectory =
                             !directoryPath.isEmpty() && !win::isVfsPath(directoryPath)
                             && !isVirtualFolderPath(directoryPath)
@@ -743,10 +809,21 @@ void MainWindow::connectPanel(PanelWidget* panel)
                         addBuiltin("copyfiles");
                         addBuiltin("cutfiles");
                         addBuiltin("pastefiles");
-                        addBuiltin("rename");
-                        addBuiltin("replaceInArchive");
-                        fallbackMenu.addSeparator();
-                        addBuiltin("delete");
+                        if (archiveContext)
+                        {
+                            addBuiltin("addFilesToArchive");
+                            addBuiltin("renameInArchive");
+                            addBuiltin("replaceInArchive");
+                            fallbackMenu.addSeparator();
+                            addBuiltin("deleteFromArchive");
+                        }
+                        else
+                        {
+                            addBuiltin("rename");
+                            addBuiltin("replaceInArchive");
+                            fallbackMenu.addSeparator();
+                            addBuiltin("delete");
+                        }
                         addBuiltin("attributes");
                         addBuiltin("runas");
                         addBuiltin("shortcut");
@@ -893,6 +970,20 @@ void MainWindow::toggleTerminalDock()
         m_terminalDock->setWidget(m_terminalWidget);
         connect(m_terminalWidget, &TerminalWidget::started, this,
                 [this] { statusBar()->showMessage(tr("Terminal started"), 2000); });
+        // Tracked-shell-directory sync (display only): the initial
+        // directoryChanged after start equals the panel directory the
+        // shell was started in, and later typed `cd` lines must not yank
+        // the panel away from the user, so only the dock title follows.
+        // The panel -> terminal direction is synced from the existing
+        // pathChanged/setActivePanel points via changeDirectory().
+        connect(m_terminalWidget, &TerminalWidget::directoryChanged, this,
+                [this](const QString& directory) {
+                    if (m_terminalDock != nullptr && !directory.isEmpty())
+                    {
+                        m_terminalDock->setWindowTitle(
+                            tr("Terminal — %1").arg(QDir::toNativeSeparators(directory)));
+                    }
+                });
         connect(m_terminalWidget, &TerminalWidget::processExited, this, [this](int exitCode) {
             if (m_terminalDock != nullptr)
             {
@@ -910,7 +1001,7 @@ void MainWindow::toggleTerminalDock()
                                                                            : QDir::homePath();
         m_terminalDock->show();
         m_terminalDock->raise();
-        if (!m_terminalWidget->start(directory))
+        if (!m_terminalWidget->startInDirectory(directory))
         {
             statusBar()->showMessage(tr("Could not start terminal"), 3000);
         }
@@ -918,6 +1009,25 @@ void MainWindow::toggleTerminalDock()
     }
     m_terminalDock->show();
     m_terminalDock->raise();
+}
+
+void MainWindow::syncTerminalToPanel(PanelWidget* panel)
+{
+    if (panel == nullptr || m_terminalWidget == nullptr || !m_terminalWidget->isRunning())
+    {
+        return;
+    }
+    const QString path = panel->currentPath();
+    if (path.isEmpty() || panel->isArchivePath() || win::isVfsPath(path) || !QFileInfo(path).isDir())
+    {
+        return;
+    }
+    const QString cleaned = QDir::cleanPath(path);
+    if (cleaned.compare(QDir::cleanPath(m_terminalWidget->currentDirectory()), Qt::CaseInsensitive) == 0)
+    {
+        return;
+    }
+    m_terminalWidget->changeDirectory(cleaned);
 }
 
 void MainWindow::setActivePanel(PanelWidget* panel)
@@ -940,6 +1050,8 @@ void MainWindow::setActivePanel(PanelWidget* panel)
         // live-index root (no-op for the frequent same-panel focus changes,
         // which would otherwise re-trigger an update on every click).
         updateLiveIndexForPath(panel->currentPath());
+        syncTerminalToPanel(panel);
+        updateCommandLineContext();
     }
 }
 
@@ -1098,6 +1210,20 @@ PanelTabs* MainWindow::partnerTabsOf(PanelTabs* tabs) const
 
 void MainWindow::connectPane(PanelTabs* pane)
 {
+    // PanelTabs::navigateTo() consults this before refusing a locked tab;
+    // approving unlocks the tab there and navigates. Gestures inside the
+    // panel arrive via PanelWidget::lockedNavigationRefused (connectPanel).
+    pane->setLockedNavigationCallback(
+        [this](int, const QString&, const QString& requestedPath) {
+            const QString shownPath =
+                requestedPath.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive)
+                    ? requestedPath
+                    : QDir::toNativeSeparators(requestedPath);
+            return QMessageBox::question(this, tr("Locked Tab"),
+                                         tr("This tab is locked. Unlock it and go to %1?").arg(shownPath),
+                                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                   == QMessageBox::Yes;
+        });
     connect(pane, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
     connect(pane, &PanelTabs::detachTabRequested, this, [this](const QString& path) {
         auto* secondary = new MainWindow(false, this);
@@ -1255,11 +1381,13 @@ void MainWindow::copySelected()
             statusBar()->showMessage(tr("Cannot extract from one archive into another"), 2500);
             return;
         }
-        OperationRequest request;
-        request.type = OperationType::Extract;
-        request.sources = sources;
-        request.targetDirectory = target->currentPath();
-        m_queue->enqueue(std::move(request));
+        const QString targetPath = target->currentPath();
+        if (targetPath.isEmpty() || win::isVfsPath(targetPath) || isVirtualFolderPath(targetPath))
+        {
+            statusBar()->showMessage(tr("Extraction needs a local folder in the other panel"), 2500);
+            return;
+        }
+        extractArchiveEntries(sources, targetPath);
         return;
     }
     enqueueCopyOrMove(sources, target->currentPath(), false);
@@ -1373,19 +1501,29 @@ void MainWindow::copyToMultipleTargets()
 
 void MainWindow::moveSelected()
 {
-    if (!ensureLocalPanel())
+    if (!m_activePanel)
     {
         return;
     }
     const QStringList sources = m_activePanel->selectedPaths();
-    PanelWidget* target = otherPanel();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
         return;
     }
+    PanelWidget* target = otherPanel();
     if (target == nullptr)
     {
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        // Moving out does not delete the entries from the archive (a
+        // partially warned extraction must never silently lose them):
+        // extract with Copy (F5), then remove the entries explicitly.
+        statusBar()->showMessage(
+            tr("Files cannot be moved out of an archive; use Copy (F5) to extract, then Delete from Archive"),
+            3500);
         return;
     }
     enqueueCopyOrMove(sources, target->currentPath(), true);
@@ -1497,7 +1635,7 @@ void MainWindow::toggleViewer()
 
 void MainWindow::deleteSelected(bool permanent)
 {
-    if (!ensureLocalPanel())
+    if (!m_activePanel)
     {
         return;
     }
@@ -1505,6 +1643,13 @@ void MainWindow::deleteSelected(bool permanent)
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        // Entries inside an archive are removed by rewriting the archive
+        // (no Recycle Bin); permanent/recycle makes no difference here.
+        deleteSelectedFromArchive();
         return;
     }
     const bool anyRemote = std::any_of(sources.cbegin(), sources.cend(),
@@ -1579,6 +1724,11 @@ void MainWindow::renameSelected()
     if (paths.size() != 1)
     {
         statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        renameSelectedInArchive();
         return;
     }
     const QFileInfo info(paths.first());
@@ -2099,7 +2249,10 @@ void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& ta
     }
     if (targetDirectory.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive))
     {
-        statusBar()->showMessage(tr("Cannot copy or move files into an archive"), 2500);
+        // Copy/paste/drop/move into an open archive rewrites it through
+        // ArchiveProvider::addFiles (explicit fpfs error for formats that
+        // cannot be edited, e.g. RAR or encrypted/multi-volume sets).
+        addLocalFilesToArchive(sources, targetDirectory, move);
         return;
     }
     if (isVirtualFolderPath(targetDirectory))
@@ -2313,9 +2466,8 @@ void MainWindow::pasteFilesFromClipboard()
         edit->paste();
         return;
     }
-    if (!m_activePanel || m_activePanel->isArchivePath())
+    if (!m_activePanel)
     {
-        statusBar()->showMessage(tr("Cannot paste files into an archive"), 2500);
         return;
     }
     const QMimeData* mimeData = QApplication::clipboard()->mimeData();
@@ -2704,6 +2856,701 @@ void MainWindow::replaceInArchiveSelected()
     }));
 }
 
+namespace {
+
+// ZIP/TAR/TAR.GZ/7Z are the formats ArchiveProvider can rewrite in place
+// (see addFiles/deleteEntries/renameEntry in fpfs/ArchiveProvider.h). Other
+// formats are still handed to fpfs at the archive root (external archivers
+// with an "add" command append there); fpfs reports an explicit error for
+// the rest.
+bool isEditableArchiveFile(const QString& archivePath)
+{
+    const QString lower = QDir::fromNativeSeparators(archivePath).toLower();
+    return lower.endsWith(QStringLiteral(".zip")) || lower.endsWith(QStringLiteral(".tar"))
+           || lower.endsWith(QStringLiteral(".tar.gz")) || lower.endsWith(QStringLiteral(".tgz"))
+           || lower.endsWith(QStringLiteral(".7z"));
+}
+
+// True when innerPath is an entry itself or an (implicit) directory with
+// entries below it.
+bool archiveHasEntry(const ArchiveProvider& provider, const QString& innerPath)
+{
+    const QString prefix = innerPath + u'/';
+    for (const ArchiveEntry& entry : provider.entries())
+    {
+        if (entry.path == innerPath || entry.path.startsWith(prefix))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Like openArchiveWithPasswordPrompt above, but keeps the fpfs error so the
+// caller can show it instead of a generic "could not open".
+std::shared_ptr<ArchiveProvider> openArchiveWithPasswordPromptDetailed(const QString& path, QWidget* parent,
+                                                                        QString* error)
+{
+    auto opened = ArchiveProvider::open(path);
+    if (!opened)
+    {
+        const QString openError = opened.error();
+        if (const std::optional<QString> password = promptArchivePassword(path, parent))
+        {
+            opened = ArchiveProvider::open(path, *password);
+            if (!opened)
+            {
+                *error = opened.error();
+                return nullptr;
+            }
+        }
+        else
+        {
+            *error = openError;
+            return nullptr;
+        }
+    }
+    if ((*opened)->info().anyEncrypted)
+    {
+        if (const std::optional<QString> password = promptArchivePassword(path, parent))
+        {
+            if (auto unlocked = ArchiveProvider::open(path, *password))
+            {
+                opened = unlocked;
+            }
+        }
+    }
+    return *opened;
+}
+
+bool archiveOperationWasCancelled(const QString& error)
+{
+    return error.contains(QStringLiteral("cancel"), Qt::CaseInsensitive);
+}
+
+struct ArchiveExtractGroup
+{
+    QString archiveFile;
+    QStringList inners;
+    std::shared_ptr<ArchiveProvider> provider;
+};
+
+} // namespace
+
+ArchiveEditProgressCallback MainWindow::makeArchiveProgressCallback(QProgressDialog* progress)
+{
+    const QPointer<QProgressDialog> guard(progress);
+    return [this, guard](const ArchiveProgress& snapshot) {
+        // The callback runs on a QtConcurrent worker; marshal the widget
+        // update back to the GUI thread (the dialog itself is never touched
+        // from the worker).
+        QMetaObject::invokeMethod(
+            this,
+            [guard, snapshot] {
+                if (guard == nullptr)
+                {
+                    return;
+                }
+                constexpr std::uint64_t kMaxInt = 2147483647ULL;
+                if (snapshot.bytesTotal > 0)
+                {
+                    guard->setMaximum(static_cast<int>(std::min(snapshot.bytesTotal, kMaxInt)));
+                    guard->setValue(static_cast<int>(std::min(snapshot.bytesDone, kMaxInt)));
+                }
+                else
+                {
+                    guard->setMaximum(0);
+                }
+                if (!snapshot.currentPath.isEmpty())
+                {
+                    guard->setLabelText(snapshot.currentPath);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+}
+
+void MainWindow::runArchiveEditOperation(const QString& title, const QString& failureTitle,
+                                         ArchiveEditOperation operation, std::function<void()> onSuccess)
+{
+    auto* progress = new QProgressDialog(title, tr("Cancel"), 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    auto cancelSource = std::make_shared<CancelSource>();
+    connect(progress, &QProgressDialog::canceled, this, [cancelSource] { cancelSource->cancel(); });
+    progress->show();
+    const ArchiveEditProgressCallback progressCallback = makeArchiveProgressCallback(progress);
+
+    auto* watcher = new QFutureWatcher<std::expected<void, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, progress, failureTitle, onSuccess] {
+                const std::expected<void, QString> result = watcher->result();
+                watcher->deleteLater();
+                progress->deleteLater();
+                if (!result)
+                {
+                    if (archiveOperationWasCancelled(result.error()))
+                    {
+                        statusBar()->showMessage(tr("Operation cancelled"), 3000);
+                    }
+                    else
+                    {
+                        QMessageBox::warning(this, failureTitle, result.error());
+                    }
+                    return;
+                }
+                if (onSuccess)
+                {
+                    onSuccess();
+                }
+            });
+    watcher->setFuture(QtConcurrent::run([operation = std::move(operation), token = cancelSource->token(),
+                                          progressCallback]() -> std::expected<void, QString> {
+        return operation(token, progressCallback);
+    }));
+}
+
+void MainWindow::refreshArchivePanelsForFile(const QString& archiveFile)
+{
+    const QString cleaned = QDir::cleanPath(archiveFile);
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        PanelWidget* panel = pane->currentPanel();
+        if (panel == nullptr || !panel->isArchivePath())
+        {
+            continue;
+        }
+        const ArchiveLocation location = parseArchivePath(panel->currentPath());
+        if (location.isArchive && QDir::cleanPath(location.archiveFile).compare(cleaned, Qt::CaseInsensitive) == 0)
+        {
+            // The cached provider still describes the pre-edit archive.
+            panel->invalidateArchiveCache();
+            panel->refresh();
+        }
+    }
+}
+
+void MainWindow::extractArchiveEntries(const QStringList& sources, const QString& targetDirectory)
+{
+    // Group by archive file (one panel lists exactly one archive, but stay
+    // correct if a mixed selection ever reaches here).
+    QStringList archiveFiles;
+    QHash<QString, QStringList> innersByArchive;
+    for (const QString& source : sources)
+    {
+        const ArchiveLocation location = parseArchivePath(source);
+        if (!location.isArchive)
+        {
+            statusBar()->showMessage(tr("Select files inside an archive to extract"), 2500);
+            return;
+        }
+        if (!archiveFiles.contains(location.archiveFile, Qt::CaseInsensitive))
+        {
+            archiveFiles.append(location.archiveFile);
+        }
+        innersByArchive[location.archiveFile].append(location.inner);
+    }
+
+    std::vector<ArchiveExtractGroup> groups;
+    for (const QString& archiveFile : archiveFiles)
+    {
+        std::shared_ptr<ArchiveProvider> provider;
+        // Prefer the panel's already-opened provider: it may hold the
+        // password the user entered to browse the archive.
+        for (PanelTabs* pane : m_panes)
+        {
+            if (provider != nullptr || pane == nullptr)
+            {
+                continue;
+            }
+            PanelWidget* panel = pane->currentPanel();
+            if (panel == nullptr || !panel->isArchivePath())
+            {
+                continue;
+            }
+            const ArchiveLocation panelLocation = parseArchivePath(panel->currentPath());
+            if (panelLocation.isArchive
+                && QDir::cleanPath(panelLocation.archiveFile).compare(QDir::cleanPath(archiveFile),
+                                                                      Qt::CaseInsensitive)
+                       == 0)
+            {
+                provider = panel->currentArchiveProvider();
+            }
+        }
+        if (provider == nullptr)
+        {
+            QString error;
+            provider = openArchiveWithPasswordPromptDetailed(archiveFile, this, &error);
+            if (provider == nullptr)
+            {
+                QMessageBox::warning(
+                    this, tr("Extract Archive"),
+                    tr("Could not open the archive %1:\n%2").arg(QDir::toNativeSeparators(archiveFile), error));
+                return;
+            }
+        }
+        groups.push_back({archiveFile, innersByArchive.value(archiveFile), provider});
+    }
+
+    auto* progress = new QProgressDialog(tr("Extracting archive..."), tr("Cancel"), 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    auto cancelSource = std::make_shared<CancelSource>();
+    connect(progress, &QProgressDialog::canceled, this, [cancelSource] { cancelSource->cancel(); });
+    progress->show();
+    const ArchiveEditProgressCallback progressCallback = makeArchiveProgressCallback(progress);
+
+    auto* watcher = new QFutureWatcher<std::expected<ExtractReport, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, progress, targetDirectory] {
+                const auto result = watcher->result();
+                watcher->deleteLater();
+                progress->deleteLater();
+                if (!result)
+                {
+                    if (archiveOperationWasCancelled(result.error()))
+                    {
+                        statusBar()->showMessage(tr("Extraction cancelled"), 3000);
+                    }
+                    else
+                    {
+                        QMessageBox::warning(this, tr("Extract Archive"), result.error());
+                    }
+                    return;
+                }
+                const ExtractReport& report = *result;
+                refreshAllPanes();
+                statusBar()->showMessage(
+                    tr("Extracted %n file(s) to %1", nullptr, static_cast<int>(report.filesExtracted))
+                        .arg(QDir::toNativeSeparators(targetDirectory)),
+                    4000);
+                if (report.warnings.empty() && report.skippedPaths.isEmpty())
+                {
+                    return;
+                }
+                // Never drop entries silently: list every warning and skip.
+                QStringList lines;
+                QStringList warnedPaths;
+                for (const ArchiveWarning& warning : report.warnings)
+                {
+                    const QString line = warning.path.isEmpty()
+                                             ? warning.reason
+                                             : tr("%1: %2").arg(warning.path, warning.reason);
+                    if (!lines.contains(line))
+                    {
+                        lines.append(line);
+                    }
+                    if (!warning.path.isEmpty() && !warnedPaths.contains(warning.path))
+                    {
+                        warnedPaths.append(warning.path);
+                    }
+                }
+                const qsizetype warningCount = lines.size();
+                for (const QString& skipped : report.skippedPaths)
+                {
+                    if (!warnedPaths.contains(skipped))
+                    {
+                        lines.append(tr("Skipped: %1").arg(skipped));
+                    }
+                }
+                QDialog dialog(this);
+                dialog.setWindowTitle(tr("Extraction Warnings"));
+                dialog.setModal(true);
+                auto* summary =
+                    new QLabel(tr("Extraction finished with %1 warning(s) and %2 skipped item(s). "
+                                   "Everything else was extracted to:\n%3")
+                                   .arg(warningCount)
+                                   .arg(report.skippedPaths.size())
+                                   .arg(QDir::toNativeSeparators(targetDirectory)),
+                               &dialog);
+                summary->setWordWrap(true);
+                auto* edit = new QPlainTextEdit(lines.join(u'\n'), &dialog);
+                edit->setReadOnly(true);
+                auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+                connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+                auto* layout = new QVBoxLayout(&dialog);
+                layout->addWidget(summary);
+                layout->addWidget(edit, 1);
+                layout->addWidget(buttons);
+                dialog.resize(560, 340);
+                dialog.exec();
+            });
+    watcher->setFuture(QtConcurrent::run(
+        [groups = std::move(groups), targetDirectory, token = cancelSource->token(),
+         progressCallback]() -> std::expected<ExtractReport, QString> {
+            ExtractReport total;
+            for (const ArchiveExtractGroup& group : groups)
+            {
+                for (const QString& inner : group.inners)
+                {
+                    if (token.isCancelled())
+                    {
+                        return std::unexpected(QStringLiteral("Extraction cancelled"));
+                    }
+                    ExtractOptions options;
+                    options.cancel = token;
+                    options.progress = progressCallback;
+                    auto extracted = group.provider->extractWithReport(inner, targetDirectory, options);
+                    if (!extracted)
+                    {
+                        return std::unexpected(extracted.error());
+                    }
+                    total.warnings.insert(total.warnings.end(), extracted->warnings.cbegin(),
+                                          extracted->warnings.cend());
+                    total.skippedPaths.append(extracted->skippedPaths);
+                    total.filesExtracted += extracted->filesExtracted;
+                    total.directoriesCreated += extracted->directoriesCreated;
+                    total.symlinksCreated += extracted->symlinksCreated;
+                    total.hardlinksCreated += extracted->hardlinksCreated;
+                    total.bytesWritten += extracted->bytesWritten;
+                }
+            }
+            return total;
+        }));
+}
+
+void MainWindow::addLocalFilesToArchive(const QStringList& sources, const QString& targetDirectory, bool moveSources)
+{
+    const ArchiveLocation location = parseArchivePath(targetDirectory);
+    if (!location.isArchive || location.archiveFile.isEmpty())
+    {
+        statusBar()->showMessage(tr("Cannot copy or move files into an archive"), 2500);
+        return;
+    }
+    const QString archiveFile = QDir::cleanPath(location.archiveFile);
+
+    QStringList localSources;
+    for (const QString& source : sources)
+    {
+        if (source.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive) || win::isVfsPath(source)
+            || isVirtualFolderPath(source))
+        {
+            QMessageBox::warning(this, tr("Add to Archive"),
+                                 tr("Only local files can be added to an archive:\n%1").arg(source));
+            return;
+        }
+        const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(source));
+        const QFileInfo info(cleaned);
+        if (!info.exists())
+        {
+            QMessageBox::warning(this, tr("Add to Archive"),
+                                 tr("Source does not exist:\n%1").arg(QDir::toNativeSeparators(cleaned)));
+            return;
+        }
+        if (cleaned.compare(archiveFile, Qt::CaseInsensitive) == 0
+            || (info.isDir()
+                && archiveFile.startsWith(cleaned.endsWith(u'/') ? cleaned : cleaned + u'/',
+                                          Qt::CaseInsensitive)))
+        {
+            QMessageBox::warning(
+                this, tr("Add to Archive"),
+                tr("Cannot add a folder that contains the archive itself:\n%1").arg(QDir::toNativeSeparators(cleaned)));
+            return;
+        }
+        localSources.append(cleaned);
+    }
+    if (localSources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    // addFiles stores each source by file name at the archive root, so two
+    // same-named sources would overwrite each other in the rewrite staging.
+    QStringList seenNames;
+    for (const QString& source : localSources)
+    {
+        const QString name = QFileInfo(source).fileName();
+        if (seenNames.contains(name, Qt::CaseInsensitive))
+        {
+            QMessageBox::warning(
+                this, tr("Add to Archive"),
+                tr("Two selected items share the name \"%1\"; adding both would overwrite one inside the archive.")
+                    .arg(name));
+            return;
+        }
+        seenNames.append(name);
+    }
+
+    QString inner = QDir::cleanPath(location.inner);
+    if (inner == QStringLiteral("."))
+    {
+        inner.clear();
+    }
+    inner.replace(u'\\', u'/');
+    const QStringList innerParts = inner.split(u'/', Qt::SkipEmptyParts);
+    inner = innerParts.join(u'/');
+    if (!inner.isEmpty())
+    {
+        // addFiles has no destination-folder parameter: files land at the
+        // archive root and are then renamed into the browsed subfolder
+        // (renameEntry). That two-step rewrite is only safe for formats
+        // fpfs can rewrite, and only when neither the root slot nor the
+        // destination slot is taken (addFiles would otherwise replace the
+        // root entry silently).
+        if (!isEditableArchiveFile(archiveFile))
+        {
+            QMessageBox::warning(
+                this, tr("Add to Archive"),
+                tr("Adding files into a folder inside %1 is not supported. Open the archive "
+                   "root to add files there instead; subfolders work for ZIP, TAR, TAR.GZ and 7Z archives.")
+                    .arg(QFileInfo(archiveFile).fileName()));
+            return;
+        }
+        std::shared_ptr<ArchiveProvider> provider;
+        for (PanelTabs* pane : m_panes)
+        {
+            if (provider != nullptr || pane == nullptr)
+            {
+                continue;
+            }
+            PanelWidget* panel = pane->currentPanel();
+            if (panel == nullptr || !panel->isArchivePath())
+            {
+                continue;
+            }
+            const ArchiveLocation panelLocation = parseArchivePath(panel->currentPath());
+            if (panelLocation.isArchive
+                && QDir::cleanPath(panelLocation.archiveFile).compare(archiveFile, Qt::CaseInsensitive) == 0)
+            {
+                provider = panel->currentArchiveProvider();
+            }
+        }
+        if (provider == nullptr)
+        {
+            auto opened = ArchiveProvider::open(archiveFile);
+            if (!opened)
+            {
+                QMessageBox::warning(this, tr("Add to Archive"), opened.error());
+                return;
+            }
+            provider = *opened;
+        }
+        if (provider->info().anyEncrypted)
+        {
+            QMessageBox::warning(this, tr("Add to Archive"),
+                                 tr("Editing encrypted archives is not supported: %1")
+                                     .arg(QDir::toNativeSeparators(archiveFile)));
+            return;
+        }
+        if (provider->info().isMultiVolume)
+        {
+            QMessageBox::warning(this, tr("Add to Archive"),
+                                 tr("Editing multi-volume archives is not supported: %1")
+                                     .arg(QDir::toNativeSeparators(archiveFile)));
+            return;
+        }
+        for (const QString& source : localSources)
+        {
+            const QString name = QFileInfo(source).fileName();
+            const QString destination = inner + u'/' + name;
+            if (archiveHasEntry(*provider, destination))
+            {
+                QMessageBox::warning(this, tr("Add to Archive"),
+                                     tr("\"%1\" already exists in that folder inside the archive.").arg(name));
+                return;
+            }
+            if (archiveHasEntry(*provider, name))
+            {
+                QMessageBox::warning(this, tr("Add to Archive"),
+                                     tr("An entry named \"%1\" already exists at the archive root; adding it "
+                                        "into a subfolder would overwrite that entry.")
+                                         .arg(name));
+                return;
+            }
+        }
+    }
+
+    runArchiveEditOperation(
+        moveSources ? tr("Moving files into archive...") : tr("Adding files to archive..."), tr("Add to Archive"),
+        [archiveFile, localSources, inner](const CancelToken& token,
+                                           const ArchiveEditProgressCallback& progressCallback)
+            -> std::expected<void, QString> {
+            auto added = ArchiveProvider::addFiles(archiveFile, localSources, token, progressCallback);
+            if (!added)
+            {
+                return added;
+            }
+            if (inner.isEmpty())
+            {
+                return {};
+            }
+            for (const QString& source : localSources)
+            {
+                const QString name = QFileInfo(source).fileName();
+                const QString destination = inner + u'/' + name;
+                auto renamed = ArchiveProvider::renameEntry(archiveFile, name, destination, token, progressCallback);
+                if (!renamed)
+                {
+                    return std::unexpected(
+                        QStringLiteral("Added to the archive root but could not move '%1' into '%2': %3")
+                            .arg(name, destination, renamed.error()));
+                }
+            }
+            return {};
+        },
+        [this, archiveFile, localSources, moveSources] {
+            refreshArchivePanelsForFile(archiveFile);
+            statusBar()->showMessage(
+                moveSources
+                    ? tr("Moved %n item(s) into the archive", nullptr, static_cast<int>(localSources.size()))
+                    : tr("Added %n item(s) to the archive", nullptr, static_cast<int>(localSources.size())),
+                3000);
+            if (moveSources)
+            {
+                // The move is complete inside the archive; remove the local
+                // originals through the normal operation queue (its finish
+                // also refreshes the panels).
+                OperationRequest request;
+                request.type = OperationType::Delete;
+                request.sources = localSources;
+                m_queue->enqueue(std::move(request));
+            }
+        });
+}
+
+void MainWindow::addFilesToCurrentArchive()
+{
+    if (!m_activePanel || !m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Open an archive first, then add files to it"), 2500);
+        return;
+    }
+    const ArchiveLocation location = parseArchivePath(m_activePanel->currentPath());
+    if (!location.isArchive)
+    {
+        statusBar()->showMessage(tr("Open an archive first, then add files to it"), 2500);
+        return;
+    }
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, tr("Add files to archive"), QFileInfo(location.archiveFile).absolutePath());
+    if (files.isEmpty())
+    {
+        return;
+    }
+    addLocalFilesToArchive(files, m_activePanel->currentPath(), false);
+}
+
+void MainWindow::deleteSelectedFromArchive()
+{
+    if (!m_activePanel || !m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Delete from Archive needs an open archive panel"), 2500);
+        return;
+    }
+    const QStringList selected = m_activePanel->selectedPaths();
+    if (selected.isEmpty())
+    {
+        statusBar()->showMessage(tr("Nothing selected"), 2000);
+        return;
+    }
+    QString archiveFile;
+    QStringList inners;
+    for (const QString& path : selected)
+    {
+        const ArchiveLocation location = parseArchivePath(path);
+        if (!location.isArchive || location.inner.isEmpty())
+        {
+            statusBar()->showMessage(tr("Select items inside the archive to delete"), 2500);
+            return;
+        }
+        if (archiveFile.isEmpty())
+        {
+            archiveFile = location.archiveFile;
+        }
+        else if (QDir::cleanPath(location.archiveFile).compare(QDir::cleanPath(archiveFile),
+                                                               Qt::CaseInsensitive)
+                 != 0)
+        {
+            statusBar()->showMessage(tr("Select items from a single archive"), 2500);
+            return;
+        }
+        inners.append(location.inner);
+    }
+    const QString cleanedArchive = QDir::cleanPath(archiveFile);
+    if (QMessageBox::question(this, tr("Delete from Archive"),
+                              tr("Delete %n item(s) from %1?\nThe archive will be rebuilt; this cannot be undone.",
+                                 nullptr, static_cast<int>(inners.size()))
+                                  .arg(QDir::toNativeSeparators(cleanedArchive)),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes)
+    {
+        return;
+    }
+    runArchiveEditOperation(
+        tr("Deleting from archive..."), tr("Delete from Archive"),
+        [cleanedArchive, inners](const CancelToken& token,
+                                 const ArchiveEditProgressCallback& progressCallback)
+            -> std::expected<void, QString> {
+            return ArchiveProvider::deleteEntries(cleanedArchive, inners, token, progressCallback);
+        },
+        [this, cleanedArchive, inners] {
+            refreshArchivePanelsForFile(cleanedArchive);
+            statusBar()->showMessage(
+                tr("Deleted %n item(s) from the archive", nullptr, static_cast<int>(inners.size())), 3000);
+        });
+}
+
+void MainWindow::renameSelectedInArchive()
+{
+    if (!m_activePanel || !m_activePanel->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Rename in Archive needs an open archive panel"), 2500);
+        return;
+    }
+    const QStringList selected = m_activePanel->selectedPaths();
+    if (selected.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
+        return;
+    }
+    const ArchiveLocation location = parseArchivePath(selected.first());
+    if (!location.isArchive || location.inner.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select an item inside the archive to rename"), 2500);
+        return;
+    }
+    const QString currentName = location.inner.section(u'/', -1);
+    bool accepted = false;
+    const QString newName = QInputDialog::getText(this, tr("Rename in Archive"), tr("New name:"), QLineEdit::Normal,
+                                                  currentName, &accepted)
+                                .trimmed();
+    if (!accepted || newName.isEmpty() || newName == currentName)
+    {
+        return;
+    }
+    if (newName.contains(u'/') || newName.contains(u'\\') || newName == QStringLiteral(".")
+        || newName == QStringLiteral(".."))
+    {
+        QMessageBox::warning(this, tr("Rename in Archive"),
+                             tr("The new name must not contain path separators."));
+        return;
+    }
+    const qsizetype slash = location.inner.lastIndexOf(u'/');
+    const QString newInner = slash < 0 ? newName : location.inner.left(slash) + u'/' + newName;
+    const QString archiveFile = QDir::cleanPath(location.archiveFile);
+    const QString oldInner = location.inner;
+    runArchiveEditOperation(
+        tr("Renaming inside archive..."), tr("Rename in Archive"),
+        [archiveFile, oldInner, newInner](const CancelToken& token,
+                                          const ArchiveEditProgressCallback& progressCallback)
+            -> std::expected<void, QString> {
+            return ArchiveProvider::renameEntry(archiveFile, oldInner, newInner, token, progressCallback);
+        },
+        [this, archiveFile, oldInner, newInner] {
+            refreshArchivePanelsForFile(archiveFile);
+            statusBar()->showMessage(
+                tr("Renamed '%1' to '%2' inside the archive").arg(oldInner, newInner), 3000);
+        });
+}
+
 void MainWindow::openHashDialog()
 {
     if (!m_activePanel)
@@ -2785,8 +3632,9 @@ QHash<QString, QString> toolbarActionCategories()
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
                       "orientation", "fourPanes", "focusCommandLine", "goToPath"});
     add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
-                            "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive", "export",
-                            "wipe", "split", "combine"});
+                            "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive",
+                            "addFilesToArchive", "deleteFromArchive", "renameInArchive", "export", "wipe", "split",
+                            "combine"});
     add("Clipboard", {"copyfiles", "cutfiles", "pastefiles", "copyPath", "copyNames", "copyBaseNames"});
     add("Selection", {"selectAll", "selectMask", "selectRegex", "invertSelection"});
     add("View", {"view", "toggleViewer", "zoomIn", "zoomOut", "zoomReset", "fullScreen", "compact",
@@ -3350,6 +4198,23 @@ void MainWindow::redoLastOperation()
     }
     statusBar()->showMessage(tr("Redo queued"), 2500);
     refreshAllPanes();
+}
+
+void MainWindow::updateCommandLineContext()
+{
+    if (m_commandLineBar == nullptr)
+    {
+        return;
+    }
+    // %p is the active panel and %t the inactive one (PlaceholderExpander
+    // semantics); %f is the active panel's selection, %a its cursor file.
+    PanelWidget* left = m_panes[0] != nullptr ? m_panes[0]->currentPanel() : nullptr;
+    PanelWidget* right = m_panes[1] != nullptr ? m_panes[1]->currentPanel() : nullptr;
+    const QStringList selected = m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{};
+    const QString cursorFile = m_activePanel != nullptr ? m_activePanel->currentItemPath() : QString{};
+    m_commandLineBar->setActiveIsLeft(m_activePanel == nullptr || m_activePanel == left);
+    m_commandLineBar->setContextPaths(left != nullptr ? left->currentPath() : QString{},
+                                      right != nullptr ? right->currentPath() : QString{}, selected, cursorFile);
 }
 
 void MainWindow::runPanelCommand()
@@ -4163,6 +5028,18 @@ bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& argu
             statusBar()->showMessage(text, 5000);
         }
     };
+    context.panelPath = [this](bool activePanelFlag) {
+        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
+        return panel != nullptr ? panel->currentPath() : QString{};
+    };
+    context.selectedFiles = [this](bool activePanelFlag) {
+        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
+        return panel != nullptr ? panel->selectedPaths() : QStringList{};
+    };
+    context.cursorFile = [this](bool activePanelFlag) {
+        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
+        return panel != nullptr ? panel->currentItemPath() : QString{};
+    };
     context.goToFile = [this](const QString& path, bool activePanelFlag) {
         PanelWidget* target = activePanelFlag ? m_activePanel.data() : otherPanel();
         if (target == nullptr)
@@ -4227,6 +5104,9 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("multiRename"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("createArchive"), QStyle::SP_DialogSaveButton},
         {QStringLiteral("replaceInArchive"), QStyle::SP_BrowserReload},
+        {QStringLiteral("addFilesToArchive"), QStyle::SP_DialogSaveButton},
+        {QStringLiteral("deleteFromArchive"), QStyle::SP_TrashIcon},
+        {QStringLiteral("renameInArchive"), QStyle::SP_DialogApplyButton},
         {QStringLiteral("testArchive"), QStyle::SP_DialogOkButton},
         {QStringLiteral("archiveProperties"), QStyle::SP_FileDialogInfoView},
         {QStringLiteral("hashDialog"), QStyle::SP_FileDialogContentsView},
@@ -4379,7 +5259,11 @@ void MainWindow::createActions()
     focusCommandLineAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
     focusCommandLineAction->setToolTip(tr("Focus Command Line (Ctrl+K)"));
     connect(focusCommandLineAction, &QAction::triggered, this, [this] {
-        if (m_commandLineEdit != nullptr && m_commandLineEdit->isVisible())
+        if (m_commandLineBar != nullptr && m_commandLineBar->isVisible())
+        {
+            m_commandLineBar->focusLine();
+        }
+        else if (m_commandLineEdit != nullptr && m_commandLineEdit->isVisible())
         {
             m_commandLineEdit->setFocus(Qt::ShortcutFocusReason);
         }
@@ -4532,6 +5416,12 @@ void MainWindow::createActions()
     connect(archivePropertiesAction, &QAction::triggered, this, &MainWindow::showArchiveProperties);
     auto* replaceInArchiveAction = new QAction(tr("Replace in Archive..."), this);
     connect(replaceInArchiveAction, &QAction::triggered, this, &MainWindow::replaceInArchiveSelected);
+    auto* addFilesToArchiveAction = new QAction(tr("Add files to archive..."), this);
+    connect(addFilesToArchiveAction, &QAction::triggered, this, &MainWindow::addFilesToCurrentArchive);
+    auto* deleteFromArchiveAction = new QAction(tr("Delete from archive"), this);
+    connect(deleteFromArchiveAction, &QAction::triggered, this, [this] { deleteSelectedFromArchive(); });
+    auto* renameInArchiveAction = new QAction(tr("Rename in archive"), this);
+    connect(renameInArchiveAction, &QAction::triggered, this, [this] { renameSelectedInArchive(); });
 
     auto* hashAction = new QAction(tr("Calculate Hashes..."), this);
     hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
@@ -4825,6 +5715,9 @@ void MainWindow::createActions()
     toolsMenu->addAction(createArchiveAction);
     toolsMenu->addAction(testArchiveAction);
     toolsMenu->addAction(archivePropertiesAction);
+    toolsMenu->addAction(addFilesToArchiveAction);
+    toolsMenu->addAction(deleteFromArchiveAction);
+    toolsMenu->addAction(renameInArchiveAction);
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
@@ -4927,6 +5820,9 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("multiRename"), multiRenameAction);
     registerToolbarAction(QStringLiteral("createArchive"), createArchiveAction);
     registerToolbarAction(QStringLiteral("replaceInArchive"), replaceInArchiveAction);
+    registerToolbarAction(QStringLiteral("addFilesToArchive"), addFilesToArchiveAction);
+    registerToolbarAction(QStringLiteral("deleteFromArchive"), deleteFromArchiveAction);
+    registerToolbarAction(QStringLiteral("renameInArchive"), renameInArchiveAction);
     registerToolbarAction(QStringLiteral("testArchive"), testArchiveAction);
     registerToolbarAction(QStringLiteral("archiveProperties"), archivePropertiesAction);
     registerToolbarAction(QStringLiteral("hashDialog"), hashAction);
@@ -5886,9 +6782,9 @@ void MainWindow::openSettings()
 void MainWindow::applySettings()
 {
     Settings& settings = Settings::instance();
-    if (m_commandLineEdit != nullptr)
+    if (m_commandLineBar != nullptr)
     {
-        m_commandLineEdit->setVisible(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
+        m_commandLineBar->setVisible(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     }
     updateTrayIcon();
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());

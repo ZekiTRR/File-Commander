@@ -563,6 +563,12 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
     searchLabel->setBuddy(m_searchEdit);
 
     m_refreshButton = new QPushButton(tr("&Refresh"), this); // NOLINT: Qt-parented widget
+    m_fetchButton = new QPushButton(tr("&Fetch"), this);     // NOLINT: Qt-parented widget
+    m_pullButton = new QPushButton(tr("P&ull"), this);       // NOLINT: Qt-parented widget
+    m_pushButton = new QPushButton(tr("&Push"), this);       // NOLINT: Qt-parented widget
+    m_fetchButton->setToolTip(tr("Run git fetch in this repository"));
+    m_pullButton->setToolTip(tr("Run git pull --ff-only in this repository"));
+    m_pushButton->setToolTip(tr("Run git push in this repository"));
 
     auto* zoomLabel = new QLabel(tr("Graph &zoom:"), this);
     m_graphZoomSlider = new QSlider(Qt::Horizontal, this); // NOLINT: Qt-parented widget
@@ -632,6 +638,9 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
     searchLayout->addWidget(m_resetWidthsButton);
 
     auto* buttonLayout = new QHBoxLayout;
+    buttonLayout->addWidget(m_fetchButton);
+    buttonLayout->addWidget(m_pullButton);
+    buttonLayout->addWidget(m_pushButton);
     buttonLayout->addStretch(1);
     buttonLayout->addWidget(closeButton);
 
@@ -643,6 +652,19 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
 
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString& text) { applyFilter(text); });
     connect(m_refreshButton, &QPushButton::clicked, this, [this] { startLoad(); });
+    connect(m_fetchButton, &QPushButton::clicked, this, [this] {
+        const QString directory = m_repositoryDirectory.isEmpty() ? QStringLiteral(".") : m_repositoryDirectory;
+        runRemoteOperation({QStringLiteral("-C"), directory, QStringLiteral("fetch")}, tr("Fetch"));
+    });
+    connect(m_pullButton, &QPushButton::clicked, this, [this] {
+        const QString directory = m_repositoryDirectory.isEmpty() ? QStringLiteral(".") : m_repositoryDirectory;
+        runRemoteOperation(
+            {QStringLiteral("-C"), directory, QStringLiteral("pull"), QStringLiteral("--ff-only")}, tr("Pull"));
+    });
+    connect(m_pushButton, &QPushButton::clicked, this, [this] {
+        const QString directory = m_repositoryDirectory.isEmpty() ? QStringLiteral(".") : m_repositoryDirectory;
+        runRemoteOperation({QStringLiteral("-C"), directory, QStringLiteral("push")}, tr("Push"));
+    });
     // Connected only after the initial restore above, so construction does
     // not persist transient widths; programmatic changes after this point
     // (zoom, reset) are additionally guarded by m_suspendColumnWidthSave.
@@ -656,6 +678,7 @@ GitHistoryDialog::GitHistoryDialog(const QString& repositoryDirectory, QWidget* 
     if (m_gitExecutable.isEmpty())
     {
         m_refreshButton->setEnabled(false);
+        setRemoteButtonsEnabled(false);
         updateStatus(tr("Git was not found on PATH. Install Git and reopen this dialog."));
         clearDetail(tr("Git was not found on PATH. Install Git and reopen this dialog."));
         return;
@@ -718,6 +741,50 @@ void GitHistoryDialog::runGit(
     process->start();
 }
 
+void GitHistoryDialog::runRemoteOperation(const QStringList& arguments, const QString& label)
+{
+    if (m_remoteBusy || m_gitExecutable.isEmpty())
+    {
+        return;
+    }
+    m_remoteBusy = true;
+    setRemoteButtonsEnabled(false);
+    updateStatus(tr("Running git %1...").arg(label));
+    runGit(arguments, [this, label](int exitCode, const QString& stdOut, const QString& stdError) {
+        m_remoteBusy = false;
+        setRemoteButtonsEnabled(true);
+        if (exitCode == 0)
+        {
+            updateStatus(tr("%1 completed.").arg(label));
+            startLoad(); // refresh refs/history (the finished process is already untracked)
+            return;
+        }
+        QString detail = stdError.trimmed();
+        if (detail.isEmpty())
+        {
+            detail = stdOut.trimmed();
+        }
+        updateStatus(tr("%1 failed:\n%2")
+                         .arg(label, detail.isEmpty() ? tr("git exited with code %1.").arg(exitCode) : detail));
+    });
+}
+
+void GitHistoryDialog::setRemoteButtonsEnabled(bool enabled)
+{
+    if (m_fetchButton != nullptr)
+    {
+        m_fetchButton->setEnabled(enabled);
+    }
+    if (m_pullButton != nullptr)
+    {
+        m_pullButton->setEnabled(enabled);
+    }
+    if (m_pushButton != nullptr)
+    {
+        m_pushButton->setEnabled(enabled);
+    }
+}
+
 void GitHistoryDialog::cancelProcesses()
 {
     for (QProcess* process : std::as_const(m_processes))
@@ -743,6 +810,7 @@ void GitHistoryDialog::startLoad()
     if (m_gitExecutable.isEmpty())
     {
         m_refreshButton->setEnabled(false);
+        setRemoteButtonsEnabled(false);
         updateStatus(tr("Git was not found on PATH. Install Git and reopen this dialog."));
         return;
     }

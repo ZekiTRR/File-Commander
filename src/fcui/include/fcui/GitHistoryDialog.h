@@ -95,8 +95,10 @@ private:
 
 // Read-only Git history viewer for one repository directory: commit graph,
 // live search over hash/author/subject/refs, and a detail pane with the full
-// message, parents and changed files of the selected commit. No operation
-// in this dialog modifies the repository. The non-graph columns are
+// message, parents and changed files of the selected commit. The only
+// mutating operations are the Fetch / Pull (--ff-only) / Push buttons,
+// which run through the same asynchronous runGit() path as the read-only
+// queries. The non-graph columns are
 // interactively resizable and their widths persist under
 // "gitHistory/columnWidths" (the graph zoom under "gitHistory/graphZoom").
 //
@@ -146,6 +148,15 @@ private:
     void runGit(const QStringList& arguments,
                 const std::function<void(int exitCode, const QString& stdOut, const QString& stdError)>& callback);
 
+    // Runs one remote operation (`git -C <dir> fetch|pull --ff-only|push`)
+    // through runGit(): disables the Fetch/Pull/Push buttons and reports
+    // progress/result in the status label; on success the history is
+    // reloaded (startLoad()). Closing the dialog cancels the process via
+    // m_processes like every other git call here. No-op while an
+    // operation is already running or git is unavailable.
+    void runRemoteOperation(const QStringList& arguments, const QString& label);
+    void setRemoteButtonsEnabled(bool enabled);
+
     QString m_repositoryDirectory;
     QString m_gitExecutable;
     quint64 m_loadGeneration = 0;
@@ -156,6 +167,9 @@ private:
     GitGraphDelegate* m_delegate = nullptr;          // NOLINT: Qt-parented object
     QLineEdit* m_searchEdit = nullptr;               // NOLINT: Qt-parented widget
     QPushButton* m_refreshButton = nullptr;          // NOLINT: Qt-parented widget
+    QPushButton* m_fetchButton = nullptr;            // NOLINT: Qt-parented widget
+    QPushButton* m_pullButton = nullptr;             // NOLINT: Qt-parented widget
+    QPushButton* m_pushButton = nullptr;             // NOLINT: Qt-parented widget
     QSlider* m_graphZoomSlider = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_graphZoomLabel = nullptr;              // NOLINT: Qt-parented widget
     QPushButton* m_resetWidthsButton = nullptr;      // NOLINT: Qt-parented widget
@@ -174,6 +188,8 @@ private:
     QString m_detailFiles;
     bool m_detailMessageLoaded = false;
     bool m_detailFilesLoaded = false;
+
+    bool m_remoteBusy = false; // a Fetch/Pull/Push runGit() call is in flight
 
     int m_graphZoomPercent = 100;
     // True while widths are set programmatically (restore/reset/zoom), so

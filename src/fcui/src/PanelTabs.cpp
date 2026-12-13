@@ -31,11 +31,15 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QHBoxLayout>
+#include <QLineEdit>
+#include <QMetaType>
 #include <QSpacerItem>
 #include <QToolButton>
+#include <QUuid>
 #include <QVBoxLayout>
 
 #include <functional>
+#include <utility>
 
 namespace fc {
 namespace {
@@ -97,6 +101,55 @@ QColor colorOfGroup(const QString& name)
         }
     }
     return {};
+}
+
+// Stable per-tab decoration store: color/prefix are mirrored in Settings
+// under "tabs/byId/<id>/<field>" the moment they change, keyed by the
+// tab's stable id (fcTabId) rather than by pane/tab index. Ids are QUuids
+// without braces; anything else is stripped to [A-Za-z0-9_-] so a hostile
+// or legacy id can never escape the byId group. An empty result means
+// "no stable key": nothing is read or written.
+QString sanitizeTabId(const QString& id)
+{
+    QString sanitized;
+    sanitized.reserve(id.size());
+    for (const QChar ch : id)
+    {
+        if (ch.isLetterOrNumber() || ch == u'-' || ch == u'_')
+        {
+            sanitized.append(ch);
+        }
+    }
+    return sanitized;
+}
+
+QString tabDecorationKey(const QString& id, const char* field)
+{
+    const QString clean = sanitizeTabId(id);
+    return clean.isEmpty() ? QString() : QStringLiteral("tabs/byId/%1/%2").arg(clean, QLatin1String(field));
+}
+
+QString storedTabDecoration(const QString& id, const char* field)
+{
+    const QString key = tabDecorationKey(id, field);
+    return key.isEmpty() ? QString() : Settings::instance().value(key).toString();
+}
+
+void storeTabDecoration(const QString& id, const char* field, const QString& value)
+{
+    const QString key = tabDecorationKey(id, field);
+    if (key.isEmpty())
+    {
+        return;
+    }
+    if (value.isEmpty())
+    {
+        Settings::instance().remove(key);
+    }
+    else
+    {
+        Settings::instance().setValue(key, value);
+    }
 }
 
 QIcon makePinIcon()
@@ -217,8 +270,14 @@ protected:
         auto* colorAction = menu.addAction(tr("Tab Color..."));
         auto* resetColorAction = menu.addAction(tr("Reset Tab Color"));
         resetColorAction->setEnabled(m_owner->tabColor(index).isValid());
+        auto* prefixAction = menu.addAction(tr("Tab Prefix..."));
+        auto* resetPrefixAction = menu.addAction(tr("Reset Tab Prefix"));
+        resetPrefixAction->setEnabled(!m_owner->tabPrefix(index).isEmpty());
         menu.addSeparator();
+        auto* duplicateAction = menu.addAction(tr("Duplicate Tab"));
         auto* closeAction = menu.addAction(tr("Close Tab"));
+        auto* closeOthersAction = menu.addAction(tr("Close All Tabs Except This"));
+        closeOthersAction->setEnabled(m_owner->tabCount() > 1);
         auto* detachAction = menu.addAction(tr("Detach to New Window"));
         detachAction->setEnabled(m_owner->tabCount() > 1);
         auto* reopenAction = menu.addAction(tr("Reopen Closed Tab"));
@@ -270,9 +329,32 @@ protected:
         {
             m_owner->setTabColor(index, QColor());
         }
+        else if (chosen == prefixAction)
+        {
+            bool accepted = false;
+            const QString prefix = QInputDialog::getText(this, tr("Tab Prefix"),
+                                                          tr("Prefix shown before the folder name (empty clears it):"),
+                                                          QLineEdit::Normal, m_owner->tabPrefix(index), &accepted);
+            if (accepted)
+            {
+                m_owner->setTabPrefix(index, prefix);
+            }
+        }
+        else if (chosen == resetPrefixAction)
+        {
+            m_owner->setTabPrefix(index, QString());
+        }
+        else if (chosen == duplicateAction)
+        {
+            m_owner->duplicateTab(index);
+        }
         else if (chosen == closeAction)
         {
             m_owner->closeTab(index);
+        }
+        else if (chosen == closeOthersAction)
+        {
+            m_owner->closeAllTabsExcept(index);
         }
         else if (chosen == detachAction)
         {
@@ -371,6 +453,12 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     : QWidget(parent)
     , m_icons(icons)
 {
+    // detachTabRequestedWithState carries a TabSessionState by const
+    // reference; register it once so queued connections and signal
+    // spies can store the argument.
+    static const bool tabStateRegistered = qRegisterMetaType<TabSessionState>("fc::TabSessionState");
+    Q_UNUSED(tabStateRegistered);
+
     // The enclosing column splitter owns this pane's size; content
     // minimums must not resize it during navigation.
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -656,6 +744,10 @@ QString PanelTabs::tabPathAt(int index) const
 PanelWidget* PanelTabs::createTab(const QString& path, int index)
 {
     auto* panel = new PanelWidget(m_icons, m_tabs);
+    // Every tab gets its stable identity up front (before panelAdded, so
+    // handlers can read it); session restore may later replace it with
+    // the persisted id via applyStateToTab().
+    panel->setProperty("fcTabId", QUuid::createUuid().toString(QUuid::WithoutBraces));
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString&, int) { updateTabTitle(panel); });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { emit switchPanelRequested(panel); });
     emit panelAdded(panel);
@@ -734,10 +826,45 @@ int PanelTabs::tabCount() const
 
 void PanelTabs::navigateTo(const QString& path)
 {
-    if (PanelWidget* panel = currentPanel())
+    PanelWidget* panel = currentPanel();
+    if (panel == nullptr)
     {
-        panel->navigateTo(path);
+        return;
     }
+    const int index = currentIndex();
+    if (isTabLocked(index))
+    {
+        const QString currentPath = panel->currentPath();
+        // Re-navigating to the shown path is not a directory change:
+        // never ask, never emit.
+        if (QDir::cleanPath(currentPath).compare(QDir::cleanPath(path), Qt::CaseInsensitive) == 0)
+        {
+            return;
+        }
+        bool approved = false;
+        if (m_lockedNavigationCallback)
+        {
+            approved = m_lockedNavigationCallback(index, currentPath, path);
+        }
+        if (!approved)
+        {
+            emit lockedNavigationRequested(index, currentPath, path);
+            return; // hard lock: no callback, or the callback declined
+        }
+        // Approved: the confirmation unlocks the tab, then navigates.
+        setTabLocked(index, false);
+    }
+    panel->navigateTo(path);
+}
+
+void PanelTabs::setLockedNavigationCallback(LockedNavigationCallback callback)
+{
+    m_lockedNavigationCallback = std::move(callback);
+}
+
+bool PanelTabs::hasLockedNavigationCallback() const
+{
+    return static_cast<bool>(m_lockedNavigationCallback);
 }
 
 void PanelTabs::refreshAll()
@@ -790,6 +917,10 @@ void PanelTabs::setTabColor(int index, const QColor& color)
     if (widget != nullptr)
     {
         widget->setProperty("fcTabColor", color.isValid() ? color.name() : QString());
+        // Mirror under the tab's stable id so the color survives by
+        // identity, not only via the index-based session snapshot.
+        storeTabDecoration(widget->property("fcTabId").toString(), "color",
+                           color.isValid() ? color.name() : QString());
         updateTabTitle(static_cast<PanelWidget*>(widget));
     }
 }
@@ -801,6 +932,36 @@ QColor PanelTabs::tabColor(int index) const
         return {};
     }
     return QColor(m_tabs->widget(index)->property("fcTabColor").toString());
+}
+
+void PanelTabs::setTabPrefix(int index, const QString& prefix)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget != nullptr)
+    {
+        const QString trimmed = prefix.trimmed();
+        widget->setProperty("fcTabPrefix", trimmed);
+        storeTabDecoration(widget->property("fcTabId").toString(), "prefix", trimmed);
+        updateTabTitle(static_cast<PanelWidget*>(widget));
+    }
+}
+
+QString PanelTabs::tabPrefix(int index) const
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    return m_tabs->widget(index)->property("fcTabPrefix").toString();
+}
+
+QString PanelTabs::tabIdAt(int index) const
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    return m_tabs->widget(index)->property("fcTabId").toString();
 }
 
 QList<TabGroupDef> PanelTabs::tabGroups()
@@ -870,6 +1031,8 @@ QList<TabSessionState> PanelTabs::tabSessionStates() const
         const QColor color = tabColor(index);
         state.color = color.isValid() ? color.name() : QString();
         state.group = tabGroup(index);
+        state.id = tabIdAt(index);
+        state.prefix = tabPrefix(index);
         states.append(state);
     }
     return states;
@@ -895,12 +1058,42 @@ void PanelTabs::applyTabSessionStates(const QList<TabSessionState>& states)
     // and locked tabs must not be navigated anywhere.
     for (int index = 0; index < states.size(); ++index)
     {
-        const TabSessionState& state = states.at(index);
-        setTabPinned(index, state.pinned);
-        setTabLocked(index, state.locked);
-        setTabColor(index, state.color.isEmpty() ? QColor() : QColor(state.color));
-        setTabGroup(index, state.group);
+        applyStateToTab(index, states.at(index), true);
     }
+}
+
+void PanelTabs::applyStateToTab(int index, const TabSessionState& state, bool restoreId)
+{
+    QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;
+    if (widget == nullptr)
+    {
+        return;
+    }
+    // Adopt the persisted stable id first, so the by-id Settings lookup
+    // below (and the setters' write-back) use the restored identity.
+    const QString restoredId = restoreId ? sanitizeTabId(state.id) : QString();
+    if (!restoredId.isEmpty())
+    {
+        widget->setProperty("fcTabId", restoredId);
+    }
+    const QString id = widget->property("fcTabId").toString();
+
+    QColor color = state.color.isEmpty() ? QColor() : QColor(state.color);
+    if (!color.isValid())
+    {
+        color = QColor(storedTabDecoration(id, "color"));
+    }
+    QString prefix = state.prefix.trimmed();
+    if (prefix.isEmpty())
+    {
+        prefix = storedTabDecoration(id, "prefix").trimmed();
+    }
+
+    setTabPinned(index, state.pinned);
+    setTabLocked(index, state.locked);
+    setTabColor(index, color);
+    setTabGroup(index, state.group);
+    setTabPrefix(index, prefix);
 }
 
 QString PanelTabs::serializeTabStates(const QList<TabSessionState>& states)
@@ -925,6 +1118,14 @@ QString PanelTabs::serializeTabStates(const QList<TabSessionState>& states)
         if (!state.group.isEmpty())
         {
             object.insert(QStringLiteral("group"), state.group);
+        }
+        if (!state.id.isEmpty())
+        {
+            object.insert(QStringLiteral("id"), state.id);
+        }
+        if (!state.prefix.isEmpty())
+        {
+            object.insert(QStringLiteral("prefix"), state.prefix);
         }
         array.append(object);
     }
@@ -952,6 +1153,8 @@ QList<TabSessionState> PanelTabs::deserializeTabStates(const QStringView& text)
         state.locked = object.value(QStringLiteral("locked")).toBool();
         state.color = object.value(QStringLiteral("color")).toString();
         state.group = object.value(QStringLiteral("group")).toString();
+        state.id = object.value(QStringLiteral("id")).toString();
+        state.prefix = object.value(QStringLiteral("prefix")).toString();
         states.append(state);
     }
     return states;
@@ -963,12 +1166,37 @@ QString PanelTabs::detachTab(int index)
     {
         return {};
     }
+    // Snapshot before removal so the WithState signal carries the tab's
+    // full decoration; detach is a move, so nothing goes on the
+    // closed-tab stack and the pinned guard does not apply.
+    const TabSessionState state = tabSessionStates().at(index);
     QWidget* widget = m_tabs->widget(index);
     const QString path = static_cast<PanelWidget*>(widget)->currentPath();
     m_tabs->removeTab(index);
     widget->deleteLater();
     emit detachTabRequested(path);
+    emit detachTabRequestedWithState(path, state);
     return path;
+}
+
+PanelWidget* PanelTabs::duplicateTab(int index)
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return nullptr;
+    }
+    const TabSessionState source = tabSessionStates().at(index);
+    // createTab navigates the fresh (unlocked) panel to the source path;
+    // applying the snapshot afterwards re-locks/re-pins/re-colors the
+    // copy without a second navigation. restoreId=false: the copy gets
+    // its own stable id and its decoration is stored under it.
+    PanelWidget* panel = createTab(source.path, index + 1);
+    const int newIndex = m_tabs->indexOf(panel);
+    if (newIndex >= 0)
+    {
+        applyStateToTab(newIndex, source, false);
+    }
+    return panel;
 }
 
 void PanelTabs::closeTab(int index)
@@ -976,9 +1204,51 @@ void PanelTabs::closeTab(int index)
     closeTabInternal(index, true);
 }
 
+int PanelTabs::closeAllTabsExcept(int index)
+{
+    if (index < 0 || index >= m_tabs->count())
+    {
+        return 0;
+    }
+    PanelWidget* keep = qobject_cast<PanelWidget*>(m_tabs->widget(index));
+    if (keep == nullptr)
+    {
+        return 0;
+    }
+    int closed = 0;
+    // Descending order: closing a tab never shifts the indices still to
+    // visit, and recording in this order means repeated reopenClosedTab()
+    // calls bring the tabs back in their original left-to-right order.
+    // Pinned tabs are skipped by closeTabInternal's guard.
+    for (int i = m_tabs->count() - 1; i >= 0; --i)
+    {
+        if (i == index)
+        {
+            continue;
+        }
+        const int before = m_tabs->count();
+        closeTabInternal(i, true);
+        if (m_tabs->count() < before)
+        {
+            ++closed;
+        }
+    }
+    const int keepIndex = m_tabs->indexOf(keep);
+    if (keepIndex >= 0)
+    {
+        m_tabs->setCurrentIndex(keepIndex);
+    }
+    return closed;
+}
+
+int PanelTabs::closeAllTabsExceptCurrent()
+{
+    return closeAllTabsExcept(currentIndex());
+}
+
 void PanelTabs::closeTabInternal(int index, bool recordClosed)
 {
-    if (m_tabs->count() <= 1 || index < 0)
+    if (m_tabs->count() <= 1 || index < 0 || index >= m_tabs->count())
     {
         return; // always keep one tab
     }
@@ -989,10 +1259,12 @@ void PanelTabs::closeTabInternal(int index, bool recordClosed)
     QWidget* widget = m_tabs->widget(index);
     if (recordClosed)
     {
-        m_closedTabPaths.append(static_cast<PanelWidget*>(widget)->currentPath());
-        while (m_closedTabPaths.size() > 20)
+        // Full snapshot, not just the path: reopening restores the
+        // pin/lock/color/group/prefix and the stable id as well.
+        m_closedTabs.append(tabSessionStates().at(index));
+        while (m_closedTabs.size() > 20)
         {
-            m_closedTabPaths.removeFirst();
+            m_closedTabs.removeFirst();
         }
     }
     m_tabs->removeTab(index);
@@ -1001,18 +1273,27 @@ void PanelTabs::closeTabInternal(int index, bool recordClosed)
 
 bool PanelTabs::reopenClosedTab()
 {
-    if (m_closedTabPaths.isEmpty())
+    if (m_closedTabs.isEmpty())
     {
         return false;
     }
-    const QString path = m_closedTabPaths.takeLast();
-    addTab(path);
+    const TabSessionState state = m_closedTabs.takeLast();
+    if (state.path.isEmpty())
+    {
+        return false;
+    }
+    PanelWidget* panel = addTab(state.path);
+    const int index = m_tabs->indexOf(panel);
+    if (index >= 0)
+    {
+        applyStateToTab(index, state, true);
+    }
     return true;
 }
 
 bool PanelTabs::hasClosedTabs() const
 {
-    return !m_closedTabPaths.isEmpty();
+    return !m_closedTabs.isEmpty();
 }
 
 void PanelTabs::updateTabTitle(PanelWidget* panel)
@@ -1027,6 +1308,11 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     if (title.isEmpty())
     {
         title = QDir::toNativeSeparators(path);
+    }
+    const QString prefix = panel->property("fcTabPrefix").toString().trimmed();
+    if (!prefix.isEmpty())
+    {
+        title = prefix + u' ' + title;
     }
     m_tabs->setTabText(index, title);
     if (QWidget* closeButton = m_tabs->tabBar()->tabButton(index, QTabBar::RightSide))

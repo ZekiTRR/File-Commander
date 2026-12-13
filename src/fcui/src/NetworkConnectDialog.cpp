@@ -19,6 +19,7 @@ NetworkConnectDialog::NetworkConnectDialog(QWidget* parent)
 
     m_protocolCombo = new QComboBox(this);
     m_protocolCombo->addItem(tr("FTP"), QStringLiteral("ftp"));
+    m_protocolCombo->addItem(tr("FTP (TLS)"), QStringLiteral("ftps"));
     m_protocolCombo->addItem(tr("WebDAV"), QStringLiteral("webdav"));
     m_protocolCombo->addItem(tr("WebDAV (TLS)"), QStringLiteral("webdavs"));
     m_protocolCombo->addItem(tr("SFTP (SSH)"), QStringLiteral("sftp"));
@@ -83,6 +84,10 @@ int NetworkConnectDialog::defaultPort() const
     if (value == QStringLiteral("sftp"))
     {
         return 22;
+    }
+    if (value == QStringLiteral("ftps"))
+    {
+        return 990;
     }
     if (value == QStringLiteral("webdav"))
     {

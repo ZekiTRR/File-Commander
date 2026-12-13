@@ -28,6 +28,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace fc {
@@ -161,6 +162,24 @@ void closeHandle(Handle& handle) noexcept
         handle = nullptr;
     }
 }
+
+// True when the current process token is elevated (an administrator
+// token). Used for the admin-session bookkeeping on TerminalWidget;
+// elevation of just the shell inside ConPTY is not possible (see the
+// header comment).
+bool currentProcessElevatedWin()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD returned = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &returned);
+    CloseHandle(token);
+    return ok != FALSE && elevation.TokenIsElevated != 0;
+}
 #endif // Q_OS_WIN
 
 } // namespace
@@ -182,9 +201,11 @@ TerminalWidget::TerminalWidget(QWidget* parent)
     m_inputEdit->setEnabled(false); // enabled by start() once a shell runs
     m_inputEdit->installEventFilter(this);
     connect(m_inputEdit, &QLineEdit::returnPressed, this, [this] {
-        QByteArray line = m_inputEdit->text().toUtf8();
+        const QString text = m_inputEdit->text();
+        QByteArray line = text.toUtf8();
         line.append("\r\n");
         m_inputEdit->clear();
+        trackTypedCommand(text); // keep the tracked cwd in sync (cd lines)
         writeBytes(line);
     });
 
@@ -356,6 +377,8 @@ bool TerminalWidget::start(const QString& workingDirectory, const QString& shell
     m_threadHandle = processInfo.hThread;
     m_consoleColumns = columns;
     m_consoleRows = rows;
+    m_currentDirectory = QDir::cleanPath(effectiveDirectory);
+    m_shellCommand = shellPath;
     m_stopping.store(false, std::memory_order_relaxed);
     m_exitNotified = false;
     m_started = true;
@@ -471,12 +494,248 @@ bool TerminalWidget::start(const QString& workingDirectory, const QString& shell
     }
 
     emit started();
+    emit directoryChanged(m_currentDirectory);
     return true;
 #else
     Q_UNUSED(workingDirectory);
     Q_UNUSED(shellCommand);
     return false;
 #endif
+}
+
+bool TerminalWidget::startInDirectory(const QString& directory, bool admin, const QString& shellCommand)
+{
+    // Set before start() so started() handlers already observe the final
+    // elevation state; shutdownSession() resets them, and a failed start
+    // clears them again below. True elevation of just the shell is
+    // impossible from an unelevated host (see header comment): the
+    // session then starts unelevated with m_adminEffective == false.
+    m_adminRequested = admin;
+    m_adminEffective = admin && currentProcessIsElevated();
+    if (start(directory, shellCommand))
+    {
+        return true;
+    }
+    m_adminRequested = false;
+    m_adminEffective = false;
+    return false;
+}
+
+void TerminalWidget::stop()
+{
+    shutdownSession();
+}
+
+bool TerminalWidget::isRunning() const
+{
+    return m_started && !m_exitNotified;
+}
+
+QString TerminalWidget::currentDirectory() const
+{
+    return m_currentDirectory;
+}
+
+bool TerminalWidget::isElevatedSession() const
+{
+    return m_adminEffective;
+}
+
+bool TerminalWidget::currentProcessIsElevated()
+{
+#ifdef Q_OS_WIN
+    return currentProcessElevatedWin();
+#else
+    return false;
+#endif
+}
+
+bool TerminalWidget::launchElevatedShell(const QString& directory, const QString& shellCommand)
+{
+#ifdef Q_OS_WIN
+    QString shellPath = shellCommand.trimmed();
+    if (shellPath.isEmpty())
+    {
+        shellPath = qEnvironmentVariable("ComSpec");
+        if (shellPath.isEmpty())
+        {
+            shellPath = QStringLiteral("cmd.exe");
+        }
+    }
+    QString effectiveDirectory = QDir::homePath();
+    if (!directory.isEmpty())
+    {
+        const QString absolute = QFileInfo(directory).absoluteFilePath();
+        if (QFileInfo(absolute).isDir())
+        {
+            effectiveDirectory = absolute;
+        }
+    }
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = L"runas";
+    const std::wstring application = QDir::toNativeSeparators(shellPath).toStdWString();
+    const std::wstring workingDirectory = QDir::toNativeSeparators(effectiveDirectory).toStdWString();
+    info.lpFile = application.c_str();
+    info.lpDirectory = workingDirectory.c_str();
+    info.nShow = SW_SHOW;
+    if (::ShellExecuteExW(&info))
+    {
+        if (info.hProcess != nullptr)
+        {
+            CloseHandle(info.hProcess);
+        }
+        return true;
+    }
+    return false;
+#else
+    Q_UNUSED(directory);
+    Q_UNUSED(shellCommand);
+    return false;
+#endif
+}
+
+bool TerminalWidget::changeDirectory(const QString& directory)
+{
+    if (!isRunning() || directory.trimmed().isEmpty())
+    {
+        return false;
+    }
+    const QString resolved = QFileInfo(directory).isAbsolute()
+        ? QDir::cleanPath(directory)
+        : QDir::cleanPath(QDir(m_currentDirectory).filePath(directory));
+    if (!QFileInfo(resolved).isDir())
+    {
+        return false;
+    }
+    const bool powerShell = m_shellCommand.contains(QStringLiteral("powershell"), Qt::CaseInsensitive) ||
+                            m_shellCommand.contains(QStringLiteral("pwsh"), Qt::CaseInsensitive);
+    QString command;
+    if (powerShell)
+    {
+        QString escaped = resolved;
+        escaped.replace(QLatin1Char('\''), QStringLiteral("''")); // PowerShell single-quote escape
+        command = QStringLiteral("Set-Location -LiteralPath '%1'").arg(escaped);
+    }
+    else
+    {
+        // cmd.exe: /d also switches the drive. Double quotes cannot occur
+        // in a Windows path, so no escaping is needed beyond removal.
+        QString escaped = resolved;
+        escaped.remove(QLatin1Char('"'));
+        command = QStringLiteral("cd /d \"%1\"").arg(escaped);
+    }
+    if (!sendCommandLine(command))
+    {
+        return false;
+    }
+    updateTrackedDirectory(resolved);
+    return true;
+}
+
+bool TerminalWidget::sendInput(const QByteArray& bytes)
+{
+    return writeBytes(bytes);
+}
+
+bool TerminalWidget::sendCommandLine(const QString& commandLine)
+{
+    QString line = commandLine;
+    while (line.endsWith(QLatin1Char('\n')) || line.endsWith(QLatin1Char('\r')))
+    {
+        line.chop(1);
+    }
+    trackTypedCommand(line);
+    QByteArray bytes = line.toUtf8();
+    bytes.append("\r\n");
+    return writeBytes(bytes);
+}
+
+void TerminalWidget::trackTypedCommand(const QString& line)
+{
+    if (m_currentDirectory.isEmpty())
+    {
+        return;
+    }
+    const QString trimmed = line.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return;
+    }
+    int verbEnd = 0;
+    while (verbEnd < trimmed.size() && !trimmed.at(verbEnd).isSpace())
+    {
+        ++verbEnd;
+    }
+    const QString verb = trimmed.left(verbEnd).toLower();
+    if (verb != QStringLiteral("cd") && verb != QStringLiteral("chdir") && verb != QStringLiteral("sl") &&
+        verb != QStringLiteral("set-location") && verb != QStringLiteral("pushd"))
+    {
+        return;
+    }
+    QString rest = trimmed.mid(verbEnd).trimmed();
+    // Strip the flag forms: cmd "cd /d <dir>", PowerShell
+    // "Set-Location -LiteralPath <dir>" / "-Path <dir>".
+    while (!rest.isEmpty())
+    {
+        if (rest.startsWith(QStringLiteral("/d "), Qt::CaseInsensitive))
+        {
+            rest = rest.mid(3).trimmed();
+            continue;
+        }
+        if (rest.startsWith(QStringLiteral("-LiteralPath "), Qt::CaseInsensitive))
+        {
+            rest = rest.mid(13).trimmed();
+            continue;
+        }
+        if (rest.startsWith(QStringLiteral("-Path "), Qt::CaseInsensitive))
+        {
+            rest = rest.mid(6).trimmed();
+            continue;
+        }
+        break;
+    }
+    if (rest.size() >= 2 && rest.front() == QLatin1Char('"') && rest.back() == QLatin1Char('"'))
+    {
+        rest = rest.mid(1, rest.size() - 2);
+    }
+    else if (rest.size() >= 2 && rest.front() == QLatin1Char('\'') && rest.back() == QLatin1Char('\''))
+    {
+        rest = rest.mid(1, rest.size() - 2);
+    }
+    rest = rest.trimmed();
+    if (rest.isEmpty() || rest.contains(QLatin1Char('%')) || rest.contains(QLatin1Char('$')))
+    {
+        return; // bare `cd` prints the cwd; %VAR%/${...} cannot be resolved here
+    }
+    QString target = rest;
+    if (target == QStringLiteral("~"))
+    {
+        target = QDir::homePath();
+    }
+    else if (target.startsWith(QStringLiteral("~/")) || target.startsWith(QStringLiteral("~\\")))
+    {
+        target = QDir::homePath() + target.mid(1);
+    }
+    const QString resolved = QFileInfo(target).isAbsolute()
+        ? QDir::cleanPath(target)
+        : QDir::cleanPath(QDir(m_currentDirectory).filePath(target));
+    if (QFileInfo(resolved).isDir())
+    {
+        updateTrackedDirectory(resolved);
+    }
+}
+
+void TerminalWidget::updateTrackedDirectory(const QString& directory)
+{
+    const QString cleaned = QDir::cleanPath(directory);
+    if (cleaned == m_currentDirectory)
+    {
+        return;
+    }
+    m_currentDirectory = cleaned;
+    emit directoryChanged(m_currentDirectory);
 }
 
 void TerminalWidget::appendOutput(const QString& text)
@@ -666,6 +925,8 @@ void TerminalWidget::shutdownSession()
 #endif
 
     m_started = false;
+    m_adminRequested = false;
+    m_adminEffective = false;
     if (m_inputEdit != nullptr)
     {
         m_inputEdit->setEnabled(false);

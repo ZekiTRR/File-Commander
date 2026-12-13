@@ -1,5 +1,7 @@
 #include "fcui/PlaceholderExpander.h"
 
+#include "fccore/Settings.h"
+
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
@@ -34,6 +36,15 @@ namespace {
 // Small string/path helpers (pure string operations: panel paths in tests
 // and in the app are not required to exist on disk).
 // ---------------------------------------------------------------------------
+
+// Exe-local temp template (portable policy: the system temp directory is
+// never used for this application's own files).
+QString exeTempTemplate(const QString& name)
+{
+    const QString base = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+    QDir().mkpath(base);
+    return QDir(base).filePath(name);
+}
 
 bool isPathSeparator(QChar ch)
 {
@@ -911,7 +922,7 @@ QString createListFile(const QStringList& lines, const TokenSpec& spec, ExpandSt
         content += encodeLine(lines.at(i));
     }
 
-    QTemporaryFile file(QDir::tempPath() + QStringLiteral("/fc-placeholder-list.XXXXXX.lst"));
+    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-list.XXXXXX.lst")));
     file.setAutoRemove(false);
     if (!file.open())
     {
@@ -1334,7 +1345,7 @@ bool runShellCapture(const QString& expandedCommand, PreprocessState& state, QSt
     process.waitForFinished(-1);
     const QByteArray captured = process.readAllStandardOutput();
 
-    QTemporaryFile file(QDir::tempPath() + QStringLiteral("/fc-placeholder-capture.XXXXXX.txt"));
+    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-capture.XXXXXX.txt")));
     file.setAutoRemove(false);
     if (!file.open())
     {
@@ -1657,7 +1668,7 @@ QString createBatchFile(const QList<ExpandedInvocation>& invocations, QString& e
         }
     }
 
-    QTemporaryFile file(QDir::tempPath() + QStringLiteral("/fc-placeholder-launch.XXXXXX.bat"));
+    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-launch.XXXXXX.bat")));
     file.setAutoRemove(false);
     if (!file.open())
     {

@@ -241,7 +241,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_showCommandLineCheck = new QCheckBox(tr("Show panel command line"), this);
     m_verifySftpHostKeysCheck = new QCheckBox(tr("Verify SFTP host keys (trust on first use)"), this);
     m_verifySftpHostKeysCheck->setToolTip(
-        tr("Keys are stored in known_hosts next to the executable; a changed key blocks the connection"));
+        tr("Keys are stored in %1 (under the executable folder); a changed key blocks the connection. "
+           "SFTP key authentication uses the sftp/privateKeyPath setting (unencrypted keys only; "
+           "encrypted keys belong in an ssh-agent)")
+            .arg(QDir::toNativeSeparators(
+                QDir(Settings::dataDirectory()).filePath(QStringLiteral("config/known_hosts.sftp")))));
     m_singleInstanceCheck = new QCheckBox(tr("Single instance (forward new launches to the first window)"), this);
     m_singleInstanceCheck->setToolTip(tr("Takes effect on the next start"));
     m_minimizeToTrayCheck = new QCheckBox(tr("Minimize to tray instead of closing (Quit from the File menu or tray menu)"), this);
@@ -2512,7 +2516,12 @@ void SettingsDialog::exportConfig()
     settings.sync();
 
     const QString sourcePath = Settings::profileSettingsPath(settings.activeProfile());
-    const QString suggestedPath = QFileInfo(sourcePath).absolutePath() + QStringLiteral("/FileCommander-export.ini");
+    // The default name must not match the FileCommander*.ini profile scan
+    // (Settings::availableProfiles()): "export-FileCommander.ini" does not
+    // start with "FileCommander", so an exported copy sitting next to the
+    // executable can never appear as a profile on the next start. The
+    // dialog still lets the user choose any other destination/name.
+    const QString suggestedPath = QFileInfo(sourcePath).absolutePath() + QStringLiteral("/export-FileCommander.ini");
     const QString destinationPath = QFileDialog::getSaveFileName(this, tr("Export Settings"), suggestedPath,
                                                                  tr("INI files (*.ini);;All files (*.*)"));
     if (destinationPath.isEmpty()) {

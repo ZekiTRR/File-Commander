@@ -12,7 +12,7 @@ class QSpinBox;
 
 namespace fc {
 
-// "Connect to server" form for network VFS locations (FTP, WebDAV, SFTP).
+// "Connect to server" form for network VFS locations (FTP, FTPS, WebDAV, SFTP).
 // Produces a provider URL plus the credentials entered for it; the caller
 // decides on storage (session cache / Credential Manager).
 class NetworkConnectDialog final : public QDialog

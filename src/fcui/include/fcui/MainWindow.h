@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fccore/CancelToken.h"
 #include "fcui/PlaceholderExpander.h"
 
 #include <QHash>
@@ -10,6 +11,8 @@
 #include <QStringList>
 
 #include <array>
+#include <expected>
+#include <functional>
 
 class QAction;
 class QBoxLayout;
@@ -17,6 +20,7 @@ class QDockWidget;
 class QIcon;
 class QLineEdit;
 class QMenu;
+class QProgressDialog;
 class QListWidget;
 class QSplitter;
 class QSystemTrayIcon;
@@ -25,6 +29,7 @@ class QToolBar;
 
 namespace fc {
 
+class CommandLineBar;
 class FileIndex;
 class IconService;
 class TerminalWidget;
@@ -36,6 +41,14 @@ class QuickAccessPanel;
 struct ToolbarDef;
 class ToolbarHost;
 class ViewerWindow;
+struct ArchiveProgress;
+
+// Progress callback / operation types for the archive-edit runner
+// (ArchiveProvider::addFiles/deleteEntries/renameEntry report ArchiveProgress
+// and take a CancelToken; see fpfs/ArchiveProvider.h).
+using ArchiveEditProgressCallback = std::function<void(const ArchiveProgress&)>;
+using ArchiveEditOperation =
+    std::function<std::expected<void, QString>(const CancelToken&, const ArchiveEditProgressCallback&)>;
 
 namespace win {
 class DirectoryChangeWatcher;
@@ -80,6 +93,9 @@ private:
     void createOperationsDock();
     void createTerminalDock();
     void toggleTerminalDock();
+    // Points the embedded terminal at the panel's local directory (no-op
+    // while the terminal is not running or the panel is not local).
+    void syncTerminalToPanel(PanelWidget* panel);
     void registerToolbarAction(const QString& key, QAction* action);
     // Parameterized toolbar commands (Action buttons with parameters);
     // returns false for ids it does not handle (caller triggers the action).
@@ -170,6 +186,18 @@ private:
     void testSelectedArchive();
     void showArchiveProperties();
     void replaceInArchiveSelected();
+    // Archive extraction (with report) and in-archive editing. These run
+    // off-thread behind a cancellable progress dialog because fpfs rewrites
+    // whole archives; errors come from the fpfs expected<> results.
+    void extractArchiveEntries(const QStringList& sources, const QString& targetDirectory);
+    void addLocalFilesToArchive(const QStringList& sources, const QString& targetDirectory, bool moveSources);
+    void addFilesToCurrentArchive();
+    void deleteSelectedFromArchive();
+    void renameSelectedInArchive();
+    void refreshArchivePanelsForFile(const QString& archiveFile);
+    [[nodiscard]] ArchiveEditProgressCallback makeArchiveProgressCallback(QProgressDialog* progress);
+    void runArchiveEditOperation(const QString& title, const QString& failureTitle, ArchiveEditOperation operation,
+                                  std::function<void()> onSuccess);
     void openHashDialog();
     void openDiskAnalyzer();
     void openCompareDialog();
@@ -178,6 +206,9 @@ private:
     void undoLastOperation();
     void redoLastOperation();
     void runPanelCommand();
+    // Pushes left/right panel paths + active selection into the command
+    // line bar (%p/%t/%f expansions). No-op until the bar exists.
+    void updateCommandLineContext();
     void wipeSelected();
     void splitSelected();
     void combineSelected();
@@ -270,6 +301,9 @@ private:
     bool m_clipboardIsMove = false; // last internal Ctrl+C (false) / Ctrl+X (true)
     QStringList m_clipboardPaths;   // sources of the last internal file copy/cut
     QLineEdit* m_commandLineEdit = nullptr;
+    // Visible command line under the panes; the hidden QLineEdit above is
+    // only the backing store runPanelCommand() reads commands from.
+    CommandLineBar* m_commandLineBar = nullptr;
     QSystemTrayIcon* m_trayIcon = nullptr;
     bool m_quitRequested = false; // bypasses minimize-to-tray on close
     QStringList m_commandHistory;

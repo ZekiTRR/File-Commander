@@ -67,6 +67,10 @@ public:
     [[nodiscard]] bool isVirtualFolderPath() const;
     // Provider bound to the current directory when it is a VFS path.
     [[nodiscard]] std::shared_ptr<win::VfsProvider> currentVfsProvider() const;
+    // Provider bound to the current directory when it is an archive path
+    // (already opened, possibly with the password entered to browse it),
+    // else nullptr.
+    [[nodiscard]] std::shared_ptr<ArchiveProvider> currentArchiveProvider() const;
     // View modes (persisted in view/modeV2; 0..3 keep the legacy meanings).
     enum ViewMode : int
     {
@@ -131,6 +135,13 @@ signals:
     void dropRequested(const QStringList& sources, const QString& targetDirectory, bool move);
     // Ctrl+Shift+drag (LinkAction): create shortcuts in the target folder.
     void dropLinkRequested(const QStringList& sources, const QString& targetDirectory);
+    // A navigation gesture inside this panel (double-click, breadcrumbs,
+    // Back/Forward, address bar, ...) was refused because the tab is
+    // locked (fcTabLocked). Carries the normalized requested path.
+    // PanelWidget itself never unlocks: the host may ask the user, unlock
+    // the tab and retry navigateTo(requestedPath) once. Without a listener
+    // the refusal stands (locked tab keeps its directory).
+    void lockedNavigationRefused(const QString& requestedPath);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;

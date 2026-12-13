@@ -5,6 +5,8 @@
 #include <QStringView>
 #include <QWidget>
 
+#include <functional>
+
 class QColor;
 class QEvent;
 class QLayout;
@@ -23,9 +25,17 @@ struct TabGroupDef
 };
 
 // Per-tab state persisted in the session (the fcTabPinned / fcTabLocked /
-// fcTabColor / fcTabGroup dynamic properties, plus the tab path so the
-// state can be matched back to a restored tab by index/order). color is a
-// hex string ("#rrggbb") or empty when unset.
+// fcTabColor / fcTabGroup / fcTabPrefix / fcTabId dynamic properties, plus
+// the tab path so the state can be matched back to a restored tab by
+// index/order). color is a hex string ("#rrggbb") or empty when unset.
+// prefix is the free-form label shown before the folder name in the tab
+// title (empty = none). id is the tab's stable identity (a QUuid without
+// braces, assigned when the tab is created and preserved across close /
+// reopen / detach / session restore): the per-tab color and prefix are
+// mirrored in Settings under "tabs/byId/<id>/color" and
+// "tabs/byId/<id>/prefix" on every change, so they survive independently
+// of the index-based session snapshot above. Older serialized states
+// without id/prefix simply deserialize with those fields empty.
 struct TabSessionState
 {
     QString path;
@@ -33,6 +43,8 @@ struct TabSessionState
     bool locked = false;
     QString color;
     QString group;
+    QString id;
+    QString prefix;
     bool operator==(const TabSessionState&) const = default;
 };
 
@@ -58,16 +70,46 @@ public:
     [[nodiscard]] QStringList tabPaths() const;
     [[nodiscard]] int currentIndex() const;
     [[nodiscard]] int tabCount() const;
+    // Navigates the current tab. When the current tab is locked, the
+    // navigation is refused unless the LockedNavigationCallback (if any)
+    // approves it, in which case the tab is unlocked first; a refusal
+    // emits lockedNavigationRequested. Navigating to the path the tab
+    // already shows is a no-op and never asks. Note: this guard covers
+    // only navigation routed through PanelTabs::navigateTo(); gestures
+    // inside the panel itself (double-clicking a folder, breadcrumbs,
+    // Back/Forward, the address bar) are blocked while locked by
+    // PanelWidget directly ("Tab is locked" status) and do not consult
+    // the callback -- routing those through the confirmation needs a
+    // hook on the PanelWidget side, which is outside this widget.
     void navigateTo(const QString& path);
     void refreshAll();
 
     void closeTab(int index);
-    // Reopens the most recently closed tab (Ctrl+digit selects tabs
-    // directly). Returns false when nothing is on the closed-tab stack.
+    // Closes every tab except the one at index (the "close others"
+    // command). Pinned tabs survive, exactly as with closeTab(); every
+    // tab actually closed is recorded on the closed-tab stack, so
+    // reopenClosedTab() can bring them back one by one in their original
+    // order. The kept tab becomes current. Returns the number of tabs
+    // closed (0 for an invalid index).
+    int closeAllTabsExcept(int index);
+    // closeAllTabsExcept(currentIndex()).
+    int closeAllTabsExceptCurrent();
+    // Reopens the most recently closed tab with its full pre-close state
+    // (pin/lock/color/group/prefix and stable id), not just its path
+    // (Ctrl+digit selects tabs directly). Returns false when nothing is
+    // on the closed-tab stack.
     bool reopenClosedTab();
     [[nodiscard]] bool hasClosedTabs() const;
+    // Duplicates the tab at index immediately after it: same path and
+    // same pin/lock/color/group/prefix, but a fresh stable id (the
+    // decoration is stored under the new id). Returns the new panel, or
+    // nullptr for an invalid index.
+    PanelWidget* duplicateTab(int index);
     // Removes the tab (bypassing the pinned-close guard) and returns its
     // path for reopening elsewhere; empty when nothing was detached.
+    // See the detachTabRequested signals below for the integrator-side
+    // contract (this widget only removes the tab and reports it; showing
+    // the new window/pane is the owner's job).
     QString detachTab(int index);
 
     // Pinning protects a tab from closing; locking blocks navigation in
@@ -79,6 +121,27 @@ public:
     void setTabColor(int index, const QColor& color);
     [[nodiscard]] QColor tabColor(int index) const;
 
+    // Tab prefix: a short label rendered before the folder name in the
+    // tab title ("<prefix> <folder>"). Stored trimmed; empty clears it.
+    // Persisted in Settings under "tabs/byId/<id>/prefix" (see
+    // TabSessionState), exactly like the tab color.
+    void setTabPrefix(int index, const QString& prefix);
+    [[nodiscard]] QString tabPrefix(int index) const;
+    // Stable per-tab identity (see TabSessionState::id); empty when the
+    // tab was created before ids existed or the index is invalid.
+    [[nodiscard]] QString tabIdAt(int index) const;
+
+    // Confirmation hook for navigation away from a locked tab, consulted
+    // by navigateTo() only (see its documentation). Returning true means
+    // "unlock this tab and navigate"; false (or no callback installed)
+    // refuses the navigation, keeps the lock and emits
+    // lockedNavigationRequested. Install with setLockedNavigationCallback;
+    // pass an empty callback to restore the hard-lock behaviour.
+    using LockedNavigationCallback =
+        std::function<bool(int index, const QString& currentPath, const QString& requestedPath)>;
+    void setLockedNavigationCallback(LockedNavigationCallback callback);
+    [[nodiscard]] bool hasLockedNavigationCallback() const;
+
     // Named tab groups (Settings tabs/groupsV1): assigning a group colors
     // the tab with the group color, overriding any direct tab color.
     [[nodiscard]] static QList<TabGroupDef> tabGroups();
@@ -87,10 +150,12 @@ public:
     [[nodiscard]] QString tabGroup(int index) const;
     [[nodiscard]] QColor effectiveTabColor(int index) const;
 
-    // Session persistence of pin/lock/color/group per tab. The apply is
-    // by index and is a no-op unless the state count (and every non-empty
-    // state path) matches the current tabs; it never navigates, so a
-    // restored locked tab stays on its restored path.
+    // Session persistence of pin/lock/color/group/prefix/id per tab. The
+    // apply is by index and is a no-op unless the state count (and every
+    // non-empty state path) matches the current tabs; it never navigates,
+    // so a restored locked tab stays on its restored path. When a state
+    // carries an id, the tab adopts it (and color/prefix fall back to the
+    // Settings by-id store when the state has none).
     [[nodiscard]] QList<TabSessionState> tabSessionStates() const;
     void applyTabSessionStates(const QList<TabSessionState>& states);
     [[nodiscard]] static QString serializeTabStates(const QList<TabSessionState>& states);
@@ -117,12 +182,44 @@ signals:
     void currentPanelChanged(PanelWidget* panel);
     void panelAdded(PanelWidget* panel);
     void switchPanelRequested(PanelWidget* from);
-    // Emitted after detachTab() removed a tab; carries its path so the
-    // owner can reopen it (e.g. in a new window).
+    // Emitted when navigateTo() refused to leave a locked tab (no
+    // callback installed, or the callback declined). Pure notification:
+    // by the time this fires the navigation has already been refused;
+    // use LockedNavigationCallback when a slot must decide.
+    void lockedNavigationRequested(int index, const QString& currentPath, const QString& requestedPath);
+    // Detach ("tear off") contract for the integrator:
+    //   * Trigger: the tab context menu's "Detach to New Window" item, or
+    //     a direct detachTab(index) call. Detaching requires more than
+    //     one tab and bypasses the pinned-close guard (it is a move, not
+    //     a close; the tab is NOT recorded on the closed-tab stack).
+    //   * Effect here: the tab is removed from this PanelTabs and its
+    //     panel is deleted (deferred); detachTab() returns its path.
+    //   * Both signals below are emitted AFTER the removal, in this
+    //     order: detachTabRequested(path), then
+    //     detachTabRequestedWithState(path, state) where state is the
+    //     tab's full pre-detach TabSessionState (path == the detached
+    //     path; pin/lock/color/group/prefix/id as they were).
+    //   * Owner's job (NOT done here): create the destination -- a new
+    //     MainWindow or a host widget holding a PanelTabs with one tab at
+    //     path -- show it, then optionally reproduce the decoration:
+    //         tabs->applyTabSessionStates({state});   // single-tab pane
+    //     (applyTabSessionStates matches by count+path, so it works for
+    //     exactly that one-tab case; for a multi-tab destination apply
+    //     the setters by the index of the tab created along path.)
+    //   The simple path-only signal is kept for existing connections
+    //   (MainWindow already opens a secondary window on it); connect to
+    //   the WithState variant when the new window should inherit the
+    //   tab's color/prefix/lock.
     void detachTabRequested(const QString& path);
+    void detachTabRequestedWithState(const QString& path, const TabSessionState& state);
 
 private:
     PanelWidget* createTab(const QString& path, int index);
+    // Applies one snapshot to the tab at index (pin/lock/color/group/
+    // prefix and, when restoreId is set, the stable id). Color/prefix
+    // fall back to the Settings "tabs/byId/<id>/..." store when the
+    // snapshot carries none. Never navigates.
+    void applyStateToTab(int index, const TabSessionState& state, bool restoreId);
     void closeTabInternal(int index, bool recordClosed);
     void updateTabTitle(PanelWidget* panel);
     void positionNewTabButton();
@@ -133,7 +230,10 @@ private:
 
     IconService* m_icons = nullptr;
     QTabWidget* m_tabs = nullptr;
-    QStringList m_closedTabPaths;
+    // Closed-tab undo stack (most recent last, capped in closeTabInternal),
+    // as full snapshots so reopenClosedTab() restores the decoration too.
+    QList<TabSessionState> m_closedTabs;
+    LockedNavigationCallback m_lockedNavigationCallback;
     QToolButton* m_newTabButton = nullptr; // NOLINT: Qt-parented widget
     bool m_newTabButtonFixScheduled = false;
     bool m_newTabButtonExternal = false;

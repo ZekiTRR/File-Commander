@@ -405,6 +405,64 @@ int dcGoToFile(lua_State* L)
     return 0; // DC.GoToFile returns nil
 }
 
+// Pushes a 1-based Lua string array with the given values.
+int pushStringTable(lua_State* L, const QStringList& values)
+{
+    lua_createtable(L, static_cast<int>(values.size()), 0);
+    for (int i = 0; i < values.size(); ++i)
+    {
+        const QByteArray utf8 = values.at(i).toUtf8();
+        lua_pushlstring(L, utf8.constData(), static_cast<std::size_t>(utf8.size()));
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+int dcGetPanelPath(lua_State* L)
+{
+    const bool active = optBool(L, 1, true);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->panelPath)
+        return pushQString(L, context->panelPath(active));
+    return pushQString(L, QString{});
+}
+
+int dcGetActivePanelPath(lua_State* L)
+{
+    Q_UNUSED(L);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->panelPath)
+        return pushQString(L, context->panelPath(true));
+    return pushQString(L, QString{});
+}
+
+int dcGetInactivePanelPath(lua_State* L)
+{
+    Q_UNUSED(L);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->panelPath)
+        return pushQString(L, context->panelPath(false));
+    return pushQString(L, QString{});
+}
+
+int dcGetSelectedFiles(lua_State* L)
+{
+    const bool active = optBool(L, 1, true);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->selectedFiles)
+        return pushStringTable(L, context->selectedFiles(active));
+    return pushStringTable(L, QStringList{});
+}
+
+int dcGetCursorFile(lua_State* L)
+{
+    const bool active = optBool(L, 1, true);
+    ScriptContext* context = luaContext(L);
+    if (context != nullptr && context->cursorFile)
+        return pushQString(L, context->cursorFile(active));
+    return pushQString(L, QString{});
+}
+
 // ---------------------------------------------------------------------------
 // SysUtils table: sleep / file system probes
 // ---------------------------------------------------------------------------
@@ -749,6 +807,93 @@ int sysRunCommand(lua_State* L)
     return 2;
 }
 
+// Reads a Lua array table of strings at `index` (nil/missing yields an
+// empty list; non-string entries become empty strings).
+QStringList readStringListTable(lua_State* L, int index)
+{
+    QStringList values;
+    if (lua_isnoneornil(L, index) || !lua_istable(L, index))
+        return values;
+    const lua_Integer count = luaL_len(L, index);
+    for (lua_Integer i = 1; i <= count; ++i)
+    {
+        lua_rawgeti(L, index, i);
+        if (lua_isstring(L, -1))
+        {
+            const char* text = lua_tostring(L, -1);
+            values.append(QString::fromUtf8(text != nullptr ? text : ""));
+        }
+        else
+        {
+            values.append(QString{});
+        }
+        lua_pop(L, 1);
+    }
+    return values;
+}
+
+// SysUtils.StartProcess(program[, argsTable[, workingDirectory]]):
+// like SysUtils.Execute but with an argument table and a working
+// directory; the process is detached (not waited for).
+int sysStartProcess(lua_State* L)
+{
+    const QString program = checkQString(L, 1);
+    if (program.isEmpty())
+        return pushBool(L, false);
+    const QStringList arguments = readStringListTable(L, 2);
+    const QString workingDirectory = optQString(L, 3, QString{});
+    return pushBool(L, QProcess::startDetached(program, arguments, workingDirectory));
+}
+
+// SysUtils.RunCommandEx(program[, argsTable[, workingDirectory]]):
+// synchronous external process with full output capture; returns
+// (success, exitCode, stdout, stderr). Unlike RunCommand it also
+// reports the exit code and stderr and accepts a working directory.
+int sysRunCommandEx(lua_State* L)
+{
+    const QString program = checkQString(L, 1);
+    if (program.isEmpty())
+    {
+        lua_pushboolean(L, 0);
+        lua_pushinteger(L, -1);
+        pushQString(L, QString{});
+        pushQString(L, QString{});
+        return 4;
+    }
+    const QStringList arguments = readStringListTable(L, 2);
+    const QString workingDirectory = optQString(L, 3, QString{});
+
+    QProcess process;
+    process.setProcessChannelMode(QProcess::SeparateChannels);
+    if (!workingDirectory.isEmpty())
+        process.setWorkingDirectory(workingDirectory);
+    process.start(program, arguments);
+    if (!process.waitForStarted(-1))
+    {
+        lua_pushboolean(L, 0);
+        lua_pushinteger(L, -1);
+        pushQString(L, QString{});
+        pushQString(L, process.errorString());
+        return 4;
+    }
+    if (!process.waitForFinished(-1))
+    {
+        lua_pushboolean(L, 0);
+        lua_pushinteger(L, -1);
+        pushQString(L, QString::fromUtf8(process.readAllStandardOutput()));
+        pushQString(L, QString::fromUtf8(process.readAllStandardError()));
+        return 4;
+    }
+
+    const bool success = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    lua_pushboolean(L, success ? 1 : 0);
+    lua_pushinteger(L, static_cast<lua_Integer>(
+                           process.exitStatus() == QProcess::NormalExit ? process.exitCode() : -1));
+    pushQString(L, QString::fromUtf8(process.readAllStandardOutput()));
+    pushQString(L, QString::fromUtf8(process.readAllStandardError()));
+    return 4;
+}
+
 int sysExpandEnv(lua_State* L)
 {
     const QString text = checkQString(L, 1);
@@ -773,11 +918,15 @@ int sysGetTempName(lua_State* L)
     Q_UNUSED(L);
     // A unique, not-yet-existing path below the temp directory (the
     // script creates whatever lives there). No directory is created.
+    // Exe-local temp only (portable policy); the directory is created here
+    // because scripts may use the returned path immediately.
+    const QString tempBase = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+    QDir().mkpath(tempBase);
     QString path;
     do {
         const QString name = QStringLiteral("fc-lua-%1")
             .arg(QUuid::createUuid().toString(QUuid::StringFormat::WithoutBraces));
-        path = QDir(QDir::temp()).filePath(name);
+        path = QDir(tempBase).filePath(name);
     } while (QFileInfo::exists(path));
     return pushQString(L, QDir::toNativeSeparators(path));
 }
@@ -1042,8 +1191,14 @@ void registerDcTable(lua_State* L)
     registerFunction(L, "LogWrite", dcLogWrite);
     registerFunction(L, "CurrentPanel", dcCurrentPanel);
     registerFunction(L, "ExecuteCommand", dcExecuteCommand);
+    registerFunction(L, "ExecuteInternalCommand", dcExecuteCommand); // explicit alias
     registerFunction(L, "ExpandVar", dcExpandVar);
     registerFunction(L, "GoToFile", dcGoToFile);
+    registerFunction(L, "GetPanelPath", dcGetPanelPath);
+    registerFunction(L, "GetActivePanelPath", dcGetActivePanelPath);
+    registerFunction(L, "GetInactivePanelPath", dcGetInactivePanelPath);
+    registerFunction(L, "GetSelectedFiles", dcGetSelectedFiles);
+    registerFunction(L, "GetCursorFile", dcGetCursorFile);
     registerFunction(L, "StashGet", dcStashGet);
     registerFunction(L, "StashSet", dcStashSet);
     lua_setglobal(L, "DC");
@@ -1070,6 +1225,8 @@ void registerSysUtilsTable(lua_State* L)
     registerFunction(L, "MatchesMaskList", sysMatchesMaskList);
     registerFunction(L, "Execute", sysExecute);
     registerFunction(L, "RunCommand", sysRunCommand);
+    registerFunction(L, "StartProcess", sysStartProcess);
+    registerFunction(L, "RunCommandEx", sysRunCommandEx);
     registerFunction(L, "ExpandEnv", sysExpandEnv);
     registerFunction(L, "EscapeStr", sysEscapeStr);
     registerFunction(L, "GetTempName", sysGetTempName);

@@ -1945,6 +1945,12 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     if (property("fcTabLocked").toBool())
     {
         m_statusLabel->setText(tr("Tab is locked"));
+        // Same-path requests are not a navigation away (PanelTabs treats
+        // them the same way): stay silent instead of prompting to unlock.
+        if (QDir::cleanPath(path).compare(QDir::cleanPath(m_currentPath), Qt::CaseInsensitive) != 0)
+        {
+            emit lockedNavigationRefused(path);
+        }
         return; // locked tab: navigation is blocked until unlocked
     }
     // Snapshot history and the UI state navigate() is about to change, so a
@@ -2138,6 +2144,11 @@ bool PanelWidget::isVirtualFolderPath() const
 std::shared_ptr<win::VfsProvider> PanelWidget::currentVfsProvider() const
 {
     return isVfsPath() ? m_vfsProvider : nullptr;
+}
+
+std::shared_ptr<ArchiveProvider> PanelWidget::currentArchiveProvider() const
+{
+    return isArchivePath() ? m_archiveProvider : nullptr;
 }
 
 void PanelWidget::invalidateArchiveCache()
@@ -3432,9 +3443,9 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
 {
     const auto [authority, remainder] = win::splitVfsPath(path);
     const QString scheme = win::vfsSchemeOf(path);
-    const bool needsCredentials =
-        scheme == QStringLiteral("ftp") || scheme == QStringLiteral("sftp")
-        || scheme == QStringLiteral("webdav") || scheme == QStringLiteral("webdavs");
+    const bool needsCredentials = scheme == QStringLiteral("ftp") || scheme == QStringLiteral("ftps")
+                                  || scheme == QStringLiteral("sftp") || scheme == QStringLiteral("webdav")
+                                  || scheme == QStringLiteral("webdavs");
 
     const std::shared_ptr<win::VfsProvider> cached =
         m_vfsAuthority == authority ? m_vfsProvider : nullptr;
@@ -3667,7 +3678,11 @@ void PanelWidget::openVfsEntry(const QString& virtualPath)
         }
         if (!m_vfsTempDir || !m_vfsTempDir->isValid())
         {
-            m_vfsTempDir = std::make_unique<QTemporaryDir>();
+            // Exe-local temp (portable policy): never the system temp dir.
+            const QString tempBase = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+            QDir().mkpath(tempBase);
+            m_vfsTempDir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(
+                QStringLiteral("fc-vfs-preview-XXXXXX")));
         }
         if (!m_vfsTempDir->isValid())
         {
@@ -3718,7 +3733,10 @@ void PanelWidget::openArchiveEntry(const QString& virtualPath)
         }
         if (!m_archiveTempDir || !m_archiveTempDir->isValid())
         {
-            m_archiveTempDir = std::make_unique<QTemporaryDir>();
+            const QString tempBase = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+            QDir().mkpath(tempBase);
+            m_archiveTempDir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(
+                QStringLiteral("fc-archive-preview-XXXXXX")));
         }
         if (!m_archiveTempDir->isValid())
         {

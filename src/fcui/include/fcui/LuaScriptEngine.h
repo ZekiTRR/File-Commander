@@ -40,6 +40,27 @@ struct ScriptContext
     // file's directory and select the file if possible.
     std::function<bool(const QString& path, bool activePanel)> goToFile;
 
+    // Panel context for scripts (DC.GetPanelPath / DC.GetActivePanelPath /
+    // DC.GetInactivePanelPath / DC.GetSelectedFiles / DC.GetCursorFile).
+    // `activePanel` selects the active (true) or inactive (false) panel;
+    // the inactive panel is the "other" panel of the host. All three are
+    // optional: an empty callback yields "" (paths/cursor file) or an
+    // empty list (selected files). Paths are full paths as the host
+    // reports them; selectedFiles returns every selected entry of the
+    // panel (full paths, files and directories alike). The host wires
+    // these from its panel widgets (e.g. PanelWidget::currentPath(),
+    // selectedPaths(), currentItemPath()) -- the engine itself stays
+    // free of any MainWindow/PanelWidget dependency.
+    //
+    // Running commands from scripts: internal commander commands by name
+    // go through executeCommand above (DC.ExecuteCommand, alias
+    // DC.ExecuteInternalCommand); external processes go through
+    // SysUtils.Execute / SysUtils.RunCommand / SysUtils.RunCommandEx /
+    // SysUtils.StartProcess, which need no host callback.
+    std::function<QString(bool activePanel)> panelPath;
+    std::function<QStringList(bool activePanel)> selectedFiles;
+    std::function<QString(bool activePanel)> cursorFile;
+
     // Parent for modal dialogs (script errors and Dialogs.* calls);
     // nullptr suppresses the error dialog (the error is still reported
     // through the out parameter).
