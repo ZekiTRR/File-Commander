@@ -14,6 +14,7 @@
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstdint>
@@ -157,6 +158,97 @@ bool isDirectoryAttributes(const LIBSSH2_SFTP_ATTRIBUTES& attributes)
     return (attributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0 && LIBSSH2_SFTP_S_ISDIR(attributes.permissions);
 }
 
+struct AgentDeleter
+{
+    void operator()(LIBSSH2_AGENT* agent) const noexcept
+    {
+        if (agent != nullptr)
+        {
+            libssh2_agent_disconnect(agent);
+            libssh2_agent_free(agent);
+        }
+    }
+};
+
+using Agent = std::unique_ptr<LIBSSH2_AGENT, AgentDeleter>;
+
+// Tries every identity the local ssh-agent offers (Pageant or the Windows
+// OpenSSH agent, both supported by the vendored libssh2). `note` always
+// receives a one-line outcome for the final error message.
+bool tryAgentAuth(LIBSSH2_SESSION* session, const QByteArray& usernameBytes, QString& note)
+{
+    Agent agent(libssh2_agent_init(session));
+    if (!agent)
+    {
+        note = QStringLiteral("agent init failed");
+        return false;
+    }
+    if (libssh2_agent_connect(agent.get()) != 0)
+    {
+        note = QStringLiteral("no ssh-agent (Pageant/OpenSSH) reachable");
+        return false;
+    }
+    if (libssh2_agent_list_identities(agent.get()) != 0)
+    {
+        note = QStringLiteral("agent identity list failed");
+        return false;
+    }
+    struct libssh2_agent_publickey* identity = nullptr;
+    struct libssh2_agent_publickey* previous = nullptr;
+    int tried = 0;
+    while (libssh2_agent_get_identity(agent.get(), &identity, previous) == 0)
+    {
+        previous = identity;
+        ++tried;
+        if (libssh2_agent_userauth(agent.get(), usernameBytes.constData(), identity) == 0
+            && libssh2_userauth_authenticated(session) != 0)
+        {
+            note = QStringLiteral("agent identity accepted");
+            return true;
+        }
+    }
+    note = tried == 0 ? QStringLiteral("agent has no identities")
+                      : QStringLiteral("agent: %1 identit%2 rejected").arg(tried).arg(tried == 1 ? "y" : "ies");
+    return false;
+}
+
+// Tries the unencrypted private key named by sftp/privateKeyPath. The
+// matching .pub file is used when present. Encrypted keys fail here;
+// those belong in an agent (ssh-add) instead - see SftpProvider.h.
+bool tryKeyFileAuth(LIBSSH2_SESSION* session, const QByteArray& usernameBytes, QString& note)
+{
+    const QString privatePath =
+        Settings::instance().value(QStringLiteral("sftp/privateKeyPath")).toString().trimmed();
+    if (privatePath.isEmpty())
+    {
+        note = QStringLiteral("no sftp/privateKeyPath configured");
+        return false;
+    }
+    if (!QFileInfo(privatePath).isFile())
+    {
+        note = QStringLiteral("key file not found: %1").arg(QDir::toNativeSeparators(privatePath));
+        return false;
+    }
+    const QString publicPath = QFileInfo::exists(privatePath + QStringLiteral(".pub"))
+                                   ? privatePath + QStringLiteral(".pub")
+                                   : privatePath;
+    const QByteArray publicBytes = publicPath.toUtf8();
+    const QByteArray privateBytes = privatePath.toUtf8();
+    const int result = libssh2_userauth_publickey_fromfile_ex(session,
+                                                              usernameBytes.constData(),
+                                                              static_cast<unsigned int>(usernameBytes.size()),
+                                                              publicBytes.constData(),
+                                                              privateBytes.constData(),
+                                                              nullptr);
+    if (result == 0 && libssh2_userauth_authenticated(session) != 0)
+    {
+        note = QStringLiteral("key file accepted");
+        return true;
+    }
+    note = QStringLiteral("key file rejected (encrypted keys need an agent)");
+    return false;
+}
+
 } // namespace
 
 SftpProvider::SftpProvider(QString host, int port, VfsCredentials credentials)
@@ -214,17 +306,27 @@ std::expected<void, QString> SftpProvider::verifyHostKey()
     {
         return std::unexpected(QStringLiteral("Cannot initialize known-hosts store for '%1'").arg(host_));
     }
-    const QString knownHostsPath =
+    // Portable layout (project rule: everything under the exe directory):
+    // the store lives at <exe>/config/known_hosts.sftp. A legacy
+    // <exe>/known_hosts from older builds is still read when the new file
+    // does not exist yet, and its entries migrate on the next write.
+    const QString configDir = QDir(Settings::dataDirectory()).filePath(QStringLiteral("config"));
+    QDir().mkpath(configDir);
+    const QString knownHostsPath = QDir(configDir).filePath(QStringLiteral("known_hosts.sftp"));
+    const QString legacyKnownHostsPath =
         QDir(Settings::dataDirectory()).filePath(QStringLiteral("known_hosts"));
+    const QString readableKnownHostsPath =
+        QFileInfo::exists(knownHostsPath) ? knownHostsPath : legacyKnownHostsPath;
     const QByteArray knownHostsBytes = knownHostsPath.toUtf8();
-    if (QFileInfo::exists(knownHostsPath))
+    if (QFileInfo::exists(readableKnownHostsPath))
     {
+        const QByteArray readableBytes = readableKnownHostsPath.toUtf8();
         const int readResult = libssh2_knownhost_readfile(
-            hosts.get(), knownHostsBytes.constData(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+            hosts.get(), readableBytes.constData(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
         if (readResult < 0)
         {
             return std::unexpected(QStringLiteral("Cannot read known_hosts at %1 (libssh2 error %2)")
-                                       .arg(QDir::toNativeSeparators(knownHostsPath))
+                                       .arg(QDir::toNativeSeparators(readableKnownHostsPath))
                                        .arg(readResult));
         }
     }
@@ -382,21 +484,46 @@ std::expected<void, QString> SftpProvider::ensureConnected()
 
     const QByteArray usernameBytes = credentials_.username.toUtf8();
     const QByteArray passwordBytes = credentials_.password.toUtf8();
-    result = libssh2_userauth_password_ex(session,
-                                          usernameBytes.constData(),
-                                          static_cast<unsigned int>(usernameBytes.size()),
-                                          passwordBytes.constData(),
-                                          static_cast<unsigned int>(passwordBytes.size()),
-                                          nullptr);
-    if (result != 0)
+    QString agentNote;
+    QString keyNote;
+    bool authenticated = false;
+    if (!credentials_.username.isEmpty())
     {
-        const QString message =
-            sessionError(session,
-                         QStringLiteral("Password authentication for '%1' at '%2'")
-                             .arg(credentials_.username, host_),
-                         result);
-        disconnect();
-        return std::unexpected(message);
+        // Order: agent identities, then the configured key file, then the
+        // password. Each step is a no-op failure (recorded in its note)
+        // when its backend is unavailable, so password logins keep
+        // working exactly as before on machines without an agent.
+        authenticated = tryAgentAuth(session, usernameBytes, agentNote);
+        if (!authenticated)
+        {
+            authenticated = tryKeyFileAuth(session, usernameBytes, keyNote);
+        }
+    }
+    if (!authenticated)
+    {
+        result = libssh2_userauth_password_ex(session,
+                                              usernameBytes.constData(),
+                                              static_cast<unsigned int>(usernameBytes.size()),
+                                              passwordBytes.constData(),
+                                              static_cast<unsigned int>(passwordBytes.size()),
+                                              nullptr);
+        if (result != 0)
+        {
+            QString message = sessionError(session,
+                                           QStringLiteral("Authentication for '%1' at '%2'")
+                                               .arg(credentials_.username, host_),
+                                           result);
+            if (!agentNote.isEmpty())
+            {
+                message += QStringLiteral("; %1").arg(agentNote);
+            }
+            if (!keyNote.isEmpty())
+            {
+                message += QStringLiteral("; %1").arg(keyNote);
+            }
+            disconnect();
+            return std::unexpected(message);
+        }
     }
 
     LIBSSH2_SFTP* sftp = libssh2_sftp_init(session);
@@ -492,7 +619,44 @@ std::expected<std::vector<VfsEntryInfo>, QString> SftpProvider::listDirectory(co
         entry.modifiedTicks = (attributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) != 0
                                   ? unixSecondsToFileTimeTicks(attributes.mtime)
                                   : 0;
-        entry.attributes = entry.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        const bool hasPermissions = (attributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0;
+        entry.isLink = hasPermissions && LIBSSH2_SFTP_S_ISLNK(attributes.permissions);
+        if (entry.isDirectory)
+        {
+            entry.kind = VfsEntryKind::Directory;
+            entry.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        }
+        else if (entry.isLink)
+        {
+            entry.kind = VfsEntryKind::SymbolicLink;
+            entry.attributes = FILE_ATTRIBUTE_REPARSE_POINT;
+            // Best-effort target text; servers that refuse readlink simply
+            // leave linkTarget empty.
+            std::array<char, 1024> target{};
+            const QByteArray childBytes = sftpPathBytes(joinProviderPath(path, name));
+            const int targetLength = libssh2_sftp_readlink(sftp,
+                                                           childBytes.constData(),
+                                                           target.data(),
+                                                           static_cast<unsigned int>(target.size()));
+            if (targetLength > 0)
+            {
+                entry.linkTarget = QString::fromUtf8(target.data(), targetLength);
+            }
+        }
+        else if (hasPermissions && LIBSSH2_SFTP_S_ISREG(attributes.permissions))
+        {
+            entry.kind = VfsEntryKind::RegularFile;
+            entry.attributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        else if (hasPermissions)
+        {
+            entry.kind = VfsEntryKind::Other;
+            entry.attributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        else
+        {
+            entry.attributes = FILE_ATTRIBUTE_NORMAL;
+        }
         entries.push_back(std::move(entry));
     }
     return entries;
@@ -539,6 +703,59 @@ std::expected<QByteArray, QString> SftpProvider::readFile(const QString& path, s
         if (static_cast<std::uint64_t>(result.size()) + static_cast<std::uint64_t>(count) > cap)
         {
             return std::unexpected(QStringLiteral("File '%1' exceeds the %2 byte read limit").arg(path).arg(cap));
+        }
+        result.append(buffer.data(), static_cast<qsizetype>(count));
+    }
+    return result;
+}
+
+std::expected<QByteArray, QString> SftpProvider::readRange(const QString& path, std::uint64_t offset,
+                                                           std::uint64_t length)
+{
+    if (length == 0)
+    {
+        return QByteArray{};
+    }
+    if (auto connected = ensureConnected(); !connected)
+    {
+        return std::unexpected(connected.error());
+    }
+
+    auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
+    auto* session = static_cast<LIBSSH2_SESSION*>(session_);
+
+    const QByteArray pathBytes = sftpPathBytes(path);
+    LIBSSH2_SFTP_HANDLE* rawHandle = libssh2_sftp_open_ex(sftp,
+                                                          pathBytes.constData(),
+                                                          static_cast<unsigned int>(pathBytes.size()),
+                                                          LIBSSH2_FXF_READ,
+                                                          0,
+                                                          LIBSSH2_SFTP_OPENFILE);
+    if (rawHandle == nullptr)
+    {
+        return std::unexpected(sftpError(sftp, session, QStringLiteral("Open file '%1'").arg(path), -1));
+    }
+    const SftpHandle handle(rawHandle);
+    libssh2_sftp_seek64(handle.get(), static_cast<libssh2_uint64_t>(offset));
+
+    QByteArray result;
+    // Reserve only a sane prefix; `length` itself may be huge.
+    result.reserve(static_cast<qsizetype>(std::min<std::uint64_t>(length, 1024ull * 1024ull)));
+    std::array<char, 64 * 1024> buffer{};
+    while (static_cast<std::uint64_t>(result.size()) < length)
+    {
+        const std::uint64_t remaining = length - static_cast<std::uint64_t>(result.size());
+        const std::size_t wanted =
+            static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
+        const ssize_t count = libssh2_sftp_read(handle.get(), buffer.data(), wanted);
+        if (count < 0)
+        {
+            return std::unexpected(
+                sftpError(sftp, session, QStringLiteral("Read file '%1'").arg(path), static_cast<int>(count)));
+        }
+        if (count == 0)
+        {
+            break; // EOF (including offset at/past EOF)
         }
         result.append(buffer.data(), static_cast<qsizetype>(count));
     }

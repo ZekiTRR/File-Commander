@@ -14,6 +14,7 @@
 
 #include <fdi.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -28,8 +29,9 @@ namespace {
 // file is being extracted into memory instead of to disk.
 constexpr INT_PTR memoryFileHandle = static_cast<INT_PTR>(0x4D454D);
 
-// Upper bound on cabinets visited for one spanned set (loop guard).
-constexpr std::size_t maxCabinetCount = 64;
+// Upper bound on cabinets visited for one spanned set (loop guard against
+// cyclic next-cabinet chains; real spanned sets stay far below this).
+constexpr std::size_t maxCabinetCount = 1024;
 // Size of the fdintNEXT_CABINET psz3 path buffer, including the NUL.
 constexpr qsizetype cabinetPathBufferSize = 256;
 
@@ -47,6 +49,13 @@ struct CabContext
     bool seenCabinetInfo = false;
     QString nextCabinetError;                // set when fdintNEXT_CABINET aborts the copy
     QSet<QString> visitedCabinetPaths;       // normalized (absolute, case-folded) cabinet paths
+    std::vector<ArchiveWarning> warnings;    // unsafe entry names skipped during listing
+    // Streaming extraction (readChunked): when set, cabWrite forwards each
+    // chunk through the range filter instead of accumulating extractedData.
+    const ChunkSink* chunkSink = nullptr;
+    ChunkRangeFilter* rangeFilter = nullptr;
+    const CancelToken* cancel = nullptr;
+    QString sinkError;
 };
 
 // FDI file callbacks carry no user data, so the active context is tracked per
@@ -194,6 +203,16 @@ FNWRITE(cabWrite)
         if (context == nullptr) {
             return 0;
         }
+        if (context->chunkSink != nullptr && context->rangeFilter != nullptr) {
+            const CancelToken cancel = context->cancel != nullptr ? *context->cancel : CancelToken{};
+            if (auto result = context->rangeFilter->push(
+                    QByteArray(static_cast<const char*>(pv), static_cast<qsizetype>(cb)), *context->chunkSink, cancel);
+                !result) {
+                context->sinkError = result.error();
+                return 0;
+            }
+            return cb;
+        }
         context->extractedData.append(static_cast<const char*>(pv), static_cast<qsizetype>(cb));
         return cb;
     }
@@ -259,6 +278,7 @@ FNFDINOTIFY(cabNotify)
         const QString rawPath = directory.isEmpty() ? name : directory + u'/' + name;
         const std::optional<QString> normalized = normalizeArchivePath(rawPath);
         if (!normalized || normalized->isEmpty()) {
+            context->warnings.push_back({rawPath, QStringLiteral("Unsafe or empty CAB entry name skipped")});
             return 0;  // skip unsafe or empty names
         }
         if (!context->extracting) {
@@ -357,13 +377,44 @@ struct ManualCabFile
     std::int64_t modifiedTicks = 0;
 };
 
+// One CFDATA payload located inside a cabinet file on disk. The manual
+// parser records segment locations instead of copying payload bytes, so a
+// cabinet file is never loaded whole into memory (no artificial size cap).
+struct DataSegment
+{
+    QString cabinetPath;
+    qint64 offset = 0;
+    qsizetype size = 0;
+};
+
 struct ManualCabinet
 {
     QString nextCabinetName;
     std::vector<ManualFolder> folders;
     std::vector<ManualCabFile> files;
-    std::vector<QByteArray> dataPayloads; // CFDATA payloads in file order
+    std::vector<DataSegment> dataSegments; // CFDATA payloads in file order
 };
+
+// Appends one on-disk segment to a folder stream (streaming copy).
+bool appendSegmentBytes(QByteArray& out, const DataSegment& segment)
+{
+    QFile file(toWin32Path(segment.cabinetPath));
+    if (!file.open(QIODevice::ReadOnly) || !file.seek(segment.offset)) {
+        return false;
+    }
+    std::array<char, 64 * 1024> buffer{};
+    qsizetype remaining = segment.size;
+    while (remaining > 0) {
+        const qsizetype piece = std::min<qsizetype>(remaining, static_cast<qsizetype>(buffer.size()));
+        const qint64 got = file.read(buffer.data(), piece);
+        if (got != piece) {
+            return false;
+        }
+        out.append(buffer.data(), got);
+        remaining -= piece;
+    }
+    return true;
+}
 
 std::uint16_t readU16(const QByteArray& bytes, qsizetype offset)
 {
@@ -393,39 +444,63 @@ std::int64_t dosDateTimeToTicks(std::uint16_t date, std::uint16_t time)
     return (dateTime.toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
 }
 
-// Parses one cabinet file's structures. Returns false on any malformed
-// field; the caller reports the archive as unreadable.
-bool parseCabinet(const QByteArray& bytes, ManualCabinet& cabinet)
+// Parses one cabinet file directly from disk (positioned reads; CFDATA
+// payloads become DataSegments, never copied bytes), so cabinet size is
+// bounded by the format and the filesystem, not by an artificial cap.
+// Returns false on any malformed field; the caller reports the archive as
+// unreadable.
+bool parseCabinet(const QString& cabinetPath, ManualCabinet& cabinet)
 {
-    constexpr qsizetype fixedHeaderSize = 36;
-    constexpr qsizetype maxCabinetSize = 512 * 1024 * 1024;
-    if (bytes.size() < fixedHeaderSize || bytes.size() > maxCabinetSize)
+    constexpr qint64 fixedHeaderSize = 36;
+    QFile file(toWin32Path(cabinetPath));
+    if (!file.open(QIODevice::ReadOnly))
     {
         return false;
     }
-    if (bytes.left(4) != QByteArrayLiteral("MSCF"))
+    const qint64 fileSize = file.size();
+    if (fileSize < fixedHeaderSize)
     {
         return false;
     }
-    const std::uint32_t headerEnd = readU32(bytes, 16); // offset of CFFILE array start
-    const std::uint16_t folderCount = readU16(bytes, 26);
-    const std::uint16_t fileCount = readU16(bytes, 28);
-    const std::uint16_t flags = readU16(bytes, 30);
+    const auto bytesAt = [&file](qint64 at, qsizetype count) -> QByteArray {
+        if (!file.seek(at)) {
+            return {};
+        }
+        return file.read(count);
+    };
+    const QByteArray fixed = bytesAt(0, static_cast<qsizetype>(fixedHeaderSize));
+    if (fixed.size() != fixedHeaderSize || fixed.left(4) != QByteArrayLiteral("MSCF"))
+    {
+        return false;
+    }
+    const std::uint32_t headerEnd = readU32(fixed, 16); // offset of CFFILE array start
+    const std::uint16_t folderCount = readU16(fixed, 26);
+    const std::uint16_t fileCount = readU16(fixed, 28);
+    const std::uint16_t flags = readU16(fixed, 30);
 
-    qsizetype offset = fixedHeaderSize;
-    const auto readString = [&bytes, &offset]() -> bool {
-        const qsizetype end = bytes.indexOf('\0', offset);
-        if (end < 0)
-        {
+    qint64 offset = fixedHeaderSize;
+    const auto readStringText = [&](QString* out) -> bool {
+        if (!file.seek(offset)) {
             return false;
         }
-        offset = end + 1;
+        QByteArray text;
+        for (;;) {
+            char c = '\0';
+            if (file.read(&c, 1) != 1) {
+                return false;
+            }
+            ++offset;
+            if (c == '\0') {
+                break;
+            }
+            text.append(c);
+        }
+        if (out != nullptr) {
+            *out = decodeArchiveName(QByteArrayView(text.constData(), text.size()));
+        }
         return true;
     };
-    const auto stringText = [&bytes](qsizetype start, qsizetype end) {
-        return decodeArchiveName(QByteArrayView(bytes.constData() + start,
-                                                static_cast<qsizetype>(end - start)));
-    };
+    const auto readString = [&]() -> bool { return readStringText(nullptr); };
 
     QString nextName;
     if ((flags & 0x0001) != 0) // PREV_CABINET: szCabinetPrev, szDiskPrev
@@ -437,12 +512,10 @@ bool parseCabinet(const QByteArray& bytes, ManualCabinet& cabinet)
     }
     if ((flags & 0x0002) != 0) // NEXT_CABINET: szCabinetNext, szDiskNext
     {
-        const qsizetype start = offset;
-        if (!readString())
+        if (!readStringText(&nextName))
         {
             return false;
         }
-        nextName = stringText(start, offset - 1);
         if (!readString())
         {
             return false;
@@ -452,32 +525,38 @@ bool parseCabinet(const QByteArray& bytes, ManualCabinet& cabinet)
     std::uint8_t dataReserve = 0;
     if ((flags & 0x0004) != 0) // RESERVE_PRESENT
     {
-        if (offset + 4 > bytes.size())
+        const QByteArray reserve = bytesAt(offset, 4);
+        if (reserve.size() != 4)
         {
             return false;
         }
-        const std::uint16_t headerReserve = readU16(bytes, offset);
-        folderReserve = static_cast<std::uint8_t>(bytes[offset + 2]);
-        dataReserve = static_cast<std::uint8_t>(bytes[offset + 3]);
+        const std::uint16_t headerReserve = readU16(reserve, 0);
+        folderReserve = static_cast<std::uint8_t>(reserve[2]);
+        dataReserve = static_cast<std::uint8_t>(reserve[3]);
         offset += 4 + headerReserve;
     }
     cabinet.nextCabinetName = nextName;
 
-    if (folderCount == 0 || offset > headerEnd || headerEnd > bytes.size())
+    if (folderCount == 0 || offset > headerEnd || static_cast<qint64>(headerEnd) > fileSize)
     {
         return false;
     }
-    const qsizetype folderEntrySize =
-        folderCount > 0 ? static_cast<qsizetype>((headerEnd - static_cast<std::uint32_t>(offset)) / folderCount) : 0;
+    const qint64 folderEntrySize =
+        folderCount > 0 ? static_cast<qint64>((headerEnd - offset) / folderCount) : 0;
     if (folderEntrySize < 6)
     {
         return false;
     }
     for (std::uint16_t index = 0; index < folderCount; ++index)
     {
+        const QByteArray folderBytes = bytesAt(offset, 6);
+        if (folderBytes.size() != 6)
+        {
+            return false;
+        }
         ManualFolder folder;
-        folder.declaredData = readU32(bytes, offset);
-        folder.type = readU16(bytes, offset + 4);
+        folder.declaredData = readU32(folderBytes, 0);
+        folder.type = readU16(folderBytes, 4);
         cabinet.folders.push_back(folder);
         offset += folderEntrySize;
     }
@@ -485,39 +564,46 @@ bool parseCabinet(const QByteArray& bytes, ManualCabinet& cabinet)
 
     for (std::uint16_t index = 0; index < fileCount; ++index)
     {
-        if (offset + 16 > bytes.size())
+        if (offset + 16 > fileSize)
         {
             return false;
         }
-        ManualCabFile file;
-        file.size = readU32(bytes, offset);
-        file.folderOffset = readU32(bytes, offset + 4);
-        file.folderIndexRaw = readU16(bytes, offset + 8);
-        file.modifiedTicks = dosDateTimeToTicks(readU16(bytes, offset + 12), readU16(bytes, offset + 10));
-        const qsizetype nameStart = offset + 16;
-        const qsizetype nameEnd = bytes.indexOf('\0', nameStart);
-        if (nameEnd < 0)
+        const QByteArray fileBytes = bytesAt(offset, 16);
+        if (fileBytes.size() != 16)
         {
             return false;
         }
-        file.name = decodeArchiveName(QByteArrayView(bytes.constData() + nameStart, nameEnd - nameStart));
-        cabinet.files.push_back(file);
-        offset = nameEnd + 1;
+        ManualCabFile entry;
+        entry.size = readU32(fileBytes, 0);
+        entry.folderOffset = readU32(fileBytes, 4);
+        entry.folderIndexRaw = readU16(fileBytes, 8);
+        entry.modifiedTicks = dosDateTimeToTicks(readU16(fileBytes, 12), readU16(fileBytes, 10));
+        offset += 16;
+        if (!readStringText(&entry.name))
+        {
+            return false;
+        }
+        cabinet.files.push_back(entry);
     }
 
-    const qsizetype dataHeaderSize = 8 + dataReserve;
-    while (offset + dataHeaderSize <= bytes.size())
+    const qint64 dataHeaderSize = 8 + dataReserve;
+    while (offset + dataHeaderSize <= fileSize)
     {
-        const std::uint16_t blockSize = readU16(bytes, offset + 4);
-        if (offset + dataHeaderSize + blockSize > bytes.size())
+        const QByteArray dataHeader = bytesAt(offset, static_cast<qsizetype>(dataHeaderSize < 6 ? 6 : dataHeaderSize));
+        if (dataHeader.size() < 6)
         {
             return false;
         }
-        cabinet.dataPayloads.push_back(
-            QByteArray(bytes.constData() + offset + dataHeaderSize, blockSize));
-        offset += dataHeaderSize + blockSize;
+        const std::uint16_t blockSize = readU16(dataHeader, 4);
+        const qint64 payloadOffset = offset + dataHeaderSize;
+        if (payloadOffset + blockSize > fileSize)
+        {
+            return false;
+        }
+        cabinet.dataSegments.push_back(DataSegment{cabinetPath, payloadOffset, blockSize});
+        offset = payloadOffset + blockSize;
     }
-    return offset == bytes.size();
+    return offset == fileSize;
 }
 
 // Inflates one MSZIP folder stream: a sequence of 'CK'-signed raw-deflate
@@ -571,17 +657,18 @@ std::expected<QByteArray, QString> inflateMszipFolder(const QByteArray& stream)
 class CabBackend final : public ArchiveBackend
 {
 public:
-    std::expected<void, QString> init(const QString& archivePath, std::vector<BackendEntry>& entries)
+    std::expected<void, QString> init(const QString& archivePath, std::vector<BackendEntry>& entries,
+                                      std::vector<ArchiveWarning>* warnings = nullptr)
     {
         m_archivePath = archivePath;
-        switch (initManual(archivePath, entries))
+        switch (initManual(archivePath, entries, warnings))
         {
         case ManualInit::Ok:
             return {};
         case ManualInit::Error:
             return std::unexpected(m_manualError);
         case ManualInit::Unsupported:
-            return initFdi(archivePath, entries);
+            return initFdi(archivePath, entries, warnings);
         }
         return std::unexpected(QStringLiteral("Cannot read CAB archive %1").arg(archivePath));
     }
@@ -594,7 +681,8 @@ private:
         Error,
     };
 
-    ManualInit initManual(const QString& archivePath, std::vector<BackendEntry>& entries)
+    ManualInit initManual(const QString& archivePath, std::vector<BackendEntry>& entries,
+                          std::vector<ArchiveWarning>* warnings)
     {
         const QString directory = QFileInfo(archivePath).absolutePath();
         std::vector<ManualCabinet> cabinets;
@@ -609,14 +697,13 @@ private:
                 return ManualInit::Error;
             }
             visited.insert(key);
-            QFile file(toWin32Path(currentPath));
-            if (!file.open(QIODevice::ReadOnly))
+            if (!QFileInfo::exists(currentPath))
             {
                 m_manualError = QStringLiteral("missing spanned cabinet %1").arg(currentPath);
                 return ManualInit::Error;
             }
             ManualCabinet cabinet;
-            if (!parseCabinet(file.readAll(), cabinet))
+            if (!parseCabinet(currentPath, cabinet))
             {
                 m_manualError = QStringLiteral("invalid cabinet file %1").arg(currentPath);
                 return ManualInit::Error;
@@ -666,9 +753,13 @@ private:
         {
             for (const ManualCabinet& cabinet : cabinets)
             {
-                for (const QByteArray& payload : cabinet.dataPayloads)
+                for (const DataSegment& segment : cabinet.dataSegments)
                 {
-                    m_folderStreams.front().append(payload);
+                    if (!appendSegmentBytes(m_folderStreams.front(), segment))
+                    {
+                        m_manualError = QStringLiteral("cannot read cabinet data in %1").arg(archivePath);
+                        return ManualInit::Error;
+                    }
                 }
             }
         }
@@ -678,14 +769,19 @@ private:
             // CFFOLDER.cbData is the folder's compressed size there.
             std::size_t folderIndex = 0;
             std::uint64_t remaining = cabinets.front().folders.front().declaredData;
-            for (const QByteArray& payload : cabinets.front().dataPayloads)
+            for (const DataSegment& segment : cabinets.front().dataSegments)
             {
                 qsizetype taken = 0;
-                while (taken < payload.size() && folderIndex < folderCount)
+                while (taken < segment.size && folderIndex < folderCount)
                 {
                     const qsizetype chunk = static_cast<qsizetype>(
-                        std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(payload.size() - taken)));
-                    m_folderStreams[folderIndex].append(payload.constData() + taken, chunk);
+                        std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(segment.size - taken)));
+                    const DataSegment piece{segment.cabinetPath, segment.offset + taken, chunk};
+                    if (!appendSegmentBytes(m_folderStreams[folderIndex], piece))
+                    {
+                        m_manualError = QStringLiteral("cannot read cabinet data in %1").arg(archivePath);
+                        return ManualInit::Error;
+                    }
                     taken += chunk;
                     remaining -= static_cast<std::uint64_t>(chunk);
                     if (remaining == 0 && folderIndex + 1 < folderCount)
@@ -703,8 +799,20 @@ private:
             for (const ManualCabFile& file : cabinet.files)
             {
                 const std::optional<QString> normalized = normalizeArchivePath(file.name);
-                if (!normalized || normalized->isEmpty() || seen.contains(*normalized))
+                if (!normalized || normalized->isEmpty())
                 {
+                    if (warnings != nullptr)
+                    {
+                        warnings->push_back({file.name, QStringLiteral("Unsafe or empty CAB entry name skipped")});
+                    }
+                    continue;
+                }
+                if (seen.contains(*normalized))
+                {
+                    if (warnings != nullptr)
+                    {
+                        warnings->push_back({*normalized, QStringLiteral("Duplicate CAB entry name skipped")});
+                    }
                     continue;
                 }
                 seen.insert(*normalized);
@@ -769,7 +877,8 @@ private:
         return cache->sliced(static_cast<qsizetype>(file.uoff), static_cast<qsizetype>(file.size));
     }
 
-    std::expected<void, QString> initFdi(const QString& archivePath, std::vector<BackendEntry>& entries)
+    std::expected<void, QString> initFdi(const QString& archivePath, std::vector<BackendEntry>& entries,
+                                         std::vector<ArchiveWarning>* warnings)
     {
         CabContext context;
         // FDICopy only reports files starting in the cabinet it is given, so
@@ -810,6 +919,9 @@ private:
             item.location.entryIndex = static_cast<std::uint32_t>(index);
             entries.push_back(std::move(item));
         }
+        if (warnings != nullptr) {
+            warnings->insert(warnings->end(), context.warnings.begin(), context.warnings.end());
+        }
         m_entryNames = std::move(context.entryNames);
         m_entryCabinetPaths = std::move(context.entryCabinetPaths);
         return {};
@@ -836,6 +948,40 @@ private:
             return std::unexpected(result.error());
         }
         return context.extractedData;
+    }
+
+    // Manual path: the folder is inflated into the cache on first use and
+    // the range is sliced from it (base-class behaviour). FDI path: chunks
+    // stream from cabWrite through the range filter to the sink, so the
+    // entry is never accumulated whole.
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t chunkSize, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (m_useManual) {
+            return ArchiveBackend::readChunked(location, offset, length, chunkSize, sink, cancel);
+        }
+        if (!sink) {
+            return std::unexpected(QStringLiteral("Chunk sink is required"));
+        }
+        if (location.entryIndex >= m_entryNames.size()) {
+            return std::unexpected(QStringLiteral("CAB entry index out of range"));
+        }
+        CabContext context;
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        context.chunkSink = &sink;
+        context.rangeFilter = &filter;
+        context.cancel = &cancel;
+        QString startCabinetPath = m_archivePath;
+        if (location.entryIndex < m_entryCabinetPaths.size() && !m_entryCabinetPaths[location.entryIndex].isEmpty()) {
+            startCabinetPath = m_entryCabinetPaths[location.entryIndex];
+        }
+        if (auto result = runCopy(context, true, m_entryNames[location.entryIndex], startCabinetPath); !result) {
+            return result;
+        }
+        return {};
     }
 
 private:
@@ -875,7 +1021,10 @@ private:
         const QString errorText = fdiErrorText(error);
         FDIDestroy(fdi);
         if (!copied) {
-            QString message = context.nextCabinetError;
+            QString message = context.sinkError;
+            if (message.isEmpty()) {
+                message = context.nextCabinetError;
+            }
             if (message.isEmpty()) {
                 message = errorText;
             }
@@ -913,7 +1062,7 @@ std::expected<OpenedArchive, QString> openCabArchive(const QString& archivePath)
 {
     auto backend = std::make_unique<CabBackend>();
     OpenedArchive opened;
-    const std::expected<void, QString> result = backend->init(archivePath, opened.entries);
+    const std::expected<void, QString> result = backend->init(archivePath, opened.entries, &opened.warnings);
     if (!result) {
         return std::unexpected(result.error());
     }

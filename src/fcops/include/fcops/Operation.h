@@ -129,6 +129,16 @@ public:
     [[nodiscard]] int currentFileCount() const noexcept;
     [[nodiscard]] QStringList completedSources() const;
     void setCompletedSources(QStringList sources); // restored by OperationQueue
+    // Individual tree entries (files/directories below a top-level source)
+    // that finished in a previous run. Restored operations skip these so a
+    // resumed copy/delete does not redo them (e.g. under an auto-renamed
+    // "name (2)" target). Persisted by OperationQueue alongside
+    // completedSources(); old snapshots simply have no elements.
+    [[nodiscard]] QStringList completedElements() const;
+    void setCompletedElements(QStringList elements); // restored by OperationQueue
+    // Snapshot of operations/speedLimitBytesPerSec (alias
+    // operations/speedLimitBytesPerSecond); 0 = unlimited.
+    [[nodiscard]] std::uint64_t speedLimitBytesPerSecond() const noexcept;
     [[nodiscard]] QList<OperationErrorInfo> structuredErrors() const;
     // Seconds spent in Running state (paused time excluded); frozen once finished.
     [[nodiscard]] double activeElapsedSeconds() const;
@@ -171,6 +181,10 @@ signals:
     void progressChanged();
     void statusChanged();
     void finished();
+    // A top-level source or an individual tree element was completed and
+    // journaled; the queue persists a (throttled) snapshot so a restart can
+    // resume after exactly those elements.
+    void elementCompleted();
 
 private:
     void setStatus(OperationStatus status);
@@ -198,8 +212,30 @@ private:
     QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
                                       const QString& fallbackDirectory) const;
     void copyOneFile(const QString& source, const QString& target, bool topLevel = true);
-    void copyTree(const QString& sourceDirectory, const QString& targetDirectory);
-    void verifyCopy(const QString& source, const QString& target);
+    void copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements = true);
+    // Hashes source and target (SHA-256). On mismatch/unreadable target the
+    // bad target is removed (renamed to "<target>.fcbad" when removal fails)
+    // and a structured error is recorded; returns false then, and also when
+    // cancelled mid-verification. True only when the hashes match.
+    bool verifyCopy(const QString& source, const QString& target);
+    // Blocks (pause- and cancel-aware) until `bytes` fits in the process-wide
+    // rate-limit bucket. Used by the transfers that do not go through
+    // win::copyFileStreamed (VFS whole-file copies, cross-volume moves,
+    // Split/Combine), so the configured total cap holds for them too and
+    // parallel operations share it. Returns false when cancelled.
+    bool waitForSpeedLimit(std::uint64_t bytes);
+    // Deletes a local tree element by element (post-order), checking
+    // pause/cancel before every entry and journaling each removed element.
+    // Individual leaves still go through win::deletePath. `doneBytes` is
+    // advanced per removed file and reported on top of `base` when
+    // `accountProgress` is set (not set when the bytes were already counted,
+    // e.g. after a copy-then-delete move). True only when the whole tree -
+    // including the root - was removed.
+    // `honorCompletedElements` is false for the delete phase of a
+    // copy-then-delete move, whose copy phase already journaled the same
+    // source paths as elements - those must not skip the remaining dirs.
+    bool deleteTreeChecked(const QString& source, std::uint64_t base, std::uint64_t& doneBytes,
+                           bool accountProgress = true, bool honorCompletedElements = true);
     void recordCreatedTarget(const QString& path);
     void recordMovedPair(const QString& source, const QString& target);
     void recordCreatedDirectory(const QString& path);
@@ -207,6 +243,8 @@ private:
     void recordUndoAttributeRecord(const UndoAttributeRecord& record);
     void recordCompletedSource(const QString& source);
     [[nodiscard]] bool isCompletedSource(const QString& source) const;
+    void recordCompletedElement(const QString& source);
+    [[nodiscard]] bool isCompletedElement(const QString& source) const;
     void runCopyOrMove();
     void runDelete(bool recycle);
     void runCreateDirectory();
@@ -215,7 +253,10 @@ private:
     // transfers read and write complete files through the provider.
     [[nodiscard]] bool involvesVfs() const;
     void runVfsCopyOrMove();
-    void runVfsDelete();
+    // `recycle` comes from a Recycle operation involving a VFS location:
+    // remote entries are then refused with a structured error instead of
+    // being permanently deleted, while local entries are really recycled.
+    void runVfsDelete(bool recycle);
     void runVfsCreateDirectory();
     void runWipe();
     void runSplit();
@@ -247,8 +288,9 @@ private:
     QStringList m_undoCreatedDirectories;
     QList<UndoRecycleRecord> m_undoRecycleRecords;
     QList<UndoAttributeRecord> m_undoAttributeRecords;
-    mutable std::mutex m_completedMutex;
+    mutable std::mutex m_completedMutex; // guards both lists below
     QStringList m_completedSources;
+    QStringList m_completedElements;
     mutable std::mutex m_timeMutex;
     std::chrono::steady_clock::time_point m_startTime{};
     std::chrono::steady_clock::time_point m_finishTime{};

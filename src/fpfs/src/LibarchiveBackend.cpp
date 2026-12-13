@@ -15,7 +15,9 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -94,64 +96,148 @@ public:
     {
     }
 
+    // Whole-entry read on top of the chunked reader. The previous hard
+    // 512 MiB cap is gone: ArchiveProvider::readFile enforces its own
+    // maxBytes limit before calling, and readChunked() streams to disk
+    // without any cap. (Callers of this raw backend API get what they ask
+    // for; the provider is the guard.)
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
-        auto openedArchive = openReadArchive(m_archivePath, m_password);
-        if (!openedArchive)
-        {
-            return std::unexpected(openedArchive.error());
-        }
-        ArchivePtr archive = std::move(*openedArchive);
-        archive_entry* entry = nullptr;
-        std::uint32_t index = 0;
-        while (true)
-        {
-            const int result = archive_read_next_header(archive.get(), &entry);
-            if (result == ARCHIVE_EOF)
-            {
-                return std::unexpected(QStringLiteral("Entry %1 not found").arg(location.entryIndex));
-            }
-            if (result < ARCHIVE_OK)
-            {
-                return std::unexpected(archiveError(archive.get()));
-            }
-            if (index == location.entryIndex)
-            {
-                break;
-            }
-            ++index;
-        }
-
         QByteArray data;
-        const qint64 entrySize = archive_entry_size(entry);
-        if (entrySize > 0 && entrySize <= 512LL * 1024 * 1024)
-        {
-            data.reserve(static_cast<qsizetype>(entrySize));
-        }
-        std::array<char, 65536> buffer{};
-        while (true)
-        {
-            const auto readBytes = archive_read_data(archive.get(), buffer.data(), buffer.size());
-            if (readBytes == 0)
-            {
-                break;
-            }
-            if (readBytes < 0)
-            {
-                return std::unexpected(archiveError(archive.get()));
-            }
-            data.append(buffer.data(), static_cast<qsizetype>(readBytes));
-            if (data.size() > 512LL * 1024 * 1024)
-            {
-                return std::unexpected(QStringLiteral("Archive entry is too large"));
-            }
+        const auto streamed = readChunked(location, 0, -1, 64 * 1024,
+                                          [&data](const QByteArray& chunk) {
+                                              data.append(chunk);
+                                              return std::expected<void, QString>{};
+                                          },
+                                          {});
+        if (!streamed) {
+            return std::unexpected(streamed.error());
         }
         return data;
     }
 
+    // Streaming read over a sequential cache of the open libarchive handle:
+    // libarchive is a forward-only reader, so when entries are requested in
+    // archive order (the common batch-extraction case) the cached handle is
+    // simply advanced with archive_read_next_header() instead of reopening
+    // and rescanning the archive per entry. A request for an earlier index
+    // reopens (and repositions) — correctness over speed, never a wrong
+    // entry. Range reads discard the prefix through the same filter.
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t chunkSize, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        const std::lock_guard lock(m_mutex);
+        if (!sink) {
+            return std::unexpected(QStringLiteral("Chunk sink is required"));
+        }
+        if (location.isSymlink) {
+            ChunkRangeFilter filter;
+            filter.offset = offset;
+            filter.length = length;
+            const std::size_t step = sanitizeChunkSize(chunkSize);
+            for (std::size_t pos = 0; pos < static_cast<std::size_t>(location.symlinkTarget.size()); pos += step) {
+                if (filter.satisfied()) {
+                    break;
+                }
+                const std::size_t end =
+                    std::min<std::size_t>(static_cast<std::size_t>(location.symlinkTarget.size()), pos + step);
+                if (auto result = filter.push(location.symlinkTarget.mid(static_cast<qsizetype>(pos),
+                                                                         static_cast<qsizetype>(end - pos)),
+                                              sink, cancel);
+                    !result) {
+                    return result;
+                }
+            }
+            return {};
+        }
+
+        archive_entry* entry = nullptr;
+        if (auto positioned = positionAt(location.entryIndex, &entry); !positioned) {
+            return std::unexpected(positioned.error());
+        }
+        archive* archive = m_cachedArchive.get();
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        std::vector<char> buffer(sanitizeChunkSize(chunkSize));
+        while (!filter.satisfied()) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Reading cancelled"));
+            }
+            const la_ssize_t readBytes = archive_read_data(archive, buffer.data(), buffer.size());
+            if (readBytes == 0) {
+                break;
+            }
+            if (readBytes < 0) {
+                const QString message = archiveError(archive);
+                m_cacheValid = false;
+                m_cachedArchive.reset();
+                return std::unexpected(message);
+            }
+            if (auto result = filter.push(QByteArray(buffer.data(), static_cast<qsizetype>(readBytes)), sink, cancel);
+                !result) {
+                return result;
+            }
+        }
+        return {};
+    }
+
 private:
+    // Advances the cached handle so its next header is entry `index`.
+    std::expected<void, QString> positionAt(std::uint32_t index, archive_entry** entryOut) const
+    {
+        *entryOut = nullptr;
+        if (!m_cacheValid || m_nextIndex > index) {
+            auto openedArchive = openReadArchive(m_archivePath, m_password);
+            if (!openedArchive) {
+                return std::unexpected(openedArchive.error());
+            }
+            m_cachedArchive = std::move(*openedArchive);
+            m_nextIndex = 0;
+            m_cacheValid = true;
+        }
+        archive* archive = m_cachedArchive.get();
+        while (m_nextIndex < index) {
+            archive_entry* skipped = nullptr;
+            const int result = archive_read_next_header(archive, &skipped);
+            if (result == ARCHIVE_EOF) {
+                m_cacheValid = false;
+                m_cachedArchive.reset();
+                return std::unexpected(QStringLiteral("Entry %1 not found").arg(index));
+            }
+            if (result < ARCHIVE_OK) {
+                const QString message = archiveError(archive);
+                m_cacheValid = false;
+                m_cachedArchive.reset();
+                return std::unexpected(message);
+            }
+            ++m_nextIndex;
+        }
+        archive_entry* entry = nullptr;
+        const int result = archive_read_next_header(archive, &entry);
+        if (result == ARCHIVE_EOF) {
+            m_cacheValid = false;
+            m_cachedArchive.reset();
+            return std::unexpected(QStringLiteral("Entry %1 not found").arg(index));
+        }
+        if (result < ARCHIVE_OK) {
+            const QString message = archiveError(archive);
+            m_cacheValid = false;
+            m_cachedArchive.reset();
+            return std::unexpected(message);
+        }
+        m_nextIndex = index + 1;
+        *entryOut = entry;
+        return {};
+    }
+
     QString m_archivePath;
     QString m_password;
+    mutable ArchivePtr m_cachedArchive;
+    mutable std::uint32_t m_nextIndex = 0;
+    mutable bool m_cacheValid = false;
+    mutable std::mutex m_mutex;
 };
 
 struct SourceFile
@@ -239,19 +325,41 @@ std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archi
         const std::uint32_t currentIndex = index++;
         if (!normalized || normalized->isEmpty())
         {
+            opened.warnings.push_back({name, QStringLiteral("Unsafe or empty entry name skipped")});
             continue;
         }
 
         BackendEntry item;
         item.entry.path = *normalized;
         item.entry.isDirectory = archive_entry_filetype(entry) == AE_IFDIR;
-        item.entry.size =
-            item.entry.isDirectory ? 0 : static_cast<std::uint64_t>(std::max<qint64>(archive_entry_size(entry), 0));
+        item.entry.isSymlink = archive_entry_filetype(entry) == AE_IFLNK;
+        // libarchive reports the symlink target directly (for ZIP symlink
+        // entries it synthesizes it from the payload).
+        QString symlinkTarget;
+        if (item.entry.isSymlink) {
+            if (const wchar_t* wide = archive_entry_symlink_w(entry); wide != nullptr && wide[0] != L'\0') {
+                symlinkTarget = QString::fromWCharArray(wide);
+            } else if (const char* narrow = archive_entry_symlink(entry); narrow != nullptr) {
+                symlinkTarget = QString::fromUtf8(narrow);
+            }
+        }
+        item.entry.symlinkTarget = symlinkTarget;
+        item.entry.unixMode = static_cast<std::uint32_t>(archive_entry_mode(entry));
+        if (item.entry.isDirectory) {
+            item.entry.size = 0;
+        } else if (item.entry.isSymlink) {
+            item.entry.size = static_cast<std::uint64_t>(symlinkTarget.toUtf8().size());
+        } else {
+            item.entry.size =
+                static_cast<std::uint64_t>(std::max<qint64>(archive_entry_size(entry), 0));
+        }
         const time_t mtime = archive_entry_mtime(entry);
         item.entry.modifiedTicks =
             mtime > 0 ? filetimeTicksFromUnixSeconds(static_cast<std::int64_t>(mtime)) : 0;
         item.entry.isEncrypted = archive_entry_is_encrypted(entry) != 0;
         item.location.entryIndex = currentIndex;
+        item.location.isSymlink = item.entry.isSymlink;
+        item.location.symlinkTarget = symlinkTarget.toUtf8();
         opened.entries.push_back(std::move(item));
     }
 

@@ -513,8 +513,13 @@ void FcwinTest::registryProviderRoundtrip()
     QVERIFY(numberData.has_value());
     QCOMPARE(QString::fromUtf8(*numberData), QStringLiteral("4242"));
 
-    QVERIFY(!provider->writeFile(keyPath + QStringLiteral("/Other"), QByteArrayLiteral("x")).has_value());
-    QVERIFY(!provider->makeDirectory(keyPath + QStringLiteral("/Sub")).has_value());
+    // Write support: a new value is created as REG_BINARY with the raw
+    // bytes, and new subkeys can be created (HKCU only; see provider).
+    QVERIFY(provider->writeFile(keyPath + QStringLiteral("/Other"), QByteArrayLiteral("x")).has_value());
+    const auto otherData = provider->readFile(keyPath + QStringLiteral("/Other"));
+    QVERIFY(otherData.has_value());
+    QCOMPARE(*otherData, QByteArrayLiteral("x"));
+    QVERIFY(provider->makeDirectory(keyPath + QStringLiteral("/Sub")).has_value());
     cleanup();
 }
 

@@ -21,13 +21,20 @@ namespace fc::win {
 // matching the VfsProvider contract, so no locking is performed.
 //
 // Host-key verification: trust-on-first-use against a portable OpenSSH
-// known_hosts file kept next to the executable (Settings::dataDirectory()).
-// An unseen host key is recorded and accepted; a changed key refuses the
-// connection with both fingerprints in the error. Set sftp/verifyHostKeys
-// to false to restore the old accept-any-key behavior.
+// known_hosts file at <exe>/config/known_hosts.sftp (Settings::
+// dataDirectory() is the exe directory; a legacy <exe>/known_hosts is
+// still read and migrated). An unseen host key is recorded and accepted;
+// a changed key refuses the connection with both fingerprints in the
+// error. Set sftp/verifyHostKeys to false to restore the old
+// accept-any-key behavior.
 //
-// Authentication is password-only: there is no keyboard-interactive auth and
-// no SSH agent / public-key auth in v1.
+// Authentication order (first success wins): ssh-agent identities
+// (Pageant / Windows OpenSSH agent via the vendored libssh2 agent API),
+// then a private-key file when the sftp/privateKeyPath setting names one
+// (unencrypted keys only; pass no passphrase - use an agent for encrypted
+// keys), then password authentication with the provider credentials.
+// There is no keyboard-interactive auth. Socket and session operations
+// are bounded by 30 s timeouts so a stalled server cannot wedge a worker.
 class SftpProvider final : public VfsProvider
 {
 public:
@@ -40,6 +47,11 @@ public:
     [[nodiscard]] std::expected<std::vector<VfsEntryInfo>, QString> listDirectory(const QString& path) override;
     [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& path,
                                                               std::uint64_t maxBytes = 0) override;
+    // Native ranged read: opens the file, seeks to `offset` and reads at
+    // most `length` bytes (short only at EOF), so arbitrarily large files
+    // stream without hitting readFile's whole-file cap.
+    [[nodiscard]] std::expected<QByteArray, QString> readRange(const QString& path, std::uint64_t offset,
+                                                               std::uint64_t length) override;
     [[nodiscard]] std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) override;
     [[nodiscard]] std::expected<void, QString> makeDirectory(const QString& path) override;
     [[nodiscard]] std::expected<void, QString> removePath(const QString& path, bool recursive) override;

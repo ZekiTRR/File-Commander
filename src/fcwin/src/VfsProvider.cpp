@@ -18,6 +18,7 @@
 #include <QHash>
 #include <QMutex>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -60,6 +61,65 @@ std::optional<VfsCredentials> cachedVfsCredentials(const QString& authority)
     return it == credentialCache().constEnd() ? std::nullopt : std::optional<VfsCredentials>(it.value());
 }
 
+std::expected<QByteArray, QString> VfsProvider::readRange(const QString& path, std::uint64_t offset,
+                                                          std::uint64_t length)
+{
+    if (length == 0)
+    {
+        return QByteArray{};
+    }
+    // Default over the whole-file read: inherits readFile(path, 0)'s
+    // safety cap, so files beyond the cap error out instead of slicing.
+    // Providers override this when they can seek natively.
+    std::expected<QByteArray, QString> whole = readFile(path, 0);
+    if (!whole)
+    {
+        return whole;
+    }
+    const std::uint64_t size = static_cast<std::uint64_t>(whole->size());
+    if (offset >= size)
+    {
+        return QByteArray{};
+    }
+    const std::uint64_t available = size - offset;
+    const std::uint64_t count = std::min(length, available);
+    return whole->mid(static_cast<qsizetype>(offset), static_cast<qsizetype>(count));
+}
+
+std::expected<void, QString> VfsProvider::forEachChunk(const QString& path, std::uint64_t offset,
+                                                       std::uint64_t chunkSize,
+                                                       const std::function<bool(const QByteArray&)>& sink)
+{
+    if (!sink)
+    {
+        return std::unexpected(QStringLiteral("VFS chunk sink is empty"));
+    }
+    const std::uint64_t step = chunkSize == 0 ? 64ull * 1024ull : chunkSize;
+    std::uint64_t current = offset;
+    while (true)
+    {
+        std::expected<QByteArray, QString> chunk = readRange(path, current, step);
+        if (!chunk)
+        {
+            return std::unexpected(chunk.error());
+        }
+        if (chunk->isEmpty())
+        {
+            return {};
+        }
+        const bool exhausted = static_cast<std::uint64_t>(chunk->size()) < step;
+        current += static_cast<std::uint64_t>(chunk->size());
+        if (!sink(*chunk))
+        {
+            return {}; // caller-requested early stop
+        }
+        if (exhausted)
+        {
+            return {};
+        }
+    }
+}
+
 bool isVfsPath(const QString& path)
 {
     return !vfsSchemeOf(path).isEmpty();
@@ -68,8 +128,8 @@ bool isVfsPath(const QString& path)
 QString vfsSchemeOf(const QString& path)
 {
     static const QStringList schemes = {QStringLiteral("webdav"), QStringLiteral("webdavs"),
-                                        QStringLiteral("ftp"), QStringLiteral("sftp"), QStringLiteral("mtp"),
-                                        QStringLiteral("registry")};
+                                        QStringLiteral("ftp"), QStringLiteral("ftps"), QStringLiteral("sftp"),
+                                        QStringLiteral("mtp"), QStringLiteral("registry")};
     const qsizetype separator = path.indexOf(QStringLiteral("://"));
     if (separator <= 0)
     {
@@ -197,7 +257,7 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
         return createWebDavProvider(QUrl(authority), *credentials);
     }
 
-    if (scheme == QStringLiteral("ftp"))
+    if (scheme == QStringLiteral("ftp") || scheme == QStringLiteral("ftps"))
     {
 #ifdef FCWIN_HAVE_FTP
         auto credentials = resolveCredentials();

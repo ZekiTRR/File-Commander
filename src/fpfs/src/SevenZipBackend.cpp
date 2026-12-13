@@ -10,6 +10,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 
+#include <chrono>
 #include <vector>
 
 namespace fc::detail {
@@ -101,6 +102,100 @@ public:
                 QStringLiteral("7z extraction failed for '%1': %2").arg(m_paths.at(location.entryIndex), outcome.errorText));
         }
         return outcome.standardOutput;
+    }
+
+    // Streaming variant: 7z.exe still runs once per entry (it has no
+    // random-access member reader for "-so"), but stdout is consumed
+    // incrementally through the range filter instead of being buffered
+    // whole, and cancellation kills the process between chunks.
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t /*chunkSize*/, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (location.entryIndex >= m_paths.size())
+        {
+            return std::unexpected(QStringLiteral("7z entry index %1 out of range").arg(location.entryIndex));
+        }
+        if (!sink)
+        {
+            return std::unexpected(QStringLiteral("Chunk sink is required"));
+        }
+        QStringList arguments{QStringLiteral("x"), QStringLiteral("-so"), QStringLiteral("-y")};
+        arguments += passwordArgs(m_password);
+        arguments.append(m_archivePath);
+        arguments.append(m_paths.at(location.entryIndex));
+
+        QProcess process;
+        process.setProgram(m_exe);
+        process.setArguments(arguments);
+        process.start();
+        if (!process.waitForStarted(5000))
+        {
+            return std::unexpected(QStringLiteral("7z failed to start: %1").arg(process.errorString()));
+        }
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        auto fail = [&process](const QString& message) {
+            process.kill();
+            process.waitForFinished(5000);
+            return std::unexpected(message);
+        };
+        while (process.state() != QProcess::NotRunning)
+        {
+            if (cancel.isCancelled())
+            {
+                return fail(QStringLiteral("Reading cancelled"));
+            }
+            if (std::chrono::steady_clock::now() > deadline)
+            {
+                return fail(QStringLiteral("7z timed out extracting '%1'").arg(m_paths.at(location.entryIndex)));
+            }
+            if (filter.satisfied())
+            {
+                break; // range complete; process is killed below by fail path only on error
+            }
+            if (process.waitForReadyRead(50))
+            {
+                const QByteArray chunk = process.readAllStandardOutput();
+                if (!chunk.isEmpty())
+                {
+                    if (auto result = filter.push(chunk, sink, cancel); !result)
+                    {
+                        return fail(result.error());
+                    }
+                }
+            }
+        }
+        if (!filter.satisfied())
+        {
+            const QByteArray rest = process.readAllStandardOutput();
+            if (!rest.isEmpty())
+            {
+                if (auto result = filter.push(rest, sink, cancel); !result)
+                {
+                    return result;
+                }
+            }
+        }
+        else
+        {
+            // Range satisfied before EOF: stop the extractor, success.
+            process.kill();
+            process.waitForFinished(5000);
+            return {};
+        }
+        if (process.state() == QProcess::NotRunning && process.exitStatus() == QProcess::NormalExit &&
+            process.exitCode() == 0)
+        {
+            return {};
+        }
+        const QString errors = QString::fromUtf8(process.readAllStandardError()).trimmed();
+        return std::unexpected(QStringLiteral("7z extraction failed for '%1': %2")
+                                   .arg(m_paths.at(location.entryIndex),
+                                        errors.isEmpty() ? QStringLiteral("7z exited with code %1").arg(process.exitCode())
+                                                         : firstLineOf(errors)));
     }
 
 private:
@@ -198,6 +293,7 @@ std::expected<OpenedArchive, QString> openSevenZipArchive(const QString& archive
         const std::optional<QString> normalized = normalizeArchivePath(rawPath);
         if (!normalized || normalized->isEmpty())
         {
+            opened.warnings.push_back({rawPath, QStringLiteral("Unsafe or empty 7z entry name skipped")});
             continue;
         }
         BackendEntry item;

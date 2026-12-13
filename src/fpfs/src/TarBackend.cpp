@@ -23,7 +23,9 @@ using TarHeader = std::array<char, 512>;
 struct PaxOverrides
 {
     std::optional<QString> path;
+    std::optional<QString> linkpath;
     std::optional<std::int64_t> mtime;
+    std::optional<std::uint64_t> size;
 };
 
 // Random-access view over the bytes of a TAR image: a file on disk or an
@@ -38,6 +40,29 @@ public:
 
     [[nodiscard]] virtual qint64 size() const = 0;
     [[nodiscard]] virtual std::expected<QByteArray, QString> read(qint64 offset, qint64 size) const = 0;
+    // Streams [offset, offset+length) in chunkSize pieces to sink.
+    [[nodiscard]] virtual std::expected<void, QString> streamRange(std::uint64_t offset, std::uint64_t length,
+                                                                   std::size_t chunkSize, const ChunkSink& sink,
+                                                                   const CancelToken& cancel) const
+    {
+        const std::size_t step = sanitizeChunkSize(chunkSize);
+        std::uint64_t done = 0;
+        while (done < length) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Reading cancelled"));
+            }
+            const std::uint64_t piece = std::min<std::uint64_t>(length - done, step);
+            auto data = read(static_cast<qint64>(offset + done), static_cast<qint64>(piece));
+            if (!data) {
+                return std::unexpected(data.error());
+            }
+            if (auto result = sink(*data); !result) {
+                return result;
+            }
+            done += piece;
+        }
+        return {};
+    }
     [[nodiscard]] virtual QString description() const = 0;
 };
 
@@ -76,6 +101,38 @@ public:
         return data;
     }
 
+    // Opens the file once and streams sequentially (extraction of one entry
+    // does not reopen per chunk).
+    [[nodiscard]] std::expected<void, QString> streamRange(std::uint64_t offset, std::uint64_t length,
+                                                           std::size_t chunkSize, const ChunkSink& sink,
+                                                           const CancelToken& cancel) const override
+    {
+        QFile file(m_path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return std::unexpected(QStringLiteral("Cannot open archive file %1: %2").arg(m_path, file.errorString()));
+        }
+        if (!file.seek(static_cast<qint64>(offset))) {
+            return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_path));
+        }
+        QByteArray buffer(static_cast<qsizetype>(sanitizeChunkSize(chunkSize)), Qt::Uninitialized);
+        std::uint64_t done = 0;
+        while (done < length) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Reading cancelled"));
+            }
+            const qint64 piece = static_cast<qint64>(std::min<std::uint64_t>(length - done, buffer.size()));
+            const qint64 got = file.read(buffer.data(), piece);
+            if (got != piece) {
+                return std::unexpected(QStringLiteral("Failed to read TAR data: %1").arg(m_path));
+            }
+            if (auto result = sink(QByteArray(buffer.constData(), got)); !result) {
+                return result;
+            }
+            done += static_cast<std::uint64_t>(piece);
+        }
+        return {};
+    }
+
     [[nodiscard]] QString description() const override { return m_path; }
 
 private:
@@ -98,6 +155,28 @@ public:
             return std::unexpected(QStringLiteral("Truncated TAR data: %1").arg(m_displayName));
         }
         return m_data.mid(static_cast<qsizetype>(offset), static_cast<qsizetype>(size));
+    }
+
+    [[nodiscard]] std::expected<void, QString> streamRange(std::uint64_t offset, std::uint64_t length,
+                                                           std::size_t chunkSize, const ChunkSink& sink,
+                                                           const CancelToken& cancel) const override
+    {
+        if (offset > static_cast<std::uint64_t>(m_data.size()) ||
+            length > static_cast<std::uint64_t>(m_data.size()) - offset) {
+            return std::unexpected(QStringLiteral("Truncated TAR data: %1").arg(m_displayName));
+        }
+        const std::size_t step = sanitizeChunkSize(chunkSize);
+        for (std::uint64_t done = 0; done < length; done += step) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Reading cancelled"));
+            }
+            const std::uint64_t piece = std::min<std::uint64_t>(length - done, step);
+            if (auto result = sink(m_data.mid(static_cast<qsizetype>(offset + done), static_cast<qsizetype>(piece)));
+                !result) {
+                return result;
+            }
+        }
+        return {};
     }
 
     [[nodiscard]] QString description() const override { return m_displayName; }
@@ -175,7 +254,8 @@ std::int64_t parsePaxSeconds(QByteArrayView value)
     return ok ? static_cast<std::int64_t>(seconds) : 0;
 }
 
-// Minimal PAX extended header parser: only "path" and "mtime" are honoured.
+// Minimal PAX extended header parser: "path", "linkpath", "mtime" and
+// "size" are honoured; everything else is skipped record by record.
 void parsePax(const QByteArray& data, PaxOverrides& overrides)
 {
     qsizetype position = 0;
@@ -199,8 +279,16 @@ void parsePax(const QByteArray& data, PaxOverrides& overrides)
                 const QByteArrayView value(record.data() + equals + 1, record.size() - equals - 1);
                 if (key == "path") {
                     overrides.path = decodeArchiveName(value);
+                } else if (key == "linkpath") {
+                    overrides.linkpath = decodeArchiveName(value);
                 } else if (key == "mtime") {
                     overrides.mtime = parsePaxSeconds(value);
+                } else if (key == "size") {
+                    bool sizeOk = false;
+                    const qint64 parsed = QByteArray(value.data(), value.size()).toLongLong(&sizeOk);
+                    if (sizeOk && parsed >= 0) {
+                        overrides.size = static_cast<std::uint64_t>(parsed);
+                    }
                 }
             }
         }
@@ -213,7 +301,8 @@ class TarBackend final : public ArchiveBackend
 public:
     explicit TarBackend(std::shared_ptr<TarDataSource> source) : m_source(std::move(source)) {}
 
-    std::expected<void, QString> scan(std::vector<BackendEntry>& entries)
+    std::expected<void, QString> scan(std::vector<BackendEntry>& entries,
+                                      std::vector<ArchiveWarning>* warnings = nullptr)
     {
         const qint64 fileSize = m_source->size();
         if (fileSize < 0) {
@@ -226,8 +315,10 @@ public:
 
         TarHeader header{};
         qint64 offset = 0;
-        std::optional<QString> pendingLongName;
-        PaxOverrides pendingPax;
+        std::optional<QString> pendingLongName;   // GNU 'L'
+        std::optional<QString> pendingLongLink;   // GNU 'K'
+        PaxOverrides pendingPax;                  // per-file PAX 'x'
+        PaxOverrides globalPax;                   // global PAX 'g' defaults (path/linkpath/size are file-local by definition)
 
         auto readData = [&](std::uint64_t size) -> std::expected<QByteArray, QString> {
             const qint64 dataOffset = offset + tarBlockSize;
@@ -256,47 +347,93 @@ public:
                     QStringLiteral("Corrupt TAR header at offset %1: %2").arg(offset).arg(m_source->description()));
             }
 
-            const std::uint64_t size = parseTarNumber(reinterpret_cast<const unsigned char*>(header.data()) + 124, 12);
+            const std::uint64_t headerSize =
+                parseTarNumber(reinterpret_cast<const unsigned char*>(header.data()) + 124, 12);
             const char typeflag = header[156];
             const qint64 dataOffset = offset + tarBlockSize;
-            if (size > static_cast<std::uint64_t>(std::numeric_limits<qint64>::max())) {
+            if (headerSize > static_cast<std::uint64_t>(std::numeric_limits<qint64>::max())) {
                 return std::unexpected(QStringLiteral("TAR entry too large at offset %1").arg(offset));
             }
-            const std::uint64_t paddedSize = ((size + tarBlockSize - 1) / tarBlockSize) * tarBlockSize;
-            if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
-                return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
-                                           .arg(offset)
-                                           .arg(m_source->description()));
-            }
+            const auto paddedFor = [](std::uint64_t size) {
+                return static_cast<std::uint64_t>(((size + tarBlockSize - 1) / tarBlockSize) * tarBlockSize);
+            };
 
-            if (typeflag == 'L') {
-                pendingLongName.reset();
-                if (size <= tarMetadataLimit) {
-                    std::expected<QByteArray, QString> data = readData(size);
+            if (typeflag == 'L' || typeflag == 'K') {
+                std::optional<QString> text;
+                if (headerSize <= tarMetadataLimit) {
+                    std::expected<QByteArray, QString> data = readData(headerSize);
                     if (!data) {
                         return std::unexpected(data.error());
                     }
                     const qsizetype terminator = data->indexOf('\0');
                     const QByteArray name = terminator < 0 ? *data : data->left(terminator);
-                    pendingLongName = decodeArchiveName(name);
+                    text = decodeArchiveName(name);
+                }
+                if (typeflag == 'L') {
+                    pendingLongName = text;
+                } else {
+                    pendingLongLink = text;
+                }
+                const std::uint64_t paddedSize = paddedFor(headerSize);
+                if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
+                    return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
+                                               .arg(offset)
+                                               .arg(m_source->description()));
                 }
                 offset = dataOffset + static_cast<qint64>(paddedSize);
                 continue;
             }
             if (typeflag == 'x') {
-                if (size <= tarMetadataLimit) {
-                    std::expected<QByteArray, QString> data = readData(size);
+                if (headerSize <= tarMetadataLimit) {
+                    std::expected<QByteArray, QString> data = readData(headerSize);
                     if (!data) {
                         return std::unexpected(data.error());
                     }
                     parsePax(*data, pendingPax);
                 }
+                const std::uint64_t paddedSize = paddedFor(headerSize);
+                if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
+                    return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
+                                               .arg(offset)
+                                               .arg(m_source->description()));
+                }
                 offset = dataOffset + static_cast<qint64>(paddedSize);
                 continue;
             }
-            if (typeflag == 'g' || typeflag == 'K') {
+            if (typeflag == 'g') {
+                // Global PAX header: variables apply to every following
+                // file. Only mtime is meaningful as a global default here;
+                // a global path/linkpath/size would be file-local by
+                // definition and is intentionally not applied.
+                if (headerSize <= tarMetadataLimit) {
+                    std::expected<QByteArray, QString> data = readData(headerSize);
+                    if (!data) {
+                        return std::unexpected(data.error());
+                    }
+                    PaxOverrides parsed;
+                    parsePax(*data, parsed);
+                    if (parsed.mtime) {
+                        globalPax.mtime = parsed.mtime;
+                    }
+                }
+                const std::uint64_t paddedSize = paddedFor(headerSize);
+                if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
+                    return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
+                                               .arg(offset)
+                                               .arg(m_source->description()));
+                }
                 offset = dataOffset + static_cast<qint64>(paddedSize);
-                continue;  // global PAX headers and GNU long link names are ignored
+                continue;
+            }
+
+            // Regular metadata: a PAX "size" override (from the preceding
+            // 'x' header) is authoritative for the stored data length.
+            const std::uint64_t size = pendingPax.size.value_or(headerSize);
+            const std::uint64_t paddedSize = paddedFor(size);
+            if (paddedSize > static_cast<std::uint64_t>(fileSize - dataOffset)) {
+                return std::unexpected(QStringLiteral("Truncated TAR archive at offset %1: %2")
+                                           .arg(offset)
+                                           .arg(m_source->description()));
             }
 
             std::int64_t mtimeSeconds = 0;
@@ -304,6 +441,9 @@ public:
                 parseTarNumber(reinterpret_cast<const unsigned char*>(header.data()) + 136, 12);
             if (rawMtime <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
                 mtimeSeconds = static_cast<std::int64_t>(rawMtime);
+            }
+            if (globalPax.mtime) {
+                mtimeSeconds = *globalPax.mtime;
             }
             if (pendingPax.mtime) {
                 mtimeSeconds = *pendingPax.mtime;
@@ -324,22 +464,52 @@ public:
                     }
                 }
             }
+
+            QString linkName;
+            if (pendingPax.linkpath) {
+                linkName = *pendingPax.linkpath;
+            } else if (pendingLongLink) {
+                linkName = *pendingLongLink;
+            } else {
+                linkName = decodeArchiveName(tarField(header, 157, 100));
+            }
+
             pendingLongName.reset();
+            pendingLongLink.reset();
             pendingPax = {};
 
             const bool isDirectory = typeflag == '5' || name.endsWith(u'/');
             const bool isRegularFile = typeflag == '0' || typeflag == '\0' || typeflag == '7';
-            if (isRegularFile || typeflag == '5') {
+            const bool isSymlink = typeflag == '2';
+            const bool isHardlink = typeflag == '1';
+            const std::uint32_t unixMode = static_cast<std::uint32_t>(
+                parseTarNumber(reinterpret_cast<const unsigned char*>(header.data()) + 100, 8));
+            if (isRegularFile || typeflag == '5' || isSymlink || isHardlink) {
                 const std::optional<QString> normalized = normalizeArchivePath(name);
                 if (normalized && !normalized->isEmpty()) {
                     BackendEntry item;
                     item.entry.path = *normalized;
-                    item.entry.isDirectory = isDirectory;
-                    item.entry.size = isDirectory ? 0 : size;
+                    item.entry.isDirectory = isDirectory && !isSymlink && !isHardlink;
+                    item.entry.unixMode = unixMode;
                     item.entry.modifiedTicks = filetimeTicksFromUnixSeconds(mtimeSeconds);
-                    item.location.dataOffset = static_cast<std::uint64_t>(dataOffset);
-                    item.location.size = size;
+                    if (isSymlink || isHardlink) {
+                        const QByteArray targetBytes = linkName.toUtf8();
+                        item.entry.isSymlink = isSymlink;
+                        item.entry.isHardlink = isHardlink;
+                        item.entry.symlinkTarget = linkName;
+                        item.entry.size = static_cast<std::uint64_t>(targetBytes.size());
+                        item.location.dataOffset = static_cast<std::uint64_t>(dataOffset);
+                        item.location.size = static_cast<std::uint64_t>(targetBytes.size());
+                        item.location.isSymlink = isSymlink;
+                        item.location.symlinkTarget = targetBytes;
+                    } else {
+                        item.entry.size = item.entry.isDirectory ? 0 : size;
+                        item.location.dataOffset = static_cast<std::uint64_t>(dataOffset);
+                        item.location.size = size;
+                    }
                     entries.push_back(std::move(item));
+                } else if (warnings != nullptr) {
+                    warnings->push_back({name, QStringLiteral("Unsafe or empty TAR entry name skipped")});
                 }
             }
             offset = dataOffset + static_cast<qint64>(paddedSize);
@@ -349,10 +519,31 @@ public:
 
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
+        if (location.isSymlink) {
+            return location.symlinkTarget;
+        }
         if (location.size > static_cast<std::uint64_t>(std::numeric_limits<qsizetype>::max())) {
             return std::unexpected(QStringLiteral("TAR entry is too large: %1").arg(m_source->description()));
         }
         return m_source->read(static_cast<qint64>(location.dataOffset), static_cast<qint64>(location.size));
+    }
+
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t chunkSize, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (location.isSymlink) {
+            return ArchiveBackend::readChunked(location, offset, length, chunkSize, sink, cancel);
+        }
+        if (offset > location.size) {
+            return std::unexpected(QStringLiteral("Range offset %1 is past the end of the TAR entry (%2 bytes)")
+                                       .arg(offset)
+                                       .arg(location.size));
+        }
+        const std::uint64_t available = location.size - offset;
+        const std::uint64_t wanted =
+            length < 0 ? available : std::min<std::uint64_t>(available, static_cast<std::uint64_t>(length));
+        return m_source->streamRange(location.dataOffset + offset, wanted, chunkSize, sink, cancel);
     }
 
 private:
@@ -366,7 +557,7 @@ std::expected<OpenedArchive, QString> openTarArchive(const QString& archivePath)
     auto source = std::make_shared<FileTarDataSource>(archivePath);
     auto backend = std::make_unique<TarBackend>(std::move(source));
     OpenedArchive opened;
-    const std::expected<void, QString> result = backend->scan(opened.entries);
+    const std::expected<void, QString> result = backend->scan(opened.entries, &opened.warnings);
     if (!result) {
         return std::unexpected(result.error());
     }
@@ -379,7 +570,7 @@ std::expected<OpenedArchive, QString> openTarArchive(const QByteArray& data, con
     auto source = std::make_shared<MemoryTarDataSource>(displayName, data);
     auto backend = std::make_unique<TarBackend>(std::move(source));
     OpenedArchive opened;
-    const std::expected<void, QString> result = backend->scan(opened.entries);
+    const std::expected<void, QString> result = backend->scan(opened.entries, &opened.warnings);
     if (!result) {
         return std::unexpected(result.error());
     }

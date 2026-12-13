@@ -22,6 +22,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QStringConverter>
 #include <QStringList>
@@ -35,6 +36,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -44,9 +46,20 @@
 namespace fc {
 namespace {
 
+// Cap for the paths that still load a whole file/entry into memory: hex
+// needle search on plain files and any content check on archive entries
+// (ArchiveProvider hands back whole entries). Plain-file text needle
+// search streams in chunks (see containsText) and is not capped.
 constexpr qint64 kMaxContentFileSize = 64LL * 1024 * 1024;
 constexpr qsizetype kReadChunkSize = 1024 * 1024;
 constexpr qint64 kProgressIntervalMs = 100;
+// matchesFound() batching: flush at this many pending records, or once
+// roughly this much time passed since the previous flush.
+constexpr qsizetype kBatchMaxRecords = 256;
+constexpr qint64 kBatchIntervalMs = 50;
+// Bounded MetadataMatcher LRU (per search): at most this many paths keep
+// their shell/version properties in memory.
+constexpr qsizetype kMetadataCacheMaxEntries = 512;
 
 // Mirrors FILE_ATTRIBUTE_REPARSE_POINT without pulling windows.h into this
 // file. Junctions are reported as directories by the reader, so this attribute
@@ -183,16 +196,21 @@ bool contentMatches(const QString& path,
     {
         return false;
     }
-    // The enumeration size can be stale or a symlink's; bound the real file.
-    if (file.size() > kMaxContentFileSize)
-    {
-        return false;
-    }
 
     if (query.contentIsHex)
     {
+        // Hex search keeps the old size cap (the enumeration size can be
+        // stale or a symlink's, so bound the real file); the scan itself
+        // streams in chunks and checks cancellation per chunk.
+        if (file.size() > kMaxContentFileSize)
+        {
+            return false;
+        }
         return containsBytes(file, contentHex, cancelled);
     }
+    // Text needle search streams the file in chunks with a needle-sized
+    // overlap (containsText): no whole-file load and no size cap, so a
+    // match past 64 MB is still found. Cancellation is checked per chunk.
     if (containsText(file, query.contentText, query.caseSensitive, QStringConverter::Utf8, cancelled))
     {
         return true;
@@ -546,7 +564,8 @@ bool isExcludedDirectory(const CompiledExclusions& exclusions, const QString& ro
 }
 
 // Evaluates SearchQuery metadata predicates against shell/version file
-// properties, computed lazily per path and cached for the whole search.
+// properties, computed lazily per path and cached in a bounded LRU
+// (kMetadataCacheMaxEntries) for the duration of the search.
 class MetadataMatcher
 {
 public:
@@ -644,12 +663,21 @@ private:
         return false;
     }
 
+    // Bounded LRU: m_order holds cached paths MRU-first; a hit splices its
+    // node to the front, an insert evicts from the back once the cache
+    // exceeds kMetadataCacheMaxEntries. The returned reference stays valid
+    // until the next propertiesFor() call (matches() only reads through it
+    // in between, and eviction cannot remove the just-used front entry).
     [[nodiscard]] const QMap<QString, QString>& propertiesFor(const QString& path)
     {
         auto it = m_cache.find(path);
         if (it != m_cache.end())
         {
-            return it.value();
+            if (it.value().orderIt != m_order.begin())
+            {
+                m_order.splice(m_order.begin(), m_order, it.value().orderIt);
+            }
+            return it.value().properties;
         }
         QMap<QString, QString> props = win::shellFileProperties(path);
         if (const auto version = win::fileVersion(path))
@@ -664,11 +692,29 @@ private:
         props.insert(QStringLiteral("file.size"), QString::number(info.size()));
         props.insert(QStringLiteral("file.ext"), info.suffix().toLower());
         props.insert(QStringLiteral("file.name"), info.fileName());
-        return m_cache.insert(path, std::move(props)).value();
+
+        m_order.push_front(path);
+        CachedProperties cached{std::move(props), m_order.begin()};
+        m_cache.insert(path, std::move(cached));
+        while (m_cache.size() > kMetadataCacheMaxEntries)
+        {
+            const QString evicted = m_order.back();
+            m_order.pop_back();
+            m_cache.remove(evicted);
+        }
+        // Re-find: the evictions above may have invalidated earlier
+        // iterators. The just-inserted entry is MRU, so it survived.
+        return m_cache.find(path).value().properties;
     }
 
     QList<MetadataPredicate> m_predicates;
-    QHash<QString, QMap<QString, QString>> m_cache;
+    struct CachedProperties
+    {
+        QMap<QString, QString> properties;
+        std::list<QString>::iterator orderIt;
+    };
+    QHash<QString, CachedProperties> m_cache;
+    std::list<QString> m_order; // MRU first
 };
 
 // Shared directory traversal: onDirectory runs once per readable directory
@@ -965,11 +1011,16 @@ bool SearchEngine::isRunning() const
 
 void SearchEngine::postToGui(const std::shared_ptr<TaskState>& state, std::function<void()> action)
 {
+    QPointer<SearchEngine> guard(this);
     QMetaObject::invokeMethod(
         this,
-        [this, state, action = std::move(action)] {
+        [guard, state, action = std::move(action)] {
+            if (!guard)
+            {
+                return;
+            }
             // Results from a superseded search are dropped.
-            if (state->generation == m_generation)
+            if (state->generation == guard->m_generation)
             {
                 action();
             }
@@ -999,19 +1050,15 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         emit progressChanged(root, 0, 0);
     });
 
-    const auto reportProgress = [&](const QString& directory) {
-        if (progressTimer.elapsed() < kProgressIntervalMs)
-        {
-            return;
-        }
-        progressTimer.restart();
-        postToGui(state, [this, directory, scannedFiles, matches] {
-            emit progressChanged(directory, scannedFiles, matches);
-        });
-    };
-
+    // Coalesced delivery: matches accumulate here and are flushed as one
+    // matchesFound batch when the batch fills up (kBatchMaxRecords), when
+    // about kBatchIntervalMs passed since the previous flush (checked on
+    // each new match and on progress ticks, so a trailing trickle is not
+    // held hostage until the next match), and once at the end. The legacy
+    // per-match matchFound signal is replayed from the same batch on the
+    // GUI thread for older listeners.
     QList<SearchMatchRecord> pendingMatches;
-    pendingMatches.reserve(256);
+    pendingMatches.reserve(static_cast<int>(kBatchMaxRecords));
     QElapsedTimer matchTimer;
     matchTimer.start();
     const auto flushMatches = [&] {
@@ -1021,16 +1068,44 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         }
         QList<SearchMatchRecord> batch = std::move(pendingMatches);
         pendingMatches.clear();
-        postToGui(state, [this, batch] { emit matchesFound(batch); });
+        matchTimer.restart();
+        postToGui(state, [this, batch] {
+            for (const SearchMatchRecord& record : batch)
+            {
+                emit matchFound(record.path, record.size, record.modifiedTicks);
+            }
+            emit matchesFound(batch);
+        });
+    };
+    const auto flushMatchesIfDue = [&] {
+        if (matchTimer.elapsed() >= kBatchIntervalMs)
+        {
+            flushMatches();
+        }
     };
     const auto emitMatch = [&](const QString& path, qint64 size, qint64 modified) {
         ++matches;
         pendingMatches.append(SearchMatchRecord{path, size, modified});
-        if (pendingMatches.size() >= 256 || matchTimer.elapsed() >= 50)
+        if (pendingMatches.size() >= kBatchMaxRecords)
         {
             flushMatches();
-            matchTimer.restart();
         }
+        else
+        {
+            flushMatchesIfDue();
+        }
+    };
+
+    const auto reportProgress = [&](const QString& directory) {
+        flushMatchesIfDue();
+        if (progressTimer.elapsed() < kProgressIntervalMs)
+        {
+            return;
+        }
+        progressTimer.restart();
+        postToGui(state, [this, directory, scannedFiles, matches] {
+            emit progressChanged(directory, scannedFiles, matches);
+        });
     };
 
     // Duplicates need two passes (size counts, then hashes of the size

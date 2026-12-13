@@ -174,7 +174,8 @@ struct RockRidgeInfo
 class IsoBackend final : public ArchiveBackend
 {
 public:
-    std::expected<void, QString> init(const QString& archivePath, std::vector<BackendEntry>& entries)
+    std::expected<void, QString> init(const QString& archivePath, std::vector<BackendEntry>& entries,
+                                      std::vector<ArchiveWarning>* warnings = nullptr)
     {
         m_path = archivePath;
         QFile file(toWin32Path(m_path));
@@ -245,16 +246,19 @@ public:
         }
 
         m_file = &file;
+        m_warnings = warnings;
         const std::expected<void, QString> result = walkDirectory(chosen->mid(156, 34), QString(), 0, entries);
         m_file = nullptr;
+        m_warnings = nullptr;
         return result;
     }
 
     std::expected<QByteArray, QString> read(const EntryLocation& location) const override
     {
         // Rock Ridge symbolic links have no payload in the image; the
-        // payload reported to callers is the link target text (UTF-8), so
-        // extraction writes it as a regular file holding the target path.
+        // payload reported to callers is the link target text (UTF-8).
+        // ArchiveProvider treats location.isSymlink entries as links (it
+        // creates a real symlink or warns) rather than files.
         if (location.isSymlink) {
             return location.symlinkTarget;
         }
@@ -303,6 +307,69 @@ public:
             written += chunkSize;
         }
         return data;
+    }
+
+    // Streaming read over the entry extents: the image is opened once and
+    // extents are copied through the range filter in chunkSize pieces, so
+    // extraction never allocates the whole entry.
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t chunkSize, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (location.isSymlink) {
+            return ArchiveBackend::readChunked(location, offset, length, chunkSize, sink, cancel);
+        }
+        if (!sink) {
+            return std::unexpected(QStringLiteral("Chunk sink is required"));
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> extents = location.extents;
+        if (extents.empty()) {
+            extents.emplace_back(location.dataOffset, location.size);
+        }
+        QFile file(toWin32Path(m_path));
+        if (!file.open(QIODevice::ReadOnly)) {
+            return std::unexpected(
+                QStringLiteral("Cannot open archive file %1: %2").arg(m_path, file.errorString()));
+        }
+        const qint64 imageSize = file.size();
+        if (imageSize < 0) {
+            return std::unexpected(QStringLiteral("Cannot read archive file: %1").arg(m_path));
+        }
+        const auto imageSizeU = static_cast<std::uint64_t>(imageSize);
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        QByteArray buffer(static_cast<qsizetype>(sanitizeChunkSize(chunkSize)), Qt::Uninitialized);
+        for (const auto& extent : extents) {
+            if (filter.satisfied()) {
+                break;
+            }
+            if (extent.second == 0) {
+                continue;
+            }
+            if (extent.first > imageSizeU || extent.second > imageSizeU - extent.first) {
+                return std::unexpected(QStringLiteral("ISO entry points outside the image: %1").arg(m_path));
+            }
+            if (!file.seek(static_cast<qint64>(extent.first))) {
+                return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_path));
+            }
+            std::uint64_t remaining = extent.second;
+            while (remaining > 0 && !filter.satisfied()) {
+                if (cancel.isCancelled()) {
+                    return std::unexpected(QStringLiteral("Reading cancelled"));
+                }
+                const qint64 piece = static_cast<qint64>(std::min<std::uint64_t>(remaining, buffer.size()));
+                const qint64 got = file.read(buffer.data(), piece);
+                if (got != piece) {
+                    return std::unexpected(QStringLiteral("Unexpected end of ISO image while reading: %1").arg(m_path));
+                }
+                if (auto result = filter.push(QByteArray(buffer.constData(), got), sink, cancel); !result) {
+                    return result;
+                }
+                remaining -= static_cast<std::uint64_t>(got);
+            }
+        }
+        return {};
     }
 
 private:
@@ -471,6 +538,9 @@ private:
             }
             const std::optional<QString> normalized = normalizeArchivePath(name);
             if (!normalized || normalized->isEmpty()) {
+                if (m_warnings != nullptr) {
+                    m_warnings->push_back({name, QStringLiteral("Unsafe or empty ISO entry name skipped")});
+                }
                 continue;
             }
             const QString fullPath = parentPath.isEmpty() ? *normalized : parentPath + u'/' + *normalized;
@@ -486,6 +556,10 @@ private:
                 BackendEntry directory;
                 directory.entry.path = fullPath;
                 directory.entry.isDirectory = true;
+                directory.entry.modifiedTicks = isoModifiedTicks(record.constData() + 18);
+                if (rockRidge.pxMode) {
+                    directory.entry.unixMode = *rockRidge.pxMode;
+                }
                 directory.location.dataOffset = extents.front().first;
                 directory.location.size = totalSize;
                 directory.location.extents = extents;
@@ -502,9 +576,14 @@ private:
             item.entry.path = fullPath;
             item.entry.isDirectory = false;
             item.entry.modifiedTicks = isoModifiedTicks(record.constData() + 18);
+            if (rockRidge.pxMode) {
+                item.entry.unixMode = *rockRidge.pxMode;
+            }
             if (isSymlink) {
                 const QString target = decodeArchiveName(rockRidge.symlinkTarget);
                 const QByteArray targetBytes = target.toUtf8();
+                item.entry.isSymlink = true;
+                item.entry.symlinkTarget = target;
                 item.entry.size = static_cast<std::uint64_t>(targetBytes.size());
                 item.location.dataOffset = extents.front().first;
                 item.location.size = static_cast<std::uint64_t>(targetBytes.size());
@@ -707,6 +786,7 @@ private:
     bool m_joliet = false;
     int m_suspOffset = 0;     // bytes to skip before SUSP entries (from SP, usually 0)
     QFile* m_file = nullptr;  // only valid during init()
+    std::vector<ArchiveWarning>* m_warnings = nullptr; // only valid during init()
 };
 
 }  // namespace
@@ -715,7 +795,7 @@ std::expected<OpenedArchive, QString> openIsoArchive(const QString& archivePath)
 {
     auto backend = std::make_unique<IsoBackend>();
     OpenedArchive opened;
-    const std::expected<void, QString> result = backend->init(archivePath, opened.entries);
+    const std::expected<void, QString> result = backend->init(archivePath, opened.entries, &opened.warnings);
     if (!result) {
         return std::unexpected(result.error());
     }

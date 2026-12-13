@@ -315,6 +315,7 @@ std::expected<OpenedArchive, QString> openExternalArchiverArchive(const QString&
         const std::optional<QString> normalized = normalizeArchivePath(rawInnerPath);
         if (!normalized || normalized->isEmpty())
         {
+            opened.warnings.push_back({rawInnerPath, QStringLiteral("Unsafe or empty entry name skipped")});
             continue;
         }
 

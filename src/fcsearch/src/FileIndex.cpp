@@ -3,12 +3,13 @@
 #include "fccore/DirectorySnapshot.h"
 #include "fccore/Entry.h"
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
+#include "fcwin/DirectoryChangeWatcher.h"
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/FileMetadata.h"
 #include "fcwin/ShellProperties.h"
 #include "fcwin/UsnJournal.h"
 
-#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -19,6 +20,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QThreadPool>
 #include <QUuid>
@@ -83,6 +85,25 @@ private:
     QString m_connectionName;
     QSqlDatabase m_database;
 };
+
+// "<context>: <SQLite error text>" for queryChecked()/lastError().
+QString sqlFailure(const QString& context, const QSqlError& error)
+{
+    const QString text = error.text().trimmed();
+    return text.isEmpty() ? context : context + QStringLiteral(": ") + text;
+}
+
+// "<sha1-of-cleaned-lowercase-root>.db" -- the file name inside
+// FileIndex::indexDirectory(). The hash itself is the whole location
+// scheme: indexes always live under the exe-local index directory.
+QString databaseFileNameForRoot(const QString& rootPath)
+{
+    const QString canonical =
+        QDir::cleanPath(QDir::fromNativeSeparators(rootPath.trimmed())).toLower();
+    const QString hex = QString::fromLatin1(
+        QCryptographicHash::hash(canonical.toUtf8(), QCryptographicHash::Sha1).toHex());
+    return hex + QStringLiteral(".db");
+}
 
 bool execStatement(QSqlDatabase& database, const QString& sql)
 {
@@ -453,6 +474,8 @@ struct IndexWorkParams
     QString databasePath;
     bool rebuild = true;
     const std::atomic<bool>* cancelled = nullptr;
+    bool pathsUpdate = false; // runPathsIndexWork() instead of USN/full walk
+    QStringList changedPaths; // updatePathsAsync() only
 };
 
 struct IndexWorkResult
@@ -1238,11 +1261,339 @@ IndexWorkResult runFullIndexWork(const IndexWorkParams& params)
     return IndexWorkResult{resultCount, true};
 }
 
+// Incremental update restricted to explicit changed paths (the
+// updatePathsAsync() worker). Each affected path is resolved against the
+// live filesystem before any mutation: an existing directory is rescanned
+// as a subtree, an existing file (or symlink to one) is re-read through
+// its parent snapshot so size/mtime/attrs match the full walk exactly,
+// and anything else (deleted, broken symlink, symlink to a directory,
+// file reported as a directory in the parent snapshot) deletes its
+// indexed rows. Nested paths collapse to the shallowest ancestor. All
+// mutations commit atomically; the USN watermark is deliberately left
+// untouched -- the paths applied here are also in the journal since the
+// watermark, and replaying them idempotently is harmless.
+IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
+{
+    if (params.rootPath.isEmpty() || params.databasePath.isEmpty() || params.cancelled == nullptr
+        || isCancelled(params))
+    {
+        return {};
+    }
+
+    QStringList normalized;
+    for (const QString& rawPath : params.changedPaths)
+    {
+        if (isCancelled(params))
+        {
+            return {};
+        }
+        QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(rawPath.trimmed()));
+        if (cleaned.isEmpty())
+        {
+            continue;
+        }
+        if (!QDir::isAbsolutePath(cleaned))
+        {
+            cleaned = QDir::cleanPath(joinPath(params.rootPath, cleaned));
+        }
+        if (!isPathInsideOrEqual(cleaned, params.rootPath)
+            || normalized.contains(cleaned, Qt::CaseInsensitive))
+        {
+            continue;
+        }
+        normalized.append(cleaned);
+    }
+    QSet<QString> normalizedSet;
+    for (const QString& path : normalized)
+    {
+        normalizedSet.insert(path);
+    }
+    const QList<QString> affectedDirs = shallowestDirs(normalizedSet);
+    if (affectedDirs.isEmpty())
+    {
+        return IndexWorkResult{0, true};
+    }
+
+    struct PathPlan
+    {
+        enum class Kind {
+            Missing,
+            File,
+            Directory,
+        };
+
+        QString path;
+        Kind kind = Kind::Missing;
+        DirectorySnapshotPtr snapshot; // Directory: subtree at path
+        IndexRecord fileRecord;        // File only
+        QList<DirRow> dirRows;         // Directory only
+    };
+
+    QList<PathPlan> plans;
+    QHash<QString, DirectorySnapshotPtr> parentSnapshots;
+    for (const QString& path : affectedDirs)
+    {
+        if (isCancelled(params))
+        {
+            return {};
+        }
+        PathPlan plan;
+        plan.path = path;
+        const QFileInfo info(path);
+        if (info.exists() && info.isDir() && !info.isSymLink())
+        {
+            const auto snapshotResult = win::readDirectoryRecursive(path);
+            if (!snapshotResult)
+            {
+                return {};
+            }
+            plan.kind = PathPlan::Kind::Directory;
+            plan.snapshot = *snapshotResult;
+            plan.dirRows = collectDirRows(params.cancelled, path, *plan.snapshot, 0);
+        }
+        else if (info.exists() && !info.isDir())
+        {
+            const QString parent = parentDirectory(path);
+            DirectorySnapshotPtr parentSnapshot = parentSnapshots.value(parent);
+            if (!parentSnapshot)
+            {
+                const auto snapshotResult = win::readDirectory(parent.isEmpty() ? params.rootPath : parent);
+                if (!snapshotResult)
+                {
+                    return {};
+                }
+                parentSnapshot = *snapshotResult;
+                parentSnapshots.insert(parent, parentSnapshot);
+            }
+            const Entry* found = nullptr;
+            for (const Entry& entry : parentSnapshot->entries())
+            {
+                if (parentSnapshot->name(entry).toString().compare(info.fileName(), Qt::CaseInsensitive) == 0)
+                {
+                    found = &entry;
+                    break;
+                }
+            }
+            if (found != nullptr && found->kind != EntryKind::Directory)
+            {
+                plan.kind = PathPlan::Kind::File;
+                plan.fileRecord.path = path;
+                plan.fileRecord.name = info.fileName();
+                plan.fileRecord.ext = info.suffix().toLower();
+                plan.fileRecord.size = static_cast<qint64>(found->size);
+                plan.fileRecord.mtime = found->times.modified;
+                plan.fileRecord.attrs = found->attributes;
+                extractMetadata(plan.fileRecord);
+            }
+        }
+        plans.append(std::move(plan));
+    }
+    if (isCancelled(params))
+    {
+        return {};
+    }
+
+    QDir().mkpath(QFileInfo(params.databasePath).absolutePath());
+    SqlConnectionGuard connection(params.databasePath);
+    if (!connection.open() || !ensureSchema(connection.database()))
+    {
+        return {};
+    }
+    QSqlDatabase& database = connection.database();
+    if (!database.transaction())
+    {
+        return {};
+    }
+    const auto rollbackFallback = [&database]() {
+        database.rollback();
+        return IndexWorkResult{};
+    };
+
+    QSqlQuery entrySelectQuery(database);
+    if (!entrySelectQuery.prepare(
+            QStringLiteral("SELECT path FROM entries WHERE path = ? COLLATE NOCASE "
+                           "OR path LIKE ? ESCAPE '\\'")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery entryInsertQuery(database);
+    if (!entryInsertQuery.prepare(QStringLiteral("INSERT OR REPLACE INTO entries")
+                                  + QString::fromLatin1(kEntryColumns)))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery ftsInsertQuery(database);
+    if (!ftsInsertQuery.prepare(QStringLiteral("INSERT INTO entries_fts(path, name) VALUES (?, ?)")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery ftsDeleteQuery(database);
+    if (!ftsDeleteQuery.prepare(QStringLiteral("DELETE FROM entries_fts WHERE path = ?")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery entryDeleteQuery(database);
+    if (!entryDeleteQuery.prepare(QStringLiteral("DELETE FROM entries WHERE path = ?")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery dirsDeleteQuery(database);
+    if (!dirsDeleteQuery.prepare(
+            QStringLiteral("DELETE FROM dirs WHERE path = ? OR path LIKE ? ESCAPE '\\'")))
+    {
+        return rollbackFallback();
+    }
+    QSqlQuery dirsInsertQuery(database);
+    if (!dirsInsertQuery.prepare(
+            QStringLiteral("INSERT OR REPLACE INTO dirs(ref, path) VALUES (?, ?)")))
+    {
+        return rollbackFallback();
+    }
+
+    int changedCount = 0;
+    for (const PathPlan& plan : plans)
+    {
+        if (isCancelled(params))
+        {
+            return rollbackFallback();
+        }
+        const QString prefixPattern = likePrefixPattern(plan.path);
+        QStringList doomedPaths;
+        entrySelectQuery.bindValue(0, plan.path);
+        entrySelectQuery.bindValue(1, prefixPattern);
+        if (!entrySelectQuery.exec())
+        {
+            return rollbackFallback();
+        }
+        while (entrySelectQuery.next())
+        {
+            doomedPaths.append(entrySelectQuery.value(0).toString());
+        }
+        for (const QString& doomed : doomedPaths)
+        {
+            // A file plan keeps its own row (replaced below); every other
+            // doomed row -- including a case-variant of the same path --
+            // is deleted.
+            if (plan.kind == PathPlan::Kind::File && doomed == plan.path)
+            {
+                continue;
+            }
+            entryDeleteQuery.bindValue(0, doomed);
+            if (!entryDeleteQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ftsDeleteQuery.bindValue(0, doomed);
+            if (!ftsDeleteQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ++changedCount;
+        }
+        dirsDeleteQuery.bindValue(0, plan.path);
+        dirsDeleteQuery.bindValue(1, prefixPattern);
+        if (!dirsDeleteQuery.exec())
+        {
+            return rollbackFallback();
+        }
+
+        if (plan.kind == PathPlan::Kind::File)
+        {
+            bindRecord(entryInsertQuery, plan.fileRecord);
+            if (!entryInsertQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ftsDeleteQuery.bindValue(0, plan.path);
+            if (!ftsDeleteQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ftsInsertQuery.bindValue(0, plan.fileRecord.path);
+            ftsInsertQuery.bindValue(1, plan.fileRecord.name);
+            if (!ftsInsertQuery.exec())
+            {
+                return rollbackFallback();
+            }
+            ++changedCount;
+        }
+        else if (plan.kind == PathPlan::Kind::Directory)
+        {
+            for (const DirRow& row : plan.dirRows)
+            {
+                if (isCancelled(params))
+                {
+                    return rollbackFallback();
+                }
+                dirsInsertQuery.bindValue(0, row.first);
+                dirsInsertQuery.bindValue(1, row.second);
+                if (!dirsInsertQuery.exec())
+                {
+                    return rollbackFallback();
+                }
+            }
+            for (const Entry& entry : plan.snapshot->entries())
+            {
+                if (isCancelled(params))
+                {
+                    return rollbackFallback();
+                }
+                if (entry.kind != EntryKind::File && entry.kind != EntryKind::Symlink)
+                {
+                    continue;
+                }
+                const QString relativeName = plan.snapshot->name(entry).toString();
+                if (relativeName.isEmpty())
+                {
+                    continue;
+                }
+                IndexRecord record;
+                record.path = joinPath(plan.path, relativeName);
+                const qsizetype slash = relativeName.lastIndexOf(u'/');
+                record.name = slash >= 0 ? relativeName.mid(slash + 1) : relativeName;
+                record.ext = QFileInfo(record.path).suffix().toLower();
+                record.size = static_cast<qint64>(entry.size);
+                record.mtime = entry.times.modified;
+                record.attrs = entry.attributes;
+                extractMetadata(record);
+
+                bindRecord(entryInsertQuery, record);
+                if (!entryInsertQuery.exec())
+                {
+                    return rollbackFallback();
+                }
+                ftsInsertQuery.bindValue(0, record.path);
+                ftsInsertQuery.bindValue(1, record.name);
+                if (!ftsInsertQuery.exec())
+                {
+                    return rollbackFallback();
+                }
+                ++changedCount;
+            }
+        }
+    }
+
+    if (isCancelled(params))
+    {
+        return rollbackFallback();
+    }
+    if (!database.commit())
+    {
+        database.rollback();
+        return {};
+    }
+    return IndexWorkResult{changedCount, true};
+}
+
 // Worker entry point: updates try the USN-journal hint first and fall back
 // to the full walk on any doubt; rebuilds always take the full walk (which
 // also refreshes the dirs map and journal watermark).
 IndexWorkResult runIndexWork(const IndexWorkParams& params)
 {
+    if (params.pathsUpdate)
+    {
+        return runPathsIndexWork(params);
+    }
     if (!params.rebuild && params.cancelled != nullptr && !isCancelled(params))
     {
         const UsnAttemptResult attempt = tryUsnIndexUpdate(params);
@@ -1290,18 +1641,38 @@ struct FileIndex::TaskState
 {
     QString rootPath;
     QString databasePath;
-    bool rebuild = true;
+    FileIndex::Operation operation = FileIndex::Operation::Rebuild;
+    QStringList changedPaths;
     std::atomic_bool cancelled{false};
     quint64 generation = 0;
 };
 
 FileIndex::FileIndex(QObject* parent)
     : QObject(parent)
+    , m_watcher(new win::DirectoryChangeWatcher(this))
 {
+    connect(m_watcher, &win::DirectoryChangeWatcher::changesDetected, this,
+            [this](const QString&) {
+                if (m_rootPath.isEmpty())
+                {
+                    return;
+                }
+                if (isBusy())
+                {
+                    m_watchDirty = true; // retried by onWatcherOperationFinished()
+                    return;
+                }
+                updateAsync();
+            });
+    connect(this, &FileIndex::rebuildFinished, this,
+            [this](int, bool) { onWatcherOperationFinished(); });
+    connect(this, &FileIndex::updateFinished, this,
+            [this](int, bool) { onWatcherOperationFinished(); });
 }
 
 FileIndex::~FileIndex()
 {
+    stopWatching();
     cancelCurrentTask();
     if (!m_future.isFinished())
     {
@@ -1309,12 +1680,41 @@ FileIndex::~FileIndex()
     }
 }
 
+void FileIndex::setLastError(const QString& error) const
+{
+    const std::lock_guard lock(m_lastErrorMutex);
+    m_lastError = error;
+}
+
+QString FileIndex::lastError() const
+{
+    const std::lock_guard lock(m_lastErrorMutex);
+    return m_lastError;
+}
+
+void FileIndex::onWatcherOperationFinished()
+{
+    if (!m_watchDirty || m_watcher == nullptr || !m_watcher->isWatching() || m_rootPath.isEmpty())
+    {
+        return;
+    }
+    m_watchDirty = false;
+    updateAsync();
+}
+
 bool FileIndex::open(const QString& rootPath)
 {
+    setLastError(QString());
     if (rootPath.trimmed().isEmpty())
     {
+        setLastError(QStringLiteral("Cannot open index: empty root path"));
         return false;
     }
+
+    // Any watch belonged to the previous root; the caller decides whether
+    // to start watching the new one.
+    stopWatching();
+    m_watchDirty = false;
 
     // Switch roots only once a running worker has wound down; bumping the
     // generation also drops its still-queued finished signal.
@@ -1332,6 +1732,7 @@ bool FileIndex::open(const QString& rootPath)
 
     if (!QDir().mkpath(indexDirectory()))
     {
+        setLastError(QStringLiteral("Cannot create index directory: %1").arg(indexDirectory()));
         return false;
     }
 
@@ -1340,9 +1741,17 @@ bool FileIndex::open(const QString& rootPath)
     SqlConnectionGuard connection(m_databasePath);
     if (!connection.open())
     {
+        setLastError(sqlFailure(QStringLiteral("Cannot open index database %1").arg(m_databasePath),
+                                connection.database().lastError()));
         return false;
     }
-    return ensureSchema(connection.database());
+    if (!ensureSchema(connection.database()))
+    {
+        setLastError(sqlFailure(QStringLiteral("Cannot create index schema in %1").arg(m_databasePath),
+                                connection.database().lastError()));
+        return false;
+    }
+    return true;
 }
 
 QString FileIndex::rootPath() const
@@ -1362,12 +1771,40 @@ bool FileIndex::isBusy() const
 
 void FileIndex::rebuildAsync()
 {
-    startOperation(true);
+    startOperation(Operation::Rebuild);
 }
 
 void FileIndex::updateAsync()
 {
-    startOperation(false);
+    startOperation(Operation::Update);
+}
+
+void FileIndex::updatePathsAsync(const QStringList& changedPaths)
+{
+    startOperation(Operation::UpdatePaths, changedPaths);
+}
+
+bool FileIndex::startWatching()
+{
+    if (m_watcher == nullptr || m_rootPath.isEmpty())
+    {
+        return false;
+    }
+    return m_watcher->startWatching(m_rootPath);
+}
+
+void FileIndex::stopWatching()
+{
+    if (m_watcher != nullptr)
+    {
+        m_watcher->stopWatching();
+    }
+    m_watchDirty = false;
+}
+
+bool FileIndex::isWatching() const
+{
+    return m_watcher != nullptr && m_watcher->isWatching();
 }
 
 void FileIndex::removeIndex(const QString& rootPath)
@@ -1385,15 +1822,15 @@ void FileIndex::removeIndex(const QString& rootPath)
     QFile::remove(path + QStringLiteral("-wal"));
     QFile::remove(path + QStringLiteral("-shm"));
     QFile::remove(path + QStringLiteral("-journal"));
+    QFile::remove(path + QStringLiteral(".migrating"));
 }
 
 QString FileIndex::indexDirectory()
 {
-    // Indexes live next to the executable (portable layout), not in the
-    // per-user AppLocalData folder: all FileCommander data stays in the
-    // application folder.
-    return QDir::cleanPath(
-        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("index")));
+    // Exe-local policy: indexes always live in a subfolder of the
+    // executable directory, never in AppData or other per-user locations,
+    // regardless of portable/non-portable mode.
+    return QDir::cleanPath(QDir(Settings::dataDirectory()).filePath(QStringLiteral("index")));
 }
 
 QString FileIndex::databasePathForRoot(const QString& rootPath)
@@ -1402,14 +1839,10 @@ QString FileIndex::databasePathForRoot(const QString& rootPath)
     {
         return {};
     }
-    const QString canonical =
-        QDir::cleanPath(QDir::fromNativeSeparators(rootPath.trimmed())).toLower();
-    const QString hex = QString::fromLatin1(
-        QCryptographicHash::hash(canonical.toUtf8(), QCryptographicHash::Sha1).toHex());
-    return QDir(indexDirectory()).filePath(hex + QStringLiteral(".db"));
+    return QDir(indexDirectory()).filePath(databaseFileNameForRoot(rootPath));
 }
 
-void FileIndex::startOperation(bool rebuild)
+void FileIndex::startOperation(Operation operation, QStringList changedPaths)
 {
     if (m_rootPath.isEmpty() || m_databasePath.isEmpty())
     {
@@ -1424,7 +1857,8 @@ void FileIndex::startOperation(bool rebuild)
     auto state = std::make_shared<TaskState>();
     state->rootPath = m_rootPath;
     state->databasePath = m_databasePath;
-    state->rebuild = rebuild;
+    state->operation = operation;
+    state->changedPaths = std::move(changedPaths);
     state->generation = ++m_generation;
     m_task = state;
     m_future = QtConcurrent::run(QThreadPool::globalInstance(), [this, state] { runTask(state); });
@@ -1463,11 +1897,13 @@ void FileIndex::runTask(const std::shared_ptr<TaskState>& state)
     IndexWorkParams params;
     params.rootPath = state->rootPath;
     params.databasePath = state->databasePath;
-    params.rebuild = state->rebuild;
+    params.rebuild = state->operation == Operation::Rebuild;
+    params.pathsUpdate = state->operation == Operation::UpdatePaths;
+    params.changedPaths = state->changedPaths;
     params.cancelled = &state->cancelled;
 
     const IndexWorkResult result = runIndexWork(params);
-    const bool rebuild = state->rebuild;
+    const bool rebuild = state->operation == Operation::Rebuild;
     postToGui(state, [this, result, rebuild] {
         if (rebuild)
         {
@@ -1475,6 +1911,8 @@ void FileIndex::runTask(const std::shared_ptr<TaskState>& state)
         }
         else
         {
+            // Update and UpdatePaths share updateFinished(); for
+            // UpdatePaths the count is rows deleted + inserted.
             emit updateFinished(result.count, result.success);
         }
     });
@@ -1482,15 +1920,27 @@ void FileIndex::runTask(const std::shared_ptr<TaskState>& state)
 
 QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
 {
+    const std::expected<QList<IndexedMatch>, QString> checked = queryChecked(query);
+    return checked ? *checked : QList<IndexedMatch>{};
+}
+
+std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIndexQuery& query) const
+{
+    const auto fail = [this](const QString& error) {
+        setLastError(error);
+        return std::unexpected(error);
+    };
+
     if (m_databasePath.isEmpty())
     {
-        return {};
+        return fail(QStringLiteral("Index query failed: index is not open"));
     }
 
     SqlConnectionGuard connection(m_databasePath);
     if (!connection.open())
     {
-        return {};
+        return fail(sqlFailure(QStringLiteral("Cannot open index database %1").arg(m_databasePath),
+                               connection.database().lastError()));
     }
     QSqlDatabase& database = connection.database();
 
@@ -1617,7 +2067,7 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
     QSqlQuery sqlQuery(database);
     if (!sqlQuery.prepare(sql))
     {
-        return {};
+        return fail(sqlFailure(QStringLiteral("Index query prepare failed"), sqlQuery.lastError()));
     }
     for (qsizetype i = 0; i < parameters.size(); ++i)
     {
@@ -1625,7 +2075,7 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
     }
     if (!sqlQuery.exec())
     {
-        return {};
+        return fail(sqlFailure(QStringLiteral("Index query failed"), sqlQuery.lastError()));
     }
 
     QList<IndexedMatch> results;
@@ -1637,6 +2087,7 @@ QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
         match.modifiedTicks = sqlQuery.value(2).toLongLong();
         results.append(match);
     }
+    setLastError(QString());
     return results;
 }
 

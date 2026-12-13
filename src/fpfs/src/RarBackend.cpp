@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 
 #include <windows.h>
 
@@ -110,19 +111,133 @@ struct RarReadContext
     QByteArray data;
     QByteArray password; // UTF-8 bytes for the narrow callback
     std::wstring passwordWide;
+    QString archivePath;
+    QString volumeError;
+    int nextVolumeAttempt = 0;
+    // Streaming mode (readChunked): data goes through the range filter to
+    // the sink instead of accumulating; a sink/filter failure aborts the
+    // callback with return 0 and is reported via sinkError.
+    const ChunkSink* sink = nullptr;
+    ChunkRangeFilter* rangeFilter = nullptr;
+    const CancelToken* cancel = nullptr;
+    QString sinkError;
 };
+
+// Candidate path for the next RAR volume after `attempt` successful volume
+// changes (0 = the first continuation UnRAR asks for). Recognized schemes:
+// ".rar" -> ".r00", ".r01", ...; ".rNN" increments; ".partN.rar"
+// increments N; ".001" style increments the last number. Empty when the
+// name matches none of them.
+QString rarNextVolumeCandidate(const QString& archivePath, int attempt)
+{
+    const QFileInfo info(archivePath);
+    const QString fileName = info.fileName();
+    const QString directory = info.absolutePath();
+    const auto withName = [&directory](const QString& name) { return directory + u'/' + name; };
+    const auto digitsAtEnd = [&fileName](qsizetype count) {
+        if (fileName.size() <= count) {
+            return false;
+        }
+        for (qsizetype i = fileName.size() - count; i < fileName.size(); ++i) {
+            if (!fileName[i].isDigit()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (digitsAtEnd(3) && fileName.size() >= 4 && fileName[fileName.size() - 4] == u'.') {
+        const int number = fileName.right(3).toInt() + attempt + 1;
+        return withName(fileName.left(fileName.size() - 3) + QStringLiteral("%1").arg(number, 3, 10, QLatin1Char('0')));
+    }
+    if (digitsAtEnd(2) && fileName.size() >= 4 && fileName[fileName.size() - 4] == u'.' &&
+        (fileName[fileName.size() - 3] == u'r' || fileName[fileName.size() - 3] == u'R')) {
+        const int number = fileName.right(2).toInt() + attempt + 1;
+        return withName(fileName.left(fileName.size() - 2) + QStringLiteral("%1").arg(number, 2, 10, QLatin1Char('0')));
+    }
+    const qsizetype partMarker = fileName.lastIndexOf(QStringLiteral(".part"), Qt::CaseInsensitive);
+    if (partMarker >= 0) {
+        qsizetype digitEnd = partMarker + 5;
+        qsizetype digitStart = digitEnd;
+        while (digitEnd < fileName.size() && fileName[digitEnd].isDigit()) {
+            ++digitEnd;
+        }
+        if (digitEnd > digitStart && fileName.mid(digitEnd).compare(QStringLiteral(".rar"), Qt::CaseInsensitive) == 0) {
+            const int width = static_cast<int>(digitEnd - digitStart);
+            const int number = fileName.mid(digitStart, width).toInt() + attempt + 1;
+            return withName(fileName.left(digitStart) +
+                            QStringLiteral("%1").arg(number, width, 10, QLatin1Char('0')) + fileName.mid(digitEnd));
+        }
+    }
+    if (info.suffix().compare(QStringLiteral("rar"), Qt::CaseInsensitive) == 0) {
+        const QString stem = fileName.left(fileName.size() - 4);
+        return withName(stem + QStringLiteral(".r%1").arg(attempt, 2, 10, QLatin1Char('0')));
+    }
+    return {};
+}
 
 int WINAPI rarReadCallback(UINT message, LPARAM userData, LPARAM parameter1, LPARAM parameter2)
 {
     auto* context = reinterpret_cast<RarReadContext*>(userData);
     if (message == ucmProcessData) {
         if (context != nullptr) {
-            context->data.append(reinterpret_cast<const char*>(parameter1), static_cast<qsizetype>(parameter2));
+            if (context->sink != nullptr && context->rangeFilter != nullptr) {
+                const QByteArray chunk(reinterpret_cast<const char*>(parameter1),
+                                       static_cast<qsizetype>(parameter2));
+                const CancelToken cancel = context->cancel != nullptr ? *context->cancel : CancelToken{};
+                if (auto result = context->rangeFilter->push(chunk, *context->sink, cancel); !result) {
+                    context->sinkError = result.error();
+                    return 0; // abort UnRAR processing
+                }
+            } else {
+                context->data.append(reinterpret_cast<const char*>(parameter1), static_cast<qsizetype>(parameter2));
+            }
         }
         return 1;
     }
-    if (message == ucmChangeVolume || message == ucmChangeVolumeW) {
-        return -1;  // multi-volume archives are not supported
+    if (message == ucmChangeVolumeW) {
+        if (context == nullptr) {
+            return -1;
+        }
+        const QString candidate = rarNextVolumeCandidate(context->archivePath, context->nextVolumeAttempt);
+        auto* buffer = reinterpret_cast<wchar_t*>(parameter1);
+        const auto capacity = static_cast<std::size_t>(parameter2);
+        if (!candidate.isEmpty() && QFileInfo::exists(candidate) && buffer != nullptr && capacity > 0) {
+            const std::wstring wide = candidate.toStdWString();
+            const std::size_t count = capacity - 1 < wide.size() ? capacity - 1 : wide.size();
+            std::memcpy(buffer, wide.data(), count * sizeof(wchar_t));
+            buffer[count] = L'\0';
+            ++context->nextVolumeAttempt;
+            return 1;
+        }
+        context->volumeError =
+            candidate.isEmpty()
+                ? QStringLiteral("Multi-volume RAR: cannot determine next volume name for %1").arg(context->archivePath)
+                : QStringLiteral("Multi-volume RAR: missing next volume %1 (for %2)").arg(candidate, context->archivePath);
+        return -1;
+    }
+    if (message == ucmChangeVolume) {
+        if (context == nullptr) {
+            return -1;
+        }
+        const QString candidate = rarNextVolumeCandidate(context->archivePath, context->nextVolumeAttempt);
+        auto* buffer = reinterpret_cast<char*>(parameter1);
+        const auto capacity = static_cast<std::size_t>(parameter2);
+        if (!candidate.isEmpty() && QFileInfo::exists(candidate) && buffer != nullptr && capacity > 0) {
+            const QByteArray encoded = candidate.toUtf8();
+            const std::size_t count =
+                capacity - 1 < static_cast<std::size_t>(encoded.size())
+                    ? capacity - 1
+                    : static_cast<std::size_t>(encoded.size());
+            std::memcpy(buffer, encoded.constData(), count);
+            buffer[count] = '\0';
+            ++context->nextVolumeAttempt;
+            return 1;
+        }
+        context->volumeError =
+            candidate.isEmpty()
+                ? QStringLiteral("Multi-volume RAR: cannot determine next volume name for %1").arg(context->archivePath)
+                : QStringLiteral("Multi-volume RAR: missing next volume %1 (for %2)").arg(candidate, context->archivePath);
+        return -1;
     }
     if (message == ucmNeedPasswordW && context != nullptr && !context->passwordWide.empty()) {
         auto* buffer = reinterpret_cast<wchar_t*>(parameter1);
@@ -313,7 +428,8 @@ public:
     {
     }
 
-    std::expected<void, QString> init(std::vector<BackendEntry>& entries)
+    std::expected<void, QString> init(std::vector<BackendEntry>& entries,
+                                      std::vector<ArchiveWarning>* warnings = nullptr)
     {
         const std::expected<void, QString> loaded = m_api.load();
         if (!loaded) {
@@ -322,6 +438,7 @@ public:
         RarReadContext listContext;
         listContext.password = m_password.toUtf8();
         listContext.passwordWide = m_password.toStdWString();
+        listContext.archivePath = m_archivePath;
         unsigned int openResult = 0;
         RarArchiveHandle handle(m_api.closeArchive(),
                                 openRarHandle(m_api, m_archivePath, rarOmList, &rarReadCallback,
@@ -361,9 +478,14 @@ public:
                 item.entry.compressionMethod = QStringLiteral("rar-%1").arg(header.method, 0, 16);
                 item.location.entryIndex = index;
                 entries.push_back(std::move(item));
+            } else if (warnings != nullptr) {
+                warnings->push_back({rawName, QStringLiteral("Unsafe or empty RAR entry name skipped")});
             }
             const int skipped = m_api.processFile()(handle.get(), rarSkip, emptyPath, nullptr);
             if (skipped != rarSuccess) {
+                if (!listContext.volumeError.isEmpty()) {
+                    return std::unexpected(listContext.volumeError);
+                }
                 return std::unexpected(
                     QStringLiteral("Cannot read RAR archive %1: %2").arg(m_archivePath, rarErrorText(skipped)));
             }
@@ -377,6 +499,7 @@ public:
         RarReadContext context;
         context.password = m_password.toUtf8();
         context.passwordWide = m_password.toStdWString();
+        context.archivePath = m_archivePath;
         unsigned int openResult = 0;
         RarArchiveHandle handle(m_api.closeArchive(),
                                 openRarHandle(m_api, m_archivePath, rarOmExtract, &rarReadCallback,
@@ -402,6 +525,9 @@ public:
             if (index == location.entryIndex) {
                 const int processed = m_api.processFile()(handle.get(), rarTest, emptyPath, nullptr);
                 if (processed != rarSuccess) {
+                    if (!context.volumeError.isEmpty()) {
+                        return std::unexpected(context.volumeError);
+                    }
                     return std::unexpected(
                         QStringLiteral("Cannot extract RAR entry: %1").arg(rarErrorText(processed)));
                 }
@@ -409,6 +535,85 @@ public:
             }
             const int skipped = m_api.processFile()(handle.get(), rarSkip, emptyPath, nullptr);
             if (skipped != rarSuccess) {
+                if (!context.volumeError.isEmpty()) {
+                    return std::unexpected(context.volumeError);
+                }
+                return std::unexpected(
+                    QStringLiteral("Cannot read RAR archive %1: %2").arg(m_archivePath, rarErrorText(skipped)));
+            }
+            ++index;
+        }
+    }
+
+    // Streaming read: UnRAR's ProcessData callback forwards each chunk
+    // through the range filter to the sink as it is decompressed, so the
+    // entry is never accumulated whole. UnRAR still scans from the start
+    // (its API is sequential); aborting via sink/cancel returns 0 from the
+    // callback, which UnRAR reports as a processing failure — translated
+    // back to the sink's own error here.
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t /*chunkSize*/, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (!sink) {
+            return std::unexpected(QStringLiteral("Chunk sink is required"));
+        }
+        RarReadContext context;
+        context.password = m_password.toUtf8();
+        context.passwordWide = m_password.toStdWString();
+        context.archivePath = m_archivePath;
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        context.sink = &sink;
+        context.rangeFilter = &filter;
+        context.cancel = &cancel;
+        unsigned int openResult = 0;
+        RarArchiveHandle handle(m_api.closeArchive(),
+                                openRarHandle(m_api, m_archivePath, rarOmExtract, &rarReadCallback,
+                                              reinterpret_cast<LPARAM>(&context), openResult));
+        if (handle.get() == nullptr) {
+            return std::unexpected(
+                QStringLiteral("Cannot open RAR archive %1: %2").arg(m_archivePath, rarErrorText(static_cast<int>(openResult))));
+        }
+        std::uint32_t index = 0;
+        char emptyPath[] = "";
+        for (;;) {
+            if (cancel.isCancelled()) {
+                return std::unexpected(QStringLiteral("Reading cancelled"));
+            }
+            RarHeaderDataEx header{};
+            const int result = m_api.readHeaderEx()(handle.get(), &header);
+            if (result != rarSuccess) {
+                if (!context.volumeError.isEmpty()) {
+                    return std::unexpected(context.volumeError);
+                }
+                return std::unexpected(
+                    QStringLiteral("Cannot read RAR archive %1: %2").arg(m_archivePath, rarErrorText(result)));
+            }
+            if ((header.flags & rarHeaderFlagEncrypted) != 0 && index == location.entryIndex &&
+                m_password.isEmpty()) {
+                return std::unexpected(QStringLiteral("RAR entry is password protected: %1").arg(m_archivePath));
+            }
+            if (index == location.entryIndex) {
+                const int processed = m_api.processFile()(handle.get(), rarTest, emptyPath, nullptr);
+                if (!context.sinkError.isEmpty()) {
+                    return std::unexpected(context.sinkError);
+                }
+                if (processed != rarSuccess) {
+                    if (!context.volumeError.isEmpty()) {
+                        return std::unexpected(context.volumeError);
+                    }
+                    return std::unexpected(
+                        QStringLiteral("Cannot extract RAR entry: %1").arg(rarErrorText(processed)));
+                }
+                return {};
+            }
+            const int skipped = m_api.processFile()(handle.get(), rarSkip, emptyPath, nullptr);
+            if (skipped != rarSuccess) {
+                if (!context.volumeError.isEmpty()) {
+                    return std::unexpected(context.volumeError);
+                }
                 return std::unexpected(
                     QStringLiteral("Cannot read RAR archive %1: %2").arg(m_archivePath, rarErrorText(skipped)));
             }
@@ -428,7 +633,7 @@ std::expected<OpenedArchive, QString> openRarArchive(const QString& archivePath,
 {
     auto backend = std::make_unique<RarBackend>(archivePath, password);
     OpenedArchive opened;
-    const std::expected<void, QString> result = backend->init(opened.entries);
+    const std::expected<void, QString> result = backend->init(opened.entries, &opened.warnings);
     if (!result) {
         return std::unexpected(result.error());
     }

@@ -28,6 +28,45 @@ bool isSecureScheme(const QUrl& url)
            scheme == QStringLiteral("wss");
 }
 
+// Basic credentials may ride over TLS or to a loopback host only; plain
+// HTTP to a remote host has never protected them (see WebDavProvider.h).
+bool isLocalHostName(const QString& host)
+{
+    const QString lowered = host.toLower();
+    return lowered == QStringLiteral("localhost") || lowered == QStringLiteral("127.0.0.1") ||
+           lowered == QStringLiteral("::1") || lowered == QStringLiteral("[::1]");
+}
+
+// Reads a response header as text; nullopt on absence or transport error.
+std::optional<QString> queryHeaderText(HINTERNET request, DWORD infoLevel)
+{
+    std::vector<wchar_t> buffer(1024, L'\0');
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        DWORD size = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+        if (WinHttpQueryHeaders(request, infoLevel, WINHTTP_HEADER_NAME_BY_INDEX, buffer.data(), &size,
+                                WINHTTP_NO_HEADER_INDEX))
+        {
+            return QString::fromWCharArray(buffer.data());
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0 || size > 64 * 1024)
+        {
+            return std::nullopt;
+        }
+        buffer.assign(size / sizeof(wchar_t) + 1, L'\0');
+    }
+    return std::nullopt;
+}
+
+QString bracketedHost(const QString& host)
+{
+    if (host.contains(u':') && !host.startsWith(u'['))
+    {
+        return u'[' + host + u']'; // IPv6 literal
+    }
+    return host;
+}
+
 int defaultPort(bool secure)
 {
     return secure ? 443 : 80;
@@ -84,9 +123,8 @@ WebDavProvider::WebDavProvider(const QUrl& authorityUrl, const VfsCredentials& c
     m_authorityUrl = authorityUrl;
     if (!credentials.username.isEmpty())
     {
-        // Basic auth is set manually on every request. This works over both
-        // http and https, but only a TLS endpoint actually protects the
-        // credentials on the wire.
+        // The Basic token is precomputed here but only sent by
+        // performRequest over TLS or to localhost (see isLocalHostName).
         const QByteArray token = (credentials.username + u':' + credentials.password).toUtf8().toBase64();
         m_authorizationHeader = QStringLiteral("Authorization: Basic ") + QString::fromUtf8(token);
     }
@@ -95,6 +133,13 @@ WebDavProvider::WebDavProvider(const QUrl& authorityUrl, const VfsCredentials& c
     if (m_session == nullptr)
     {
         m_sessionError = GetLastError();
+    }
+    else
+    {
+        // Bounded resolve/connect/send/receive so a stalled server cannot
+        // wedge a worker thread. Receive timeout applies per read, so
+        // long downloads with steady progress are unaffected.
+        WinHttpSetTimeouts(static_cast<HINTERNET>(m_session), 10000, 10000, 30000, 30000);
     }
 }
 
@@ -174,125 +219,201 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
         return std::unexpected(transportError(method, plainPath, m_sessionError));
     }
 
-    const bool secure = isSecureScheme(m_authorityUrl);
-    const QString host = m_authorityUrl.host();
-    const int port = m_authorityUrl.port(defaultPort(secure));
-    const std::wstring hostWide = host.toStdWString();
+    // Redirects are followed manually for GET/PROPFIND only: WinHTTP's
+    // automatic policy does not replay PROPFIND, and manual handling lets
+    // us keep the Authorization header on the original origin while never
+    // leaking it to a different host or an https->http downgrade.
+    const bool manualRedirects =
+        method == QStringLiteral("GET") || method == QStringLiteral("PROPFIND");
+    constexpr int maxRedirects = 5;
 
-    InternetHandle connect(WinHttpConnect(static_cast<HINTERNET>(m_session), hostWide.c_str(),
-                                          static_cast<INTERNET_PORT>(port), 0));
-    if (connect == nullptr)
-    {
-        const DWORD code = GetLastError();
-        return std::unexpected(transportError(method, plainPath, code));
-    }
+    bool currentSecure = isSecureScheme(m_authorityUrl);
+    QString currentHost = m_authorityUrl.host();
+    int currentPort = m_authorityUrl.port(defaultPort(currentSecure));
+    QString currentTarget = encodedPath(plainPath); // path plus optional "?query"
 
-    const std::wstring methodWide = method.toStdWString();
-    const std::wstring pathWide = encodedPath(plainPath).toStdWString();
-    // Redirects keep WinHTTP's default policy (followed for GET/HEAD).
-    InternetHandle request(WinHttpOpenRequest(connect.get(), methodWide.c_str(), pathWide.c_str(), nullptr,
-                                              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                              secure ? WINHTTP_FLAG_SECURE : 0));
-    if (request == nullptr)
-    {
-        const DWORD code = GetLastError();
-        return std::unexpected(transportError(method, plainPath, code));
-    }
+    const bool originSecure = currentSecure;
+    const QString originHost = currentHost;
+    const int originPort = currentPort;
+    const auto sameOrigin = [&](bool secure, const QString& host, int port) {
+        return secure == originSecure && host.compare(originHost, Qt::CaseInsensitive) == 0 && port == originPort;
+    };
+    const auto authAllowed = [&](bool secure, const QString& host, int port) {
+        return sameOrigin(secure, host, port) && (secure || isLocalHostName(host));
+    };
 
-    QStringList headers = extraHeaders;
-    if (!m_authorizationHeader.isEmpty())
+    for (int hop = 0;; ++hop)
     {
-        headers.push_back(m_authorizationHeader);
-    }
-    const bool hasContentLength =
-        std::any_of(headers.cbegin(), headers.cend(),
-                    [](const QString& header) { return header.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive); });
-    if (!hasContentLength && (!requestBody.isEmpty() || method == QStringLiteral("PUT")))
-    {
-        headers.push_back(QStringLiteral("Content-Length: %1").arg(requestBody.size()));
-    }
-    QString headersText;
-    for (const QString& header : headers)
-    {
-        headersText += header + QStringLiteral("\r\n");
-    }
-    const std::wstring headersWide = headersText.toStdWString();
-
-    if (!WinHttpSendRequest(request.get(), headersWide.empty() ? nullptr : headersWide.c_str(),
-                            headersWide.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0,
-                            static_cast<DWORD>(requestBody.size()), 0))
-    {
-        const DWORD code = GetLastError();
-        return std::unexpected(transportError(method, plainPath, code));
-    }
-
-    qsizetype offset = 0;
-    while (offset < requestBody.size())
-    {
-        const DWORD toWrite = static_cast<DWORD>(
-            std::min<qsizetype>(requestBody.size() - offset, static_cast<qsizetype>(kChunkBytes)));
-        DWORD written = 0;
-        if (!WinHttpWriteData(request.get(), requestBody.constData() + offset, toWrite, &written))
+        const std::wstring hostWide = currentHost.toStdWString();
+        InternetHandle connect(WinHttpConnect(static_cast<HINTERNET>(m_session), hostWide.c_str(),
+                                              static_cast<INTERNET_PORT>(currentPort), 0));
+        if (connect == nullptr)
         {
             const DWORD code = GetLastError();
             return std::unexpected(transportError(method, plainPath, code));
         }
-        if (written == 0)
-        {
-            return std::unexpected(transportError(method, plainPath, ERROR_WRITE_FAULT));
-        }
-        offset += static_cast<qsizetype>(written);
-    }
 
-    if (!WinHttpReceiveResponse(request.get(), nullptr))
-    {
-        const DWORD code = GetLastError();
-        return std::unexpected(transportError(method, plainPath, code));
-    }
-
-    DWORD status = 0;
-    DWORD statusSize = sizeof(status);
-    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX))
-    {
-        const DWORD code = GetLastError();
-        return std::unexpected(transportError(method, plainPath, code));
-    }
-    if (status >= 400)
-    {
-        return std::unexpected(
-            QStringLiteral("WebDAV HTTP %1 for %2 %3").arg(status).arg(method, plainPath));
-    }
-
-    QByteArray response;
-    std::array<char, kChunkBytes> buffer{};
-    while (true)
-    {
-        DWORD available = static_cast<DWORD>(buffer.size());
-        if (!WinHttpReadData(request.get(), buffer.data(), available, &available))
+        const std::wstring methodWide = method.toStdWString();
+        const std::wstring pathWide = currentTarget.toStdWString();
+        InternetHandle request(WinHttpOpenRequest(connect.get(), methodWide.c_str(), pathWide.c_str(), nullptr,
+                                                  WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                  currentSecure ? WINHTTP_FLAG_SECURE : 0));
+        if (request == nullptr)
         {
             const DWORD code = GetLastError();
             return std::unexpected(transportError(method, plainPath, code));
         }
-        if (available == 0)
+
+        if (manualRedirects)
         {
-            break;
-        }
-        if (maxResponseBytes.has_value() &&
-            static_cast<std::uint64_t>(response.size()) + available > *maxResponseBytes)
-        {
-            if (overflowIsError)
+            // Fail closed: without the NEVER policy WinHTTP could follow a
+            // GET redirect itself and replay our Authorization header to a
+            // foreign origin before we ever saw the 3xx.
+            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)))
             {
-                return std::unexpected(QStringLiteral("WebDAV response for %1 %2 exceeds %3 bytes")
-                                           .arg(method, plainPath, QString::number(*maxResponseBytes)));
+                const DWORD code = GetLastError();
+                return std::unexpected(transportError(method, plainPath, code));
             }
-            const std::uint64_t room = *maxResponseBytes - static_cast<std::uint64_t>(response.size());
-            response.append(buffer.data(), static_cast<qsizetype>(std::min<std::uint64_t>(available, room)));
-            break;
         }
-        response.append(buffer.data(), static_cast<qsizetype>(available));
+
+        QStringList headers = extraHeaders;
+        if (!m_authorizationHeader.isEmpty() && authAllowed(currentSecure, currentHost, currentPort))
+        {
+            headers.push_back(m_authorizationHeader);
+        }
+        const bool hasContentLength =
+            std::any_of(headers.cbegin(), headers.cend(),
+                        [](const QString& header) { return header.startsWith(QStringLiteral("Content-Length:"), Qt::CaseInsensitive); });
+        if (!hasContentLength && (!requestBody.isEmpty() || method == QStringLiteral("PUT")))
+        {
+            headers.push_back(QStringLiteral("Content-Length: %1").arg(requestBody.size()));
+        }
+        QString headersText;
+        for (const QString& header : headers)
+        {
+            headersText += header + QStringLiteral("\r\n");
+        }
+        const std::wstring headersWide = headersText.toStdWString();
+
+        if (!WinHttpSendRequest(request.get(), headersWide.empty() ? nullptr : headersWide.c_str(),
+                                headersWide.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0,
+                                static_cast<DWORD>(requestBody.size()), 0))
+        {
+            const DWORD code = GetLastError();
+            return std::unexpected(transportError(method, plainPath, code));
+        }
+
+        qsizetype offset = 0;
+        while (offset < requestBody.size())
+        {
+            const DWORD toWrite = static_cast<DWORD>(
+                std::min<qsizetype>(requestBody.size() - offset, static_cast<qsizetype>(kChunkBytes)));
+            DWORD written = 0;
+            if (!WinHttpWriteData(request.get(), requestBody.constData() + offset, toWrite, &written))
+            {
+                const DWORD code = GetLastError();
+                return std::unexpected(transportError(method, plainPath, code));
+            }
+            if (written == 0)
+            {
+                return std::unexpected(transportError(method, plainPath, ERROR_WRITE_FAULT));
+            }
+            offset += static_cast<qsizetype>(written);
+        }
+
+        if (!WinHttpReceiveResponse(request.get(), nullptr))
+        {
+            const DWORD code = GetLastError();
+            return std::unexpected(transportError(method, plainPath, code));
+        }
+
+        DWORD status = 0;
+        DWORD statusSize = sizeof(status);
+        if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX))
+        {
+            const DWORD code = GetLastError();
+            return std::unexpected(transportError(method, plainPath, code));
+        }
+
+        if (manualRedirects && (status == 301 || status == 307 || status == 308))
+        {
+            if (hop >= maxRedirects)
+            {
+                return std::unexpected(
+                    QStringLiteral("WebDAV too many redirects for %1 %2").arg(method, plainPath));
+            }
+            const std::optional<QString> location =
+                queryHeaderText(request.get(), WINHTTP_QUERY_LOCATION);
+            if (!location || location->trimmed().isEmpty())
+            {
+                return std::unexpected(
+                    QStringLiteral("WebDAV HTTP %1 without Location for %2 %3").arg(status).arg(method, plainPath));
+            }
+            const QString base = QStringLiteral("%1://%2%3%4")
+                                     .arg(currentSecure ? QStringLiteral("https") : QStringLiteral("http"),
+                                          bracketedHost(currentHost),
+                                          currentPort != defaultPort(currentSecure)
+                                              ? QStringLiteral(":%1").arg(currentPort)
+                                              : QString{},
+                                          currentTarget);
+            const QUrl next = QUrl(base).resolved(QUrl(location->trimmed()));
+            const QString nextScheme = next.scheme().toLower();
+            if ((nextScheme != QStringLiteral("http") && nextScheme != QStringLiteral("https"))
+                || next.host().isEmpty())
+            {
+                return std::unexpected(
+                    QStringLiteral("WebDAV redirect to unsupported URL for %1 %2").arg(method, plainPath));
+            }
+            currentSecure = nextScheme == QStringLiteral("https");
+            currentHost = next.host();
+            currentPort = next.port(defaultPort(currentSecure));
+            currentTarget = next.path(QUrl::FullyEncoded)
+                + (next.query(QUrl::FullyEncoded).isEmpty()
+                       ? QString{}
+                       : u'?' + next.query(QUrl::FullyEncoded));
+            continue; // re-issue method+body; auth re-evaluated per hop
+        }
+
+        if (status >= 300)
+        {
+            // Includes HTTP errors and any redirect not handled above
+            // (302/303, or redirects on methods we do not replay).
+            return std::unexpected(
+                QStringLiteral("WebDAV HTTP %1 for %2 %3").arg(status).arg(method, plainPath));
+        }
+
+        QByteArray response;
+        std::array<char, kChunkBytes> buffer{};
+        while (true)
+        {
+            DWORD available = static_cast<DWORD>(buffer.size());
+            if (!WinHttpReadData(request.get(), buffer.data(), available, &available))
+            {
+                const DWORD code = GetLastError();
+                return std::unexpected(transportError(method, plainPath, code));
+            }
+            if (available == 0)
+            {
+                break;
+            }
+            if (maxResponseBytes.has_value() &&
+                static_cast<std::uint64_t>(response.size()) + available > *maxResponseBytes)
+            {
+                if (overflowIsError)
+                {
+                    return std::unexpected(QStringLiteral("WebDAV response for %1 %2 exceeds %3 bytes")
+                                               .arg(method, plainPath, QString::number(*maxResponseBytes)));
+                }
+                const std::uint64_t room = *maxResponseBytes - static_cast<std::uint64_t>(response.size());
+                response.append(buffer.data(), static_cast<qsizetype>(std::min<std::uint64_t>(available, room)));
+                break;
+            }
+            response.append(buffer.data(), static_cast<qsizetype>(available));
+        }
+        return response;
     }
-    return response;
 }
 
 std::expected<std::vector<VfsEntryInfo>, QString> WebDavProvider::listDirectory(const QString& path)
@@ -395,6 +516,7 @@ std::expected<std::vector<VfsEntryInfo>, QString> WebDavProvider::listDirectory(
                 continue;
             }
             current.name = leaf;
+            current.kind = current.isDirectory ? VfsEntryKind::Directory : VfsEntryKind::RegularFile;
             current.attributes = current.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : 0;
             entries.push_back(current);
         }
@@ -409,15 +531,14 @@ std::expected<std::vector<VfsEntryInfo>, QString> WebDavProvider::listDirectory(
 
 std::expected<QByteArray, QString> WebDavProvider::readFile(const QString& path, std::uint64_t maxBytes)
 {
-    // maxBytes == 0 means unlimited, but the total read is hard-capped at
-    // 512 MB and any body beyond the cap is an error. A positive maxBytes
-    // at or below the cap simply truncates the result.
+    // Unified VfsProvider contract (see VfsProvider.h): maxBytes is a hard
+    // cap and exceeding it is an error, never a silent truncation. With
+    // maxBytes == 0 the provider's own 512 MiB cap applies instead.
     std::optional<std::uint64_t> limit;
-    bool overflowIsError = false;
+    const bool overflowIsError = true;
     if (maxBytes == 0 || maxBytes > kMaxReadBytes)
     {
         limit = kMaxReadBytes;
-        overflowIsError = true;
     }
     else
     {

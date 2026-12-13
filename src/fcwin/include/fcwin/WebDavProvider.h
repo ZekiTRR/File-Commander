@@ -16,6 +16,14 @@ namespace fc::win {
 // provider-relative paths passed to the methods, as in VfsProvider.
 // Synchronous: like VfsProvider, each instance is used from one worker
 // thread at a time (the WinHTTP session handle is per instance).
+//
+// Basic credentials are sent only over TLS or to localhost; on plain
+// HTTP to a remote host requests go out unauthenticated. Redirects
+// 301/307/308 for GET and PROPFIND are followed manually (WinHTTP's
+// automatic policy never replays PROPFIND): the method and body are
+// re-sent, the Authorization header is kept only when the target stays
+// on the original origin (scheme/host/port), and at most 5 hops are
+// followed. Session resolve/connect/send/receive timeouts are bounded.
 class WebDavProvider final : public VfsProvider
 {
 public:

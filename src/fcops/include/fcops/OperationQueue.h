@@ -99,6 +99,9 @@ private:
     std::atomic<qint64> m_nextSequence{1};
     mutable std::mutex m_snapshotMutex;
     mutable std::atomic<bool> m_savingSnapshot{false};
+    // Last throttled snapshot save triggered by a completed tree element
+    // (epoch ms); see the elementCompleted connection in enqueueInternal.
+    mutable std::atomic<qint64> m_lastElementSnapshotMs{0};
     mutable std::mutex m_overrideMutex;
     QString m_snapshotPathOverride;
     bool m_snapshotPathOverrideSet = false;

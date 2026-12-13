@@ -253,6 +253,37 @@ public:
         return m_payload;
     }
 
+    // The payload is already inflated at open time (single-stream format);
+    // streaming still avoids a second whole-entry copy in read().
+    std::expected<void, QString> readChunked(const EntryLocation& location, std::uint64_t offset,
+                                             std::int64_t length, std::size_t chunkSize, const ChunkSink& sink,
+                                             const CancelToken& cancel) const override
+    {
+        if (location.dataOffset != 0 || location.size != static_cast<std::uint64_t>(m_payload.size())) {
+            return std::unexpected(QStringLiteral("Invalid GZIP entry location"));
+        }
+        if (offset > static_cast<std::uint64_t>(m_payload.size())) {
+            return std::unexpected(QStringLiteral("Range offset %1 is past the end of the GZIP entry").arg(offset));
+        }
+        ChunkRangeFilter filter;
+        filter.offset = offset;
+        filter.length = length;
+        const std::size_t step = sanitizeChunkSize(chunkSize);
+        for (std::size_t pos = 0; pos < static_cast<std::size_t>(m_payload.size()); pos += step) {
+            if (filter.satisfied()) {
+                break;
+            }
+            const std::size_t end = std::min<std::size_t>(static_cast<std::size_t>(m_payload.size()), pos + step);
+            if (auto result = filter.push(m_payload.mid(static_cast<qsizetype>(pos),
+                                                        static_cast<qsizetype>(end - pos)),
+                                          sink, cancel);
+                !result) {
+                return result;
+            }
+        }
+        return {};
+    }
+
 private:
     QByteArray m_payload;
 };

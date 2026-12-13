@@ -11,6 +11,17 @@
 
 namespace fc::win {
 
+// Kind of a listed entry, as reported by the provider. `Unknown` keeps
+// the pre-kind behaviour: callers fall back to isDirectory/attributes.
+enum class VfsEntryKind : std::uint8_t
+{
+    Unknown = 0,
+    RegularFile,
+    Directory,
+    SymbolicLink, // the entry itself is a symlink/junction/reparse point
+    Other,        // device, socket, FIFO, ... (not a file or directory)
+};
+
 struct VfsEntryInfo
 {
     QString name; // leaf name
@@ -18,6 +29,16 @@ struct VfsEntryInfo
     std::uint64_t size = 0;
     std::int64_t modifiedTicks = 0; // FILETIME ticks when available, else 0
     std::uint32_t attributes = 0; // FILE_ATTRIBUTE_* bits when known
+    VfsEntryKind kind = VfsEntryKind::Unknown;
+    // True when the entry itself is a link (symlink/junction/reparse point),
+    // as opposed to a regular file/directory the link may point at.
+    // Providers set this consistently with kind == SymbolicLink and with
+    // FILE_ATTRIBUTE_REPARSE_POINT in attributes when they know.
+    bool isLink = false;
+    // Link target text when the provider reports it (e.g. FTP LIST " -> ",
+    // SFTP readlink); empty when unknown or not a link. Never resolved
+    // against the provider by the framework.
+    QString linkTarget;
 };
 
 struct VfsCredentials
@@ -31,6 +52,19 @@ struct VfsCredentials
 // authority/base part of the URL is bound when the provider is created).
 // Implementations are used from one worker thread at a time by the panel's
 // load/transfer workers.
+//
+// readFile(maxBytes) semantics, uniform across providers:
+//   * maxBytes == 0: no caller limit; the whole file is returned, subject
+//     only to the provider's documented safety cap (512 MiB for the FTP,
+//     SFTP, WebDAV and MTP providers; the registry provider is bounded by
+//     the value size itself). Exceeding the cap is an error, never a
+//     silent truncation.
+//   * maxBytes > 0: hard cap. A file larger than maxBytes is an ERROR
+//     ("exceeds ... byte read limit" style message), never a silent
+//     truncation, so whole-file copy callers cannot corrupt data by
+//     passing a cap. Callers that want a prefix must use readRange().
+// readRange()/forEachChunk() below are the streaming-friendly reads: they
+// return at most the requested slice and are short only at EOF.
 class VfsProvider
 {
 public:
@@ -40,9 +74,26 @@ public:
 
     [[nodiscard]] virtual std::expected<std::vector<VfsEntryInfo>, QString>
     listDirectory(const QString& path) = 0;
-    // maxBytes == 0 means unlimited (bounded by the provider itself).
+    // See the class comment for the unified maxBytes contract.
     [[nodiscard]] virtual std::expected<QByteArray, QString> readFile(const QString& path,
                                                                       std::uint64_t maxBytes = 0) = 0;
+    // Reads up to `length` bytes starting at `offset` (0-based). Fewer
+    // bytes are returned only at EOF; offset at/past EOF and length == 0
+    // both yield an empty success (length == 0 does not touch the
+    // provider). The default implementation loads the whole file through
+    // readFile(path, 0) and slices it, so it inherits that call's safety
+    // cap; providers with a seekable backend may override it.
+    [[nodiscard]] virtual std::expected<QByteArray, QString> readRange(const QString& path,
+                                                                       std::uint64_t offset, std::uint64_t length);
+    // Streaming helper for copy loops: repeatedly readRange()s `chunkSize`
+    // bytes from `offset` and hands each non-empty chunk to `sink`.
+    // Stops with success at EOF (a short or empty chunk) or when sink
+    // returns false (early stop is not an error). chunkSize == 0 is
+    // treated as 64 KiB. The default implementation is built on
+    // readRange(), so provider overrides are picked up automatically.
+    [[nodiscard]] std::expected<void, QString> forEachChunk(
+        const QString& path, std::uint64_t offset, std::uint64_t chunkSize,
+        const std::function<bool(const QByteArray&)>& sink);
     [[nodiscard]] virtual std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) = 0;
     [[nodiscard]] virtual std::expected<void, QString> makeDirectory(const QString& path) = 0;
     [[nodiscard]] virtual std::expected<void, QString> removePath(const QString& path, bool recursive) = 0;
@@ -52,8 +103,8 @@ protected:
     VfsProvider() = default;
 };
 
-// Schemes handled by openVfsProvider: webdav://, ftp://, sftp://, mtp://,
-// registry://. Returns false for local paths and archive:// paths.
+// Schemes handled by openVfsProvider: webdav://, ftp://, ftps://, sftp://,
+// mtp://, registry://. Returns false for local paths and archive:// paths.
 [[nodiscard]] bool isVfsPath(const QString& path);
 [[nodiscard]] QString vfsSchemeOf(const QString& path); // lowercased scheme without "://", empty when not VFS
 

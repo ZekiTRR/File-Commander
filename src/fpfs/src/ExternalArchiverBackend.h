@@ -58,9 +58,10 @@ namespace fc::detail {
 //
 // Extraction: the extract command (%A and %F substituted) must write the
 // entry's raw bytes to stdout; stderr/exit code signal failure. stdout is
-// captured fully in memory: ArchiveProvider::readFile caps by the listed
-// entry size before calling the backend, while extract() goes through
-// readFile(-1), so extraction of a large entry through this backend loads
+// captured fully in memory (this backend does not override the chunked
+// reader, so streamFile()/extract() also go through the whole-entry read):
+// ArchiveProvider::readFile caps by the listed entry size before calling
+// the backend, while extraction of a large entry through this backend loads
 // the whole entry into memory.
 //
 // Creation: when the archive path's suffix is not built-in and matches a

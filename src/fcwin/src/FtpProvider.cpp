@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <string>
@@ -314,6 +315,9 @@ entriesFromFindHandle(HINTERNET findHandle, const WIN32_FIND_DATAW& first, const
             (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | static_cast<std::uint64_t>(data.nFileSizeLow);
         entry.modifiedTicks = fileTimeToTicks(data.ftLastWriteTime);
         entry.attributes = data.dwFileAttributes;
+        entry.isLink = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        entry.kind = entry.isLink ? VfsEntryKind::SymbolicLink
+                                  : (entry.isDirectory ? VfsEntryKind::Directory : VfsEntryKind::RegularFile);
         entries.push_back(std::move(entry));
     } while (InternetFindNextFileW(guard.get(), &data) != FALSE);
 
@@ -488,12 +492,15 @@ std::optional<VfsEntryInfo> parseUnixListingLine(const QString& line)
         {
             continue;
         }
+        QString linkTarget;
         if (type == u'l')
         {
-            // Symlink: "name -> target" -- keep only the link name.
+            // Symlink: "name -> target" -- keep only the link name in
+            // `name` and report the target separately.
             const qsizetype arrow = name.indexOf(QStringLiteral(" -> "));
             if (arrow >= 0)
             {
+                linkTarget = name.mid(arrow + 4).trimmed();
                 name = name.left(arrow);
             }
         }
@@ -515,9 +522,13 @@ std::optional<VfsEntryInfo> parseUnixListingLine(const QString& line)
             }
             year = currentLocalYear();
             modifiedTicks = ticksFromDateTime(year, month, day, hour, minute, second);
-            SYSTEMTIME nowUtc{};
-            GetSystemTime(&nowUtc);
-            const std::int64_t nowTicks = ticksFromSystemTime(nowUtc);
+            // Compare in the same (local wall-clock) frame ticksFromDateTime
+            // produced: GetLocalTime fields fed through the same conversion,
+            // not UTC - mixing frames misjudged "future" dates near New Year
+            // and in large-offset time zones.
+            SYSTEMTIME nowLocal{};
+            GetLocalTime(&nowLocal);
+            const std::int64_t nowTicks = ticksFromSystemTime(nowLocal);
             if (modifiedTicks > 0 && nowTicks > 0 && modifiedTicks > nowTicks)
             {
                 // A "future" date with this year's number is really from
@@ -539,16 +550,26 @@ std::optional<VfsEntryInfo> parseUnixListingLine(const QString& line)
         entry.isDirectory = type == u'd';
         entry.size = size;
         entry.modifiedTicks = modifiedTicks;
+        entry.isLink = type == u'l';
+        entry.linkTarget = linkTarget;
         if (entry.isDirectory)
         {
+            entry.kind = VfsEntryKind::Directory;
             entry.attributes = FILE_ATTRIBUTE_DIRECTORY;
         }
         else if (type == u'l')
         {
+            entry.kind = VfsEntryKind::SymbolicLink;
             entry.attributes = FILE_ATTRIBUTE_REPARSE_POINT;
+        }
+        else if (type == u'-')
+        {
+            entry.kind = VfsEntryKind::RegularFile;
+            entry.attributes = FILE_ATTRIBUTE_ARCHIVE;
         }
         else
         {
+            entry.kind = VfsEntryKind::Other;
             entry.attributes = FILE_ATTRIBUTE_ARCHIVE;
         }
         return entry;
@@ -670,6 +691,7 @@ std::optional<VfsEntryInfo> parseDosListingLine(const QString& line)
     {
         entry.isDirectory = true;
         entry.size = 0;
+        entry.kind = VfsEntryKind::Directory;
         entry.attributes = FILE_ATTRIBUTE_DIRECTORY;
     }
     else
@@ -681,6 +703,7 @@ std::optional<VfsEntryInfo> parseDosListingLine(const QString& line)
         }
         entry.isDirectory = false;
         entry.size = size;
+        entry.kind = VfsEntryKind::RegularFile;
         entry.attributes = FILE_ATTRIBUTE_ARCHIVE;
     }
     entry.modifiedTicks = ticksFromDateTime(year, month, day, hour, minute, second);
@@ -797,7 +820,8 @@ FtpProvider::~FtpProvider()
 void FtpProvider::openConnection(const QUrl& authorityUrl, const VfsCredentials& credentials)
 {
     m_host = authorityUrl.host();
-    m_port = authorityUrl.port(21);
+    m_useTls = authorityUrl.scheme().compare(QStringLiteral("ftps"), Qt::CaseInsensitive) == 0;
+    m_port = authorityUrl.port(m_useTls ? 990 : 21);
     if (m_port < 1 || m_port > 65535)
     {
         m_connectionError =
@@ -824,18 +848,30 @@ void FtpProvider::openConnection(const QUrl& authorityUrl, const VfsCredentials&
         return;
     }
 
+    // Bound connect/send/receive so a stalled server cannot wedge a worker
+    // thread forever. Connect timeout must be set before InternetConnect;
+    // the values are applied again on the connect handle below.
+    DWORD timeoutMs = 30000;
+    for (const DWORD option : {INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT,
+                               INTERNET_OPTION_RECEIVE_TIMEOUT})
+    {
+        InternetSetOptionW(sessionGuard.get(), option, &timeoutMs, sizeof(timeoutMs));
+    }
+
     const std::wstring hostWide = m_host.toStdWString();
     const std::wstring userWide = m_username.toStdWString();
     const std::wstring passwordWide = m_password.toStdWString();
+    // ftps:// negotiates TLS via INTERNET_FLAG_SECURE (no IGNORE_* security
+    // flags anywhere: WinINet verifies the certificate by default, and a
+    // bad certificate fails here with no plaintext fallback).
+    const DWORD connectFlags = m_useTls ? INTERNET_FLAG_SECURE : 0;
     const HINTERNET connectHandle = InternetConnectW(sessionGuard.get(),
                                                      hostWide.c_str(),
                                                      static_cast<INTERNET_PORT>(m_port),
                                                      m_username.isEmpty() ? nullptr : userWide.c_str(),
                                                      m_password.isEmpty() ? nullptr : passwordWide.c_str(),
                                                      INTERNET_SERVICE_FTP,
-                                                     // 0: keep-alive is the default and passive
-                                                     // mode is requested per file (FtpOpenFileW).
-                                                     0,
+                                                     connectFlags,
                                                      0);
     if (connectHandle == nullptr)
     {
@@ -846,6 +882,11 @@ void FtpProvider::openConnection(const QUrl& authorityUrl, const VfsCredentials&
 
     m_session = sessionGuard.release();
     m_connect = connectHandle;
+    for (const DWORD option : {INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT,
+                               INTERNET_OPTION_RECEIVE_TIMEOUT})
+    {
+        InternetSetOptionW(static_cast<HINTERNET>(m_connect), option, &timeoutMs, sizeof(timeoutMs));
+    }
     m_rootPath = ftpLoginDirectory(static_cast<HINTERNET>(m_connect));
 }
 
@@ -886,7 +927,8 @@ FtpProvider::listDirectory(const QString& path)
     }
 
     WIN32_FIND_DATAW findData{};
-    HINTERNET rawFind = FtpFindFirstFileW(connectHandle, L"*", &findData, 0, 0);
+    const DWORD findFlags = m_useTls ? (INTERNET_FLAG_SECURE | INTERNET_FLAG_PASSIVE) : 0;
+    HINTERNET rawFind = FtpFindFirstFileW(connectHandle, L"*", &findData, findFlags, 0);
     if (rawFind != nullptr)
     {
         return entriesFromFindHandle(rawFind, findData, context);
@@ -954,7 +996,7 @@ FtpProvider::listViaListCommand(const QString& normalizedPath) const
     // same way. Credentials ride along in the URL, percent-encoded by
     // QUrl; they are deliberately kept out of any error text below.
     QUrl listingUrl;
-    listingUrl.setScheme(QStringLiteral("ftp"));
+    listingUrl.setScheme(m_useTls ? QStringLiteral("ftps") : QStringLiteral("ftp"));
     listingUrl.setHost(m_host);
     listingUrl.setPort(m_port);
     if (!m_username.isEmpty())
@@ -973,7 +1015,8 @@ FtpProvider::listViaListCommand(const QString& normalizedPath) const
                                             nullptr,
                                             0,
                                             INTERNET_FLAG_PASSIVE | INTERNET_FLAG_RELOAD |
-                                                INTERNET_FLAG_NO_CACHE_WRITE,
+                                                INTERNET_FLAG_NO_CACHE_WRITE |
+                                                (m_useTls ? INTERNET_FLAG_SECURE : 0),
                                             0);
     if (rawListing == nullptr)
     {
@@ -1012,7 +1055,8 @@ std::expected<QByteArray, QString> FtpProvider::readFile(const QString& path, st
     HINTERNET rawFile = FtpOpenFileW(static_cast<HINTERNET>(m_connect),
                                      serverPathWide.c_str(),
                                      GENERIC_READ,
-                                     INTERNET_FLAG_PASSIVE | INTERNET_FLAG_RELOAD,
+                                     INTERNET_FLAG_PASSIVE | INTERNET_FLAG_RELOAD |
+                                         (m_useTls ? INTERNET_FLAG_SECURE : 0),
                                      0);
     if (rawFile == nullptr)
     {
@@ -1044,7 +1088,7 @@ std::expected<void, QString> FtpProvider::writeFile(const QString& path, const Q
     HINTERNET rawFile = FtpOpenFileW(static_cast<HINTERNET>(m_connect),
                                      serverPathWide.c_str(),
                                      GENERIC_WRITE,
-                                     INTERNET_FLAG_PASSIVE,
+                                     INTERNET_FLAG_PASSIVE | (m_useTls ? INTERNET_FLAG_SECURE : 0),
                                      0);
     if (rawFile == nullptr)
     {

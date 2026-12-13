@@ -22,6 +22,14 @@ namespace fc::win {
 // The factory never returns null: the connection is attempted in the
 // constructor and, when it failed, every operation reports the stored
 // connection error instead (isConnected() lets callers probe eagerly).
+//
+// ftps:// authorities negotiate TLS through WinINet (INTERNET_FLAG_SECURE
+// on the connect and data handles; default port 990 when the authority
+// carries no explicit port). Certificate verification is WinINet's
+// default: no SECURITY_FLAG_IGNORE_* flag is ever set, so an untrusted or
+// mismatched certificate fails the connection - there is deliberately no
+// plaintext fallback for ftps://. Plain ftp:// stays plaintext. Session
+// connect/send/receive timeouts are bounded at 30 s.
 class FtpProvider final : public VfsProvider
 {
 public:
@@ -34,6 +42,7 @@ public:
     FtpProvider& operator=(FtpProvider&&) = delete;
 
     [[nodiscard]] bool isConnected() const noexcept { return m_connect != nullptr; }
+    [[nodiscard]] bool isSecure() const noexcept { return m_useTls; }
     [[nodiscard]] const QString& connectionError() const noexcept { return m_connectionError; }
 
     [[nodiscard]] std::expected<std::vector<VfsEntryInfo>, QString>
@@ -64,10 +73,12 @@ private:
     QString m_password; // retained only for the InternetOpenUrl LIST fallback
     QString m_rootPath = QStringLiteral("/"); // server login directory anchor
     QString m_connectionError;
+    bool m_useTls = false; // ftps:// authority
 };
 
 // authorityUrl looks like "ftp://host" or "ftp://host:2121" (default port
-// 21); any userinfo in the URL is used only when credentials are empty.
+// 21), or the ftps:// TLS spellings (default port 990); any userinfo in
+// the URL is used only when credentials are empty.
 [[nodiscard]] std::unique_ptr<VfsProvider> createFtpProvider(const QUrl& authorityUrl,
                                                              const VfsCredentials& credentials);
 

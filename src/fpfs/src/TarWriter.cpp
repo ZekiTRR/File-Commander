@@ -249,7 +249,7 @@ std::array<char, 512> makeTarHeader(const SourceFile& file)
         shortName = file.archiveName.mid(slash + 1);
     }
     // Names that do not fit ustar keep a truncated header name; the real
-    // name travels in the preceding PAX extended header (see below).
+    // name travels in the preceding GNU longname entry (see below).
     std::memcpy(header.data(), shortName.toUtf8().constData(),
                 std::min<qsizetype>(shortName.toUtf8().size(), 100));
     putOctal(header.data() + 100, 8, file.isDirectory ? 0755 : 0644); // mode
@@ -277,62 +277,45 @@ std::array<char, 512> makeTarHeader(const SourceFile& file)
     return header;
 }
 
-QByteArray paxRecord(const QByteArray& content)
-{
-    // "<len> <content>\n" where len counts the whole record including itself.
-    qsizetype length = content.size() + 2;
-    while (true)
-    {
-        const qsizetype total = QString::number(length).size() + 1 + content.size() + 1;
-        if (total == length)
-        {
-            break;
-        }
-        length = total;
-    }
-    return QByteArray::number(length) + ' ' + content + '\n';
-}
-
-struct PaxExtendedHeader
+struct GnuLongNameHeader
 {
     std::array<char, 512> header{};
-    QByteArray data;
+    QByteArray data; // full archive name, NUL-terminated
 };
 
-// PAX extended header (typeflag 'x') carrying the full path (and fractional
-// mtime) for entries whose names do not fit the ustar name/prefix fields.
-std::optional<PaxExtendedHeader> makePaxExtendedHeader(const SourceFile& file)
+// GNU longname entry (typeflag 'L', "././@LongLink") carrying the full path
+// for entries whose names do not fit the ustar name/prefix fields. The
+// following real header keeps a truncated name; readers honour 'L' first
+// (ours, libarchive and GNU tar all do). This replaces the previous PAX
+// ('x') long-name writing; reading PAX long names is unchanged.
+std::optional<GnuLongNameHeader> makeGnuLongNameHeader(const SourceFile& file)
 {
     if (tarNameFits(file.archiveName))
     {
         return std::nullopt;
     }
-    PaxExtendedHeader result;
-    result.data = paxRecord(QByteArrayLiteral("path=") + file.archiveName.toUtf8());
-    const QDateTime modified = QFileInfo(file.diskPath).lastModified();
+    GnuLongNameHeader result;
+    result.data = file.archiveName.toUtf8();
+    result.data.append('\0');
+
     qint64 mtimeSeconds = 0;
+    const QDateTime modified = QFileInfo(file.diskPath).lastModified();
     if (modified.isValid())
     {
-        const qint64 msecs = modified.toMSecsSinceEpoch();
-        mtimeSeconds = std::max<qint64>(msecs / 1000, 0);
-        const qint64 millis = std::max<qint64>(msecs - mtimeSeconds * 1000, 0);
-        const QByteArray mtimeValue =
-            QStringLiteral("%1.%2").arg(mtimeSeconds).arg(millis, 3, 10, QLatin1Char('0')).toLatin1();
-        result.data += paxRecord(QByteArrayLiteral("mtime=") + mtimeValue);
+        mtimeSeconds = std::max<qint64>(modified.toSecsSinceEpoch(), 0);
     }
 
     std::array<char, 512>& header = result.header;
     header.fill('\0');
-    const QString leaf = QFileInfo(file.archiveName).fileName();
-    const QByteArray paxName = (QStringLiteral("PaxHeaders/") + leaf).toUtf8();
-    std::memcpy(header.data(), paxName.constData(), std::min<qsizetype>(paxName.size(), 100));
+    const QByteArray longLinkName = QByteArrayLiteral("././@LongLink");
+    std::memcpy(header.data(), longLinkName.constData(), std::min<qsizetype>(longLinkName.size(), 100));
     putOctal(header.data() + 100, 8, 0644);
     putOctal(header.data() + 108, 8, 0);
     putOctal(header.data() + 116, 8, 0);
     putOctal(header.data() + 124, 12, static_cast<std::uint64_t>(result.data.size()));
     putOctal(header.data() + 136, 12, static_cast<std::uint64_t>(mtimeSeconds));
     std::memset(header.data() + 148, ' ', 8);
-    header[156] = 'x';
+    header[156] = 'L';
     std::memcpy(header.data() + 257, "ustar", 5);
     header[262] = '\0';
     header[263] = '0';
@@ -390,8 +373,8 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
             return result;
         }
     }
-    // Names that do not fit ustar are carried by PAX extended headers
-    // (makePaxExtendedHeader), so no length rejection is needed here.
+    // Names that do not fit ustar are carried by GNU longname entries
+    // (makeGnuLongNameHeader), so no length rejection is needed here.
 
     QFile out(toWin32Path(archivePath));
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
@@ -403,20 +386,20 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
     const std::array<char, 512> zeroBlock{};
     for (const SourceFile& file : files)
     {
-        if (const std::optional<PaxExtendedHeader> pax = makePaxExtendedHeader(file))
+        if (const std::optional<GnuLongNameHeader> longName = makeGnuLongNameHeader(file))
         {
-            if (auto result = sink.write(QByteArray(pax->header.data(), pax->header.size())); !result)
+            if (auto result = sink.write(QByteArray(longName->header.data(), longName->header.size())); !result)
             {
                 return result;
             }
-            if (auto result = sink.write(pax->data); !result)
+            if (auto result = sink.write(longName->data); !result)
             {
                 return result;
             }
-            const qsizetype paxPadding = (512 - (pax->data.size() % 512)) % 512;
-            if (paxPadding > 0)
+            const qsizetype longNamePadding = (512 - (longName->data.size() % 512)) % 512;
+            if (longNamePadding > 0)
             {
-                if (auto result = sink.write(QByteArray(paxPadding, '\0')); !result)
+                if (auto result = sink.write(QByteArray(longNamePadding, '\0')); !result)
                 {
                     return result;
                 }

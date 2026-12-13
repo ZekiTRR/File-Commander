@@ -634,6 +634,22 @@ Operation* OperationQueue::enqueueInternal(OperationRequest request,
             [this, operation] { appendHistoryRecord(operation, effectiveHistoryFilePath()); },
             Qt::DirectConnection);
     connect(operation, &Operation::progressChanged, this, [this, operation] { emit operationUpdated(operation); });
+    // Persist the element-level journal promptly (but throttled to 1/s):
+    // status/finish transitions alone would only snapshot mid-tree progress
+    // if something else happened to trigger a save, so a crash would lose
+    // every element finished since the last transition. Queued because the
+    // signal comes from a worker thread and the snapshot needs this
+    // object's thread for a stable m_operations list.
+    connect(operation, &Operation::elementCompleted, this,
+            [this] {
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                qint64 last = m_lastElementSnapshotMs.load(std::memory_order_relaxed);
+                if (now - last >= 1000 && m_lastElementSnapshotMs.compare_exchange_strong(last, now))
+                {
+                    saveQueueSnapshot();
+                }
+            },
+            Qt::QueuedConnection);
     // Queued: statusChanged is emitted from worker threads, but the snapshot
     // must be written from the queue's own thread so m_operations is stable.
     connect(operation, &Operation::statusChanged, this,
@@ -857,6 +873,9 @@ void OperationQueue::saveQueueSnapshot() const
         entry.insert(QStringLiteral("request"), requestToJson(operation->request()));
         entry.insert(QStringLiteral("status"), operationStatusName(status));
         entry.insert(QStringLiteral("completedSources"), jsonStringArray(operation->completedSources()));
+        // Element-level journal (new key; old snapshots lack it and restore
+        // with an empty list. Readers that predates this key ignore it.)
+        entry.insert(QStringLiteral("completedElements"), jsonStringArray(operation->completedElements()));
         entry.insert(QStringLiteral("journal"), journalToJson(operation));
         entry.insert(QStringLiteral("errors"), errorsToJson(operation->structuredErrors()));
         array.append(entry);
@@ -918,6 +937,7 @@ int OperationQueue::restoreQueueSnapshot()
         }
 
         const QStringList completedSources = stringListFromJson(entry.value(QStringLiteral("completedSources")));
+        const QStringList completedElements = stringListFromJson(entry.value(QStringLiteral("completedElements")));
         const QJsonObject journal = entry.value(QStringLiteral("journal")).toObject();
         const QStringList createdTargets = stringListFromJson(journal.value(QStringLiteral("createdTargets")));
         const auto movedPairs = movedPairsFromJson(journal.value(QStringLiteral("movedPairs")));
@@ -929,9 +949,10 @@ int OperationQueue::restoreQueueSnapshot()
         // Restored operations are loaded paused: their completed sources and
         // undo journal are applied before the worker is allowed to start.
         enqueueInternal(request,
-                        [&completedSources, &createdTargets, &movedPairs, &createdDirectories, &recycleRecords,
-                         &attributeRecords, &errors](Operation* operation) {
+                        [&completedSources, &completedElements, &createdTargets, &movedPairs, &createdDirectories,
+                         &recycleRecords, &attributeRecords, &errors](Operation* operation) {
                             operation->setCompletedSources(completedSources);
+                            operation->setCompletedElements(completedElements);
                             operation->restoreUndoJournal(createdTargets, movedPairs, createdDirectories,
                                                           recycleRecords, attributeRecords);
                             operation->restoreErrors(errors);

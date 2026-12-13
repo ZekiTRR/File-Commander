@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace fc {
 namespace {
@@ -28,6 +29,9 @@ constexpr char verifyAfterCopyKey[] = "operations/verifyAfterCopy";
 constexpr char retryCountKey[] = "operations/retryCount";
 constexpr char retryDelayMsKey[] = "operations/retryDelayMs";
 constexpr char speedLimitKey[] = "operations/speedLimitBytesPerSecond";
+// Task-spec name; when present it takes precedence over the legacy key
+// above (which the settings UI still writes), so either spelling works.
+constexpr char speedLimitAliasKey[] = "operations/speedLimitBytesPerSec";
 constexpr char resumeCopiesKey[] = "operations/resumeCopies";
 constexpr char copyAclKey[] = "operations/copyAcl";
 constexpr char verificationAlgorithm[] = "SHA256";
@@ -40,9 +44,43 @@ int settingInt(const char* key, int fallback, int low, int high)
 
 std::uint64_t settingSpeedLimitBytesPerSecond()
 {
-    bool ok = false;
-    const qlonglong value = Settings::instance().value(QLatin1String(speedLimitKey), 0).toLongLong(&ok);
-    return ok && value > 0 ? static_cast<std::uint64_t>(value) : 0;
+    const auto parseLimit = [](const QVariant& variant) -> std::uint64_t {
+        bool ok = false;
+        const qlonglong value = variant.toLongLong(&ok);
+        return ok && value > 0 ? static_cast<std::uint64_t>(value) : 0;
+    };
+    const QVariant alias = Settings::instance().value(QLatin1String(speedLimitAliasKey));
+    if (alias.isValid())
+    {
+        return parseLimit(alias);
+    }
+    return parseLimit(Settings::instance().value(QLatin1String(speedLimitKey), 0));
+}
+
+// Process-wide token bucket for the transfers implemented in fcops itself
+// (VFS whole-file copies, cross-volume moves, Split/Combine). Streamed local
+// copies have their own shared bucket in fcwin::copyFileStreamed; keeping a
+// single bucket here means parallel operations share one total cap instead
+// of each getting the full configured rate.
+struct SharedRateLimiter
+{
+    std::mutex mutex;
+    double tokens = 0.0;
+    std::chrono::steady_clock::time_point lastRefill{};
+    bool initialized = false;
+};
+
+SharedRateLimiter& sharedRateLimiter()
+{
+    static SharedRateLimiter limiter;
+    return limiter;
+}
+
+bool sameVolume(const QString& left, const QString& right)
+{
+    const QString leftRoot = QDir::cleanPath(rootPathOf(left));
+    const QString rightRoot = QDir::cleanPath(rootPathOf(right));
+    return leftRoot.isEmpty() || rightRoot.isEmpty() || leftRoot.compare(rightRoot, Qt::CaseInsensitive) == 0;
 }
 
 bool sameAbsolutePath(const QString& left, const QString& right)
@@ -279,6 +317,23 @@ void Operation::setCompletedSources(QStringList sources)
     m_completedSources = std::move(sources);
 }
 
+QStringList Operation::completedElements() const
+{
+    const std::lock_guard lock(m_completedMutex);
+    return m_completedElements;
+}
+
+void Operation::setCompletedElements(QStringList elements)
+{
+    const std::lock_guard lock(m_completedMutex);
+    m_completedElements = std::move(elements);
+}
+
+std::uint64_t Operation::speedLimitBytesPerSecond() const noexcept
+{
+    return m_speedLimitBytesPerSecond;
+}
+
 QList<OperationErrorInfo> Operation::structuredErrors() const
 {
     const std::lock_guard lock(m_textMutex);
@@ -442,17 +497,94 @@ void Operation::recordUndoAttributeRecord(const UndoAttributeRecord& record)
 
 void Operation::recordCompletedSource(const QString& source)
 {
-    const std::lock_guard lock(m_completedMutex);
-    if (!m_completedSources.contains(source))
     {
-        m_completedSources.append(source);
+        const std::lock_guard lock(m_completedMutex);
+        if (!m_completedSources.contains(source))
+        {
+            m_completedSources.append(source);
+        }
     }
+    emit elementCompleted();
 }
 
 bool Operation::isCompletedSource(const QString& source) const
 {
     const std::lock_guard lock(m_completedMutex);
     return m_completedSources.contains(source);
+}
+
+void Operation::recordCompletedElement(const QString& source)
+{
+    {
+        const std::lock_guard lock(m_completedMutex);
+        if (!m_completedElements.contains(source))
+        {
+            m_completedElements.append(source);
+        }
+    }
+    emit elementCompleted();
+}
+
+bool Operation::isCompletedElement(const QString& source) const
+{
+    const std::lock_guard lock(m_completedMutex);
+    return m_completedElements.contains(source);
+}
+
+bool Operation::waitForSpeedLimit(std::uint64_t bytes)
+{
+    if (m_cancel.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+    const std::uint64_t limit = m_speedLimitBytesPerSecond;
+    if (limit == 0 || bytes == 0)
+    {
+        waitWhilePaused();
+        return !m_cancel.load(std::memory_order_relaxed);
+    }
+
+    SharedRateLimiter& limiter = sharedRateLimiter();
+    for (;;)
+    {
+        std::uint64_t waitMs = 0;
+        {
+            const std::lock_guard lock(limiter.mutex);
+            const auto now = std::chrono::steady_clock::now();
+            const double cap = std::max(static_cast<double>(limit), static_cast<double>(bytes));
+            if (!limiter.initialized)
+            {
+                limiter.initialized = true;
+                limiter.tokens = cap;
+                limiter.lastRefill = now;
+            }
+            const double elapsed = std::chrono::duration<double>(now - limiter.lastRefill).count();
+            limiter.lastRefill = now;
+            limiter.tokens = std::min(limiter.tokens + elapsed * static_cast<double>(limit), cap);
+            if (limiter.tokens >= static_cast<double>(bytes))
+            {
+                limiter.tokens -= static_cast<double>(bytes);
+                break;
+            }
+            const double deficitSeconds =
+                (static_cast<double>(bytes) - limiter.tokens) / static_cast<double>(limit);
+            waitMs = static_cast<std::uint64_t>(std::ceil(deficitSeconds * 1000.0));
+        }
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        // Sleep in slices so token rechecks (and competing operations) stay
+        // responsive; waitWhilePaused excludes paused time and wakes at once
+        // on cancellation.
+        const int sliceMs = static_cast<int>(std::clamp<std::uint64_t>(waitMs == 0 ? 1 : waitMs, 1, 100));
+        if (!waitWhilePaused(sliceMs) || m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+    }
+    waitWhilePaused();
+    return !m_cancel.load(std::memory_order_relaxed);
 }
 
 void Operation::requestCancel()
@@ -667,6 +799,7 @@ void Operation::endPauseInterval()
 std::uint64_t Operation::computeTotalSize() const
 {
     const QSet<QString> completed(completedSources().begin(), completedSources().end());
+    const QStringList elements = completedElements();
     std::uint64_t total = 0;
     for (const QString& source : m_request.sources)
     {
@@ -678,7 +811,26 @@ std::uint64_t Operation::computeTotalSize() const
         {
             continue; // already done in a previous (restored) run
         }
-        total += treeSize(source);
+        std::uint64_t sourceTotal = treeSize(source);
+        // Individual elements finished by a previous run are not counted
+        // again, matching scanAheadTotalSize().
+        const QString sourcePrefix = QDir::cleanPath(source) + u'/';
+        for (const QString& element : elements)
+        {
+            const QString cleanElement = QDir::cleanPath(element);
+            if (cleanElement != QDir::cleanPath(source) && !cleanElement.startsWith(sourcePrefix, Qt::CaseInsensitive))
+            {
+                continue;
+            }
+            const QFileInfo elementInfo(element);
+            if (!elementInfo.isDir())
+            {
+                sourceTotal = sourceTotal >= static_cast<std::uint64_t>(std::max<qint64>(elementInfo.size(), 0))
+                                  ? sourceTotal - static_cast<std::uint64_t>(std::max<qint64>(elementInfo.size(), 0))
+                                  : 0;
+            }
+        }
+        total += sourceTotal;
     }
     if (m_request.type == OperationType::Copy && !involvesVfs())
     {
@@ -694,6 +846,7 @@ std::optional<std::uint64_t> Operation::scanAheadTotalSize()
             ? static_cast<std::uint64_t>(qMax(1, effectiveTargetDirectories(m_request).size()))
             : 1;
     const QSet<QString> completed(completedSources().begin(), completedSources().end());
+    const QSet<QString> completedElementPaths(completedElements().begin(), completedElements().end());
 
     std::uint64_t total = 0;
     int entriesSinceCheck = 0;
@@ -733,14 +886,23 @@ std::optional<std::uint64_t> Operation::scanAheadTotalSize()
             QDirIterator iterator(source, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
             while (iterator.hasNext())
             {
-                iterator.next();
-                if (!accountEntry(static_cast<std::uint64_t>(std::max<qint64>(iterator.fileInfo().size(), 0))))
+                const QString entryPath = iterator.next();
+                // Elements journaled by a previous run will be skipped by
+                // the worker, so they must not inflate the total either
+                // (accountEntry(0) still runs the periodic cancel check).
+                const std::uint64_t entrySize = completedElementPaths.contains(entryPath)
+                                                    ? 0
+                                                    : static_cast<std::uint64_t>(
+                                                          std::max<qint64>(iterator.fileInfo().size(), 0));
+                if (!accountEntry(entrySize))
                 {
                     return std::nullopt;
                 }
             }
         }
-        else if (!accountEntry(static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0))))
+        else if (!accountEntry(completedElementPaths.contains(source)
+                                   ? 0
+                                   : static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0))))
         {
             return std::nullopt;
         }
@@ -868,7 +1030,26 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
             return;
         }
 
-        const auto progress = [this, base, sourceSize](std::uint64_t done, std::uint64_t total) {
+        // Cross-volume moves copy bytes inside MoveFileWithProgressW and
+        // bypass the streamed-copy limiter, so throttle them here by the
+        // reported delta. Same-volume renames move no data and stay instant.
+        const bool throttleMove = move && !sameVolume(source, target);
+        std::uint64_t lastReported = 0;
+        const auto progress = [this, base, sourceSize, throttleMove, &lastReported](std::uint64_t done,
+                                                                                      std::uint64_t total) {
+            if (throttleMove && done > lastReported)
+            {
+                const std::uint64_t delta = done - lastReported;
+                lastReported = done;
+                if (!waitForSpeedLimit(delta))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                lastReported = std::max(lastReported, done);
+            }
             m_currentFileDone.store(done, std::memory_order_relaxed);
             m_currentFileTotal.store(total > 0 ? total : sourceSize, std::memory_order_relaxed);
             report(base + done);
@@ -909,13 +1090,16 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
                 }
                 return;
             }
+            if (m_verifyAfterCopy && !verifyCopy(source, target))
+            {
+                // verifyCopy already disposed of the bad target (removed or
+                // renamed) and recorded why; never journal it as a created
+                // target an undo would later delete/keep silently.
+                return;
+            }
             if (!targetExisted)
             {
                 recordCreatedTarget(target);
-            }
-            if (m_verifyAfterCopy)
-            {
-                verifyCopy(source, target);
             }
             return;
         }
@@ -945,19 +1129,89 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
     }
 }
 
-void Operation::verifyCopy(const QString& source, const QString& target)
+bool Operation::verifyCopy(const QString& source, const QString& target)
 {
-    const auto sourceHash = win::hashFile(source, QLatin1String(verificationAlgorithm));
-    const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
-    if (!sourceHash || !targetHash || *sourceHash != *targetHash)
+    if (m_cancel.load(std::memory_order_relaxed))
     {
-        // Never leave a known-bad copy behind masquerading as a good one.
-        QFile::remove(target);
-        addStructuredError(OperationErrorInfo{target, QStringLiteral("Verification failed: %1").arg(target), 0, 1});
+        return false;
     }
+    waitPauseAware();
+    if (m_cancel.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+
+    const auto sourceHash = win::hashFile(source, QLatin1String(verificationAlgorithm));
+    if (!sourceHash)
+    {
+        // The target cannot be judged against an unreadable source. Surface
+        // that explicitly (the operation fails) instead of deleting a copy
+        // that may be perfectly good; a retry re-copies and re-verifies.
+        if (!m_cancel.load(std::memory_order_relaxed))
+        {
+            addStructuredError(OperationErrorInfo{target,
+                                                  QStringLiteral("Verification failed: could not hash source %1: %2")
+                                                      .arg(source, sourceHash.error().message),
+                                                  sourceHash.error().code, 1});
+        }
+        return false;
+    }
+
+    waitPauseAware();
+    if (m_cancel.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+
+    const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
+    QString problem;
+    unsigned long problemCode = 0;
+    if (!targetHash)
+    {
+        problem = QStringLiteral("could not hash target: %1").arg(targetHash.error().message);
+        problemCode = targetHash.error().code;
+    }
+    else if (*sourceHash != *targetHash)
+    {
+        problem = QStringLiteral("%1 hash mismatch (source %2, target %3)")
+                      .arg(QLatin1String(verificationAlgorithm), *sourceHash, *targetHash);
+    }
+    else
+    {
+        return true;
+    }
+
+    // Never leave a known-bad copy behind masquerading as a good one: remove
+    // it, and when removal fails quarantine it under a ".fcbad" name so the
+    // failure is visible instead of silent. Either way the error says which
+    // disposition happened (verify-after-copy failures fail the operation).
+    QString disposition;
+    if (QFile::remove(target))
+    {
+        disposition = QStringLiteral("removed the unverified target");
+    }
+    else
+    {
+        QString badPath = target + QStringLiteral(".fcbad");
+        for (int counter = 2; QFileInfo::exists(badPath); ++counter)
+        {
+            badPath = QStringLiteral("%1.fcbad.%2").arg(target).arg(counter);
+        }
+        disposition = QFile::rename(target, badPath)
+                          ? QStringLiteral("renamed the unverified target to %1").arg(badPath)
+                          : QStringLiteral("could not remove or rename the unverified target; it was left in place");
+    }
+    if (!m_cancel.load(std::memory_order_relaxed))
+    {
+        addStructuredError(OperationErrorInfo{target,
+                                              QStringLiteral("Verification failed for %1: %2; %3")
+                                                  .arg(target, problem, disposition),
+                                              problemCode, 1});
+    }
+    return false;
 }
 
-void Operation::copyTree(const QString& sourceDirectory, const QString& targetDirectory)
+void Operation::copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements)
 {
     QDirIterator iterator(sourceDirectory,
                           QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
@@ -969,32 +1223,57 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             return;
         }
         waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return;
+        }
         const QString sourcePath = iterator.next();
         const QFileInfo info = iterator.fileInfo();
         const QString relative = sourcePath.mid(sourceDirectory.size() + 1);
         const QString targetPath = joinPath(targetDirectory, relative);
         if (info.isDir() && !info.isSymLink())
         {
+            if (trackElements && isCompletedElement(sourcePath) && QFileInfo::exists(targetPath))
+            {
+                continue; // created by a previous run; children are still visited below
+            }
             const bool existed = QFileInfo::exists(targetPath);
             if (!QDir().mkpath(targetPath))
             {
-                addStructuredError(
-                    OperationErrorInfo{targetPath, QStringLiteral("Cannot create directory: %1").arg(targetPath), 0, 1});
+                addStructuredError(OperationErrorInfo{targetPath,
+                                                      QStringLiteral("Cannot create directory: %1").arg(targetPath),
+                                                      0, 1});
                 continue;
             }
             if (!existed && m_request.type == OperationType::Copy)
             {
                 recordCreatedTarget(targetPath);
             }
+            if (trackElements)
+            {
+                recordCompletedElement(sourcePath);
+            }
         }
         else
         {
+            if (trackElements && isCompletedElement(sourcePath))
+            {
+                // Finished by a previous run. Skipping before conflict
+                // resolution is the point: resolving again under AutoRename
+                // would copy a second "name (2)" next to the finished one.
+                continue;
+            }
             // Inner files go through the same conflict resolution as top-level
             // ones (keyed by their own source path) instead of silently
             // overwriting whatever is already at the target.
+            const qsizetype errorsBefore = errorCount();
             const QString resolved = resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
             if (resolved.isEmpty())
             {
+                if (trackElements)
+                {
+                    recordCompletedElement(sourcePath); // the skip decision is done
+                }
                 continue; // skipped by conflict policy
             }
             if (!QDir().mkpath(QFileInfo(resolved).absolutePath()))
@@ -1005,8 +1284,114 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
                 continue;
             }
             copyOneFile(sourcePath, resolved, false);
+            if (trackElements && !m_cancel.load(std::memory_order_relaxed) && errorCount() == errorsBefore)
+            {
+                recordCompletedElement(sourcePath);
+            }
         }
     }
+}
+
+bool Operation::deleteTreeChecked(const QString& source, std::uint64_t base, std::uint64_t& doneBytes,
+                                  bool accountProgress, bool honorCompletedElements)
+{
+    // Enumerate post-order without descending through symlinks/junctions:
+    // a link is a leaf (win::deletePath removes the link itself), exactly as
+    // the recursive remover in fcwin treats reparse points.
+    QStringList ordered;
+    {
+        struct Frame
+        {
+            QString path;
+            bool expanded;
+        };
+        QList<Frame> stack{{source, false}};
+        while (!stack.isEmpty())
+        {
+            const Frame frame = stack.takeLast();
+            if (frame.expanded)
+            {
+                ordered.append(frame.path);
+                continue;
+            }
+            stack.append(Frame{frame.path, true});
+            const QFileInfo info(frame.path);
+            if (info.isDir() && !info.isSymLink())
+            {
+                const QStringList names =
+                    QDir(frame.path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+                for (qsizetype index = names.size() - 1; index >= 0; --index)
+                {
+                    stack.append(Frame{joinPath(frame.path, names.at(index)), false});
+                }
+            }
+        }
+    }
+
+    QSet<QString> failedPaths;
+    const auto hasFailedDescendant = [&failedPaths](const QString& directory) {
+        const QString prefix = QDir::cleanPath(directory) + u'/';
+        for (const QString& failed : failedPaths)
+        {
+            if (QDir::cleanPath(failed).startsWith(prefix, Qt::CaseInsensitive))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto leafProgress = [this](std::uint64_t, std::uint64_t) {
+        waitPauseAware();
+        return !m_cancel.load(std::memory_order_relaxed);
+    };
+
+    for (const QString& path : ordered)
+    {
+        // The point of walking the tree here (instead of one recursive call):
+        // pause/cancel are honoured between elements and between nested
+        // directories, not only inside a single file's transfer.
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        if (honorCompletedElements && isCompletedElement(path))
+        {
+            continue; // removed by a previous (restored) run
+        }
+        const QFileInfo info(path);
+        if (info.isDir() && !info.isSymLink() && hasFailedDescendant(path))
+        {
+            continue; // a child could not be removed; leave this directory too
+        }
+
+        setCurrentFile(path);
+        const std::uint64_t elementSize =
+            info.isDir() ? 0 : static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
+        if (auto result = win::deletePath(path, leafProgress); !result)
+        {
+            if (m_cancel.load(std::memory_order_relaxed))
+            {
+                return false;
+            }
+            addStructuredError(OperationErrorInfo{path, result.error().message, result.error().code, 1});
+            failedPaths.insert(path);
+            continue;
+        }
+        doneBytes += elementSize;
+        if (accountProgress)
+        {
+            m_currentFileDone.store(doneBytes, std::memory_order_relaxed);
+            report(base + doneBytes);
+        }
+        recordCompletedElement(path);
+    }
+    return failedPaths.isEmpty();
 }
 
 bool Operation::involvesVfs() const
@@ -1259,6 +1644,11 @@ void Operation::runVfsCopyOrMove()
         {
             return false;
         }
+        if (isCompletedElement(source))
+        {
+            return true; // finished by a previous run (a directory only records
+                         // itself after its whole subtree finished)
+        }
         setCurrentFile(source);
 
         bool isDirectory = false;
@@ -1318,15 +1708,24 @@ void Operation::runVfsCopyOrMove()
                 {
                     return false;
                 }
+                if (isCompletedElement(child))
+                {
+                    continue; // finished by a previous run; do not resolve again
+                }
                 const QString childTarget = resolveDst(child, joinPath(target, leafName(child)));
                 if (childTarget.isEmpty())
                 {
+                    recordCompletedElement(child); // the skip decision is done
                     continue; // skipped by policy
                 }
                 if (!copyEntry(child, childTarget))
                 {
                     ok = false;
                 }
+            }
+            if (ok && !m_cancel.load(std::memory_order_relaxed))
+            {
+                recordCompletedElement(source);
             }
             return ok;
         }
@@ -1337,20 +1736,72 @@ void Operation::runVfsCopyOrMove()
             addStructuredError(OperationErrorInfo{source, data.error(), 0, 1});
             return false;
         }
+        const std::uint64_t size = static_cast<std::uint64_t>(data->size());
+        // Whole-file VFS transfers bypass the streamed-copy limiter in
+        // fcwin, so acquire the bytes here - before anything is written,
+        // hence a cancellation while throttled leaves no target behind.
+        if (!waitForSpeedLimit(size))
+        {
+            return false;
+        }
         const bool existed = existsAt(target);
         if (auto written = writeAll(target, *data); !written)
         {
             addStructuredError(OperationErrorInfo{target, written.error(), 0, 1});
             return false;
         }
+        if (m_verifyAfterCopy)
+        {
+            // No hash API on providers: re-read the target and compare the
+            // bytes (the file is already capped in memory above).
+            auto reread = readAll(target);
+            if (!reread || *reread != *data)
+            {
+                QString disposition;
+                if (auto removed = removeAt(target); removed)
+                {
+                    disposition = QStringLiteral("removed the unverified target");
+                }
+                else if (win::isVfsPath(target))
+                {
+                    const std::shared_ptr<win::VfsProvider> provider = providerFor(target);
+                    const auto [authority, remainder] = win::splitVfsPath(target);
+                    Q_UNUSED(authority);
+                    const bool renamed =
+                        provider != nullptr && provider->renamePath(remainder, remainder + QStringLiteral(".fcbad"));
+                    disposition = renamed ? QStringLiteral("renamed the unverified target to %1.fcbad").arg(target)
+                                          : QStringLiteral("could not remove or rename the unverified target; "
+                                                           "it was left in place");
+                }
+                else
+                {
+                    disposition = QFile::rename(target, target + QStringLiteral(".fcbad"))
+                                      ? QStringLiteral("renamed the unverified target to %1.fcbad").arg(target)
+                                      : QStringLiteral("could not remove or rename the unverified target; "
+                                                       "it was left in place");
+                }
+                if (!m_cancel.load(std::memory_order_relaxed))
+                {
+                    addStructuredError(
+                        OperationErrorInfo{target,
+                                           QStringLiteral("Verification failed for %1: %2; %3")
+                                               .arg(target,
+                                                    reread ? QStringLiteral("content mismatch")
+                                                           : QStringLiteral("could not re-read target: %1").arg(reread.error()),
+                                                    disposition),
+                                           0, 1});
+                }
+                return false;
+            }
+        }
         if (!existed)
         {
             recordCreatedTarget(target);
         }
-        const std::uint64_t size = static_cast<std::uint64_t>(data->size());
         m_currentFileTotal.store(size, std::memory_order_relaxed);
         m_currentFileDone.store(size, std::memory_order_relaxed);
         report(m_processed.fetch_add(size, std::memory_order_relaxed) + size);
+        recordCompletedElement(source);
         return true;
     };
 
@@ -1410,10 +1861,14 @@ void Operation::runVfsCopyOrMove()
     }
 }
 
-void Operation::runVfsDelete()
+void Operation::runVfsDelete(bool recycle)
 {
-    // Remote locations have no Recycle Bin; Delete and Recycle both remove
-    // permanently there. Local sources keep the normal paths.
+    // Remote locations have no Recycle Bin. A Recycle operation must never
+    // silently become a permanent deletion there (and mixed local+remote
+    // Recycle operations must not permanently delete the local entries
+    // either), so remote entries are refused with a structured error and
+    // local entries go through the real Recycle Bin. Permanent Delete
+    // removes remote trees element by element (see deleteEntry below).
     QHash<QString, std::shared_ptr<win::VfsProvider>> providers;
     const auto providerFor = [&](const QString& path) -> std::shared_ptr<win::VfsProvider> {
         const auto [authority, remainder] = win::splitVfsPath(path);
@@ -1432,6 +1887,78 @@ void Operation::runVfsDelete()
         std::shared_ptr<win::VfsProvider> provider = std::move(*opened);
         providers.insert(authority, provider);
         return provider;
+    };
+
+    // Element-by-element permanent removal of a remote tree: pause/cancel
+    // are checked before every entry, each removed entry is journaled, and
+    // directories are removed non-recursively only once empty - the
+    // provider-side recursive removal is never used for a whole tree.
+    const std::function<bool(const QString&, std::uint64_t)> deleteEntry =
+        [&](const QString& path, std::uint64_t sizeHint) -> bool {
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        waitPauseAware();
+        if (m_cancel.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        if (isCompletedElement(path))
+        {
+            return true; // removed by a previous (restored) run
+        }
+        setCurrentFile(path);
+        const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+        if (provider == nullptr)
+        {
+            return false;
+        }
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(authority);
+        if (auto listed = provider->listDirectory(remainder))
+        {
+            bool ok = true;
+            for (const win::VfsEntryInfo& entry : *listed)
+            {
+                if (m_cancel.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
+                if (!deleteEntry(joinPath(path, entry.name), entry.size))
+                {
+                    ok = false;
+                }
+            }
+            if (m_cancel.load(std::memory_order_relaxed) || !ok)
+            {
+                return false;
+            }
+            if (auto removed = provider->removePath(remainder, false); !removed)
+            {
+                if (!m_cancel.load(std::memory_order_relaxed))
+                {
+                    addStructuredError(OperationErrorInfo{path, removed.error(), 0, 1});
+                }
+                return false;
+            }
+            recordCompletedElement(path);
+            return true;
+        }
+        if (auto removed = provider->removePath(remainder, false); !removed)
+        {
+            if (!m_cancel.load(std::memory_order_relaxed))
+            {
+                addStructuredError(OperationErrorInfo{path, removed.error(), 0, 1});
+            }
+            return false;
+        }
+        recordCompletedElement(path);
+        if (sizeHint > 0)
+        {
+            report(m_processed.fetch_add(sizeHint, std::memory_order_relaxed) + sizeHint);
+        }
+        return true;
     };
 
     for (qsizetype index = 0; index < m_request.sources.size(); ++index)
@@ -1454,40 +1981,59 @@ void Operation::runVfsDelete()
         setCurrentFile(source);
         if (win::isVfsPath(source))
         {
-            const std::shared_ptr<win::VfsProvider> provider = providerFor(source);
-            if (provider == nullptr)
+            if (recycle)
             {
+                // Safe default: refuse rather than permanently delete. The
+                // entry is not journaled as completed, so a restored
+                // operation reports this again instead of skipping it.
+                if (!m_cancel.load(std::memory_order_relaxed))
+                {
+                    addStructuredError(OperationErrorInfo{
+                        source,
+                        QStringLiteral("Recycle Bin is not available for remote (VFS) files; refusing to "
+                                         "permanently delete: %1")
+                            .arg(source),
+                        50 /*ERROR_NOT_SUPPORTED*/, 1});
+                }
                 continue;
             }
-            const auto [authority, remainder] = win::splitVfsPath(source);
-            Q_UNUSED(authority);
-            if (auto removed = provider->removePath(remainder, true); !removed)
+            if (deleteEntry(source, 0))
+            {
+                recordCompletedSource(source);
+            }
+        }
+        else if (recycle)
+        {
+            const std::uint64_t sourceSize = treeSize(source);
+            m_currentFileDone.store(0, std::memory_order_relaxed);
+            m_currentFileTotal.store(sourceSize, std::memory_order_relaxed);
+            if (auto result = win::recyclePaths({source}); !result)
             {
                 if (!m_cancel.load(std::memory_order_relaxed))
                 {
-                    addStructuredError(OperationErrorInfo{source, removed.error(), 0, 1});
+                    addStructuredError(OperationErrorInfo{source, result.error().message, result.error().code, 1});
                 }
                 continue;
             }
             recordCompletedSource(source);
+            // Best-effort undo record (no bin diffing in this mixed path);
+            // mirrors the fallback in runDelete(true).
+            recordUndoRecycleRecord(UndoRecycleRecord{source, QString()});
+            m_currentFileDone.store(sourceSize, std::memory_order_relaxed);
+            report(m_processed.fetch_add(sourceSize, std::memory_order_relaxed) + sourceSize);
         }
         else
         {
-            const auto progress = [this](std::uint64_t, std::uint64_t) {
-                waitPauseAware();
-                return !m_cancel.load(std::memory_order_relaxed);
-            };
-            if (auto result = win::deletePath(source, progress); !result)
-            {
-                if (!m_cancel.load(std::memory_order_relaxed))
-                {
-                    addStructuredError(
-                        OperationErrorInfo{source, result.error().message, result.error().code, 1});
-                }
-            }
-            else
+            const std::uint64_t sourceSize = treeSize(source);
+            const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
+            std::uint64_t doneBytes = 0;
+            m_currentFileDone.store(0, std::memory_order_relaxed);
+            m_currentFileTotal.store(sourceSize, std::memory_order_relaxed);
+            if (deleteTreeChecked(source, base, doneBytes))
             {
                 recordCompletedSource(source);
+                m_currentFileDone.store(sourceSize, std::memory_order_relaxed);
+                report(base + sourceSize);
             }
         }
     }
@@ -1584,6 +2130,11 @@ void Operation::runCopyOrMove()
             addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found"), 2, 1});
             continue;
         }
+        // Element-level completion is keyed by source path alone, so it is
+        // only sound with a single destination; multi-target copies keep
+        // the top-level-only journaling.
+        const bool trackElements =
+            m_request.type != OperationType::Copy || effectiveTargetDirectories(m_request).size() <= 1;
         for (const QString& targetDirectory : effectiveTargetDirectories(m_request))
         {
         const QString target = resolveTarget(source, info, targetDirectory);
@@ -1599,7 +2150,23 @@ void Operation::runCopyOrMove()
                 setCurrentFile(source);
                 const std::uint64_t sourceSize = treeSize(source);
                 const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
-                const auto progress = [this, base, sourceSize](std::uint64_t done, std::uint64_t total) {
+                const bool throttleMove = !sameVolume(source, target);
+                std::uint64_t lastReported = 0;
+                const auto progress = [this, base, sourceSize, throttleMove, &lastReported](std::uint64_t done,
+                                                                                              std::uint64_t total) {
+                    if (throttleMove && done > lastReported)
+                    {
+                        const std::uint64_t delta = done - lastReported;
+                        lastReported = done;
+                        if (!waitForSpeedLimit(delta))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        lastReported = std::max(lastReported, done);
+                    }
                     m_currentFileDone.store(done, std::memory_order_relaxed);
                     m_currentFileTotal.store(total > 0 ? total : sourceSize, std::memory_order_relaxed);
                     report(base + done);
@@ -1621,17 +2188,37 @@ void Operation::runCopyOrMove()
                                                               0, 1});
                         continue;
                     }
-                    copyTree(source, target);
-                    const auto deleted = win::deletePath(source, [this](std::uint64_t, std::uint64_t) {
-                        waitPauseAware();
-                        return !m_cancel.load(std::memory_order_relaxed);
-                    });
-                    if (!deleted)
+                    const qsizetype copyErrorsBefore = errorCount();
+                    copyTree(source, target, trackElements);
+                    if (m_cancel.load(std::memory_order_relaxed))
+                    {
+                        return;
+                    }
+                    if (errorCount() != copyErrorsBefore)
+                    {
+                        // The copy is incomplete: deleting the source now
+                        // would lose the files that failed to copy.
+                        addStructuredError(OperationErrorInfo{
+                            source,
+                            QStringLiteral("Move source was not deleted because the copy to %1 was incomplete")
+                                .arg(target),
+                            0, 1});
+                        continue;
+                    }
+                    std::uint64_t deletedBytes = 0;
+                    if (!deleteTreeChecked(source, 0, deletedBytes, /*accountProgress=*/false,
+                                           /*honorCompletedElements=*/false))
                     {
                         if (!m_cancel.load(std::memory_order_relaxed))
                         {
-                            addStructuredError(
-                                OperationErrorInfo{source, deleted.error().message, deleted.error().code, 1});
+                            addStructuredError(OperationErrorInfo{
+                                source,
+                                QStringLiteral("Copied to %1 but could not delete the source").arg(target),
+                                0, 1});
+                        }
+                        if (m_cancel.load(std::memory_order_relaxed))
+                        {
+                            return;
                         }
                     }
                     else
@@ -1650,11 +2237,20 @@ void Operation::runCopyOrMove()
             else
             {
                 const bool existed = QFileInfo::exists(target);
-                if (QDir().mkpath(target) && !existed)
+                if (!QDir().mkpath(target))
+                {
+                    // Previously swallowed here: for an empty source tree the
+                    // operation then reported success with nothing created.
+                    addStructuredError(OperationErrorInfo{target,
+                                                          QStringLiteral("Cannot create directory: %1").arg(target),
+                                                          0, 1});
+                    continue; // next target directory, if any
+                }
+                if (!existed)
                 {
                     recordCreatedTarget(target);
                 }
-                copyTree(source, target);
+                copyTree(source, target, trackElements);
             }
         }
         else
@@ -1783,23 +2379,13 @@ void Operation::runDelete(bool recycle)
         setCurrentFile(source);
         const std::uint64_t sourceSize = treeSize(source);
         const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
-        const auto progress = [this, base, sourceSize](std::uint64_t done, std::uint64_t total) {
-            m_currentFileDone.store(done, std::memory_order_relaxed);
-            m_currentFileTotal.store(total > 0 ? total : sourceSize, std::memory_order_relaxed);
-            report(base + done);
-            waitPauseAware();
-            return !m_cancel.load(std::memory_order_relaxed);
-        };
+        std::uint64_t doneBytes = 0;
         m_currentFileDone.store(0, std::memory_order_relaxed);
         m_currentFileTotal.store(sourceSize, std::memory_order_relaxed);
-        if (auto result = win::deletePath(source, progress); !result)
-        {
-            if (!m_cancel.load(std::memory_order_relaxed))
-            {
-                addStructuredError(OperationErrorInfo{source, result.error().message, result.error().code, 1});
-            }
-        }
-        else
+        // Element-by-element: pause/cancel are honoured between entries and
+        // nested directories (deleteTreeChecked), and each removed element
+        // is journaled for resume, instead of one opaque recursive call.
+        if (deleteTreeChecked(source, base, doneBytes))
         {
             recordCompletedSource(source);
             m_currentFileDone.store(sourceSize, std::memory_order_relaxed);
@@ -1928,6 +2514,10 @@ void Operation::runSplit()
             {
                 break;
             }
+            if (!waitForSpeedLimit(static_cast<std::uint64_t>(read)))
+            {
+                return; // cancelled while throttled (partial part stays, as on cancel)
+            }
             if (part.write(buffer.constData(), read) != read)
             {
                 addError(part.fileName() + QStringLiteral(": write failed"));
@@ -1990,6 +2580,10 @@ void Operation::runCombine()
             if (chunk.isEmpty())
             {
                 break;
+            }
+            if (!waitForSpeedLimit(static_cast<std::uint64_t>(chunk.size())))
+            {
+                return; // cancelled while throttled
             }
             if (output.write(chunk) != chunk.size())
             {
@@ -2251,7 +2845,7 @@ void Operation::run()
     case OperationType::Delete:
         if (involvesVfs())
         {
-            runVfsDelete();
+            runVfsDelete(false);
         }
         else
         {
@@ -2261,7 +2855,10 @@ void Operation::run()
     case OperationType::Recycle:
         if (involvesVfs())
         {
-            runVfsDelete();
+            // runVfsDelete(true) refuses the remote entries (no Recycle Bin
+            // there) instead of permanently deleting them, and recycles any
+            // local entries for real.
+            runVfsDelete(true);
         }
         else
         {

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -25,6 +26,66 @@ struct ArchiveEntry
     std::uint32_t crc32 = 0; // CRC-32 of the uncompressed data (0 = unknown)
     bool isEncrypted = false;
     QString compressionMethod; // e.g. "deflate", "store", "lzma2" (empty = unknown)
+    // Symbolic-link entries (ZIP Unix mode, TAR typeflag '2', ISO Rock Ridge
+    // SL, libarchive AE_IFLNK). For a hard link (TAR typeflag '1') isSymlink
+    // stays false and isHardlink is set instead; both store the link target
+    // in symlinkTarget. symlinkTarget is filled at listing time when the
+    // backend exposes it there (TAR, ISO, libarchive); for ZIP it stays
+    // empty because the target is the entry payload, resolved on read.
+    // For symlink entries size is the target text length when known.
+    bool isSymlink = false;
+    bool isHardlink = false;
+    QString symlinkTarget;
+    std::uint32_t unixMode = 0; // full mode_t when the format carries one (0 = unknown)
+};
+
+// A non-fatal problem found while opening or extracting an archive:
+// an entry whose name cannot be represented safely, a link that could not
+// be created, a timestamp that could not be applied, and so on. Entries
+// are never dropped silently: they surface here (provider warnings() and
+// ExtractReport::warnings).
+struct ArchiveWarning
+{
+    QString path;   // archive-relative entry path, or the raw unsafe name when it has none
+    QString reason; // human-readable explanation
+};
+
+// Progress snapshot reported while extracting or verifying.
+struct ArchiveProgress
+{
+    QString currentPath;
+    std::uint64_t bytesDone = 0;    // bytes streamed so far (whole operation)
+    std::uint64_t bytesTotal = 0;   // sum of selected entry sizes (0 = unknown)
+    std::uint64_t entriesDone = 0;
+    std::uint64_t entriesTotal = 0;
+    bool finished = false;
+};
+
+using ArchiveProgressCallback = std::function<void(const ArchiveProgress&)>;
+// Sink for streamed entry data; returning an error aborts the stream.
+using ArchiveChunkCallback = std::function<std::expected<void, QString>(const QByteArray&)>;
+
+// Options for the streaming extraction path (extractWithReport).
+struct ExtractOptions
+{
+    CancelToken cancel;
+    ArchiveProgressCallback progress;
+    bool preserveTimestamps = true;  // restore entry mtime (files and directories)
+    bool preserveAttributes = true;  // restore the read-only bit from the entry mode
+    bool createSymlinks = true;      // false: symlinks are skipped with a warning, never written as regular files
+    std::size_t chunkSizeBytes = 64 * 1024;
+};
+
+// Result of a successful (possibly partial, warning-carrying) extraction.
+struct ExtractReport
+{
+    std::vector<ArchiveWarning> warnings; // open-time warnings plus extraction warnings
+    QStringList skippedPaths;             // extracted-selection entries not written (unsafe names, failed links)
+    std::uint64_t filesExtracted = 0;
+    std::uint64_t directoriesCreated = 0;
+    std::uint64_t symlinksCreated = 0;
+    std::uint64_t hardlinksCreated = 0;
+    std::uint64_t bytesWritten = 0;
 };
 
 // Summary of one opened archive, for properties dialogs.
@@ -36,6 +97,8 @@ struct ArchiveInfo
     std::uint64_t totalCompressed = 0; // sum of known compressed sizes
     bool anyEncrypted = false;
     bool hasCompressedSizes = false;
+    bool isMultiVolume = false;        // split set (ZIP .z01/.zip.001, 7Z .001, ...)
+    QStringList volumePaths;           // volume files in order, when known (empty for single-volume)
 };
 
 // Options for archive creation.
@@ -109,7 +172,8 @@ public:
     // suffix is not built-in and matches an external archiver definition,
     // creation goes through its "add" command instead (options.format and
     // options.recursive then have no effect) and fails as read-only when the
-    // definition has no "add" command.
+    // definition has no "add" command. When the suffix is not built-in and
+    // matches no definition, an explicit error is returned.
     static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                       const CreateArchiveOptions& options = {});
 
@@ -118,18 +182,33 @@ public:
     // Reads every file entry fully to validate CRCs/checksums where the
     // format provides them. Returns the first failure encountered.
     [[nodiscard]] std::expected<void, QString> verify(const CancelToken& cancel = {}) const;
+    // Same, streaming each entry through the chunked reader (entries are
+    // not held in memory whole) and reporting progress.
+    [[nodiscard]] std::expected<void, QString> verify(const ArchiveProgressCallback& progress,
+                                                      const CancelToken& cancel = {}) const;
+    [[nodiscard]] std::expected<void, QString> verifyWithProgress(const ArchiveProgressCallback& progress,
+                                                                  const CancelToken& cancel = {}) const
+    {
+        return verify(progress, cancel);
+    }
 
+    // Legacy convenience wrappers, kept for source compatibility: no
+    // in-tree caller uses them (grep over src/tests/apps shows only the
+    // definitions in ZipWriter.cpp, where addToZip() calls createZip()).
+    // Prefer createArchive() above; remove these declarations together with
+    // their definitions when the wrappers are dropped for good.
+    //
     // Creates a new ZIP archive containing sourcePaths, stored relative to each
     // source's parent directory. Directories are recursed into when recursive
     // is true (reparse points are never followed); directory entries end with
     // '/'. File modification times are preserved.
     static std::expected<void, QString> createZip(const QString& archivePath, const QStringList& sourcePaths,
-                                                 bool recursive = true);
+                                                  bool recursive = true);
 
     // Appends sourcePaths to an existing ZIP archive; creates the archive when
     // it does not exist yet. Same naming rules as createZip().
     static std::expected<void, QString> addToZip(const QString& archivePath, const QStringList& sourcePaths,
-                                                bool recursive = true);
+                                                 bool recursive = true);
 
     // Replaces one file entry inside an existing archive by repacking: the
     // archive is extracted to a temporary directory, the entry is swapped
@@ -139,12 +218,60 @@ public:
     // Other entries keep their content (timestamps come from the
     // extraction, so they are repack-time values, not originals).
     [[nodiscard]] static std::expected<void, QString> repackArchiveEntry(const QString& archivePath,
-                                                                         const QString& innerPath,
-                                                                         const QString& replacementFilePath,
-                                                                         const CancelToken& cancel = {});
+                                                                          const QString& innerPath,
+                                                                          const QString& replacementFilePath,
+                                                                          const CancelToken& cancel = {});
+
+    // --- Archive editing (rewrite to a temporary file, then atomic replace) --
+    //
+    // addFiles/deleteEntries/renameEntry rewrite the whole archive: entries
+    // are streamed to a staging directory next to the archive, the change is
+    // applied there, a new archive is written to a temporary file in the
+    // same directory, verified, and atomically swapped over the original
+    // (the original is kept as a backup until the swap succeeds). On any
+    // failure the original file is left untouched.
+    //
+    // Supported targets: unencrypted single-volume ZIP, TAR, TAR.GZ and 7Z
+    // (7Z is rewritten through libarchive, or 7z.exe when the original was
+    // opened that way and is unencrypted). Entry timestamps survive the
+    // rewrite (extraction restores them); symlink/hardlink entries are NOT
+    // preserved as links by the rewrite (the writers do not emit links) —
+    // a symlink whose target is also in the archive is extracted as a link
+    // on disk and then skipped by the writers, so it disappears from the
+    // rewritten archive; this is accepted and documented, not silent
+    // data corruption of file contents. Encrypted archives, multi-volume
+    // sets and read-only formats (RAR, CAB, ISO, single-file GZIP/XZ/BZIP2,
+    // external archivers without an "add" command) fail with an explicit
+    // error. For external archivers with an "add" command, addFiles()
+    // delegates to that command (append semantics are the archiver's
+    // business); deleteEntries()/renameEntry() always fail for them.
+    //
+    // addFiles() stores each disk source relative to its parent (same rules
+    // as createArchive()), recursing into directories, and replaces an
+    // existing entry of the same inner path. deleteEntries() removes files
+    // or whole subtrees; every named entry must exist. renameEntry()
+    // renames one file/subtree inside the archive; the new path must be a
+    // safe archive-relative path and must not already exist.
+    [[nodiscard]] static std::expected<void, QString> addFiles(const QString& archivePath,
+                                                               const QStringList& sourcePaths,
+                                                               const CancelToken& cancel = {},
+                                                               const ArchiveProgressCallback& progress = {});
+    [[nodiscard]] static std::expected<void, QString> deleteEntries(const QString& archivePath,
+                                                                    const QStringList& innerPaths,
+                                                                    const CancelToken& cancel = {},
+                                                                    const ArchiveProgressCallback& progress = {});
+    [[nodiscard]] static std::expected<void, QString> renameEntry(const QString& archivePath,
+                                                                  const QString& innerPath,
+                                                                  const QString& newInnerPath,
+                                                                  const CancelToken& cancel = {},
+                                                                  const ArchiveProgressCallback& progress = {});
 
     [[nodiscard]] QString archivePath() const;
     [[nodiscard]] std::span<const ArchiveEntry> entries() const;
+    // Non-fatal problems found while opening this archive (unsafe or
+    // unreadable entries that were skipped, multi-volume notices, ...).
+    // Never empty silently: skipped entries are always reported here.
+    [[nodiscard]] std::span<const ArchiveWarning> warnings() const;
     // Immediate children of innerDirectory ("" = root), sorted with the
     // project natural order; implicit directories are synthesized.
     [[nodiscard]] std::vector<ArchiveEntry> list(const QString& innerDirectory) const;
@@ -152,9 +279,44 @@ public:
     // size exceeds maxBytes (default 512 MiB; pass -1 for unlimited).
     [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& innerPath,
                                                               qsizetype maxBytes = 512 * 1024 * 1024) const;
+    // Reads the [offset, offset+length) range of one entry. The result is
+    // clamped to the entry size; an offset past the end yields an error.
+    // Implemented on top of the chunked reader, so backends that stream
+    // (ZIP, TAR, ISO, libarchive) never hold the whole entry in memory.
+    [[nodiscard]] std::expected<QByteArray, QString> readRange(const QString& innerPath, std::uint64_t offset,
+                                                               std::uint64_t length) const;
+    // Streams one entry to callback in chunkSizeBytes pieces (starting at
+    // offset; length < 0 streams to the end of the entry). The callback
+    // returning an error, or cancellation via cancel, aborts the stream.
+    // For a symlink whose target the backend knows at listing time the
+    // streamed bytes are the target text; for ZIP symlinks they are the
+    // entry payload, which is also the target text.
+    [[nodiscard]] std::expected<void, QString> streamFile(const QString& innerPath,
+                                                          const ArchiveChunkCallback& callback,
+                                                          const CancelToken& cancel = {}, std::uint64_t offset = 0,
+                                                          std::int64_t length = -1,
+                                                          std::size_t chunkSizeBytes = 64 * 1024) const;
+    // Alias of streamFile() with the same parameters.
+    [[nodiscard]] std::expected<void, QString> readChunked(const QString& innerPath,
+                                                           const ArchiveChunkCallback& callback,
+                                                           const CancelToken& cancel = {}, std::uint64_t offset = 0,
+                                                           std::int64_t length = -1,
+                                                           std::size_t chunkSizeBytes = 64 * 1024) const
+    {
+        return streamFile(innerPath, callback, cancel, offset, length, chunkSizeBytes);
+    }
     // Extracts a file, or a whole subtree for a directory, preserving relative structure.
     std::expected<void, QString> extract(const QString& innerPath, const QString& targetDirectory,
                                          const CancelToken& cancel = {}) const;
+    // Streaming extraction with progress, cancellation, timestamp/attribute
+    // preservation, symlink creation and a full report. Unsafe entry names
+    // are skipped with an ArchiveWarning (and listed in skippedPaths)
+    // instead of aborting the whole extraction; symlinks are created as
+    // links (or warned about when creation fails/disabled) and are never
+    // silently written as regular files holding the target text.
+    std::expected<ExtractReport, QString> extractWithReport(const QString& innerPath,
+                                                            const QString& targetDirectory,
+                                                            const ExtractOptions& options = {}) const;
 
 private:
     class Impl;

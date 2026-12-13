@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QStringList>
+#include <QUrl>
 
 #include <algorithm>
 #include <array>
@@ -164,7 +165,11 @@ QString guidToString(const GUID& guid)
     return QString::fromWCharArray(buffer.data());
 }
 
-int parseDeviceIndex(const QString& authority)
+// Extracts the device token from an authority: the segment between
+// "mtp://" and the next '/', percent-decoded. Empty for a bare "mtp://".
+// The token is resolved against the enumerated devices lazily (see
+// resolveDeviceToken), never in the constructor.
+QString parseDeviceToken(const QString& authority)
 {
     QString token = authority.trimmed();
     const qsizetype schemeEnd = token.indexOf(QStringLiteral("://"));
@@ -172,27 +177,9 @@ int parseDeviceIndex(const QString& authority)
     {
         token = token.mid(schemeEnd + 3);
     }
-    qsizetype tokenEnd = token.size();
-    for (qsizetype i = 0; i < token.size(); ++i)
-    {
-        if (token.at(i) == u'/' || token.at(i) == u'\\')
-        {
-            tokenEnd = i;
-            break;
-        }
-    }
-    token = token.left(tokenEnd).trimmed();
-    if (token.isEmpty())
-    {
-        return 0; // Bare "mtp://" addresses the first device.
-    }
-    bool ok = false;
-    const int index = token.toInt(&ok);
-    if (!ok || index < 0)
-    {
-        return -1;
-    }
-    return index;
+    const qsizetype tokenEnd = token.indexOf(u'/');
+    token = (tokenEnd >= 0 ? token.left(tokenEnd) : token).trimmed();
+    return QUrl::fromPercentEncoding(token.toUtf8());
 }
 
 struct EnumeratedDevice
@@ -286,6 +273,60 @@ QString friendlyNameForDevice(IPortableDeviceManager* manager, const std::wstrin
         devices.push_back(std::move(device));
     }
     return devices;
+}
+
+// Resolves an authority token (see parseDeviceToken) to an enumeration
+// index. Order: empty (bare mtp://) and all-digit tokens keep the legacy
+// index spelling for backward compatibility with saved "mtp://<index>"
+// paths; otherwise the token is matched against the stable PnP device ID
+// (case-insensitively), then the friendly name (exact, then
+// case-insensitively). Friendly-name duplicates resolve to the first.
+[[nodiscard]] std::expected<std::size_t, QString> resolveDeviceToken(
+    const QString& token, const std::vector<EnumeratedDevice>& devices)
+{
+    const auto outOfRange = [] { return std::unexpected(QStringLiteral("MTP device index out of range")); };
+    if (token.isEmpty())
+    {
+        if (!devices.empty())
+        {
+            return std::size_t{0};
+        }
+        return outOfRange();
+    }
+    const bool allDigits = std::all_of(token.cbegin(), token.cend(), [](const QChar ch) { return ch.isDigit(); });
+    if (allDigits)
+    {
+        bool ok = false;
+        const int index = token.toInt(&ok);
+        if (ok && index >= 0 && static_cast<std::size_t>(index) < devices.size())
+        {
+            return static_cast<std::size_t>(index);
+        }
+        return outOfRange();
+    }
+    for (std::size_t i = 0; i < devices.size(); ++i)
+    {
+        if (QString::fromStdWString(devices[i].pnpDeviceId).compare(token, Qt::CaseInsensitive) == 0)
+        {
+            return i;
+        }
+    }
+    for (std::size_t i = 0; i < devices.size(); ++i)
+    {
+        if (!devices[i].friendlyName.isEmpty() && devices[i].friendlyName == token)
+        {
+            return i;
+        }
+    }
+    for (std::size_t i = 0; i < devices.size(); ++i)
+    {
+        if (!devices[i].friendlyName.isEmpty()
+            && devices[i].friendlyName.compare(token, Qt::CaseInsensitive) == 0)
+        {
+            return i;
+        }
+    }
+    return std::unexpected(QStringLiteral("MTP device not found: %1").arg(token));
 }
 
 struct ObjectInfo
@@ -647,7 +688,8 @@ public:
     explicit MtpProvider(QString authority) : m_authority(std::move(authority))
     {
         ensureComInitialized();
-        m_deviceIndex = parseDeviceIndex(m_authority);
+        m_deviceToken = parseDeviceToken(m_authority);
+        m_deviceIndex = -1; // resolved lazily against each enumeration
         // A fresh client GUID per provider instance. The SDK client-info
         // block has no dedicated client-ID key, so the GUID is folded
         // into WPD_CLIENT_NAME, which keeps each Open distinguishable.
@@ -683,7 +725,8 @@ private:
     [[nodiscard]] std::expected<void, QString> deleteById(const std::wstring& objectId, bool recursive);
 
     QString m_authority;
-    int m_deviceIndex = -1;
+    QString m_deviceToken; // decoded authority token (PnP ID / friendly name / legacy index digits)
+    int m_deviceIndex = -1; // last resolved enumeration index, for diagnostics
     GUID m_clientGuid{};
     bool m_connected = false;
     std::thread::id m_connectedThread;
@@ -720,10 +763,6 @@ std::expected<void, QString> MtpProvider::ensureConnected()
 {
     ensureComInitialized();
 
-    if (m_deviceIndex < 0)
-    {
-        return std::unexpected(QStringLiteral("MTP device index out of range"));
-    }
     if (m_connected && m_device != nullptr && m_content != nullptr && m_properties != nullptr
         && m_resources != nullptr && m_connectedThread == std::this_thread::get_id())
     {
@@ -738,11 +777,14 @@ std::expected<void, QString> MtpProvider::ensureConnected()
     {
         return std::unexpected(devices.error());
     }
-    if (static_cast<std::size_t>(m_deviceIndex) >= devices->size())
+    // Re-resolve the (possibly stable PnP-ID) token against this fresh
+    // enumeration instead of trusting a remembered index.
+    const auto resolvedIndex = resolveDeviceToken(m_deviceToken, *devices);
+    if (!resolvedIndex)
     {
-        return std::unexpected(QStringLiteral("MTP device index out of range"));
+        return std::unexpected(resolvedIndex.error());
     }
-    const std::wstring pnpDeviceId = (*devices)[static_cast<std::size_t>(m_deviceIndex)].pnpDeviceId;
+    const std::wstring pnpDeviceId = (*devices)[*resolvedIndex].pnpDeviceId;
 
     HRESULT hr = CoCreateInstance(CLSID_PortableDevice, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_device));
     if (FAILED(hr) || m_device == nullptr)
@@ -828,6 +870,7 @@ std::expected<void, QString> MtpProvider::ensureConnected()
     }
 
     m_pnpDeviceId = pnpDeviceId;
+    m_deviceIndex = static_cast<int>(*resolvedIndex);
     m_connectedThread = std::this_thread::get_id();
     m_connected = true;
     return {};
@@ -999,6 +1042,7 @@ std::expected<std::vector<VfsEntryInfo>, QString> MtpProvider::listDirectory(con
             entry.isDirectory = true;
             entry.size = storage.size;
             entry.modifiedTicks = storage.modifiedTicks;
+            entry.kind = VfsEntryKind::Directory;
             entry.attributes = FILE_ATTRIBUTE_DIRECTORY;
             entries.push_back(std::move(entry));
         }
@@ -1030,6 +1074,7 @@ std::expected<std::vector<VfsEntryInfo>, QString> MtpProvider::listDirectory(con
         entry.isDirectory = child.isDirectory;
         entry.size = child.size;
         entry.modifiedTicks = child.modifiedTicks;
+        entry.kind = child.isDirectory ? VfsEntryKind::Directory : VfsEntryKind::RegularFile;
         entry.attributes = child.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         entries.push_back(std::move(entry));
     }
@@ -1393,12 +1438,11 @@ std::expected<void, QString> MtpProvider::renamePath(const QString& from, const 
     {
         return std::unexpected(toParent.error());
     }
-    if (fromParent->id != toParent->id)
-    {
-        return std::unexpected(QStringLiteral("Renaming across MTP folders is not supported"));
-    }
-
+    const bool sameParent = fromParent->id == toParent->id;
     const QString leaf = toSegments->back();
+    const QString fromLeaf = fromSegments->back();
+    const bool leafChanged = fromLeaf.compare(leaf, Qt::CaseInsensitive) != 0;
+
     auto existing = findInParent(toParent->id, leaf);
     if (!existing)
     {
@@ -1409,41 +1453,145 @@ std::expected<void, QString> MtpProvider::renamePath(const QString& from, const 
         return std::unexpected(QStringLiteral("MTP path already exists: %1").arg(joinedPath(*toSegments)));
     }
 
-    const std::wstring leafWide = leaf.toStdWString();
-    auto properties = makeValues();
-    if (!properties)
+    if (!sameParent)
     {
-        return std::unexpected(properties.error());
-    }
-    HRESULT hr = (*properties)->SetStringValue(WPD_OBJECT_NAME, leafWide.c_str());
-    if (FAILED(hr))
-    {
-        return std::unexpected(errorForHr(QStringLiteral("Renaming MTP object"), hr));
-    }
-    hr = (*properties)->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, leafWide.c_str());
-    if (FAILED(hr))
-    {
-        // Some devices accept WPD_OBJECT_NAME but reject the original
-        // file name; retry with the name alone before giving up.
-        auto nameOnly = makeValues();
-        if (!nameOnly)
+        // Moving between folders. Storages only exist at the device root
+        // and objects cannot be moved onto the device root (its children
+        // are storages), so both directions are refused up front.
+        if (fromSegments->size() == 1)
         {
-            return std::unexpected(nameOnly.error());
+            return std::unexpected(QStringLiteral("Cannot move an MTP storage into a folder"));
         }
-        hr = (*nameOnly)->SetStringValue(WPD_OBJECT_NAME, leafWide.c_str());
+        if (toSegments->size() == 1)
+        {
+            return std::unexpected(QStringLiteral("Cannot move an MTP object to the device root"));
+        }
+        if (resolved->isDirectory && toSegments->size() > fromSegments->size())
+        {
+            bool intoSelf = true;
+            for (qsizetype i = 0; i < fromSegments->size(); ++i)
+            {
+                if (fromSegments->at(i).compare(toSegments->at(i), Qt::CaseInsensitive) != 0)
+                {
+                    intoSelf = false;
+                    break;
+                }
+            }
+            if (intoSelf)
+            {
+                return std::unexpected(QStringLiteral("Cannot move an MTP folder into itself"));
+            }
+        }
+    }
+
+    // Rename step (name only), extracted so the cross-folder path can
+    // roll it back when the subsequent move is rejected by the device.
+    const auto applyName = [this](const std::wstring& objectId,
+                                  const QString& newLeaf) -> std::expected<void, QString> {
+        const std::wstring leafWide = newLeaf.toStdWString();
+        auto properties = makeValues();
+        if (!properties)
+        {
+            return std::unexpected(properties.error());
+        }
+        HRESULT hr = (*properties)->SetStringValue(WPD_OBJECT_NAME, leafWide.c_str());
         if (FAILED(hr))
         {
             return std::unexpected(errorForHr(QStringLiteral("Renaming MTP object"), hr));
         }
-        properties = nameOnly;
+        hr = (*properties)->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, leafWide.c_str());
+        if (FAILED(hr))
+        {
+            // Some devices accept WPD_OBJECT_NAME but reject the original
+            // file name; retry with the name alone before giving up.
+            auto nameOnly = makeValues();
+            if (!nameOnly)
+            {
+                return std::unexpected(nameOnly.error());
+            }
+            hr = (*nameOnly)->SetStringValue(WPD_OBJECT_NAME, leafWide.c_str());
+            if (FAILED(hr))
+            {
+                return std::unexpected(errorForHr(QStringLiteral("Renaming MTP object"), hr));
+            }
+            properties = nameOnly;
+        }
+        hr = m_properties->SetValues(objectId.c_str(), properties->Get(), nullptr);
+        if (FAILED(hr))
+        {
+            return std::unexpected(errorForHr(QStringLiteral("Renaming MTP object"), hr));
+        }
+        return {};
+    };
+
+    // Move step: a single-property WPD_OBJECT_PARENT_ID change. The
+    // per-property result collection is inspected because SetValues can
+    // report failure there even when the call itself returns S_OK.
+    const auto applyParent = [this](const std::wstring& objectId,
+                                    const std::wstring& parentId) -> std::expected<void, QString> {
+        auto properties = makeValues();
+        if (!properties)
+        {
+            return std::unexpected(properties.error());
+        }
+        HRESULT hr = (*properties)->SetStringValue(WPD_OBJECT_PARENT_ID, parentId.c_str());
+        if (FAILED(hr))
+        {
+            return std::unexpected(errorForHr(QStringLiteral("Moving MTP object"), hr));
+        }
+        ValuesPtr results;
+        hr = m_properties->SetValues(objectId.c_str(), properties->Get(), results.GetAddressOf());
+        if (FAILED(hr))
+        {
+            return std::unexpected(errorForHr(QStringLiteral("Moving MTP object"), hr));
+        }
+        if (results != nullptr)
+        {
+            DWORD count = 0;
+            if (SUCCEEDED(results->GetCount(&count)))
+            {
+                for (DWORD i = 0; i < count; ++i)
+                {
+                    PropVariantGuard result;
+                    PROPERTYKEY resultKey{};
+                    if (SUCCEEDED(results->GetAt(i, &resultKey, &result.value)) && result.value.vt == VT_ERROR
+                        && FAILED(result.value.scode))
+                    {
+                        return std::unexpected(errorForHr(QStringLiteral("Moving MTP object"), result.value.scode));
+                    }
+                }
+            }
+        }
+        return {};
+    };
+
+    if (leafChanged)
+    {
+        if (auto renamed = applyName(resolved->id, leaf); !renamed)
+        {
+            return renamed;
+        }
     }
 
-    hr = m_properties->SetValues(resolved->id.c_str(), properties->Get(), nullptr);
-    if (FAILED(hr))
+    if (!sameParent)
     {
-        return std::unexpected(errorForHr(QStringLiteral("Renaming MTP object"), hr));
+        if (auto moved = applyParent(resolved->id, toParent->id); !moved)
+        {
+            QString message = moved.error();
+            if (leafChanged)
+            {
+                // The rename already happened in the original folder;
+                // try to put the name back so a rejected move leaves the
+                // object unchanged, and say so either way.
+                const auto restored = applyName(resolved->id, fromLeaf);
+                message += restored ? QStringLiteral("; original name restored")
+                                    : QStringLiteral("; WARNING: object keeps the new name in its original folder");
+            }
+            return std::unexpected(message);
+        }
     }
-    if (fromSegments->size() == 1)
+
+    if (fromSegments->size() == 1 && leafChanged)
     {
         m_storagesCached = false;
         m_storages.clear();
@@ -1476,6 +1624,34 @@ QStringList mtpDeviceNames()
                                              : friendlyName);
     }
     return names;
+}
+
+QStringList mtpDeviceAuthorities()
+{
+    ensureComInitialized();
+    auto devices = enumerateDevices();
+    if (!devices)
+    {
+        return {};
+    }
+    QStringList authorities;
+    authorities.reserve(static_cast<qsizetype>(devices->size()));
+    for (std::size_t i = 0; i < devices->size(); ++i)
+    {
+        const std::wstring& pnpDeviceId = (*devices)[i].pnpDeviceId;
+        if (pnpDeviceId.empty())
+        {
+            authorities.append(QStringLiteral("mtp://%1").arg(static_cast<qint64>(i)));
+        }
+        else
+        {
+            // Percent-encoding keeps the '\' separators of the PnP ID out
+            // of the URL path structure; parseDeviceToken decodes it back.
+            authorities.append(QStringLiteral("mtp://")
+                               + QString::fromUtf8(QUrl::toPercentEncoding(QString::fromStdWString(pnpDeviceId))));
+        }
+    }
+    return authorities;
 }
 
 } // namespace fc::win
