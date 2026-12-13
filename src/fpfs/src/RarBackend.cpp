@@ -282,17 +282,18 @@ public:
 
     std::expected<void, QString> load()
     {
-        // Search order: explicitly configured path, then next to the
-        // executable (unrar64.dll for current UnRAR, unrar.dll legacy), then PATH.
+        // Search order (portable first): next to the executable
+        // (unrar64.dll for current UnRAR, unrar.dll legacy), then the
+        // explicitly configured path, then PATH.
         QStringList candidates;
+        const QString exeDir = QCoreApplication::applicationDirPath();
+        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar64.dll")));
+        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar.dll")));
         const QString configured =
             Settings::instance().value(QStringLiteral("archives/unrarPath")).toString();
         if (!configured.isEmpty()) {
             candidates.append(configured);
         }
-        const QString exeDir = QCoreApplication::applicationDirPath();
-        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar64.dll")));
-        candidates.append(QDir(exeDir).filePath(QStringLiteral("unrar.dll")));
         candidates.append(QStringLiteral("unrar64.dll"));
         candidates.append(QStringLiteral("unrar.dll"));
         for (const QString& candidate : candidates) {

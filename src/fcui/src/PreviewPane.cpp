@@ -1,6 +1,6 @@
 #include "fcui/PreviewPane.h"
 
-#include "fcui/ViewerWindow.h" // isPdfPath/isVideoPath/isAudioPath + documentPageCountFromShell
+#include "fcui/ViewerWindow.h" // isVideoPath/isAudioPath predicates
 #include "fcwin/ShellProperties.h"
 #include "fcwin/WicImage.h"
 
@@ -460,24 +460,22 @@ void PreviewPane::showPath(const QString& path)
         return;
     }
 
-    // PDF / audio / video: no embedded rendering (no PDF renderer, no
-    // MFPlay hosting in this build), so instead of the hex dump these
-    // get shell metadata (page count / duration / tags) and an
-    // "Open externally" button. Classification is by extension (via
-    // ViewerWindow's shared predicates); the worker only reads shell
-    // properties, never the file content.
-    const bool pdfFile = ViewerWindow::isPdfPath(path);
+    // Audio / video: no embedded playback (no MFPlay hosting in this
+    // build), so instead of the hex dump these get shell metadata
+    // (duration / dimensions / tags) and an "Open externally" button.
+    // Classification is by extension (via ViewerWindow's shared
+    // predicates); the worker only reads shell properties, never the
+    // file content. PDFs deliberately take the generic path below
+    // (raw hex/text preview) -- there is no dedicated PDF preview.
     const bool videoFile = ViewerWindow::isVideoPath(path);
     const bool audioFile = ViewerWindow::isAudioPath(path);
-    if (pdfFile || videoFile || audioFile)
+    if (videoFile || audioFile)
     {
         QStringList lines;
         lines.append(tr("Name: %1").arg(info.fileName()));
         lines.append(tr("Size: %1").arg(formatSize(static_cast<std::uint64_t>(
             std::max<qint64>(info.size(), 0)))));
-        lines.append(tr("Type: %1").arg(pdfFile ? tr("PDF")
-                                                : videoFile ? tr("Video")
-                                                            : tr("Audio")));
+        lines.append(tr("Type: %1").arg(videoFile ? tr("Video") : tr("Audio")));
         if (info.lastModified().isValid())
         {
             lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
@@ -491,22 +489,15 @@ void PreviewPane::showPath(const QString& path)
         auto cancelled = std::make_shared<std::atomic<bool>>(false);
         m_previewCancel = cancelled;
         m_watcher->setFuture(QtConcurrent::run(
-            [path, generation, cancelled, pdfFile, videoFile]() -> PreviewResult {
+            [path, generation, cancelled, videoFile]() -> PreviewResult {
                 PreviewResult result;
                 result.generation = generation;
-                result.externalKind = pdfFile ? 1 : (videoFile ? 2 : 3);
+                result.externalKind = videoFile ? 2 : 3;
                 if (cancelled->load(std::memory_order_relaxed))
                 {
                     return result;
                 }
-                if (pdfFile)
-                {
-                    result.pageCount = ViewerWindow::documentPageCountFromShell(path);
-                }
-                else
-                {
-                    result.shellLines = shellPropertyLines(win::shellFileProperties(path));
-                }
+                result.shellLines = shellPropertyLines(win::shellFileProperties(path));
                 return result;
             }));
         return;
@@ -615,15 +606,7 @@ void PreviewPane::applyPreviewResult()
         lines.insert(qMin(2, static_cast<int>(lines.size())),
                      tr("Dimensions: %1 x %2").arg(result.dimensions.width()).arg(result.dimensions.height()));
     }
-    if (result.externalKind == 1)
-    {
-        lines.append(tr("Pages: %1")
-                         .arg(result.pageCount.has_value() ? QString::number(*result.pageCount)
-                                                          : tr("unknown")));
-        lines.append(tr("PDF is not rendered in the preview pane; open it externally or in the viewer."));
-        m_openExternalButton->show();
-    }
-    else if (result.externalKind == 2 || result.externalKind == 3)
+    if (result.externalKind == 2 || result.externalKind == 3)
     {
         lines.append(tr("Playback is not embedded in the preview pane; open it externally to play."));
         m_openExternalButton->show();

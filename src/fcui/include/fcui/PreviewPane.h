@@ -53,8 +53,7 @@ private:
         bool hasText = false;
         QStringList shellLines;
         // 0 = none, 1 = PDF, 2 = video, 3 = audio (metadata stub branches).
-        int externalKind = 0;
-        std::optional<int> pageCount;
+        int externalKind = 0; // 2=video, 3=audio (media stub only)
     };
 
     QLabel* m_titleLabel;

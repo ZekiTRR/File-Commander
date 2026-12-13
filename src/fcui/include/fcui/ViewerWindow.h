@@ -56,21 +56,13 @@ public:
     // mode on failure.
     [[nodiscard]] static bool isImagePath(const QString& path);
 
-    // Extension-based classification for the PDF/Media stub pages (also
-    // used by PreviewPane, which does not sniff content). Internal PDF
-    // detection additionally accepts the "%PDF-" magic, so misnamed
-    // PDFs still land on the PDF page in the viewer itself.
-    [[nodiscard]] static bool isPdfPath(const QString& path);
+    // Extension-based classification for the Media stub page (also used
+    // by PreviewPane, which does not sniff content). There is
+    // deliberately no dedicated PDF viewer: PDFs open as raw bytes on
+    // the Text/Hex pages (read-only), or in a WLX plugin when one is
+    // configured.
     [[nodiscard]] static bool isVideoPath(const QString& path);
     [[nodiscard]] static bool isAudioPath(const QString& path);
-
-    // Page count from the shell property System.Document.PageCount --
-    // fcwin::shellFileProperties() has no page-count key, and this
-    // change does not touch fcwin, so the (small) COM read lives here:
-    // MTA-initialised per call, safe from worker threads. Returns
-    // nullopt when the shell does not report a count (common for PDFs
-    // without an installed property handler).
-    [[nodiscard]] static std::optional<int> documentPageCountFromShell(const QString& path);
 
     // Folder navigation context for image files (panel display order).
     // index is the position of the currently shown file (-1 = none).
@@ -95,9 +87,8 @@ private:
         Hex = 1,
         Image = 2,
         Pe = 3,
-        Pdf = 4,
-        Media = 5,
-        Plugin = 6,
+        Media = 4,
+        Plugin = 5,
     };
 
     void load();
@@ -110,19 +101,18 @@ private:
                         bool fallbackTruncated);
     void updateImageInfo(const ImageDecodeResult& result);
     // Populates the Text/Hex pages; with switchToMode=false it leaves
-    // the current stacked page alone (PDF/Media stub pages populate the
+    // the current stacked page alone (the Media stub page populates the
     // raw views this way so they stay one combo-click away).
     void applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated, bool switchToMode = true);
-    // PDF/Media stub pages: immediate QFileInfo lines, then an async
+    // Media stub page: immediate QFileInfo lines, then an async
     // shell-metadata refresh (startExternalInfoLoad) fills in the rest.
-    void showPdfPage();
     void showMediaPage();
-    void startExternalInfoLoad(bool isPdf);
+    void startExternalInfoLoad();
     void openExternally();
     // WLX (Total Commander lister plugins): offered a shared, lazily
     // loaded fc::win::PluginManager only as a fallback for files the
-    // built-in viewer handles poorly (PDF/media stub pages, and binary
-    // files no image decoder accepted) -- plain text (editable!) and
+    // built-in viewer handles poorly (PDF raw view, media stub page,
+    // and binary files no image decoder accepted) -- plain text (editable!) and
     // successfully decoded images always stay built-in, so a plugin
     // cannot hijack them. Returns false (previous behaviour unchanged)
     // when no WLX plugin is loaded or every host declines the file.
@@ -132,11 +122,11 @@ private:
     // the first load (touches the shared manager only when a viewer
     // is actually open).
     void closePluginViewer();
-    // Shared line layout for the stub pages: shellLoaded=false shows
-    // the immediate QFileInfo lines plus a loading note; true adds the
-    // shell properties (and, for PDFs, the page count when reported).
-    [[nodiscard]] QStringList externalInfoLines(bool isPdf, const QMap<QString, QString>& properties,
-                                                  const std::optional<int>& pageCount, bool shellLoaded) const;
+    // Shared line layout for the Media stub page: shellLoaded=false
+    // shows the immediate QFileInfo lines plus a loading note; true
+    // adds the shell media properties.
+    [[nodiscard]] QStringList externalInfoLines(const QMap<QString, QString>& properties,
+                                                  bool shellLoaded) const;
     void saveImageAs();
     void setSlideshow(bool enabled);
     void toggleFullscreen(bool enabled);
@@ -182,9 +172,6 @@ private:
     ImageDecodeService* m_imageService = nullptr;
     QLabel* m_imageInfoLabel = nullptr;
     QWidget* m_pePage = nullptr;
-    QWidget* m_pdfPage = nullptr;   // metadata stub: info label + Open externally
-    QLabel* m_pdfInfoLabel = nullptr;
-    QPushButton* m_pdfOpenButton = nullptr;
     QWidget* m_mediaPage = nullptr; // metadata stub: info label + Open externally
     QLabel* m_mediaInfoLabel = nullptr;
     QPushButton* m_mediaOpenButton = nullptr;

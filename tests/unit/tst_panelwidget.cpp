@@ -1568,10 +1568,10 @@ void PanelWidgetTest::viewerImageEditingRoundtrip()
 
 void PanelWidgetTest::viewerOpensPdfAsRawBytes()
 {
-    // PDFs land on the dedicated Pdf stub page (metadata + external
-    // open; a WLX plugin may replace it when configured). The raw
-    // bytes remain on the Text/Hex pages (read-only). Modes in the
-    // combo: Text=0/Hex=1/Image=2/PE=3/Pdf=4/Media=5/Plugin=6.
+    // There is deliberately no dedicated PDF viewer: PDFs open as raw
+    // bytes on the Text/Hex pages (read-only Text), or in a WLX plugin
+    // when one is configured. Modes in the combo:
+    // Text=0/Hex=1/Image=2/PE=3/Media=4/Plugin=5.
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString path = temp.path() + QStringLiteral("/document.pdf");
@@ -1587,12 +1587,12 @@ void PanelWidgetTest::viewerOpensPdfAsRawBytes()
 
     auto* stack = viewer.findChild<QStackedWidget*>();
     QVERIFY(stack != nullptr);
-    QCOMPARE(stack->count(), 7);
+    QCOMPARE(stack->count(), 6);
     auto* combo = viewer.findChild<QComboBox*>();
     QVERIFY(combo != nullptr);
-    QCOMPARE(combo->count(), 7);
-    // No WLX plugin is configured in tests, so the Pdf stub page lands.
-    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 4; }, 5000));
+    QCOMPARE(combo->count(), 6);
+    // No WLX plugin is configured in tests: raw bytes land read-only on Text.
+    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 0; }, 5000));
     auto* textEdit = qobject_cast<QPlainTextEdit*>(stack->widget(0));
     QVERIFY(textEdit != nullptr);
     QVERIFY(textEdit->isReadOnly());

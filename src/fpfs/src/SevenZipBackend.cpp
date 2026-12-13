@@ -3,6 +3,7 @@
 
 #include "fccore/PathUtils.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -231,6 +232,13 @@ QString commonParentOf(const QStringList& paths)
 
 QString findSevenZipExecutable()
 {
+    // Portable first: 7z.exe (+ 7z.dll) placed next to FileCommander.exe
+    // wins over any installed copy.
+    const QString besideExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("7z.exe"));
+    if (QFileInfo::exists(besideExe))
+    {
+        return besideExe;
+    }
     const QString fromPath = QStandardPaths::findExecutable(QStringLiteral("7z"));
     if (!fromPath.isEmpty())
     {
@@ -258,7 +266,8 @@ std::expected<OpenedArchive, QString> openSevenZipArchive(const QString& archive
     if (exe.isEmpty())
     {
         return std::unexpected(
-            QStringLiteral("7z.exe not found (needed for encrypted or multi-volume 7z archives)"));
+            QStringLiteral("7z.exe not found (needed for encrypted or multi-volume 7z archives; place 7z.exe "
+                           "next to FileCommander.exe or install 7-Zip)"));
     }
 
     QStringList arguments{QStringLiteral("l"), QStringLiteral("-slt"), QStringLiteral("-y")};
@@ -318,7 +327,8 @@ std::expected<void, QString> createSevenZipArchive(const QString& archivePath, c
     if (exe.isEmpty())
     {
         return std::unexpected(
-            QStringLiteral("7z.exe not found (needed to create encrypted or multi-volume 7z archives)"));
+            QStringLiteral("7z.exe not found (needed to create encrypted or multi-volume 7z archives; place "
+                           "7z.exe next to FileCommander.exe or install 7-Zip)"));
     }
     if (sourcePaths.isEmpty())
     {
