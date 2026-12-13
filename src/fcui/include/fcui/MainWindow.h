@@ -175,6 +175,14 @@ private:
     void deleteSelected(bool permanent);
     void createFolder();
     void createFile();
+    // Explicit-directory variants (context menu builtins on a clicked
+    // folder/file act in that folder, not necessarily the panel root).
+    void createFolderIn(const QString& directory);
+    void createFileIn(const QString& directory);
+    // ShellNew template creation (extension verb from the shell menu,
+    // e.g. ".txt"): prompts for the name, copies registry template
+    // content when one is registered.
+    void createTemplatedFileIn(const QString& directory, const QString& extension);
     void openWithSelected();
     void showProperties();
     void renameSelected();
@@ -236,6 +244,8 @@ private:
     void copySelectedNames();
     void copySelectedNamesWithoutExtension();
     void openTerminal();
+    void openTerminalIn(const QString& directory);
+    void openGitBashIn(const QString& directory);
     void pastePathFromClipboard();
     void openDiskTools();
     void openSyncDialog();

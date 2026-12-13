@@ -2,10 +2,14 @@
 
 #include "fccore/Settings.h"
 
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QStatusBar>
 #include <QWidget>
 #include <QDebug>
 
@@ -157,9 +161,24 @@ bool runContextMenuCustomItem(const ContextMenuCustomItem& item, const placehold
     options.parent = parent;
     QString error;
     const bool ok = placeholders::launch(item.command, item.arguments, options, ctx, &error);
-    if (!ok && !error.isEmpty())
+    if (!ok)
     {
         qWarning() << "ContextMenuItems: failed to run" << item.command << error;
+        // Surface the failure instead of silently doing nothing (the
+        // user just clicked a visible menu item).
+        const QString message =
+            error.isEmpty()
+                ? QCoreApplication::translate("ContextMenuItems", "Could not run \"%1\".").arg(item.command)
+                : QCoreApplication::translate("ContextMenuItems", "Could not run \"%1\":\n%2")
+                      .arg(item.command, error);
+        if (auto* window = qobject_cast<QMainWindow*>(parent); window != nullptr && window->statusBar() != nullptr)
+        {
+            window->statusBar()->showMessage(message, 5000);
+        }
+        else if (parent != nullptr)
+        {
+            QMessageBox::warning(parent, QCoreApplication::translate("ContextMenuItems", "Context Menu"), message);
+        }
     }
     return ok;
 }

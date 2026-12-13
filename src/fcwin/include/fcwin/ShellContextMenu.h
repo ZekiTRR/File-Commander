@@ -26,6 +26,10 @@ struct ShellContextMenuOutcome
     // commands FileCommander handles itself instead of invoking through
     // the shell; empty when the command was invoked normally.
     QString shellVerb;
+    // The picked shell command was invoked but InvokeCommand (or the
+    // dropped-id path) reported failure; the caller should surface it.
+    bool invokeFailed = false;
+    int failedCommand = 0;
 };
 
 // Shows the native Explorer context menu for `paths` at `screenPosition`,
