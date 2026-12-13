@@ -11,3 +11,15 @@ CMakeUserPresets.json
 *.VC.db
 *.log
 *.lnk
+# Local reference checkouts and user assets (never committed)
+Arke/
+doublecmd/
+rustyfiles/
+salamander/
+TotalCommander/
+pe-bear-main/
+unrar6.24/
+__some_for_project/
+icons/
+file_commander_icons/
+*.zip
