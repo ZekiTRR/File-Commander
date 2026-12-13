@@ -43,6 +43,15 @@ NetworkConnectDialog::NetworkConnectDialog(QWidget* parent)
         tr("Save connection and remember password in Windows Credential Manager"), this);
     m_rememberCheck->setChecked(true);
 
+    m_protocolCombo->setAccessibleName(tr("Protocol"));
+    m_hostEdit->setAccessibleName(tr("Server"));
+    m_hostEdit->setAccessibleDescription(tr("Server host name or IP address"));
+    m_portSpin->setAccessibleName(tr("Port"));
+    m_usernameEdit->setAccessibleName(tr("Username"));
+    m_passwordEdit->setAccessibleName(tr("Password"));
+    m_passwordEdit->setAccessibleDescription(tr("Password for the server connection"));
+    m_pathEdit->setAccessibleName(tr("Remote path"));
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
         if (m_hostEdit->text().trimmed().isEmpty())

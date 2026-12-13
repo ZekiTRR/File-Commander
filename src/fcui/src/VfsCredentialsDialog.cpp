@@ -19,6 +19,9 @@ VfsCredentialsDialog::VfsCredentialsDialog(const QString& authority, QWidget* pa
 
     m_passwordEdit = new QLineEdit(this);
     m_passwordEdit->setEchoMode(QLineEdit::Password);
+    m_usernameEdit->setAccessibleName(tr("Username"));
+    m_passwordEdit->setAccessibleName(tr("Password"));
+    m_passwordEdit->setAccessibleDescription(tr("Password for %1").arg(authority));
 
     m_rememberCheck = new QCheckBox(tr("Remember in Windows Credential Manager"), this);
 

@@ -45,6 +45,11 @@ public:
         ColumnCount
     };
 
+    // Custom role carrying the row entry's raw FILE_ATTRIBUTE_* bits
+    // (Entry::attributes). FileItemDelegate reads it to draw cloud
+    // placeholder badges in the Name column.
+    static constexpr int AttributesRole = Qt::UserRole + 1;
+
     // One sort key of a (possibly multi-key) sort. The first key is primary.
     struct SortKey
     {
@@ -81,6 +86,10 @@ public:
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
     void setDirectorySizeService(class DirectorySizeService* service);
+    // True when the directory size service reported sizeUnavailable() for
+    // path (traversal limit hit, nothing cached): the Size cell shows a
+    // placeholder instead of the pending "<DIR>" marker forever.
+    [[nodiscard]] bool isDirectorySizeUnavailable(const QString& path) const;
     void setEntryInfoService(class EntryInfoService* service);
     void setGitStatusService(class GitStatusService* service);
 
@@ -180,6 +189,7 @@ private:
     QSet<int> m_dirtyInfoRows;
     QSet<int> m_dirtyHashRows;
     QSet<int> m_dirtyGitRows;
+    QSet<QString> m_unavailableSizePaths; // rowIndexKey()s reported via sizeUnavailable()
     QTimer* m_changeFlushTimer = nullptr; // NOLINT: Qt-parented timer
     std::vector<char> m_nameKeyArena;
     std::vector<std::uint32_t> m_nameKeyOffsets; // entry index -> offset in m_nameKeyArena (+ sentinel)

@@ -642,6 +642,29 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     header->setSectionResizeMode(ResultsModel::SizeColumn, QHeaderView::ResizeToContents);
     header->setSectionResizeMode(ResultsModel::ModifiedColumn, QHeaderView::ResizeToContents);
 
+    m_directoryEdit->setAccessibleName(tr("Search directory"));
+    m_maskEdit->setAccessibleName(tr("File mask"));
+    m_maskEdit->setAccessibleDescription(tr("Semicolon-separated file name mask; empty matches everything"));
+    m_regexEdit->setAccessibleName(tr("Regular expression"));
+    m_regexEdit->setAccessibleDescription(tr("Optional regular expression overriding the mask"));
+    m_minSizeSpin->setAccessibleName(tr("Minimum file size"));
+    m_maxSizeSpin->setAccessibleName(tr("Maximum file size"));
+    m_contentEdit->setAccessibleName(tr("Content text"));
+    m_hashEdit->setAccessibleName(tr("Expected hash"));
+    m_hashEdit->setAccessibleDescription(tr("File hash to match, optionally prefixed with the algorithm"));
+    m_signatureEdit->setAccessibleName(tr("File signature"));
+    m_signatureEdit->setAccessibleDescription(tr("Magic bytes in hexadecimal"));
+    m_savedCombo->setAccessibleName(tr("Saved search"));
+    m_modifiedAfterEdit->setAccessibleName(tr("Modified after date"));
+    m_modifiedBeforeEdit->setAccessibleName(tr("Modified before date"));
+    m_excludeDirsEdit->setAccessibleName(tr("Excluded directories"));
+    m_excludeExtEdit->setAccessibleName(tr("Excluded extensions"));
+    m_excludeNamesEdit->setAccessibleName(tr("Excluded names"));
+    m_metadataEdit->setAccessibleName(tr("Metadata predicates"));
+    m_archiveDepthSpin->setAccessibleName(tr("Archive nesting depth"));
+    m_resultsView->setAccessibleName(tr("Search results"));
+    m_resultsView->setAccessibleDescription(tr("Double-click a result to open its folder in the active panel"));
+
     auto* layout = new QVBoxLayout(this);
     layout->addLayout(form);
     layout->addLayout(buttonRow);

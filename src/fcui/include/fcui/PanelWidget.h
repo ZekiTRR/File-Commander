@@ -59,6 +59,10 @@ public:
 
     [[nodiscard]] QString currentPath() const;
     [[nodiscard]] FileTableModel* model() const noexcept;
+    // This panel's Git status/operation service (owned by the panel, also
+    // handed to the model). Exposed so MainWindow can surface operation
+    // results (operationFinished) in the status bar.
+    [[nodiscard]] GitStatusService* gitStatusService() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
     // Path of the current (cursor) item, or empty when there is none.
     [[nodiscard]] QString currentItemPath() const;

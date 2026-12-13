@@ -112,6 +112,13 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
                                    == static_cast<int>(CreateArchiveOptions::Format::Zip));
     });
 
+    m_formatCombo->setAccessibleName(tr("Archive format"));
+    m_levelCombo->setAccessibleName(tr("Compression level"));
+    m_pathEdit->setAccessibleName(tr("Archive file"));
+    m_passwordEdit->setAccessibleName(tr("Password"));
+    m_passwordEdit->setAccessibleDescription(tr("Optional password; supported for ZIP archives only"));
+    m_passwordConfirmEdit->setAccessibleName(tr("Confirm password"));
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
         if (m_pathEdit->text().trimmed().isEmpty())

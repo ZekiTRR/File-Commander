@@ -170,11 +170,26 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
         disconnect(m_directorySizes, nullptr, this, nullptr);
     }
     m_directorySizes = service;
+    m_unavailableSizePaths.clear();
     if (m_directorySizes == nullptr)
     {
         return;
     }
     connect(m_directorySizes, &DirectorySizeService::sizeReady, this, [this](const QString& path, quint64) {
+        m_unavailableSizePaths.remove(rowIndexKey(path));
+        const int row = rowForPath(path);
+        if (row >= 0 && entryForRow(row).isDirectory())
+        {
+            m_dirtySizeRows.insert(row);
+            scheduleChangeFlush();
+        }
+    });
+    // A truncated walk caches nothing and is remembered as failed by the
+    // service, so without this the cell would show "<DIR>" forever. Mark
+    // the path unavailable: data() then shows the placeholder instead of
+    // re-requesting, and the row repaints via the dirty-size flush.
+    connect(m_directorySizes, &DirectorySizeService::sizeUnavailable, this, [this](const QString& path) {
+        m_unavailableSizePaths.insert(rowIndexKey(path));
         const int row = rowForPath(path);
         if (row >= 0 && entryForRow(row).isDirectory())
         {
@@ -183,11 +198,17 @@ void FileTableModel::setDirectorySizeService(DirectorySizeService* service)
         }
     });
     connect(m_directorySizes, &DirectorySizeService::sizesCleared, this, [this] {
+        m_unavailableSizePaths.clear();
         if (rowCount() > 0)
         {
             emit dataChanged(index(0, 0), index(rowCount() - 1, ColumnCount - 1));
         }
     });
+}
+
+bool FileTableModel::isDirectorySizeUnavailable(const QString& path) const
+{
+    return m_unavailableSizePaths.contains(rowIndexKey(path));
 }
 
 void FileTableModel::setCutPaths(const QStringList& paths)
@@ -912,6 +933,12 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             {
                 return formatSize(*size);
             }
+            if (m_unavailableSizePaths.contains(rowIndexKey(path)))
+            {
+                // The service gave up on this tree (traversal limit): show
+                // a placeholder instead of spinning on "<DIR>" forever.
+                return QStringLiteral("\u2014");
+            }
             m_directorySizes->request(path); // filled asynchronously, then dataChanged
             return QStringLiteral("<DIR>");
         }
@@ -1022,6 +1049,8 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
         }
         return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+    case AttributesRole:
+        return entry.attributes;
     default:
         return {};
     }

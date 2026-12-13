@@ -9,6 +9,7 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QIcon>
 #include <QLocalServer>
@@ -18,7 +19,25 @@
 
 namespace {
 
-constexpr const char* singleInstanceServerName = "FileCommanderSingleInstance";
+// Named-pipe name for the optional single-instance mode, derived from a
+// deterministic hash of the executable's own directory: copies of the
+// portable build living in different folders get different pipes and never
+// forward launches (or paths) to each other, while relaunching the same
+// copy finds its own running instance. The pipe lives in the kernel
+// namespace, not on disk next to the exe. QCryptographicHash (not qHash,
+// whose string seed varies per process) keeps the name stable across
+// processes; the directory spelling is normalized (cleaned separators,
+// case-folded on Windows) so equivalent spellings agree.
+QString singleInstanceServerName()
+{
+    QString directoryPath = QDir::cleanPath(QCoreApplication::applicationDirPath());
+#ifdef Q_OS_WIN
+    directoryPath = directoryPath.toLower();
+#endif
+    const QByteArray hash =
+        QCryptographicHash::hash(directoryPath.toUtf8(), QCryptographicHash::Md5).toHex().left(16);
+    return QStringLiteral("FileCommanderSingleInstance-") + QString::fromLatin1(hash);
+}
 
 void openPaths(fc::MainWindow& window, const QStringList& paths)
 {
@@ -122,8 +141,9 @@ int main(int argc, char* argv[])
     QLocalServer* singleInstanceServer = nullptr;
     if (fc::Settings::instance().value(QStringLiteral("behavior/singleInstance"), false).toBool())
     {
+        const QString serverName = singleInstanceServerName();
         QLocalSocket probe;
-        probe.connectToServer(QLatin1String(singleInstanceServerName));
+        probe.connectToServer(serverName);
         if (probe.waitForConnected(250))
         {
             QString payload = wantNewWindow ? QStringLiteral("new-window\n") : QStringLiteral("\n");
@@ -136,9 +156,9 @@ int main(int argc, char* argv[])
             probe.disconnectFromServer();
             return 0;
         }
-        QLocalServer::removeServer(QLatin1String(singleInstanceServerName));
+        QLocalServer::removeServer(serverName);
         singleInstanceServer = new QLocalServer(&app);
-        if (!singleInstanceServer->listen(QLatin1String(singleInstanceServerName)))
+        if (!singleInstanceServer->listen(serverName))
         {
             delete singleInstanceServer;
             singleInstanceServer = nullptr;

@@ -36,6 +36,7 @@ class TerminalWidget;
 class OperationQueue;
 struct OperationRequest;
 class PanelTabs;
+struct TabSessionState;
 class PanelWidget;
 class QuickAccessPanel;
 struct ToolbarDef;
@@ -112,6 +113,11 @@ private:
     void setFontZoomAll(int percent);
     void connectPane(PanelTabs* pane);
     void connectPanel(PanelWidget* panel);
+    // Reproduces a detached tab's pin/lock/color/group/prefix/id on the
+    // single tab of a freshly created secondary window (its active pane):
+    // navigates that tab to the state path first if needed, then applies
+    // the snapshot via PanelTabs::applyTabSessionStates.
+    void applyDetachedTabState(MainWindow* target, const TabSessionState& state) const;
     void ensurePane(int index);
     void setPaneCount(int count);
     void refreshAllPanes();

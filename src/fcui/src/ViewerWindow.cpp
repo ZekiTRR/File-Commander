@@ -9,11 +9,15 @@
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/Hash.h"
 #include "fcwin/PeInspector.h"
+#include "fcwin/PluginSdk.h"
+#include "fcwin/ShellProperties.h"
 #include "fcwin/SignatureVerifier.h"
 #include "fcwin/WicImage.h"
 
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -29,15 +33,31 @@
 #include <QPushButton>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QWindow>
 #include <QStatusBar>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
+// For readDocumentPageCountFromShell() below (System.Document.PageCount).
+// NOMINMAX keeps the Qt/std headers above unaffected by min/max macros.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <wrl/client.h>
+
+#include <windows.h>
+#include <propidl.h>
+#include <propkey.h>
+#include <propsys.h>
+#include <shobjidl.h>
+
 #include <algorithm>
+#include <climits>
 #include <expected>
 #include <optional>
 #include <utility>
@@ -81,6 +101,175 @@ bool looksLikePdf(const QString& path, const QByteArray& data)
 {
     return QFileInfo(path).suffix().compare(QStringLiteral("pdf"), Qt::CaseInsensitive) == 0 ||
            data.startsWith("%PDF-");
+}
+
+// Extension lists mirror FolderIntelligenceDialog.cpp (the codebase has
+// one such list per consumer). Media files get a metadata stub page:
+// this build has no Qt Multimedia / Media Foundation playback hosting.
+bool looksLikeVideo(const QString& path)
+{
+    static const QStringList extensions = {QStringLiteral("mp4"),  QStringLiteral("mkv"), QStringLiteral("avi"),
+                                           QStringLiteral("mov"),  QStringLiteral("wmv"), QStringLiteral("flv"),
+                                           QStringLiteral("webm"), QStringLiteral("m4v"), QStringLiteral("mpg"),
+                                           QStringLiteral("mpeg"), QStringLiteral("3gp"), QStringLiteral("ts")};
+    return extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
+bool looksLikeAudio(const QString& path)
+{
+    static const QStringList extensions = {QStringLiteral("mp3"),  QStringLiteral("wav"),  QStringLiteral("flac"),
+                                           QStringLiteral("ogg"),  QStringLiteral("m4a"),  QStringLiteral("aac"),
+                                           QStringLiteral("wma"),  QStringLiteral("opus"), QStringLiteral("aif"),
+                                           QStringLiteral("aiff")};
+    return extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
+bool looksLikeMedia(const QString& path)
+{
+    return looksLikeVideo(path) || looksLikeAudio(path);
+}
+
+QString formatDurationSeconds(qint64 totalSeconds)
+{
+    const qint64 hours = totalSeconds / 3600;
+    const qint64 minutes = (totalSeconds % 3600) / 60;
+    const qint64 seconds = totalSeconds % 60;
+    if (hours > 0)
+    {
+        return QStringLiteral("%1:%2:%3")
+            .arg(hours)
+            .arg(minutes, 2, 10, u'0')
+            .arg(seconds, 2, 10, u'0');
+    }
+    return QStringLiteral("%1:%2").arg(minutes).arg(seconds, 2, 10, u'0');
+}
+
+// Per-call COM apartment (MTA), mirroring fcwin/ShellProperties.cpp:
+// safe from worker threads; RPC_E_CHANGED_MODE (STA thread) is usable
+// but must not be CoUninitialize()d by us.
+class ShellComApartment final
+{
+public:
+    ShellComApartment()
+        : m_result(CoInitializeEx(nullptr, COINIT_MULTITHREADED))
+    {
+    }
+
+    ~ShellComApartment()
+    {
+        if (SUCCEEDED(m_result))
+        {
+            CoUninitialize();
+        }
+    }
+
+    ShellComApartment(const ShellComApartment&) = delete;
+    ShellComApartment& operator=(const ShellComApartment&) = delete;
+
+    [[nodiscard]] bool usable() const noexcept
+    {
+        return SUCCEEDED(m_result) || m_result == RPC_E_CHANGED_MODE;
+    }
+
+private:
+    HRESULT m_result;
+};
+
+struct PropVariantGuard
+{
+    PROPVARIANT value{};
+    ~PropVariantGuard()
+    {
+        PropVariantClear(&value);
+    }
+    PropVariantGuard() = default;
+    PropVariantGuard(const PropVariantGuard&) = delete;
+    PropVariantGuard& operator=(const PropVariantGuard&) = delete;
+};
+
+// System.Document.PageCount (PKEY_Document_PageCount) via the shell
+// property store. fcwin::shellFileProperties() exposes no page-count
+// key, so the page count is read here instead (fcwin is outside this
+// change's ownership). nullopt when the shell reports none.
+std::optional<int> readDocumentPageCountFromShell(const QString& path)
+{
+    if (path.isEmpty())
+    {
+        return std::nullopt;
+    }
+    ShellComApartment com;
+    if (!com.usable())
+    {
+        return std::nullopt;
+    }
+    // Shell parsing names want native separators; a \\?\ prefix is not
+    // a valid parsing name (same note as ShellProperties.cpp).
+    const QString nativePath = QDir::toNativeSeparators(QDir::cleanPath(path));
+    Microsoft::WRL::ComPtr<IShellItem2> shellItem;
+    if (FAILED(SHCreateItemFromParsingName(reinterpret_cast<LPCWSTR>(nativePath.utf16()), nullptr,
+                                          IID_PPV_ARGS(&shellItem))) ||
+        shellItem == nullptr)
+    {
+        return std::nullopt;
+    }
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    if (FAILED(shellItem->GetPropertyStore(GPS_DEFAULT, IID_PPV_ARGS(&store))) || store == nullptr)
+    {
+        return std::nullopt;
+    }
+    constexpr PROPERTYKEY pageCountKey = INIT_PKEY_Document_PageCount;
+    PropVariantGuard value;
+    if (FAILED(store->GetValue(pageCountKey, &value.value)) || value.value.vt == VT_EMPTY)
+    {
+        return std::nullopt;
+    }
+    qint64 count = 0;
+    switch (value.value.vt)
+    {
+    case VT_UI4:
+    case VT_UINT:
+        count = static_cast<qint64>(value.value.ulVal);
+        break;
+    case VT_UI8:
+        count = value.value.uhVal.QuadPart;
+        break;
+    case VT_I4:
+    case VT_INT:
+        count = value.value.lVal;
+        break;
+    case VT_I8:
+        count = value.value.hVal.QuadPart;
+        break;
+    case VT_UI2:
+        count = value.value.uiVal;
+        break;
+    case VT_I2:
+        count = value.value.iVal;
+        break;
+    default:
+        return std::nullopt;
+    }
+    if (count <= 0 || count > INT_MAX)
+    {
+        return std::nullopt;
+    }
+    return static_cast<int>(count);
+}
+
+// Process-wide plugin manager: WLX hosts (plugin DLLs) are loaded once
+// on first use and their open viewers are tracked centrally, so every
+// ViewerWindow shares the same hosts. Individual windows only ever
+// closeViewer() their own child -- unloadAll() belongs to the manager
+// (settings changes / process shutdown), never to a single window.
+// First use is on the GUI thread (applyContent/onImageDecoded), which
+// also keeps the lazy-initialisation flag race-free. Load failures are
+// ignored quietly: plugins are optional, and loadViewerWithPlugins()
+// on an empty host list simply declines.
+win::PluginManager& sharedPluginManager()
+{
+    // Single process-wide instance lives in fcwin (shared with other
+    // consumers such as multi-rename WDX fields).
+    return win::sharedPluginManager();
 }
 
 bool looksLikeText(const QByteArray& data)
@@ -212,6 +401,26 @@ bool ViewerWindow::isImagePath(const QString& path)
     return looksLikeImage(path);
 }
 
+bool ViewerWindow::isPdfPath(const QString& path)
+{
+    return QFileInfo(path).suffix().compare(QStringLiteral("pdf"), Qt::CaseInsensitive) == 0;
+}
+
+bool ViewerWindow::isVideoPath(const QString& path)
+{
+    return looksLikeVideo(path);
+}
+
+bool ViewerWindow::isAudioPath(const QString& path)
+{
+    return looksLikeAudio(path);
+}
+
+std::optional<int> ViewerWindow::documentPageCountFromShell(const QString& path)
+{
+    return readDocumentPageCountFromShell(path);
+}
+
 ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     : QMainWindow(parent)
     , m_path(path)
@@ -225,6 +434,9 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_modeCombo->addItem(tr("Hex"), static_cast<int>(Mode::Hex));
     m_modeCombo->addItem(tr("Image"), static_cast<int>(Mode::Image));
     m_modeCombo->addItem(tr("PE"), static_cast<int>(Mode::Pe));
+    m_modeCombo->addItem(tr("PDF"), static_cast<int>(Mode::Pdf));
+    m_modeCombo->addItem(tr("Media"), static_cast<int>(Mode::Media));
+    m_modeCombo->addItem(tr("Plugin"), static_cast<int>(Mode::Plugin));
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         setMode(static_cast<Mode>(m_modeCombo->itemData(index).toInt()));
     });
@@ -344,6 +556,47 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_imageInfoLabel->setContentsMargins(6, 2, 6, 2);
     imageLayout->addWidget(m_imageInfoLabel);
 
+    // PDF/Media stub pages: an info label plus Open externally. There
+    // is no built-in PDF renderer (no C++/WinRT Windows.Data.Pdf, no
+    // IPreviewHandler hosting) and no embedded player (no Qt Multimedia
+    // / MFPlay) in this build, so when no configured WLX plugin claims
+    // the file these pages show shell metadata and hand the file to its
+    // default application instead of faking a render or a playback.
+    // Both are filled by showPdfPage()/showMediaPage() on load.
+    const auto makeStubPage = [this](QLabel*& infoLabel, QPushButton*& openButton,
+                                     const QString& placeholder) {
+        auto* page = new QWidget(this);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(12, 12, 12, 12);
+        infoLabel = new QLabel(placeholder, page);
+        infoLabel->setWordWrap(true);
+        infoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        infoLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        layout->addWidget(infoLabel);
+        openButton = new QPushButton(tr("Open externally"), page);
+        openButton->setEnabled(false);
+        connect(openButton, &QPushButton::clicked, this, [this] { openExternally(); });
+        layout->addWidget(openButton, 0, Qt::AlignLeft);
+        layout->addStretch(1);
+        return page;
+    };
+    m_pdfPage = makeStubPage(m_pdfInfoLabel, m_pdfOpenButton, tr("No PDF selected."));
+    m_mediaPage = makeStubPage(m_mediaInfoLabel, m_mediaOpenButton, tr("No audio or video selected."));
+
+    // WLX plugin page: empty until tryShowPluginViewer() embeds a
+    // plugin child window here via createWindowContainer().
+    m_pluginPage = new QWidget(this);
+    m_pluginPageLayout = new QVBoxLayout(m_pluginPage);
+    m_pluginPageLayout->setContentsMargins(0, 0, 0, 0);
+    m_pluginPageLayout->setSpacing(0);
+    m_pluginPlaceholderLabel = new QLabel(
+        tr("No WLX plugin is showing this file. Plugins are offered only for files the built-in "
+           "viewer cannot render (PDF, audio/video and undecoded binary files)."),
+        m_pluginPage);
+    m_pluginPlaceholderLabel->setWordWrap(true);
+    m_pluginPlaceholderLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_pluginPageLayout->addWidget(m_pluginPlaceholderLabel);
+
     m_imageService = new ImageDecodeService(this);
     m_imageService->setCacheBudgetMb(
         Settings::instance().value(QStringLiteral("viewer/cacheMb"), 256).toInt());
@@ -399,6 +652,9 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_stack->addWidget(m_hexEditor);
     m_stack->addWidget(m_imagePage);
     m_stack->addWidget(m_pePage);
+    m_stack->addWidget(m_pdfPage);
+    m_stack->addWidget(m_mediaPage);
+    m_stack->addWidget(m_pluginPage);
     setCentralWidget(m_stack);
 
     // F3 / Ctrl+Q close this viewer itself (closeEvent() still guards any
@@ -433,8 +689,19 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     load();
 }
 
+ViewerWindow::~ViewerWindow()
+{
+    // Still in the derived destructor: Qt children (the plugin
+    // container and its page) are alive, so the plugin can be closed
+    // through its host before anything it windows into is destroyed.
+    // The shared PluginManager itself is not unloaded here -- other
+    // viewer windows may still have plugin viewers open.
+    closePluginViewer();
+}
+
 void ViewerWindow::load()
 {
+    closePluginViewer(); // previous file's plugin viewer, if any
     const quint64 generation = ++m_loadGeneration;
     m_peAnalysisDone = false;
     auto* watcher = new QFutureWatcher<LoadResult>(this);
@@ -463,10 +730,10 @@ void ViewerWindow::load()
             return std::unexpected(file.errorString());
         }
         QByteArray content = file.read(maxFileBytes);
-        // Images and PDFs display without waiting for the PE analysis
-        // (signature + four full-file hash passes); the PE page fills
-        // lazily via ensurePeAnalysis() when the user opens it.
-        if (looksLikeImage(path) || looksLikePdf(path, content))
+        // Images, PDFs and media display without waiting for the PE
+        // analysis (signature + four full-file hash passes); the PE
+        // page fills lazily via ensurePeAnalysis() when opened.
+        if (looksLikeImage(path) || looksLikePdf(path, content) || looksLikeMedia(path))
         {
             LoadedFile loaded;
             loaded.content = std::move(content);
@@ -572,6 +839,22 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     {
         m_imageInfoLabel->clear();
     }
+    if (m_pdfInfoLabel != nullptr)
+    {
+        m_pdfInfoLabel->clear();
+    }
+    if (m_pdfOpenButton != nullptr)
+    {
+        m_pdfOpenButton->setEnabled(false);
+    }
+    if (m_mediaInfoLabel != nullptr)
+    {
+        m_mediaInfoLabel->clear();
+    }
+    if (m_mediaOpenButton != nullptr)
+    {
+        m_mediaOpenButton->setEnabled(false);
+    }
 
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated
@@ -580,9 +863,31 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     m_hexEditor->setReadOnly(truncated);
     m_saveButton->setEnabled(false);
 
-    // PDFs are not rendered internally: they skip the image attempt
-    // and fall through to the raw Text/Hex views below (read-only).
+    // PDFs are not rendered internally and audio/video is not played
+    // internally (no WinRT/IPreviewHandler/MFPlay in this build): both
+    // land on their metadata stub page, with the raw views populated
+    // underneath (read-only) so the bytes stay one combo-click away.
     const bool isPdf = looksLikePdf(m_path, content);
+    const bool isMedia = looksLikeMedia(m_path);
+    if (isPdf || isMedia)
+    {
+        applyTextOrHex(content, isPdf, truncated, false);
+        // Fill the stub page first (it stays meaningful if a plugin
+        // takes over the current view), then give a configured WLX
+        // plugin (e.g. a PDF or media lister -- the only in-process
+        // renderer available for these files) first claim on showing
+        // the file. Without one claiming it, the stub page is shown.
+        if (isPdf)
+        {
+            showPdfPage();
+        }
+        else
+        {
+            showMediaPage();
+        }
+        (void)tryShowPluginViewer();
+        return;
+    }
 
     // Images decode asynchronously off the UI thread (ImageDecodeService:
     // QImageReader scaled decode -> WIC -> shell thumbnail). The mode
@@ -603,7 +908,7 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     applyTextOrHex(content, isPdf, truncated);
 }
 
-void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated)
+void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated, bool switchToMode)
 {
     if (looksLikeText(content))
     {
@@ -629,11 +934,260 @@ void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool tr
         m_textEditable = !isPdf && !truncated && content.size() <= maxTextBytes;
         m_text->setReadOnly(!m_textEditable);
         refreshSaveState();
-        setMode(Mode::Text);
+        if (switchToMode)
+        {
+            setMode(Mode::Text);
+        }
     }
     else
     {
-        setMode(Mode::Hex);
+        if (!switchToMode)
+        {
+            // Stub page stays current; clear any previous file's text
+            // so the Text page cannot show stale content for this file.
+            const QSignalBlocker blocker(m_text);
+            m_text->clear();
+            m_savedText.clear();
+            m_textEditable = false;
+            refreshSaveState();
+        }
+        else
+        {
+            setMode(Mode::Hex);
+        }
+    }
+}
+
+QStringList ViewerWindow::externalInfoLines(bool isPdf, const QMap<QString, QString>& properties,
+                                              const std::optional<int>& pageCount, bool shellLoaded) const
+{
+    const QFileInfo info(m_path);
+    QStringList lines;
+    lines.append(tr("Name: %1").arg(info.fileName()));
+    lines.append(tr("Size: %1").arg(QLocale().formattedDataSize(qMax<qint64>(info.size(), 0))));
+    if (info.lastModified().isValid())
+    {
+        lines.append(tr("Modified: %1").arg(info.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+    }
+
+    if (isPdf)
+    {
+        lines.append(tr("Type: PDF"));
+        if (shellLoaded)
+        {
+            lines.append(tr("Pages: %1")
+                             .arg(pageCount.has_value() ? QString::number(*pageCount) : tr("unknown")));
+        }
+        lines.append(tr("PDF pages are not rendered by the built-in viewer: this build has no "
+                        "C++/WinRT (Windows.Data.Pdf) and no IPreviewHandler hosting (a WLX plugin "
+                        "can be configured to show them instead)."));
+        lines.append(tr("The raw bytes remain available on the Text and Hex pages."));
+    }
+    else
+    {
+        lines.append(tr("Type: %1").arg(isVideoPath(m_path) ? tr("Video") : tr("Audio")));
+        if (shellLoaded)
+        {
+            QString durationText = properties.value(QStringLiteral("media.duration"));
+            if (durationText.isEmpty())
+            {
+                durationText = properties.value(QStringLiteral("audio.duration"));
+            }
+            bool durationOk = false;
+            const qint64 durationSeconds = durationText.toLongLong(&durationOk);
+            if (durationOk && durationSeconds >= 0)
+            {
+                lines.append(tr("Duration: %1").arg(formatDurationSeconds(durationSeconds)));
+            }
+            QString width = properties.value(QStringLiteral("media.width"));
+            QString height = properties.value(QStringLiteral("media.height"));
+            if (width.isEmpty() || height.isEmpty())
+            {
+                width = properties.value(QStringLiteral("exif.width"));
+                height = properties.value(QStringLiteral("exif.height"));
+            }
+            if (!width.isEmpty() && !height.isEmpty())
+            {
+                lines.append(tr("Dimensions: %1 x %2").arg(width, height));
+            }
+            const auto appendTranslated = [&lines, &properties](const char* key, const QString& format) {
+                const QString value = properties.value(QString::fromLatin1(key));
+                if (!value.isEmpty())
+                {
+                    lines.append(format.arg(value));
+                }
+            };
+            appendTranslated("audio.artist", tr("Artist: %1"));
+            appendTranslated("audio.title", tr("Title: %1"));
+            appendTranslated("audio.album", tr("Album: %1"));
+            appendTranslated("audio.year", tr("Year: %1"));
+            appendTranslated("audio.track", tr("Track: %1"));
+        }
+        lines.append(tr("Audio/video playback is not embedded in the built-in viewer: this build has "
+                        "no Qt Multimedia and no Media Foundation (MFPlay) hosting."));
+        lines.append(tr("The raw bytes remain available on the Text and Hex pages."));
+    }
+
+    if (!shellLoaded)
+    {
+        lines.append(tr("Loading shell metadata..."));
+    }
+    return lines;
+}
+
+void ViewerWindow::showPdfPage()
+{
+    if (m_pdfInfoLabel != nullptr)
+    {
+        m_pdfInfoLabel->setText(externalInfoLines(true, {}, std::nullopt, false).join(u'\n'));
+    }
+    if (m_pdfOpenButton != nullptr)
+    {
+        m_pdfOpenButton->setEnabled(true);
+    }
+    setMode(Mode::Pdf);
+    startExternalInfoLoad(true);
+}
+
+void ViewerWindow::showMediaPage()
+{
+    if (m_mediaInfoLabel != nullptr)
+    {
+        m_mediaInfoLabel->setText(externalInfoLines(false, {}, std::nullopt, false).join(u'\n'));
+    }
+    if (m_mediaOpenButton != nullptr)
+    {
+        m_mediaOpenButton->setEnabled(true);
+    }
+    setMode(Mode::Media);
+    startExternalInfoLoad(false);
+}
+
+void ViewerWindow::startExternalInfoLoad(bool isPdf)
+{
+    struct ExternalInfoResult
+    {
+        quint64 generation = 0;
+        QString path;
+        bool isPdf = false;
+        QMap<QString, QString> properties;
+        std::optional<int> pageCount;
+    };
+    const quint64 generation = m_loadGeneration;
+    auto* watcher = new QFutureWatcher<ExternalInfoResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, isPdf] {
+        const ExternalInfoResult result = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_loadGeneration || result.path != m_path)
+        {
+            return; // superseded by a newer load()/navigation
+        }
+        const QStringList lines = externalInfoLines(isPdf, result.properties, result.pageCount, true);
+        if (isPdf)
+        {
+            if (m_pdfInfoLabel != nullptr)
+            {
+                m_pdfInfoLabel->setText(lines.join(u'\n'));
+            }
+        }
+        else if (m_mediaInfoLabel != nullptr)
+        {
+            m_mediaInfoLabel->setText(lines.join(u'\n'));
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([path = m_path, generation, isPdf]() -> ExternalInfoResult {
+        ExternalInfoResult result;
+        result.generation = generation;
+        result.path = path;
+        result.isPdf = isPdf;
+        result.properties = win::shellFileProperties(path);
+        if (isPdf)
+        {
+            result.pageCount = readDocumentPageCountFromShell(path);
+        }
+        return result;
+    }));
+}
+
+void ViewerWindow::openExternally()
+{
+    if (m_path.isEmpty())
+    {
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_path)))
+    {
+        statusBar()->showMessage(
+            tr("Could not open %1 in its default application.").arg(QDir::toNativeSeparators(m_path)), 5000);
+    }
+}
+
+bool ViewerWindow::tryShowPluginViewer()
+{
+    if (m_pluginPage == nullptr || m_path.isEmpty())
+    {
+        return false;
+    }
+    win::PluginManager& manager = sharedPluginManager();
+    if (manager.wlxHosts().empty())
+    {
+        return false; // no WLX plugin configured/loaded: behaviour unchanged
+    }
+
+    closePluginViewer(); // defensive: at most one plugin viewer per window
+    // Show the (still empty) plugin page first so the plugin creates
+    // its child in a visible, sized parent window.
+    const int previousMode = m_stack != nullptr ? m_stack->currentIndex() : -1;
+    setMode(Mode::Plugin);
+    void* const parentHwnd = reinterpret_cast<void*>(m_pluginPage->winId());
+    void* const childHwnd = manager.loadViewerWithPlugins(parentHwnd, m_path, true);
+    if (childHwnd == nullptr)
+    {
+        // Every host declined: restore the page that was current
+        // (stub page for PDF/media, caller's fallback otherwise).
+        if (previousMode >= 0 && previousMode < static_cast<int>(Mode::Plugin))
+        {
+            setMode(static_cast<Mode>(previousMode));
+        }
+        return false;
+    }
+    m_pluginChildHwnd = childHwnd;
+    auto* pluginWindow = QWindow::fromWinId(reinterpret_cast<WId>(childHwnd));
+    m_pluginContainer = QWidget::createWindowContainer(pluginWindow, m_pluginPage);
+    if (m_pluginPageLayout != nullptr)
+    {
+        m_pluginPageLayout->addWidget(m_pluginContainer);
+    }
+    if (m_pluginPlaceholderLabel != nullptr)
+    {
+        m_pluginPlaceholderLabel->hide();
+    }
+    return true;
+}
+
+void ViewerWindow::closePluginViewer()
+{
+    if (m_pluginChildHwnd != nullptr)
+    {
+        // ListCloseWindow on the owning host, while the container and
+        // its parent window still exist. The shared manager (and its
+        // loaded plugin DLLs) deliberately stays loaded for other
+        // viewer windows.
+        sharedPluginManager().closeViewer(m_pluginChildHwnd);
+        m_pluginChildHwnd = nullptr;
+    }
+    if (m_pluginContainer != nullptr)
+    {
+        if (m_pluginPageLayout != nullptr)
+        {
+            m_pluginPageLayout->removeWidget(m_pluginContainer);
+        }
+        delete m_pluginContainer; // only after closeViewer() above
+        m_pluginContainer = nullptr;
+    }
+    if (m_pluginPlaceholderLabel != nullptr)
+    {
+        m_pluginPlaceholderLabel->show();
     }
 }
 
@@ -665,6 +1219,12 @@ void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteAr
                            .arg(QDir::toNativeSeparators(m_path));
         if (looksLikeImage(m_path))
         {
+            // No built-in decoder accepted it: a WLX plugin may still
+            // claim the file before the error page below is shown.
+            if (tryShowPluginViewer())
+            {
+                return;
+            }
             // The extension promises an image but no decoder accepted it:
             // show the Image page with an explanation instead of silently
             // landing in Hex (the bytes remain one click away in Hex).
@@ -674,6 +1234,12 @@ void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteAr
             }
             refreshImageEditState();
             setMode(Mode::Image);
+            return;
+        }
+        // Binary file no decoder claimed: give WLX plugins a chance
+        // before the raw Text/Hex fallback (unchanged when declined).
+        if (tryShowPluginViewer())
+        {
             return;
         }
         applyTextOrHex(fallbackContent, fallbackIsPdf, fallbackTruncated);
@@ -1093,6 +1659,11 @@ void ViewerWindow::closeEvent(QCloseEvent* event)
             return;
         }
     }
+    // Only once the close is actually going ahead (a cancelled unsaved-
+    // changes prompt above keeps the plugin viewer alive): close the
+    // plugin window through its host before this window -- container
+    // included -- is torn down. Plugins are not unloaded here.
+    closePluginViewer();
     QMainWindow::closeEvent(event);
 }
 

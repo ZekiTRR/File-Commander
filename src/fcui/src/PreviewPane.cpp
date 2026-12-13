@@ -1,11 +1,13 @@
 #include "fcui/PreviewPane.h"
 
+#include "fcui/ViewerWindow.h" // isPdfPath/isVideoPath/isAudioPath + documentPageCountFromShell
 #include "fcwin/ShellProperties.h"
 #include "fcwin/WicImage.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -17,12 +19,14 @@
 #include <QLabel>
 #include <QMap>
 #include <QPixmap>
+#include <QPushButton>
 #include <QSize>
 #include <QSizePolicy>
 #include <QStringConverter>
 #include <QStringList>
 #include <QTextBrowser>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent>
 
@@ -191,6 +195,16 @@ QStringList shellPropertyLines(const QMap<QString, QString>& properties)
     {
         lines.append(QCoreApplication::translate("PreviewPane", "Dimensions: %1 x %2").arg(width, height));
     }
+    else
+    {
+        const QString mediaWidth = properties.value(QStringLiteral("media.width"));
+        const QString mediaHeight = properties.value(QStringLiteral("media.height"));
+        if (!mediaWidth.isEmpty() && !mediaHeight.isEmpty())
+        {
+            lines.append(
+                QCoreApplication::translate("PreviewPane", "Dimensions: %1 x %2").arg(mediaWidth, mediaHeight));
+        }
+    }
 
     QString durationText = properties.value(QStringLiteral("media.duration"));
     if (durationText.isEmpty())
@@ -208,6 +222,8 @@ QStringList shellPropertyLines(const QMap<QString, QString>& properties)
     appendTranslated("audio.artist", QCoreApplication::translate("PreviewPane", "Artist: %1"));
     appendTranslated("audio.title", QCoreApplication::translate("PreviewPane", "Title: %1"));
     appendTranslated("audio.album", QCoreApplication::translate("PreviewPane", "Album: %1"));
+    appendTranslated("audio.year", QCoreApplication::translate("PreviewPane", "Year: %1"));
+    appendTranslated("audio.track", QCoreApplication::translate("PreviewPane", "Track: %1"));
     return lines;
 }
 
@@ -219,6 +235,7 @@ PreviewPane::PreviewPane(QWidget* parent)
     , m_imageLabel(new QLabel(this))
     , m_infoLabel(new QLabel(this))
     , m_textBrowser(new QTextBrowser(this))
+    , m_openExternalButton(new QPushButton(tr("Open externally"), this))
     , m_debounceTimer(new QTimer(this))
 {
     QFont titleFont = m_titleLabel->font();
@@ -243,6 +260,10 @@ PreviewPane::PreviewPane(QWidget* parent)
     m_textBrowser->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_textBrowser->hide();
 
+    // Shown only for PDF/audio/video selections (see showPath()).
+    m_openExternalButton->hide();
+    connect(m_openExternalButton, &QPushButton::clicked, this, [this] { openExternally(); });
+
     m_debounceTimer->setSingleShot(true);
     m_debounceTimer->setInterval(100);
     connect(m_debounceTimer, &QTimer::timeout, this, [this] { showPath(m_pendingPath); });
@@ -256,6 +277,7 @@ PreviewPane::PreviewPane(QWidget* parent)
     layout->addWidget(m_titleLabel);
     layout->addWidget(m_imageLabel);
     layout->addWidget(m_infoLabel);
+    layout->addWidget(m_openExternalButton, 0, Qt::AlignLeft);
     layout->addWidget(m_textBrowser, 1);
 }
 
@@ -295,6 +317,16 @@ void PreviewPane::clearPreview()
     m_infoLabel->clear();
     m_textBrowser->clear();
     m_textBrowser->hide();
+    m_openExternalButton->hide();
+    m_externalPath.clear();
+}
+
+void PreviewPane::openExternally()
+{
+    if (!m_externalPath.isEmpty())
+    {
+        (void)QDesktopServices::openUrl(QUrl::fromLocalFile(m_externalPath));
+    }
 }
 
 void PreviewPane::showPath(const QString& path)
@@ -309,6 +341,8 @@ void PreviewPane::showPath(const QString& path)
     m_infoLabel->clear();
     m_textBrowser->clear();
     m_textBrowser->hide();
+    m_openExternalButton->hide();
+    m_externalPath.clear();
 
     const auto setTitle = [this](const QString& text) {
         m_titleLabel->setToolTip(text);
@@ -426,6 +460,58 @@ void PreviewPane::showPath(const QString& path)
         return;
     }
 
+    // PDF / audio / video: no embedded rendering (no PDF renderer, no
+    // MFPlay hosting in this build), so instead of the hex dump these
+    // get shell metadata (page count / duration / tags) and an
+    // "Open externally" button. Classification is by extension (via
+    // ViewerWindow's shared predicates); the worker only reads shell
+    // properties, never the file content.
+    const bool pdfFile = ViewerWindow::isPdfPath(path);
+    const bool videoFile = ViewerWindow::isVideoPath(path);
+    const bool audioFile = ViewerWindow::isAudioPath(path);
+    if (pdfFile || videoFile || audioFile)
+    {
+        QStringList lines;
+        lines.append(tr("Name: %1").arg(info.fileName()));
+        lines.append(tr("Size: %1").arg(formatSize(static_cast<std::uint64_t>(
+            std::max<qint64>(info.size(), 0)))));
+        lines.append(tr("Type: %1").arg(pdfFile ? tr("PDF")
+                                                : videoFile ? tr("Video")
+                                                            : tr("Audio")));
+        if (info.lastModified().isValid())
+        {
+            lines.append(tr("Modified: %1").arg(formatDateTime(info.lastModified())));
+        }
+        m_baseInfoLines = lines;
+        m_infoLabel->setText(lines.join(u'\n'));
+        m_externalPath = path;
+        m_openExternalButton->show();
+
+        const quint64 generation = m_generation;
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        m_previewCancel = cancelled;
+        m_watcher->setFuture(QtConcurrent::run(
+            [path, generation, cancelled, pdfFile, videoFile]() -> PreviewResult {
+                PreviewResult result;
+                result.generation = generation;
+                result.externalKind = pdfFile ? 1 : (videoFile ? 2 : 3);
+                if (cancelled->load(std::memory_order_relaxed))
+                {
+                    return result;
+                }
+                if (pdfFile)
+                {
+                    result.pageCount = ViewerWindow::documentPageCountFromShell(path);
+                }
+                else
+                {
+                    result.shellLines = shellPropertyLines(win::shellFileProperties(path));
+                }
+                return result;
+            }));
+        return;
+    }
+
     QStringList lines;
     lines.append(tr("Name: %1").arg(info.fileName()));
     lines.append(tr("Path: %1").arg(QDir::toNativeSeparators(info.absoluteFilePath())));
@@ -528,6 +614,19 @@ void PreviewPane::applyPreviewResult()
     {
         lines.insert(qMin(2, static_cast<int>(lines.size())),
                      tr("Dimensions: %1 x %2").arg(result.dimensions.width()).arg(result.dimensions.height()));
+    }
+    if (result.externalKind == 1)
+    {
+        lines.append(tr("Pages: %1")
+                         .arg(result.pageCount.has_value() ? QString::number(*result.pageCount)
+                                                          : tr("unknown")));
+        lines.append(tr("PDF is not rendered in the preview pane; open it externally or in the viewer."));
+        m_openExternalButton->show();
+    }
+    else if (result.externalKind == 2 || result.externalKind == 3)
+    {
+        lines.append(tr("Playback is not embedded in the preview pane; open it externally to play."));
+        m_openExternalButton->show();
     }
     lines << result.shellLines;
     m_infoLabel->setText(lines.join(u'\n'));

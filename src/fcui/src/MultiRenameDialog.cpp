@@ -2,6 +2,7 @@
 
 #include "fccore/Settings.h"
 #include "fcwin/FileMetadata.h"
+#include "fcwin/PluginSdk.h"
 #include "fcwin/ShellProperties.h"
 
 #include <QApplication>
@@ -482,6 +483,20 @@ void MultiRenameDialog::buildUi()
     m_table->verticalHeader()->hide();
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
 
+    m_presetCombo->setAccessibleName(tr("Rename preset"));
+    m_nameMaskEdit->setAccessibleName(tr("File name mask"));
+    m_nameStyleCombo->setAccessibleName(tr("File name case style"));
+    m_extMaskEdit->setAccessibleName(tr("Extension mask"));
+    m_extStyleCombo->setAccessibleName(tr("Extension case style"));
+    m_findEdit->setAccessibleName(tr("Find text"));
+    m_replaceEdit->setAccessibleName(tr("Replace text"));
+    m_counterStart->setAccessibleName(tr("Counter start"));
+    m_counterInterval->setAccessibleName(tr("Counter interval"));
+    m_counterWidth->setAccessibleName(tr("Counter width"));
+    m_logFileEdit->setAccessibleName(tr("Rename log file"));
+    m_table->setAccessibleName(tr("Rename preview"));
+    m_table->setAccessibleDescription(tr("Old and new names; new names can be edited"));
+
     m_statusLabel = new QLabel(this);
     m_statusLabel->setWordWrap(true);
 
@@ -900,7 +915,12 @@ QString MultiRenameDialog::resolveFileFunction(const QString& path, const QStrin
             }
             return lookup(fieldMap.value(field));
         }
-        return {}; // external wdx plugins are not hosted yet
+        // External WDX plugins via the shared PluginManager. The field
+        // keeps its original case (plugin field matching is
+        // case-insensitive in the manager).
+        const QString fieldRaw = body.mid(dot + 1);
+        auto value = win::sharedPluginManager().wdxValueForFile(plugin, fieldRaw, path);
+        return value ? value->toString() : QString{};
     }
     const QString key = expr.toLower();
     if (props.contains(key))

@@ -7,8 +7,12 @@
 #include <QAbstractItemView>
 #include <QListView>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPen>
 #include <QStyle>
+
+#include <algorithm>
+#include <cstdint>
 
 namespace fc {
 namespace {
@@ -18,6 +22,56 @@ namespace {
 constexpr int tilesViewKind = 4;
 constexpr int galleryViewKind = 5;
 constexpr int compactViewKind = 6;
+
+// Cloud placeholder bits (FILE_ATTRIBUTE_*), from Entry::attributes: the
+// entry is not fully local and is recalled from the cloud on open/access,
+// or is marked offline. Mirrored here so the UI layer needs no windows.h.
+constexpr std::uint32_t cloudRecallOnDataAccessAttribute = 0x00400000u; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+constexpr std::uint32_t cloudRecallOnOpenAttribute = 0x00040000u;       // FILE_ATTRIBUTE_RECALL_ON_OPEN
+constexpr std::uint32_t cloudOfflineAttribute = 0x00001000u;            // FILE_ATTRIBUTE_OFFLINE
+
+// Badge anchored to the top-right corner of the item icon: a small blue
+// cloud for on-demand (recall) placeholders, a red circled cross when the
+// entry is also offline. Painted with plain shapes -- no image assets.
+void drawCloudBadge(QPainter* painter, const QRect& iconRect, std::uint32_t attributes)
+{
+    const bool offline = (attributes & cloudOfflineAttribute) != 0;
+    const bool cloudPlaceholder =
+        (attributes & (cloudRecallOnDataAccessAttribute | cloudRecallOnOpenAttribute)) != 0;
+    if ((!offline && !cloudPlaceholder) || iconRect.isEmpty())
+    {
+        return;
+    }
+    const int badgeSize = std::clamp(iconRect.width() / 3, 10, 18);
+    const QRect rect(iconRect.right() - badgeSize + 2, iconRect.y() - 2, badgeSize, badgeSize);
+    painter->save();
+    if (offline)
+    {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(0xC0, 0x39, 0x2B));
+        painter->drawEllipse(rect);
+        const int inset = std::max(2, rect.width() / 4);
+        const qreal penWidth = std::max(1.0, rect.width() / 8.0);
+        painter->setPen(QPen(Qt::white, penWidth));
+        painter->drawLine(rect.topLeft() + QPoint(inset, inset), rect.bottomRight() - QPoint(inset, inset));
+        painter->drawLine(rect.topRight() + QPoint(-inset, inset), rect.bottomLeft() + QPoint(inset, -inset));
+    }
+    else
+    {
+        QPainterPath cloud;
+        const qreal x = rect.x();
+        const qreal y = rect.y();
+        const qreal w = rect.width();
+        const qreal h = rect.height();
+        cloud.addEllipse(QRectF(x + w * 0.06, y + h * 0.42, w * 0.88, h * 0.48));
+        cloud.addEllipse(QRectF(x + w * 0.16, y + h * 0.20, w * 0.44, h * 0.52));
+        cloud.addEllipse(QRectF(x + w * 0.46, y + h * 0.10, w * 0.40, h * 0.58));
+        painter->setPen(QPen(QColor(0x1B, 0x5F, 0x9E)));
+        painter->setBrush(QColor(0x2B, 0x88, 0xD8));
+        painter->drawPath(cloud);
+    }
+    painter->restore();
+}
 
 QColor foregroundColor(const QStyleOptionViewItem& opt, const QModelIndex& index, bool selected)
 {
@@ -92,6 +146,22 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const Entry* entry = (model != nullptr && index.column() == FileTableModel::NameColumn)
                              ? model->entryAt(index)
                              : nullptr;
+    // Raw FILE_ATTRIBUTE_* bits for the cloud badge: the model role wins,
+    // with the snapshot entry (already handed to this delegate for the
+    // Name column) as fallback.
+    std::uint32_t entryAttributes = 0;
+    if (index.column() == FileTableModel::NameColumn)
+    {
+        const QVariant roleAttributes = index.data(FileTableModel::AttributesRole);
+        if (roleAttributes.isValid())
+        {
+            entryAttributes = roleAttributes.toUInt();
+        }
+        else if (entry != nullptr)
+        {
+            entryAttributes = entry->attributes;
+        }
+    }
 
     // Fetches the icon/thumbnail pixmap for this cell at the requested
     // logical size, or a null pixmap when unavailable.
@@ -143,6 +213,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
             {
                 painter->drawPixmap(iconRect, icon, QRectF(icon.rect()));
             }
+            drawCloudBadge(painter, iconRect, entryAttributes);
             const int textX = rect.x() + 8 + iconBox + 8;
             const QRect textRect(textX, rect.y() + 4, std::max(0, rect.right() - textX - 4), rect.height() - 8);
             QFont smallFont = opt.font;
@@ -177,6 +248,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
             {
                 painter->drawPixmap(iconRect, icon, QRectF(icon.rect()));
             }
+            drawCloudBadge(painter, iconRect, entryAttributes);
             const QRect labelRect(rect.x() + 4, rect.bottom() - 40, rect.width() - 8, 36);
             painter->setFont(opt.font);
             // Basic two-line wrap: fill line 1 by words, remainder (elided) on line 2.
@@ -212,6 +284,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
             {
                 painter->drawPixmap(iconRect, icon, QRectF(icon.rect()));
             }
+            drawCloudBadge(painter, iconRect, entryAttributes);
             const int textX = rect.x() + 4 + iconBox + 6;
             const QRect textRect(textX, rect.y(), std::max(0, rect.right() - textX - 6), rect.height());
             painter->setFont(opt.font);
@@ -246,6 +319,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                                    iconRect.y() + (iconRect.height() - logical.height()) / 2.0);
             painter->drawPixmap(position, icon);
         }
+        drawCloudBadge(painter, iconRect, entryAttributes);
     }
 
     if (text.isEmpty())

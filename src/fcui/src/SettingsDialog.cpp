@@ -1185,7 +1185,48 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_customPlacesList, &QListWidget::itemDoubleClicked, this,
             [this, editPlaceButton](QListWidgetItem*) { emit editPlaceButton->clicked(); });
 
+    // Accessible names/descriptions for the controls whose form labels do
+    // not reliably reach assistive technology (names only, no behaviour).
+    m_themeCombo->setAccessibleName(tr("Theme"));
+    m_fontCombo->setAccessibleName(tr("Font"));
+    m_fontSizeSpin->setAccessibleName(tr("Font size"));
+    m_fontZoomSpin->setAccessibleName(tr("Interface zoom"));
+    m_fontZoomSpin->setAccessibleDescription(tr("Scales the interface font"));
+    m_accentColorPreview->setAccessibleName(tr("Accent color preview"));
+    m_viewModeCombo->setAccessibleName(tr("Default view mode"));
+    m_iconSizeSpin->setAccessibleName(tr("Panel icon size"));
+    m_orientationCombo->setAccessibleName(tr("Panel arrangement"));
+    m_paneCountCombo->setAccessibleName(tr("Panel count"));
+    m_highlightNewMaxAgeSpin->setAccessibleName(tr("New items max age"));
+    m_previewCommandEdit->setAccessibleName(tr("Previewer command"));
+    m_unrarPathEdit->setAccessibleName(tr("UnRAR executable"));
+    m_viewerCacheSpin->setAccessibleName(tr("Image viewer cache size"));
+    m_slideshowIntervalSpin->setAccessibleName(tr("Slideshow interval"));
+    m_maxParallelSpin->setAccessibleName(tr("Parallel operations"));
+    m_retryCountSpin->setAccessibleName(tr("Retry count"));
+    m_retryDelaySpin->setAccessibleName(tr("Retry delay"));
+    m_conflictPolicyCombo->setAccessibleName(tr("When target exists"));
+    m_speedLimitSpin->setAccessibleName(tr("Copy speed limit"));
+    m_shortcutTable->setAccessibleName(tr("Keyboard shortcuts"));
+    m_shortcutTable->setAccessibleDescription(tr("Rebindable action shortcuts; an empty shortcut means unbound"));
+    m_profileCombo->setAccessibleName(tr("Active profile"));
+    m_placesDensityCombo->setAccessibleName(tr("Places density"));
+    m_placesModeCombo->setAccessibleName(tr("Places mode"));
+    m_placesIndentationSpin->setAccessibleName(tr("Places indentation"));
+    m_placesRecentSpin->setAccessibleName(tr("Recent entries count"));
+    m_customPlacesList->setAccessibleName(tr("Custom places"));
+    m_settingsToolbarList->setAccessibleName(tr("Toolbars"));
+    m_settingsButtonList->setAccessibleName(tr("Toolbar buttons"));
+    m_toolbarPositionCombo->setAccessibleName(tr("Toolbar position"));
+    m_iconPackEdit->setAccessibleName(tr("Icon pack file"));
+    m_actionIconList->setAccessibleName(tr("Action icons"));
+    m_driveBarCombo->setAccessibleName(tr("Drive bar"));
+    m_hotPathsBarCombo->setAccessibleName(tr("Hot paths bar"));
+    m_contextMenuList->setAccessibleName(tr("Custom context menu items"));
+    m_contextMenuPositionCombo->setAccessibleName(tr("Insert custom items at"));
+
     auto* tabs = new QTabWidget(this);
+    tabs->setAccessibleName(tr("Settings pages"));
     tabs->addTab(appearancePage, tr("Appearance"));
     tabs->addTab(panelsPage, tr("Panels"));
     tabs->addTab(placesPage, tr("Places"));

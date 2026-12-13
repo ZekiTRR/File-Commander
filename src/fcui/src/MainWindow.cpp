@@ -30,12 +30,15 @@
 #include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
+#include "fcui/ImageConverterDialog.h"
+#include "fcui/LanTransferDialog.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
 #include "fcui/FileTags.h"
 #include "fcui/FileTableModel.h"
+#include "fcui/GitStatusService.h"
 #include "fcui/MultiRenameDialog.h"
 #include "fcui/OperationHistoryDialog.h"
 #include "fcui/OperationsPanel.h"
@@ -120,6 +123,7 @@
 #include <QToolButton>
 #include <QFileIconProvider>
 #include <QFrame>
+#include <memory>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -639,6 +643,52 @@ void MainWindow::connectPanel(PanelWidget* panel)
     panel->model()->setShowHidden(
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
     panel->model()->setCutPaths(m_clipboardIsMove ? m_clipboardPaths : QStringList{});
+    // Git mutating operations run by this panel's GitStatusService
+    // (fetch/pull/push/checkout): surface the result in the status bar and
+    // refresh the badges/folder on success. The service already drops its
+    // cached scan on success, so the refresh also rescans via the model.
+    if (GitStatusService* git = panel->gitStatusService(); git != nullptr)
+    {
+        connect(git, &GitStatusService::operationFinished, this,
+                [this, panel](GitStatusService::GitOperation operation, const QString& directory, bool success,
+                              const QString& message) {
+                    QString operationName;
+                    switch (operation)
+                    {
+                    case GitStatusService::GitOperation::Fetch:
+                        operationName = tr("Fetch");
+                        break;
+                    case GitStatusService::GitOperation::Pull:
+                        operationName = tr("Pull");
+                        break;
+                    case GitStatusService::GitOperation::Push:
+                        operationName = tr("Push");
+                        break;
+                    case GitStatusService::GitOperation::Checkout:
+                        operationName = tr("Checkout");
+                        break;
+                    }
+                    const QString detail = message.trimmed();
+                    statusBar()->showMessage(
+                        detail.isEmpty()
+                            ? (success ? tr("Git %1 finished").arg(operationName)
+                                       : tr("Git %1 failed").arg(operationName))
+                            : (success ? tr("Git %1 finished: %2").arg(operationName, detail)
+                                       : tr("Git %1 failed: %2").arg(operationName, detail)),
+                        8000);
+                    if (success)
+                    {
+                        if (panel->currentPath() == directory)
+                        {
+                            panel->refresh();
+                        }
+                        else
+                        {
+                            refreshAllPanes();
+                        }
+                    }
+                });
+    }
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString& path, int count) {
         statusBar()->showMessage(tr("%n item(s)", nullptr, count));
         updateCommandLineContext();
@@ -1208,6 +1258,37 @@ PanelTabs* MainWindow::partnerTabsOf(PanelTabs* tabs) const
     return m_panes[static_cast<std::size_t>(partner)];
 }
 
+void MainWindow::applyDetachedTabState(MainWindow* target, const TabSessionState& state) const
+{
+    if (target == nullptr)
+    {
+        return;
+    }
+    // The secondary window's active pane holds exactly one tab (secondary
+    // windows never restore the primary session), and openPath() already
+    // navigated it to the detached path -- which is what
+    // PanelTabs::applyTabSessionStates matches on (state count + path).
+    PanelTabs* targetPane = target->tabsForPanel(target->m_activePanel.data());
+    if (targetPane == nullptr)
+    {
+        targetPane = target->m_panes[0];
+    }
+    if (targetPane == nullptr || targetPane->tabCount() != 1)
+    {
+        return;
+    }
+    if (!state.path.isEmpty() && targetPane->tabPathAt(0) != state.path)
+    {
+        // Normalized differently by navigation: point the (still unlocked)
+        // tab at the detached path so the apply precondition holds.
+        if (PanelWidget* panel = targetPane->currentPanel())
+        {
+            panel->navigateTo(state.path);
+        }
+    }
+    targetPane->applyTabSessionStates({state});
+}
+
 void MainWindow::connectPane(PanelTabs* pane)
 {
     // PanelTabs::navigateTo() consults this before refusing a locked tab;
@@ -1225,12 +1306,48 @@ void MainWindow::connectPane(PanelTabs* pane)
                    == QMessageBox::Yes;
         });
     connect(pane, &PanelTabs::currentPanelChanged, this, &MainWindow::setActivePanel);
-    connect(pane, &PanelTabs::detachTabRequested, this, [this](const QString& path) {
+    // Detach ("tear off" to a new window). PanelTabs::detachTab() emits
+    // detachTabRequested(path) and then detachTabRequestedWithState(path,
+    // state) back to back, so the two handlers below share one pending
+    // slot per pane: the path-only handler creates the secondary window
+    // (its original behaviour, kept working on its own), and the
+    // WithState handler reuses that just-created window -- instead of
+    // opening a second one -- and transfers the tab's full state
+    // (path/pin/lock/color/group/prefix/id) onto its single tab. A
+    // WithState signal arriving without a preceding path-only one creates
+    // its own secondary window the same way.
+    struct PendingDetachWindow
+    {
+        QPointer<MainWindow> window;
+        QString path;
+    };
+    auto pendingDetach = std::make_shared<PendingDetachWindow>();
+    connect(pane, &PanelTabs::detachTabRequested, this, [this, pendingDetach](const QString& path) {
         auto* secondary = new MainWindow(false, this);
         secondary->setAttribute(Qt::WA_DeleteOnClose);
         secondary->show();
         secondary->openPath(path);
+        pendingDetach->window = secondary;
+        pendingDetach->path = path;
     });
+    connect(pane, &PanelTabs::detachTabRequestedWithState, this,
+            [this, pendingDetach](const QString& path, const TabSessionState& state) {
+                MainWindow* secondary = nullptr;
+                if (pendingDetach->window != nullptr && pendingDetach->path == path)
+                {
+                    secondary = pendingDetach->window;
+                    pendingDetach->window = nullptr;
+                    pendingDetach->path.clear();
+                }
+                else
+                {
+                    secondary = new MainWindow(false, this);
+                    secondary->setAttribute(Qt::WA_DeleteOnClose);
+                    secondary->show();
+                    secondary->openPath(path);
+                }
+                applyDetachedTabState(secondary, state);
+            });
     connect(pane, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
     connect(pane, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
 }
@@ -5427,6 +5544,21 @@ void MainWindow::createActions()
     hashAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
     connect(hashAction, &QAction::triggered, this, &MainWindow::openHashDialog);
 
+    auto* convertImagesAction = new QAction(tr("Convert Images..."), this);
+    connect(convertImagesAction, &QAction::triggered, this, [this] {
+        const QStringList selected = m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{};
+        (void)ImageConverterDialog::convertImages(selected, this);
+    });
+
+    auto* lanTransferAction = new QAction(tr("Send via LAN..."), this);
+    connect(lanTransferAction, &QAction::triggered, this, [this] {
+        const QStringList selected = m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{};
+        auto* dialog = new LanTransferDialog(selected, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &LanTransferDialog::filesReceived, this, [this](const QStringList&) { refreshAllPanes(); });
+        dialog->show();
+    });
+
     auto* exportAction = new QAction(tr("Export Listing..."), this);
     connect(exportAction, &QAction::triggered, this, [this] {
         if (m_activePanel)
@@ -5719,6 +5851,8 @@ void MainWindow::createActions()
     toolsMenu->addAction(deleteFromArchiveAction);
     toolsMenu->addAction(renameInArchiveAction);
     toolsMenu->addAction(hashAction);
+    toolsMenu->addAction(convertImagesAction);
+    toolsMenu->addAction(lanTransferAction);
     toolsMenu->addAction(exportAction);
     toolsMenu->addAction(diskAnalyzerAction);
     toolsMenu->addAction(diskToolsAction);

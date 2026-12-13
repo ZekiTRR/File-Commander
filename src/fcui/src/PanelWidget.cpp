@@ -1141,6 +1141,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
             [this](const QItemSelection&, const QItemSelection&) { updateStatusSelection(); });
     connect(m_directorySizes, &DirectorySizeService::sizeReady, this,
             [this](const QString&, quint64) { updateStatusSelection(); });
+    // A folder whose size walk hit a traversal limit never gets a cached
+    // size: the model shows the placeholder in the Size cell (see
+    // FileTableModel::isDirectorySizeUnavailable), and the status line
+    // must stop reporting the selection as still computing.
+    connect(m_directorySizes, &DirectorySizeService::sizeUnavailable, this,
+            [this](const QString&) { updateStatusSelection(); });
     // Preview pane follows the current row in Preview mode.
     connect(m_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) {
@@ -1243,6 +1249,11 @@ QString PanelWidget::currentPath() const
 }FileTableModel* PanelWidget::model() const noexcept
 {
     return m_model;
+}
+
+GitStatusService* PanelWidget::gitStatusService() const noexcept
+{
+    return m_gitStatuses;
 }
 
 QStringList PanelWidget::selectedPaths() const
@@ -2940,6 +2951,7 @@ void PanelWidget::updateStatusSelection()
     quint64 total = 0;
     int selectedCount = 0;
     int pendingFolders = 0;
+    int unavailableFolders = 0; // size walk gave up (sizeUnavailable): not pending, not counted
     if (treeMode)
     {
         const QStringList paths = selectedPaths();
@@ -2952,6 +2964,10 @@ void PanelWidget::updateStatusSelection()
                 if (const auto size = m_directorySizes->cachedSize(path))
                 {
                     total += *size;
+                }
+                else if (m_model->isDirectorySizeUnavailable(path))
+                {
+                    ++unavailableFolders;
                 }
                 else
                 {
@@ -2983,6 +2999,10 @@ void PanelWidget::updateStatusSelection()
                 {
                     total += *size;
                 }
+                else if (m_model->isDirectorySizeUnavailable(path))
+                {
+                    ++unavailableFolders;
+                }
                 else
                 {
                     ++pendingFolders;
@@ -3009,7 +3029,11 @@ void PanelWidget::updateStatusSelection()
                                   ? tr("%1 selected, total size at least %2 (computing folders...)")
                                         .arg(selectedCount)
                                         .arg(sizeText)
-                                  : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText)));
+                                  : unavailableFolders > 0
+                                        ? tr("%1 selected, total size %2 (some folder sizes unavailable)")
+                                              .arg(selectedCount)
+                                              .arg(sizeText)
+                                        : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText)));
 }
 
 void PanelWidget::showFilterDialog()

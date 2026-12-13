@@ -86,6 +86,9 @@ ConflictDialog::ConflictDialog(QList<ConflictItem> items, std::uint64_t neededBy
     m_table->horizontalHeader()->setSectionResizeMode(sourceColumn, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(targetColumn, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(decisionColumn, QHeaderView::ResizeToContents);
+    m_table->setAccessibleName(tr("File conflicts"));
+    m_table->setAccessibleDescription(
+        tr("Source and target files that already exist, with a decision for each"));
 
     for (int row = 0; row < static_cast<int>(m_items.size()); ++row)
     {
@@ -105,6 +108,7 @@ ConflictDialog::ConflictDialog(QList<ConflictItem> items, std::uint64_t neededBy
         m_table->setItem(row, identicalColumn, new QTableWidgetItem(tr("unknown")));
 
         auto* combo = new QComboBox(m_table);
+        combo->setAccessibleName(tr("Decision for %1").arg(QFileInfo(item.targetPath).fileName()));
         addPolicyItems(combo, false);
         combo->setCurrentIndex(combo->findData(static_cast<int>(ConflictPolicy::AutoRename)));
         m_table->setCellWidget(row, decisionColumn, combo);
@@ -152,6 +156,7 @@ ConflictDialog::ConflictDialog(QList<ConflictItem> items, std::uint64_t neededBy
     }
 
     m_innerPolicyCombo = new QComboBox(this);
+    m_innerPolicyCombo->setAccessibleName(tr("Conflicts inside copied folders"));
     addPolicyItems(m_innerPolicyCombo, false);
     m_innerPolicyCombo->setCurrentIndex(m_innerPolicyCombo->findData(static_cast<int>(ConflictPolicy::AutoRename)));
 
