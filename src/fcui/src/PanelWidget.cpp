@@ -1920,6 +1920,23 @@ void PanelWidget::navigateTo(const QString& path)
 
 void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
 {
+    navigateImpl(rawPath, recordHistory, -1);
+}
+
+void PanelWidget::navigateToHistoryPosition(qsizetype pos)
+{
+    if (pos < 0 || pos >= m_history.size() || pos == m_historyPos)
+    {
+        return;
+    }
+    // The history cursor is only moved inside navigateImpl(), after the
+    // rollback snapshot is taken; moving it here first (as before) made a
+    // failed Back/Forward "restore" the already-moved position.
+    navigateImpl(m_history.at(pos), false, pos);
+}
+
+void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsizetype historyPos)
+{
     const QString path = normalizeInput(rawPath);
     if (path.isEmpty())
     {
@@ -1930,10 +1947,16 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
         m_statusLabel->setText(tr("Tab is locked"));
         return; // locked tab: navigation is blocked until unlocked
     }
-    // Snapshot history so a failed load can roll the navigation back
-    // instead of leaving the panel aimed at a folder that never opened.
+    // Snapshot history and the UI state navigate() is about to change, so a
+    // failed load can roll the whole navigation back instead of leaving the
+    // panel aimed at a folder that never opened.
     m_navPreviousHistory = m_history;
     m_navPreviousHistoryPos = m_historyPos;
+    m_navPreviousFilter = m_filterEdit->text();
+    m_navPreviousFilterVisible = m_filterEdit->isVisible();
+    m_navPreviousFlatActive = m_flatActive;
+    m_navPreviousFlatRoot = m_flatRoot;
+    m_navPreviousViewMode = m_currentViewMode;
     m_navInFlight = true;
     if (m_flatActive)
     {
@@ -1970,7 +1993,11 @@ void PanelWidget::navigate(const QString& rawPath, bool recordHistory)
     updateDriveSelection();
     m_filterEdit->clear(); // resets the model filter through textChanged
     m_filterEdit->hide();
-    if (recordHistory)
+    if (historyPos >= 0)
+    {
+        m_historyPos = historyPos;
+    }
+    else if (recordHistory)
     {
         recordHistoryEntry(path);
     }
@@ -1988,8 +2015,27 @@ void PanelWidget::rollbackFailedNavigation()
     m_pendingSelectPath.clear();
     m_history = m_navPreviousHistory;
     m_historyPos = m_navPreviousHistoryPos;
-    if (!m_loadedPath.isEmpty() && m_currentPath != m_loadedPath)
+    // Undo a Flat exit that navigate() already applied optimistically.
+    if (m_flatActive != m_navPreviousFlatActive || m_flatRoot != m_navPreviousFlatRoot
+        || m_currentViewMode != m_navPreviousViewMode)
     {
+        m_flatActive = m_navPreviousFlatActive;
+        m_flatRoot = m_navPreviousFlatRoot;
+        m_currentViewMode = m_navPreviousViewMode;
+        const QSignalBlocker blocker(m_viewModeCombo);
+        const int comboIndex = m_viewModeCombo->findData(m_navPreviousViewMode);
+        if (comboIndex >= 0)
+        {
+            m_viewModeCombo->setCurrentIndex(comboIndex);
+        }
+        Settings::instance().setValue(QStringLiteral("view/modeV2"), m_navPreviousViewMode);
+    }
+    if (m_currentPath != m_loadedPath)
+    {
+        // m_loadedPath is also empty when no directory ever loaded: the
+        // panel then correctly stays empty instead of claiming the failed
+        // target as current. (The error text stays in the status label;
+        // callers set it before rolling back.)
         m_currentPath = m_loadedPath;
         m_pathEdit->setText((win::isVfsPath(m_currentPath) || fc::isVirtualFolderPath(m_currentPath)
                              || m_currentPath.startsWith(archiveScheme)
@@ -1998,6 +2044,16 @@ void PanelWidget::rollbackFailedNavigation()
                             + (m_flatActive ? tr("  [Flat: %1]").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{}));
         updateBreadcrumbs();
         updateDriveSelection();
+    }
+    // Restore the quick filter navigate() cleared (setText re-applies it to
+    // the still-displayed snapshot through textChanged).
+    if (m_filterEdit->text() != m_navPreviousFilter)
+    {
+        m_filterEdit->setText(m_navPreviousFilter);
+    }
+    if (m_navPreviousFilterVisible)
+    {
+        m_filterEdit->show();
     }
     updateNavigationButtons();
 }
@@ -2008,8 +2064,7 @@ void PanelWidget::goBack()
     {
         return;
     }
-    --m_historyPos;
-    navigate(m_history.at(m_historyPos), false);
+    navigateToHistoryPosition(m_historyPos - 1);
 }
 
 void PanelWidget::goForward()
@@ -2018,8 +2073,7 @@ void PanelWidget::goForward()
     {
         return;
     }
-    ++m_historyPos;
-    navigate(m_history.at(m_historyPos), false);
+    navigateToHistoryPosition(m_historyPos + 1);
 }
 
 void PanelWidget::goUp()
@@ -3163,8 +3217,21 @@ void PanelWidget::loadDirectory(const QString& path)
     m_loadCancelSource.cancel();
     m_loadCancelSource = CancelSource{};
     const CancelToken loadToken = m_loadCancelSource.token();
+    if (m_virtualSearchCancel != nullptr)
+    {
+        // Superseded Smart-Folder search: its worker polls this flag.
+        m_virtualSearchCancel->store(true, std::memory_order_relaxed);
+        m_virtualSearchCancel.reset();
+    }
     if (m_watcher != nullptr)
     {
+        // Prevent a still-queued stale load from occupying a pool thread;
+        // a running one is discarded by the generation check on finish
+        // (cooperatively cancelled above where the read API supports it).
+        if (auto* futureWatcher = qobject_cast<QFutureWatcherBase*>(m_watcher); futureWatcher != nullptr)
+        {
+            futureWatcher->cancel();
+        }
         m_watcher->deleteLater();
         m_watcher = nullptr;
     }
@@ -3266,6 +3333,8 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
     const ArchiveLocation location = parseArchivePath(path);
     if (!location.isArchive)
     {
+        m_statusLabel->setText(tr("Invalid archive path: %1").arg(path));
+        rollbackFailedNavigation();
         return;
     }
 
@@ -3461,6 +3530,8 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
     QString name;
     if (!parseVirtualFolderPath(path, kind, name))
     {
+        m_statusLabel->setText(tr("Invalid virtual folder path: %1").arg(path));
+        rollbackFailedNavigation();
         return;
     }
 
@@ -3532,14 +3603,18 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         (void)kind;
     });
 
-    watcher->setFuture(QtConcurrent::run([query, collectionPaths]() -> VirtualListing {
+    // runSearchSync polls this flag, so a superseded Smart-Folder load stops
+    // scanning instead of holding a pool thread until the tree is walked.
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_virtualSearchCancel = cancelled;
+    watcher->setFuture(QtConcurrent::run([query, collectionPaths, cancelled]() -> VirtualListing {
         VirtualListing listing;
         const auto ticksOf = [](const QFileInfo& info) -> qint64 {
             return (info.lastModified().toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
         };
         if (query)
         {
-            for (const SearchMatchRecord& match : SearchEngine::runSearchSync(*query))
+            for (const SearchMatchRecord& match : SearchEngine::runSearchSync(*query, cancelled.get()))
             {
                 const QFileInfo info(match.path);
                 listing.records.append(VirtualRecord{QDir::fromNativeSeparators(match.path), match.size,
@@ -3550,6 +3625,10 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         {
             for (const QString& storedPath : collectionPaths)
             {
+                if (cancelled->load(std::memory_order_relaxed))
+                {
+                    break; // superseded; the generation check discards this
+                }
                 const QFileInfo info(storedPath);
                 if (!info.exists())
                 {

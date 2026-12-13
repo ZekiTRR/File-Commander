@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fcsearch/FileIndex.h"
+#include "fcsearch/SearchEngine.h"
 #include "fcsearch/SearchQuery.h"
 
 #include <QDialog>
@@ -16,12 +17,11 @@ class QLineEdit;
 class QPushButton;
 class QSpinBox;
 class QTableView;
+class QTimer;
 template <typename T>
 class QFutureWatcher;
 
 namespace fc {
-
-class SearchEngine;
 
 namespace win {
 class DirectoryChangeWatcher;
@@ -50,6 +50,13 @@ private:
     void browseDirectory();
     void startSearch();
     void stopSearch();
+    // Match coalescing: live-search batches are buffered and flushed to the
+    // model in one insertRows range per ~50 ms window (and immediately on
+    // search finish), instead of a begin/endInsertRows pair per batch -
+    // the engine can deliver many small batches in a burst.
+    void queueMatches(const QList<SearchMatchRecord>& batch);
+    void flushPendingMatches();
+    void discardPendingMatches();
     // File-index helpers (the index is per search root; see FileIndex).
     [[nodiscard]] QString indexRootPath() const;
     bool ensureIndexOpen(const QString& rootPath);
@@ -111,6 +118,8 @@ private:
     QPushButton* m_stopButton = nullptr;
     QLabel* m_progressLabel = nullptr;
     QTableView* m_resultsView = nullptr;
+    QList<SearchMatchRecord> m_pendingMatches;
+    QTimer* m_flushTimer = nullptr;
     bool m_closing = false;
 };
 

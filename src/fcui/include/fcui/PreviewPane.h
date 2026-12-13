@@ -6,6 +6,9 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <atomic>
+#include <memory>
+
 class QLabel;
 class QTextBrowser;
 class QTimer;
@@ -29,6 +32,10 @@ public slots:
 private:
     void showPath(const QString& path); // does the actual load (after debounce)
     void applyPreviewResult();
+    // Marks the in-flight worker (if any) as stale: the shared flag tells a
+    // running task to bail at its next checkpoint, and cancelling the
+    // watcher keeps a still-queued task from occupying a pool thread.
+    void cancelInFlightPreview();
 
     struct PreviewResult
     {
@@ -47,6 +54,9 @@ private:
     QTextBrowser* m_textBrowser;
     QTimer* m_debounceTimer;
     QFutureWatcher<PreviewResult>* m_watcher = nullptr;
+    // Cooperative cancellation for the current worker; shared with the
+    // worker lambda so the flag outlives a superseded task.
+    std::shared_ptr<std::atomic<bool>> m_previewCancel;
     QString m_pendingPath;
     QStringList m_baseInfoLines;
     quint64 m_generation = 0;

@@ -30,6 +30,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableView>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -275,11 +276,6 @@ public:
         beginResetModel();
         m_rows.clear();
         endResetModel();
-    }
-
-    void addMatch(const QString& path, qint64 size, qint64 modifiedTicks)
-    {
-        addMatches({{path, size, modifiedTicks}});
     }
 
     void addMatches(const QList<SearchMatchRecord>& matches)
@@ -707,13 +703,17 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         }
     });
     applyIndexAvailability();
+    m_flushTimer = new QTimer(this);
+    m_flushTimer->setSingleShot(true);
+    m_flushTimer->setInterval(50);
+    connect(m_flushTimer, &QTimer::timeout, this, &FindDialog::flushPendingMatches);
     connect(m_engine, &SearchEngine::matchesFound, this,
             [this](const QList<SearchMatchRecord>& batch) {
                 if (m_closing)
                 {
                     return;
                 }
-                m_model->addMatches(batch);
+                queueMatches(batch);
             });
     connect(m_engine, &SearchEngine::progressChanged, this,
             [this](const QString& currentDirectory, int scannedFiles, int matches) {
@@ -732,6 +732,7 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
                 {
                     return;
                 }
+                flushPendingMatches(); // final partial window goes out now
                 updateRunningState(false);
                 if (cancelled)
                 {
@@ -747,6 +748,7 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
 
     connect(this, &QDialog::finished, this, [this] {
         m_closing = true;
+        discardPendingMatches();
         ++m_indexSearchToken;
         if (m_indexWatcher != nullptr)
         {
@@ -802,6 +804,46 @@ void FindDialog::browseDirectory()
     }
 }
 
+void FindDialog::queueMatches(const QList<SearchMatchRecord>& batch)
+{
+    if (batch.isEmpty() || m_closing)
+    {
+        return;
+    }
+    m_pendingMatches.append(batch);
+    if (m_pendingMatches.size() >= 512)
+    {
+        flushPendingMatches();
+        return;
+    }
+    if (!m_flushTimer->isActive())
+    {
+        m_flushTimer->start(); // ~50 ms coalescing window (see ctor)
+    }
+}
+
+void FindDialog::flushPendingMatches()
+{
+    if (m_pendingMatches.isEmpty())
+    {
+        return;
+    }
+    m_flushTimer->stop();
+    // Move out first: an insertRows observer could re-enter queueMatches().
+    QList<SearchMatchRecord> batch = std::move(m_pendingMatches);
+    m_pendingMatches.clear();
+    m_model->addMatches(batch);
+}
+
+void FindDialog::discardPendingMatches()
+{
+    m_pendingMatches.clear();
+    if (m_flushTimer != nullptr)
+    {
+        m_flushTimer->stop();
+    }
+}
+
 void FindDialog::startSearch()
 {
     const SearchQuery query = buildQuery();
@@ -827,6 +869,7 @@ void FindDialog::startSearch()
         return;
     }
 
+    discardPendingMatches(); // leftovers of a previous search must not land in the cleared model
     m_model->clear();
     m_progressLabel->setText(tr("Searching..."));
     updateRunningState(true);
@@ -957,6 +1000,7 @@ bool FindDialog::startIndexedSearch(const SearchQuery& query)
         m_indexWatcher->deleteLater();
         m_indexWatcher = nullptr;
     }
+    discardPendingMatches();
     m_model->clear();
     updateRunningState(true);
     m_progressLabel->setText(tr("Searching index..."));
@@ -970,10 +1014,16 @@ bool FindDialog::startIndexedSearch(const SearchQuery& query)
             return;
         }
         const QList<IndexedMatch> matches = watcher->result();
+        // One batched insert for the whole result set (was one
+        // begin/endInsertRows pair per match via addMatch()).
+        QList<SearchMatchRecord> records;
+        records.reserve(matches.size());
         for (const IndexedMatch& match : matches)
         {
-            m_model->addMatch(QDir::fromNativeSeparators(match.path), match.size, match.modifiedTicks);
+            records.append(SearchMatchRecord{QDir::fromNativeSeparators(match.path), match.size,
+                                             match.modifiedTicks});
         }
+        m_model->addMatches(records);
         updateRunningState(false);
         m_progressLabel->setText(tr("Finished (index, files only): %1 matches").arg(matches.size()));
     });

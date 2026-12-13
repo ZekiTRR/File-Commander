@@ -55,3 +55,33 @@ option(FC_BUILD_FUZZ "Build ASan parser fuzz harness (tests/fuzz)" OFF)
 if(FC_BUILD_FUZZ)
     add_subdirectory(tests/fuzz)
 endif()
+
+# --- Optional UI translations -------------------------------------------------
+# translations/*.ts are compiled to .qm files and copied next to
+# filecommander.exe (in its translations/ subdirectory) whenever such files
+# exist. Without any .ts files -- or without Qt LinguistTools -- this block
+# is inert and the build behaves exactly as before. At runtime main.cpp
+# loads filecommander_<locale>.qm from <exe>/translations; see
+# translations/README.md.
+option(FC_BUILD_TRANSLATIONS "Compile translations/*.ts to .qm next to the executable" ON)
+find_package(Qt6 COMPONENTS LinguistTools QUIET)
+if(FC_BUILD_TRANSLATIONS AND Qt6LinguistTools_FOUND AND TARGET filecommander)
+    file(GLOB _fc_translation_sources CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/translations/*.ts")
+    if(_fc_translation_sources)
+        qt_add_translations(filecommander
+            TS_FILES ${_fc_translation_sources}
+            SOURCE_TARGETS filecommander fcui fcwin fpfs fcops fcsearch fccore
+            QM_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/translations"
+            QM_FILES_OUTPUT_VARIABLE _fc_compiled_translations
+            LRELEASE_TARGET fc_lrelease
+            IMMEDIATE_CALL)
+        add_dependencies(filecommander fc_lrelease)
+        add_custom_command(TARGET filecommander POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:filecommander>/translations"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_fc_compiled_translations}
+                    "$<TARGET_FILE_DIR:filecommander>/translations"
+            COMMENT "Copying compiled translations next to filecommander.exe"
+            VERBATIM)
+    endif()
+endif()

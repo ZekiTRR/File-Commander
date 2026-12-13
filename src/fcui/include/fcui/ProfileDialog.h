@@ -30,7 +30,6 @@ private:
     void updateButtons();
 
     QListWidget* m_profileList = nullptr;
-    QLabel* m_portableLabel = nullptr;
     QPushButton* m_newButton = nullptr;
     QPushButton* m_renameButton = nullptr;
     QPushButton* m_deleteButton = nullptr;

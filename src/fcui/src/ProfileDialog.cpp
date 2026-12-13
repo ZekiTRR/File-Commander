@@ -38,10 +38,6 @@ ProfileDialog::ProfileDialog(QWidget* parent)
     m_profileList = new QListWidget(this);
     m_profileList->setSelectionMode(QAbstractItemView::SingleSelection);
 
-    m_portableLabel = new QLabel(tr("Portable mode: configuration profiles are disabled."), this);
-    m_portableLabel->setWordWrap(true);
-    m_portableLabel->setVisible(Settings::isPortableMode());
-
     m_newButton = new QPushButton(tr("New..."), this);
     m_renameButton = new QPushButton(tr("Rename..."), this);
     m_deleteButton = new QPushButton(tr("Delete..."), this);
@@ -57,7 +53,6 @@ ProfileDialog::ProfileDialog(QWidget* parent)
     buttonLayout->addWidget(closeButton);
 
     auto* layout = new QVBoxLayout(this);
-    layout->addWidget(m_portableLabel);
     layout->addWidget(m_profileList);
     layout->addLayout(buttonLayout);
 
@@ -319,7 +314,6 @@ void ProfileDialog::selectProfile(const QString& name)
 
 void ProfileDialog::updateButtons()
 {
-    const bool portable = Settings::isPortableMode();
     const QString selected = selectedProfile();
     const bool hasSelection = !selected.isEmpty();
     const bool isDefault = hasSelection && isDefaultProfile(selected);
@@ -327,10 +321,10 @@ void ProfileDialog::updateButtons()
         hasSelection
         && selected.compare(Settings::instance().activeProfile(), Qt::CaseInsensitive) == 0;
 
-    m_newButton->setEnabled(!portable);
-    m_renameButton->setEnabled(!portable && hasSelection && !isDefault);
-    m_deleteButton->setEnabled(!portable && hasSelection && !isDefault && !isActive);
-    m_activateButton->setEnabled(!portable && hasSelection && !isActive);
+    m_newButton->setEnabled(true);
+    m_renameButton->setEnabled(hasSelection && !isDefault);
+    m_deleteButton->setEnabled(hasSelection && !isDefault && !isActive);
+    m_activateButton->setEnabled(hasSelection && !isActive);
 }
 
 } // namespace fc

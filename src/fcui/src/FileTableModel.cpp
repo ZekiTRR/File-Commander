@@ -107,6 +107,20 @@ const QIcon& fileIcon()
     return icon;
 }
 
+// Key normalisation for the path -> row index. Local paths are cleaned so
+// equivalent spellings ("C:\\a\\b", "C:/a/./b", "C:/a/b") hit the same row
+// (services are fed cleaned paths from some callers, joinPath() output from
+// others). Scheme paths (archive://, vfs://, virtual folders) must stay
+// verbatim: QDir::cleanPath would collapse their "://" authority.
+QString rowIndexKey(const QString& path)
+{
+    if (path.contains(QStringLiteral("://")))
+    {
+        return path;
+    }
+    return QDir::cleanPath(QDir::fromNativeSeparators(path));
+}
+
 } // namespace
 
 FileTableModel::FileTableModel(QObject* parent)
@@ -130,7 +144,14 @@ DirectorySnapshotPtr FileTableModel::snapshot() const noexcept
 
 void FileTableModel::setDirectory(const QString& directory)
 {
+    if (m_directory == directory)
+    {
+        return;
+    }
     m_directory = directory;
+    // The row index keys are joined paths; a directory change alone (no new
+    // snapshot yet) would leave them pointing at the old directory.
+    rebuildRowIndex();
 }
 
 QString FileTableModel::directory() const
@@ -242,7 +263,8 @@ void FileTableModel::setGitStatusService(GitStatusService* service)
         }
         for (int row = 0; row < rowCount(); ++row)
         {
-            if (!m_displayRows.at(static_cast<std::size_t>(row)).isGroup)
+            const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
+            if (!displayRow.isGroup && !displayRow.isUp)
             {
                 m_dirtyGitRows.insert(row);
             }
@@ -599,8 +621,7 @@ void FileTableModel::buildDisplayRows()
         m_displayRows.append(DisplayRow{false, entryIndex, {}});
     }
 
-    // Path -> display row index for O(1) async-result lookup.
-    m_rowByPath.clear();
+    // Pending async notifications referred to the previous display rows.
     m_dirtySizeRows.clear();
     m_dirtyInfoRows.clear();
     m_dirtyHashRows.clear();
@@ -609,24 +630,35 @@ void FileTableModel::buildDisplayRows()
     {
         m_changeFlushTimer->stop();
     }
-    if (m_snapshot != nullptr)
+    rebuildRowIndex();
+}
+
+void FileTableModel::rebuildRowIndex()
+{
+    // Path -> display row index for O(1) async-result lookup (replaces the
+    // former linear scan per size/info/hash result). Rebuilt whenever the
+    // display rows or the directory change: snapshot, filter, sort,
+    // grouping, hidden/extension/attribute filters and setDirectory().
+    m_rowByPath.clear();
+    if (m_snapshot == nullptr)
     {
-        for (int row = 0; row < m_displayRows.size(); ++row)
+        return;
+    }
+    for (int row = 0; row < m_displayRows.size(); ++row)
+    {
+        const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
+        if (displayRow.isGroup || displayRow.isUp)
         {
-            const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
-            if (displayRow.isGroup || displayRow.isUp)
-            {
-                continue;
-            }
-            const Entry& entry = m_snapshot->entries()[displayRow.entryIndex];
-            m_rowByPath.insert(joinPath(m_directory, m_snapshot->name(entry).toString()), row);
+            continue;
         }
+        const Entry& entry = m_snapshot->entries()[displayRow.entryIndex];
+        m_rowByPath.insert(rowIndexKey(joinPath(m_directory, m_snapshot->name(entry).toString())), row);
     }
 }
 
 int FileTableModel::rowForPath(const QString& path) const
 {
-    return m_rowByPath.value(path, -1);
+    return m_rowByPath.value(rowIndexKey(path), -1);
 }
 
 void FileTableModel::scheduleChangeFlush()

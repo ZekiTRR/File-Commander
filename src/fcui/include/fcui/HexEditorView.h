@@ -9,7 +9,7 @@
 
 namespace fc {
 
-// Editable hex editor: virtualized painting like HexView (only visible rows),
+// Editable hex editor: virtualized painting (only visible rows),
 // with nibble typing (overwrite/insert), selection, undo/redo and save/revert.
 // Bytes differing from the loaded/last-saved buffer are tinted amber.
 class HexEditorView final : public QAbstractScrollArea

@@ -259,8 +259,25 @@ PreviewPane::PreviewPane(QWidget* parent)
     layout->addWidget(m_textBrowser, 1);
 }
 
+void PreviewPane::cancelInFlightPreview()
+{
+    if (m_previewCancel != nullptr)
+    {
+        m_previewCancel->store(true, std::memory_order_relaxed);
+    }
+    if (m_watcher != nullptr)
+    {
+        m_watcher->cancel(); // no-op when idle/finished; drops queued tasks
+    }
+}
+
 void PreviewPane::setFilePath(const QString& path)
 {
+    // Invalidate the previous selection's worker immediately, not only when
+    // the debounced load starts: its result must not repaint the pane for a
+    // file the cursor has already left.
+    ++m_generation;
+    cancelInFlightPreview();
     m_pendingPath = path;
     m_debounceTimer->start(); // (re)starts the single-shot debounce interval
 }
@@ -268,6 +285,7 @@ void PreviewPane::setFilePath(const QString& path)
 void PreviewPane::clearPreview()
 {
     ++m_generation; // invalidate any in-flight worker result
+    cancelInFlightPreview();
     m_debounceTimer->stop();
     m_pendingPath.clear();
     m_titleLabel->clear();
@@ -282,6 +300,7 @@ void PreviewPane::clearPreview()
 void PreviewPane::showPath(const QString& path)
 {
     ++m_generation; // invalidate any in-flight worker result
+    cancelInFlightPreview();
     // Clear previous content first.
     m_titleLabel->clear();
     m_titleLabel->setToolTip(QString());
@@ -363,14 +382,21 @@ void PreviewPane::showPath(const QString& path)
         m_infoLabel->setText(lines.join(u'\n'));
 
         const quint64 generation = m_generation;
-        m_watcher->setFuture(QtConcurrent::run([path, generation]() -> PreviewResult {
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        m_previewCancel = cancelled;
+        m_watcher->setFuture(QtConcurrent::run([path, generation, cancelled]() -> PreviewResult {
             PreviewResult result;
             result.generation = generation;
+            const auto isCancelled = [&cancelled] { return cancelled->load(std::memory_order_relaxed); };
             QImageReader reader(path);
             reader.setAutoTransform(true);
             QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
             QImage image = reader.read();
             result.dimensions = reader.size().isValid() ? reader.size() : image.size();
+            if (isCancelled())
+            {
+                return result; // superseded while decoding: skip WIC + scaling
+            }
             if (image.isNull())
             {
                 QFile file(path);
@@ -378,6 +404,10 @@ void PreviewPane::showPath(const QString& path)
                 {
                     image = win::decodeImageWithWic(file.readAll());
                 }
+            }
+            if (isCancelled())
+            {
+                return result;
             }
             if (!image.isNull())
             {
@@ -424,9 +454,12 @@ void PreviewPane::showPath(const QString& path)
     // decoded, a NUL in the first 4 KB marks the file binary and shows a
     // hex dump; non-text files also get shell metadata lines from there.
     const quint64 generation = m_generation;
-    m_watcher->setFuture(QtConcurrent::run([path, generation]() -> PreviewResult {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_previewCancel = cancelled;
+    m_watcher->setFuture(QtConcurrent::run([path, generation, cancelled]() -> PreviewResult {
         PreviewResult result;
         result.generation = generation;
+        const auto isCancelled = [&cancelled] { return cancelled->load(std::memory_order_relaxed); };
         QByteArray content;
         QFile file(path);
         const bool opened = file.open(QIODevice::ReadOnly);
@@ -451,6 +484,10 @@ void PreviewPane::showPath(const QString& path)
             }
         }
 
+        if (isCancelled())
+        {
+            return result; // superseded: skip decoding and the shell lookup
+        }
         if (opened && !content.isEmpty() && !binary)
         {
             result.textContent = decodeText(content);

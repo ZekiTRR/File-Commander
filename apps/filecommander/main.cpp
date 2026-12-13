@@ -13,6 +13,8 @@
 #include <QIcon>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QLocale>
+#include <QTranslator>
 
 namespace {
 
@@ -48,6 +50,41 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+
+    // Optional UI translation from <exe>/translations: tries
+    // filecommander_<locale>.qm (e.g. ru_RU), then the language-only
+    // filecommander_<language>.qm (ru), then a generic filecommander.qm.
+    // A missing catalog is silently ignored and the source strings show,
+    // exactly as before this hook existed. `translator` lives in main()'s
+    // scope for the whole run, which installTranslator() requires.
+    QTranslator translator;
+    {
+        const QLocale systemLocale = QLocale::system();
+        const QString translationsDir =
+            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("translations"));
+        const QStringList candidates{
+            QStringLiteral("filecommander_%1.qm").arg(systemLocale.name()),
+            QStringLiteral("filecommander_%1.qm").arg(systemLocale.name().section(u'_', 0, 0)),
+            QStringLiteral("filecommander.qm"),
+        };
+        bool translationLoaded = false;
+        for (const QString& candidate : candidates)
+        {
+            if (candidate == QStringLiteral("filecommander_.qm"))
+            {
+                continue; // empty locale name: nothing meaningful to load
+            }
+            if (translator.load(QDir(translationsDir).filePath(candidate)))
+            {
+                translationLoaded = true;
+                break;
+            }
+        }
+        if (translationLoaded)
+        {
+            app.installTranslator(&translator);
+        }
+    }
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("FileCommander - dual-pane file manager"));

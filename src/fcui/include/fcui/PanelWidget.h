@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -154,6 +155,12 @@ private:
     void exitFlatListing();
     void syncTreeListRoot();
     void navigate(const QString& path, bool recordHistory);
+    // Common navigation body. historyPos >= 0 moves the history cursor to
+    // that position instead of recording a new entry; the previous
+    // history/position is snapshotted before any mutation so a failed load
+    // can roll all of it back (see rollbackFailedNavigation).
+    void navigateImpl(const QString& path, bool recordHistory, qsizetype historyPos);
+    void navigateToHistoryPosition(qsizetype pos);
     void loadDirectory(const QString& path);
     void loadArchiveDirectory(const QString& path, quint64 generation);
     void loadVfsDirectory(const QString& path, quint64 generation);
@@ -245,11 +252,22 @@ private:
     QString m_loadedPath; // last successfully loaded path (rollback target)
     QStringList m_navPreviousHistory;
     qsizetype m_navPreviousHistoryPos = -1;
+    // Pre-navigation UI state restored by rollbackFailedNavigation():
+    // the quick filter (cleared by navigate) and the Flat-view state
+    // (exiting Flat is part of navigate() when leaving the flat root).
+    QString m_navPreviousFilter;
+    bool m_navPreviousFilterVisible = false;
+    bool m_navPreviousFlatActive = false;
+    QString m_navPreviousFlatRoot;
+    int m_navPreviousViewMode = DetailsMode;
     bool m_navInFlight = false;
     QString m_watchedPath;
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;
     CancelSource m_loadCancelSource;
+    // Cooperative cancel flag for a Smart-Folder sync search running in a
+    // load worker; set (and dropped) when a newer load supersedes it.
+    std::shared_ptr<std::atomic<bool>> m_virtualSearchCancel;
     std::shared_ptr<ArchiveProvider> m_archiveProvider;
     QString m_archiveFile;
     std::unique_ptr<QTemporaryDir> m_archiveTempDir;

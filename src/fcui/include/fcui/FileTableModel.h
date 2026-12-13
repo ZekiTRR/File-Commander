@@ -144,6 +144,10 @@ private:
     void sortOrder();
     void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
     void buildDisplayRows();
+    // Rebuilds m_rowByPath from the current display rows + directory.
+    // Called by buildDisplayRows() (snapshot/filter/sort changes) and by
+    // setDirectory(), so async-result lookups never use a stale index.
+    void rebuildRowIndex();
     [[nodiscard]] int rowForPath(const QString& path) const;
     void scheduleChangeFlush();
     void flushPendingChanges();
