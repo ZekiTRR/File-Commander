@@ -1,5 +1,7 @@
 #include "fcwin/ShellContextMenu.h"
 
+#include "fccore/Settings.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -40,7 +42,9 @@ void logShellMenu(const QString& text)
     {
         return;
     }
-    QFile file(QDir::tempPath() + QStringLiteral("/filecommander-shellmenu.log"));
+    const QString logDir = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+    QDir().mkpath(logDir);
+    QFile file(QDir(logDir).filePath(QStringLiteral("filecommander-shellmenu.log")));
     if (file.open(QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);

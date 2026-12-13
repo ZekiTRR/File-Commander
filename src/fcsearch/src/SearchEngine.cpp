@@ -4,6 +4,7 @@
 #include "fccore/Entry.h"
 #include "fccore/NameUtils.h"
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/FileMetadata.h"
 #include "fcwin/Hash.h"
@@ -15,6 +16,7 @@
 #include "fpfs/ArchiveProvider.h"
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -27,7 +29,7 @@
 #include <QStringConverter>
 #include <QStringList>
 #include <QStringView>
-#include <QTemporaryFile>
+#include <QUuid>
 #include <QThreadPool>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
@@ -872,15 +874,31 @@ void searchArchiveDirectory(ArchiveProvider& provider,
         {
             if (const auto data = provider.readFile(entry.path); data && !data->isEmpty())
             {
-                QTemporaryFile tempFile;
-                if (tempFile.open())
+                // Portable layout: a materialized nested archive is app data,
+                // so it lives under <exe>/temp (Settings::dataDirectory() is
+                // the executable folder) -- never in the system temp, and
+                // there is no fallback to it. Removed right after
+                // the recursive search, on every path through this block.
+                const QString tempRoot = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+                if (QDir().mkpath(tempRoot))
                 {
-                    tempFile.write(*data);
-                    tempFile.flush();
-                    tempFile.close();
-                    searchArchiveContents(tempFile.fileName(), displayPrefix + u'/' + entry.path, depth - 1,
-                                          query, nameMatcher, exclusions, signature, expectedHash, contentHex,
-                                          cancelled, scannedFiles, emitMatch);
+                    const QString tempPath = tempRoot + QStringLiteral("/fc-search-archive-")
+                                             + QUuid::createUuid().toString(QUuid::WithoutBraces)
+                                             + QStringLiteral(".tmp");
+                    QFile tempFile(tempPath);
+                    bool written = false;
+                    if (tempFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                    {
+                        written = tempFile.write(*data) == data->size();
+                        tempFile.close();
+                    }
+                    if (written)
+                    {
+                        searchArchiveContents(tempPath, displayPrefix + u'/' + entry.path, depth - 1, query,
+                                              nameMatcher, exclusions, signature, expectedHash, contentHex,
+                                              cancelled, scannedFiles, emitMatch);
+                    }
+                    QFile::remove(tempPath);
                 }
             }
             if (isCancelled(cancelled))

@@ -8,6 +8,7 @@
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -17,10 +18,12 @@
 #include <QHash>
 #include <QSet>
 #include <QStorageInfo>
+#include <QUuid>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <optional>
 
 namespace fc {
 namespace {
@@ -121,9 +124,43 @@ QString statusToTarget(const OperationRequest& request)
     return effectiveTargetDirectories(request).value(0);
 }
 
-// Whole-file VFS transfers cap a single file in memory at the same bound
-// the providers enforce for their own reads.
-constexpr std::uint64_t vfsTransferCapBytes = 512ull * 1024ull * 1024ull;
+// Chunk size for the streamed VFS/archive transfers in runVfsCopyOrMove.
+constexpr std::uint64_t vfsChunkBytes = 256ull * 1024ull;
+
+// Bound for the one direction that must stay whole-file: uploading to a
+// VFS provider goes through writeFile(QByteArray), which has no streaming
+// variant in the provider interface, so a single upload is held in memory
+// up to this cap (the same bound the providers enforce for their reads).
+// Downloads (VFS -> local) and archive entries stream chunk by chunk and
+// are NOT subject to this cap.
+constexpr std::uint64_t vfsWholeFileWriteCapBytes = 512ull * 1024ull * 1024ull;
+
+// RAII removal of a spool file (see makeSpoolPath).
+struct SpoolGuard
+{
+    QString path;
+    ~SpoolGuard()
+    {
+        if (!path.isEmpty())
+        {
+            QFile::remove(path);
+        }
+    }
+};
+
+// Creates the path for a transfer spool file under
+// <Settings::dataDirectory()>/temp (the executable directory - service
+// files never go to the system temp/AppData). The caller owns cleanup via
+// SpoolGuard. The file itself is created by the caller's QFile.
+std::expected<QString, QString> makeSpoolPath()
+{
+    const QString directory = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
+    if (!QDir().mkpath(directory))
+    {
+        return std::unexpected(QStringLiteral("Cannot create temporary directory: %1").arg(directory));
+    }
+    return QDir(directory).filePath(QStringLiteral("fcops-") + QUuid::createUuid().toString(QUuid::WithoutBraces));
+}
 
 std::int64_t fileTimeTicksFromDateTime(const QDateTime& time)
 {
@@ -1417,6 +1454,30 @@ bool Operation::involvesVfs() const
     return false;
 }
 
+bool Operation::involvesArchive() const
+{
+    const auto isArchive = [](const QString& path) { return parseArchivePath(path).isArchive; };
+    if (isArchive(m_request.targetDirectory))
+    {
+        return true;
+    }
+    for (const QString& target : m_request.targetDirectories)
+    {
+        if (isArchive(target))
+        {
+            return true;
+        }
+    }
+    for (const QString& source : m_request.sources)
+    {
+        if (isArchive(source))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Operation::runVfsCopyOrMove()
 {
     const bool move = m_request.type == OperationType::Move;
@@ -1444,7 +1505,71 @@ void Operation::runVfsCopyOrMove()
         return provider;
     };
 
+    QHash<QString, std::shared_ptr<ArchiveProvider>> archiveProviders;
+    const std::function<std::shared_ptr<ArchiveProvider>(const QString&)> archiveProviderFor =
+        [this, &archiveProviders](const QString& archiveFile) -> std::shared_ptr<ArchiveProvider> {
+        if (const auto it = archiveProviders.constFind(archiveFile); it != archiveProviders.constEnd())
+        {
+            return it.value();
+        }
+        auto opened = ArchiveProvider::open(archiveFile);
+        if (!opened)
+        {
+            addStructuredError(OperationErrorInfo{archiveFile, opened.error(), 0, 1});
+            return nullptr;
+        }
+        std::shared_ptr<ArchiveProvider> provider = std::move(*opened);
+        archiveProviders.insert(archiveFile, provider);
+        return provider;
+    };
+
+    // The archive entry addressed by an archive:// path, if it is a real
+    // entry (implicit directories have none).
+    const auto archiveEntryAt = [&](const QString& path) -> std::optional<ArchiveEntry> {
+        const ArchiveLocation location = parseArchivePath(path);
+        if (!location.isArchive)
+        {
+            return std::nullopt;
+        }
+        const std::shared_ptr<ArchiveProvider> provider = archiveProviderFor(location.archiveFile);
+        if (provider == nullptr)
+        {
+            return std::nullopt;
+        }
+        QString inner = location.inner;
+        if (inner.endsWith(u'/'))
+        {
+            inner.chop(1);
+        }
+        for (const ArchiveEntry& entry : provider->entries())
+        {
+            QString entryPath = entry.path;
+            if (entryPath.endsWith(u'/'))
+            {
+                entryPath.chop(1);
+            }
+            if (entryPath == inner)
+            {
+                return entry;
+            }
+        }
+        return std::nullopt;
+    };
+
     const auto leafName = [](const QString& path) -> QString {
+        if (const ArchiveLocation location = parseArchivePath(path); location.isArchive)
+        {
+            if (location.inner.isEmpty())
+            {
+                return QFileInfo(location.archiveFile).completeBaseName();
+            }
+            QString inner = location.inner;
+            if (inner.endsWith(u'/'))
+            {
+                inner.chop(1);
+            }
+            return inner.section(u'/', -1);
+        }
         return win::isVfsPath(path) ? path.section(u'/', -1) : QFileInfo(path).fileName();
     };
 
@@ -1478,6 +1603,14 @@ void Operation::runVfsCopyOrMove()
     };
 
     const auto modifiedTicksAt = [&](const QString& path) -> std::int64_t {
+        if (parseArchivePath(path).isArchive)
+        {
+            if (const auto entry = archiveEntryAt(path))
+            {
+                return entry->modifiedTicks;
+            }
+            return 0;
+        }
         if (!win::isVfsPath(path))
         {
             return fileTimeTicksFromDateTime(QFileInfo(path).lastModified());
@@ -1506,52 +1639,71 @@ void Operation::runVfsCopyOrMove()
         return 0;
     };
 
-    const auto readAll = [&](const QString& path) -> std::expected<QByteArray, QString> {
-        if (win::isVfsPath(path))
+    // Best-known size of a source file for progress totals and for the
+    // whole-file upload cap check (0 = unknown until streamed).
+    const auto entrySizeAt = [&](const QString& path) -> std::uint64_t {
+        if (parseArchivePath(path).isArchive)
         {
-            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
-            if (provider == nullptr)
+            if (const auto entry = archiveEntryAt(path))
             {
-                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+                return entry->size;
             }
-            const auto [authority, remainder] = win::splitVfsPath(path);
-            Q_UNUSED(authority);
-            return provider->readFile(remainder, vfsTransferCapBytes);
+            return 0;
         }
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly))
+        if (!win::isVfsPath(path))
         {
-            return std::unexpected(file.errorString());
+            return static_cast<std::uint64_t>(std::max<qint64>(QFileInfo(path).size(), 0));
         }
-        if (static_cast<std::uint64_t>(file.size()) > vfsTransferCapBytes)
+        const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+        if (provider == nullptr)
         {
-            return std::unexpected(QStringLiteral("File too large for a whole-file transfer: %1").arg(path));
+            return 0;
         }
-        return file.readAll();
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(authority);
+        const QString parent = remainder.left(remainder.lastIndexOf(u'/'));
+        auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
+        if (!listed)
+        {
+            return 0;
+        }
+        const QString leaf = leafName(path);
+        for (const win::VfsEntryInfo& entry : *listed)
+        {
+            if (entry.name.compare(leaf, Qt::CaseInsensitive) == 0)
+            {
+                return entry.size;
+            }
+        }
+        return 0;
     };
 
-    const auto writeAll = [&](const QString& path, const QByteArray& data) -> std::expected<void, QString> {
-        if (win::isVfsPath(path))
+    // Streams a remote file through forEachChunk() into `hasher` (used by
+    // verify-after-copy for uploads; no whole-file re-read in memory).
+    const auto hashRemoteFile = [&](const QString& path, QCryptographicHash& hasher) -> std::expected<void, QString> {
+        const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+        if (provider == nullptr)
         {
-            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
-            if (provider == nullptr)
+            return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+        }
+        const auto [authority, remainder] = win::splitVfsPath(path);
+        Q_UNUSED(authority);
+        bool cancelled = false;
+        auto streamed = provider->forEachChunk(remainder, 0, vfsChunkBytes, [&](const QByteArray& chunk) {
+            waitPauseAware();
+            if (m_cancel.load(std::memory_order_relaxed))
             {
-                return std::unexpected(QStringLiteral("No provider for %1").arg(path));
+                cancelled = true;
+                return false;
             }
-            const auto [authority, remainder] = win::splitVfsPath(path);
-            Q_UNUSED(authority);
-            return provider->writeFile(remainder, data);
-        }
-        QFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            hasher.addData(chunk);
+            return true;
+        });
+        if (cancelled)
         {
-            return std::unexpected(file.errorString());
+            return std::unexpected(QStringLiteral("cancelled"));
         }
-        if (file.write(data) != data.size())
-        {
-            return std::unexpected(file.errorString());
-        }
-        return {};
+        return streamed;
     };
 
     const auto makeDirAt = [&](const QString& path) -> std::expected<void, QString> {
@@ -1589,6 +1741,30 @@ void Operation::runVfsCopyOrMove()
         const bool removed = info.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
         return removed ? std::expected<void, QString>{}
                        : std::unexpected(QStringLiteral("Could not delete: %1").arg(path));
+    };
+
+    // Disposes of a target that failed verification: remove it, or rename
+    // it to "<path>.fcbad" when removal fails. Returns the disposition
+    // wording for the structured error.
+    const auto disposeBadTarget = [&](const QString& path) -> QString {
+        if (removeAt(path))
+        {
+            return QStringLiteral("removed the unverified target");
+        }
+        bool renamed = false;
+        if (win::isVfsPath(path))
+        {
+            const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
+            const auto [authority, remainder] = win::splitVfsPath(path);
+            Q_UNUSED(authority);
+            renamed = provider != nullptr && provider->renamePath(remainder, remainder + QStringLiteral(".fcbad"));
+        }
+        else
+        {
+            renamed = QFile::rename(path, path + QStringLiteral(".fcbad"));
+        }
+        return renamed ? QStringLiteral("renamed the unverified target to %1.fcbad").arg(path)
+                       : QStringLiteral("could not remove or rename the unverified target; it was left in place");
     };
 
     const auto policyFor = [&](const QString& source) -> ConflictPolicy {
@@ -1633,8 +1809,8 @@ void Operation::runVfsCopyOrMove()
         return {};
     };
 
-    const std::function<bool(const QString&, const QString&)> copyEntry =
-        [&](const QString& source, const QString& target) -> bool {
+    const std::function<bool(const QString&, const QString&, std::uint64_t)> copyEntry =
+        [&](const QString& source, const QString& target, std::uint64_t sourceSizeHint) -> bool {
         if (m_cancel.load(std::memory_order_relaxed))
         {
             return false;
@@ -1651,9 +1827,81 @@ void Operation::runVfsCopyOrMove()
         }
         setCurrentFile(source);
 
+        const ArchiveLocation archiveLocation = parseArchivePath(source);
+        const bool sourceIsArchive = archiveLocation.isArchive;
+        const bool sourceIsVfs = !sourceIsArchive && win::isVfsPath(source);
+
         bool isDirectory = false;
-        QStringList children;
-        if (win::isVfsPath(source))
+        QList<QPair<QString, std::uint64_t>> children; // (child source path, size hint)
+        if (sourceIsArchive)
+        {
+            const std::shared_ptr<ArchiveProvider> provider = archiveProviderFor(archiveLocation.archiveFile);
+            if (provider == nullptr)
+            {
+                return false;
+            }
+            QString inner = archiveLocation.inner;
+            if (inner.endsWith(u'/'))
+            {
+                inner.chop(1);
+            }
+            const QString prefix = inner.isEmpty() ? QString() : inner + u'/';
+            bool found = false;
+            QHash<QString, std::uint64_t> childSizes;
+            QStringList childOrder;
+            for (const ArchiveEntry& entry : provider->entries())
+            {
+                QString entryPath = entry.path;
+                if (entryPath.endsWith(u'/'))
+                {
+                    entryPath.chop(1);
+                }
+                if (entryPath == inner)
+                {
+                    found = true;
+                    if (entry.isDirectory)
+                    {
+                        isDirectory = true;
+                    }
+                    if (sourceSizeHint == 0)
+                    {
+                        sourceSizeHint = entry.size;
+                    }
+                    continue;
+                }
+                if (!prefix.isEmpty() && !entryPath.startsWith(prefix))
+                {
+                    continue;
+                }
+                const QString remainder = entryPath.mid(prefix.size());
+                const QString first = remainder.section(u'/', 0, 0);
+                const QString childInner = prefix + first;
+                if (!childSizes.contains(childInner))
+                {
+                    childOrder.append(childInner);
+                    childSizes.insert(childInner, remainder == first && !entry.isDirectory ? entry.size : 0);
+                }
+                else if (remainder == first && !entry.isDirectory)
+                {
+                    childSizes[childInner] = entry.size;
+                }
+            }
+            if (!isDirectory && !childOrder.isEmpty())
+            {
+                isDirectory = true; // implicit directory (no explicit entry)
+            }
+            if (!found && !isDirectory)
+            {
+                addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found in archive"), 2, 1});
+                return false;
+            }
+            for (const QString& childInner : childOrder)
+            {
+                children.append(qMakePair(makeArchivePath(archiveLocation.archiveFile, childInner),
+                                          childSizes.value(childInner)));
+            }
+        }
+        else if (sourceIsVfs)
         {
             const std::shared_ptr<win::VfsProvider> provider = providerFor(source);
             if (provider == nullptr)
@@ -1667,7 +1915,7 @@ void Operation::runVfsCopyOrMove()
                 isDirectory = true;
                 for (const win::VfsEntryInfo& entry : *listed)
                 {
-                    children.append(joinPath(source, entry.name));
+                    children.append(qMakePair(joinPath(source, entry.name), entry.size));
                 }
             }
         }
@@ -1685,8 +1933,17 @@ void Operation::runVfsCopyOrMove()
                 for (const QString& name :
                      QDir(source).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
                 {
-                    children.append(joinPath(source, name));
+                    const QString childPath = joinPath(source, name);
+                    const QFileInfo childInfo(childPath);
+                    children.append(qMakePair(childPath,
+                                              childInfo.isDir() ? std::uint64_t{0}
+                                                                : static_cast<std::uint64_t>(
+                                                                      std::max<qint64>(childInfo.size(), 0))));
                 }
+            }
+            else if (sourceSizeHint == 0)
+            {
+                sourceSizeHint = static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
             }
         }
 
@@ -1702,7 +1959,7 @@ void Operation::runVfsCopyOrMove()
                 recordCreatedTarget(target);
             }
             bool ok = true;
-            for (const QString& child : children)
+            for (const auto& [child, childSizeHint] : children)
             {
                 if (m_cancel.load(std::memory_order_relaxed))
                 {
@@ -1718,7 +1975,7 @@ void Operation::runVfsCopyOrMove()
                     recordCompletedElement(child); // the skip decision is done
                     continue; // skipped by policy
                 }
-                if (!copyEntry(child, childTarget))
+                if (!copyEntry(child, childTarget, childSizeHint))
                 {
                     ok = false;
                 }
@@ -1730,77 +1987,321 @@ void Operation::runVfsCopyOrMove()
             return ok;
         }
 
-        auto data = readAll(source);
-        if (!data)
+        // ---- File leaf: streamed in chunks, never held whole in memory --
+        // Download/archive/local -> local writes chunks straight to the
+        // target file. Anything -> VFS streams into an exe-local spool
+        // file first (progress/cancel/throttle are honest during that
+        // phase), then uploads through the provider's whole-file
+        // writeFile(), which is the one remaining whole-file step and the
+        // only place the size cap below applies.
+        const bool targetIsVfs = win::isVfsPath(target);
+        std::shared_ptr<win::VfsProvider> sourceProvider;
+        std::shared_ptr<ArchiveProvider> sourceArchiveProvider;
+        if (sourceIsArchive)
         {
-            addStructuredError(OperationErrorInfo{source, data.error(), 0, 1});
-            return false;
-        }
-        const std::uint64_t size = static_cast<std::uint64_t>(data->size());
-        // Whole-file VFS transfers bypass the streamed-copy limiter in
-        // fcwin, so acquire the bytes here - before anything is written,
-        // hence a cancellation while throttled leaves no target behind.
-        if (!waitForSpeedLimit(size))
-        {
-            return false;
-        }
-        const bool existed = existsAt(target);
-        if (auto written = writeAll(target, *data); !written)
-        {
-            addStructuredError(OperationErrorInfo{target, written.error(), 0, 1});
-            return false;
-        }
-        if (m_verifyAfterCopy)
-        {
-            // No hash API on providers: re-read the target and compare the
-            // bytes (the file is already capped in memory above).
-            auto reread = readAll(target);
-            if (!reread || *reread != *data)
+            if (const auto entry = archiveEntryAt(source); entry && entry->isSymlink)
             {
-                QString disposition;
-                if (auto removed = removeAt(target); removed)
-                {
-                    disposition = QStringLiteral("removed the unverified target");
-                }
-                else if (win::isVfsPath(target))
-                {
-                    const std::shared_ptr<win::VfsProvider> provider = providerFor(target);
-                    const auto [authority, remainder] = win::splitVfsPath(target);
-                    Q_UNUSED(authority);
-                    const bool renamed =
-                        provider != nullptr && provider->renamePath(remainder, remainder + QStringLiteral(".fcbad"));
-                    disposition = renamed ? QStringLiteral("renamed the unverified target to %1.fcbad").arg(target)
-                                          : QStringLiteral("could not remove or rename the unverified target; "
-                                                           "it was left in place");
-                }
-                else
-                {
-                    disposition = QFile::rename(target, target + QStringLiteral(".fcbad"))
-                                      ? QStringLiteral("renamed the unverified target to %1.fcbad").arg(target)
-                                      : QStringLiteral("could not remove or rename the unverified target; "
-                                                       "it was left in place");
-                }
-                if (!m_cancel.load(std::memory_order_relaxed))
-                {
-                    addStructuredError(
-                        OperationErrorInfo{target,
-                                           QStringLiteral("Verification failed for %1: %2; %3")
-                                               .arg(target,
-                                                    reread ? QStringLiteral("content mismatch")
-                                                           : QStringLiteral("could not re-read target: %1").arg(reread.error()),
-                                                    disposition),
-                                           0, 1});
-                }
+                addStructuredError(OperationErrorInfo{
+                    source,
+                    QStringLiteral("Symbolic link entries cannot be copied as regular files: %1").arg(source),
+                    0, 1});
+                return false;
+            }
+            sourceArchiveProvider = archiveProviderFor(archiveLocation.archiveFile);
+            if (sourceArchiveProvider == nullptr)
+            {
+                return false; // already reported by archiveProviderFor
+            }
+            if (sourceSizeHint == 0)
+            {
+                sourceSizeHint = entrySizeAt(source);
+            }
+        }
+        else if (sourceIsVfs)
+        {
+            sourceProvider = providerFor(source);
+            if (sourceProvider == nullptr)
+            {
+                return false; // already reported by providerFor
+            }
+            if (sourceSizeHint == 0)
+            {
+                sourceSizeHint = entrySizeAt(source);
+            }
+        }
+
+        if (targetIsVfs && sourceSizeHint > vfsWholeFileWriteCapBytes)
+        {
+            addStructuredError(OperationErrorInfo{
+                source,
+                QStringLiteral("File too large for a whole-file upload to a remote location (%1 bytes exceeds "
+                               "the %2 byte provider write limit): %3")
+                    .arg(sourceSizeHint)
+                    .arg(vfsWholeFileWriteCapBytes)
+                    .arg(source),
+                0, 1});
+            return false;
+        }
+
+        const bool existed = existsAt(target);
+        const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
+        m_currentFileTotal.store(sourceSizeHint, std::memory_order_relaxed);
+        m_currentFileDone.store(0, std::memory_order_relaxed);
+
+        std::optional<SpoolGuard> spool;
+        QString outputPath;
+        if (targetIsVfs)
+        {
+            auto spoolPath = makeSpoolPath();
+            if (!spoolPath)
+            {
+                addStructuredError(OperationErrorInfo{source, spoolPath.error(), 0, 1});
+                return false;
+            }
+            spool.emplace();
+            spool->path = *spoolPath;
+            outputPath = *spoolPath;
+        }
+        else
+        {
+            outputPath = target;
+            const QString parent = QFileInfo(target).absolutePath();
+            if (!parent.isEmpty() && !QFileInfo(parent).isDir() && !QDir().mkpath(parent))
+            {
+                addStructuredError(OperationErrorInfo{target,
+                                                      QStringLiteral("Cannot create directory for: %1").arg(target),
+                                                      0, 1});
                 return false;
             }
         }
+
+        QFile output(outputPath);
+        if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            addStructuredError(OperationErrorInfo{outputPath, output.errorString(), 0, 1});
+            return false;
+        }
+
+        std::optional<QCryptographicHash> hasher;
+        if (m_verifyAfterCopy)
+        {
+            hasher.emplace(QCryptographicHash::Sha256);
+        }
+        std::uint64_t doneBytes = 0;
+        bool cancelled = false;
+        QString transferError;
+        const auto acceptChunk = [&](const QByteArray& chunk) -> bool {
+            if (m_cancel.load(std::memory_order_relaxed))
+            {
+                cancelled = true;
+                return false;
+            }
+            waitPauseAware();
+            if (m_cancel.load(std::memory_order_relaxed) || !waitForSpeedLimit(static_cast<std::uint64_t>(chunk.size())))
+            {
+                cancelled = m_cancel.load(std::memory_order_relaxed);
+                return false;
+            }
+            if (output.write(chunk) != chunk.size())
+            {
+                transferError = outputPath + QStringLiteral(": ") + output.errorString();
+                return false;
+            }
+            if (hasher)
+            {
+                hasher->addData(chunk);
+            }
+            doneBytes += static_cast<std::uint64_t>(chunk.size());
+            m_currentFileDone.store(doneBytes, std::memory_order_relaxed);
+            report(base + doneBytes);
+            return true;
+        };
+
+        bool streamOk = true;
+        if (sourceIsArchive)
+        {
+            auto streamed = sourceArchiveProvider->streamFile(
+                archiveLocation.inner,
+                [&](const QByteArray& chunk) -> std::expected<void, QString> {
+                    if (acceptChunk(chunk))
+                    {
+                        return std::expected<void, QString>{};
+                    }
+                    return std::unexpected(transferError.isEmpty() ? QStringLiteral("cancelled") : transferError);
+                },
+                m_cancelSource.token(), 0, -1, static_cast<std::size_t>(vfsChunkBytes));
+            if (!streamed)
+            {
+                if (transferError.isEmpty())
+                {
+                    transferError = streamed.error();
+                }
+                streamOk = false;
+            }
+        }
+        else if (sourceIsVfs)
+        {
+            const auto [authority, remainder] = win::splitVfsPath(source);
+            Q_UNUSED(authority);
+            auto streamed = sourceProvider->forEachChunk(remainder, 0, vfsChunkBytes, acceptChunk);
+            if (!streamed)
+            {
+                if (transferError.isEmpty())
+                {
+                    transferError = streamed.error();
+                }
+                streamOk = false;
+            }
+        }
+        else
+        {
+            QFile input(source);
+            if (!input.open(QIODevice::ReadOnly))
+            {
+                transferError = input.errorString();
+                streamOk = false;
+            }
+            else
+            {
+                QByteArray buffer(static_cast<qsizetype>(vfsChunkBytes), Qt::Uninitialized);
+                while (streamOk)
+                {
+                    const qint64 read = input.read(buffer.data(), buffer.size());
+                    if (read < 0)
+                    {
+                        transferError = input.errorString();
+                        streamOk = false;
+                        break;
+                    }
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                    if (!acceptChunk(QByteArray(buffer.constData(), read)))
+                    {
+                        streamOk = false;
+                    }
+                }
+            }
+        }
+
+        const bool flushed = output.flush();
+        output.close();
+        if (streamOk && !flushed)
+        {
+            transferError = outputPath + QStringLiteral(": ") + output.errorString();
+            streamOk = false;
+        }
+        cancelled = cancelled || (!streamOk && m_cancel.load(std::memory_order_relaxed));
+        if (!streamOk || cancelled)
+        {
+            if (!targetIsVfs && !existed)
+            {
+                QFile::remove(outputPath); // no partial target masquerading as a result
+            }
+            if (!cancelled && !m_cancel.load(std::memory_order_relaxed))
+            {
+                addStructuredError(OperationErrorInfo{
+                    source, transferError.isEmpty() ? QStringLiteral("Transfer failed: %1").arg(source) : transferError,
+                    0, 1});
+            }
+            return false; // spool (if any) is removed by its guard
+        }
+
+        if (targetIsVfs)
+        {
+            if (doneBytes > vfsWholeFileWriteCapBytes)
+            {
+                addStructuredError(OperationErrorInfo{
+                    source,
+                    QStringLiteral("File too large for a whole-file upload to a remote location (%1 bytes "
+                                   "exceeds the %2 byte provider write limit): %3")
+                        .arg(doneBytes)
+                        .arg(vfsWholeFileWriteCapBytes)
+                        .arg(source),
+                    0, 1});
+                return false;
+            }
+            std::shared_ptr<win::VfsProvider> targetProvider = providerFor(target);
+            if (targetProvider == nullptr)
+            {
+                return false; // already reported by providerFor
+            }
+            const auto [authority, remainder] = win::splitVfsPath(target);
+            Q_UNUSED(authority);
+            QFile spoolFile(outputPath);
+            if (!spoolFile.open(QIODevice::ReadOnly))
+            {
+                addStructuredError(OperationErrorInfo{outputPath, spoolFile.errorString(), 0, 1});
+                return false;
+            }
+            const QByteArray data = spoolFile.readAll(); // bounded by the cap check above
+            spoolFile.close();
+            if (auto written = targetProvider->writeFile(remainder, data); !written)
+            {
+                addStructuredError(OperationErrorInfo{target, written.error(), 0, 1});
+                return false;
+            }
+        }
+
+        if (m_verifyAfterCopy && hasher)
+        {
+            if (m_cancel.load(std::memory_order_relaxed))
+            {
+                return false;
+            }
+            const QString sourceDigest = QString::fromLatin1(hasher->result().toHex());
+            QString problem;
+            QCryptographicHash targetHasher(QCryptographicHash::Sha256);
+            if (targetIsVfs)
+            {
+                if (auto hashed = hashRemoteFile(target, targetHasher); !hashed)
+                {
+                    if (m_cancel.load(std::memory_order_relaxed))
+                    {
+                        return false;
+                    }
+                    problem = QStringLiteral("could not re-read target: %1").arg(hashed.error());
+                }
+                else if (QString::fromLatin1(targetHasher.result().toHex()) != sourceDigest)
+                {
+                    problem = QStringLiteral("content hash mismatch");
+                }
+            }
+            else
+            {
+                const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
+                if (!targetHash)
+                {
+                    problem = QStringLiteral("could not hash target: %1").arg(targetHash.error().message);
+                }
+                else if (*targetHash != sourceDigest)
+                {
+                    problem = QStringLiteral("content hash mismatch");
+                }
+            }
+            if (!problem.isEmpty())
+            {
+                if (m_cancel.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
+                addStructuredError(OperationErrorInfo{
+                    target,
+                    QStringLiteral("Verification failed for %1: %2; %3")
+                        .arg(target, problem, disposeBadTarget(target)),
+                    0, 1});
+                return false;
+            }
+        }
+
         if (!existed)
         {
             recordCreatedTarget(target);
         }
-        m_currentFileTotal.store(size, std::memory_order_relaxed);
-        m_currentFileDone.store(size, std::memory_order_relaxed);
-        report(m_processed.fetch_add(size, std::memory_order_relaxed) + size);
+        m_currentFileTotal.store(doneBytes, std::memory_order_relaxed);
+        m_currentFileDone.store(doneBytes, std::memory_order_relaxed);
+        report(base + doneBytes);
         recordCompletedElement(source);
         return true;
     };
@@ -1822,6 +2323,29 @@ void Operation::runVfsCopyOrMove()
         {
             continue;
         }
+        if (parseArchivePath(source).isArchive)
+        {
+            // Entries leave an archive by copying/extracting; deleting the
+            // entry afterwards would rewrite the whole archive, which this
+            // engine never does implicitly.
+            if (move)
+            {
+                addStructuredError(OperationErrorInfo{
+                    source,
+                    QStringLiteral("Moving files out of an archive is not supported (copy or extract instead): %1")
+                        .arg(source),
+                    50 /*ERROR_NOT_SUPPORTED*/, 1});
+                continue;
+            }
+            if (m_request.targetDirectories.size() > 1)
+            {
+                addStructuredError(OperationErrorInfo{
+                    source,
+                    QStringLiteral("Copying archive entries to multiple targets is not supported: %1").arg(source),
+                    50 /*ERROR_NOT_SUPPORTED*/, 1});
+                continue;
+            }
+        }
 
         const qsizetype errorsBefore = errorCount();
         const QString candidate = joinPath(m_request.targetDirectory, leafName(source));
@@ -1836,7 +2360,7 @@ void Operation::runVfsCopyOrMove()
             recordCompletedSource(source); // skipped by policy
             continue;
         }
-        const bool copied = copyEntry(source, target);
+        const bool copied = copyEntry(source, target, 0);
         if (copied && errorCount() == errorsBefore)
         {
             if (move)
@@ -2631,12 +3155,72 @@ void Operation::runExtract()
             continue;
         }
         setCurrentFile(source);
-        if (auto result = provider->extract(location.inner, m_request.targetDirectory, m_cancelSource.token()); !result)
+        // Streaming extraction (no whole-entry memory cap in the provider):
+        // progress arrives per chunk, so pause, cancellation (via the
+        // cancel token) and the speed limit are honoured between chunks.
+        ExtractOptions options;
+        options.cancel = m_cancelSource.token();
+        options.chunkSizeBytes = static_cast<std::size_t>(vfsChunkBytes);
+        const std::uint64_t processedBase = m_processed.load(std::memory_order_relaxed);
+        std::uint64_t lastBytesDone = 0;
+        options.progress = [this, processedBase, &lastBytesDone](const ArchiveProgress& progress) {
+            if (!progress.currentPath.isEmpty())
+            {
+                setCurrentFile(progress.currentPath);
+            }
+            const std::uint64_t delta =
+                progress.bytesDone >= lastBytesDone ? progress.bytesDone - lastBytesDone : 0;
+            lastBytesDone = progress.bytesDone;
+            if (delta > 0)
+            {
+                waitForSpeedLimit(delta);
+            }
+            else
+            {
+                waitPauseAware();
+            }
+            m_currentFileDone.store(progress.bytesDone, std::memory_order_relaxed);
+            if (progress.bytesTotal > 0)
+            {
+                m_currentFileTotal.store(progress.bytesTotal, std::memory_order_relaxed);
+            }
+            report(processedBase + progress.bytesDone);
+        };
+        auto result = provider->extractWithReport(location.inner, m_request.targetDirectory, options);
+        if (!result)
         {
-            addError(result.error());
+            if (!m_cancel.load(std::memory_order_relaxed))
+            {
+                addError(result.error());
+            }
+            continue;
+        }
+        // Surface problems with the selected entries (open-time warnings
+        // for unrelated entries are not this operation's failure).
+        const QString innerPrefix = location.inner.isEmpty() ? QString() : location.inner + u'/';
+        for (const ArchiveWarning& warning : result->warnings)
+        {
+            const QString warningPath = warning.path.endsWith(u'/') ? warning.path.left(warning.path.size() - 1)
+                                                                     : warning.path;
+            const bool inSelection =
+                innerPrefix.isEmpty() || warningPath == location.inner || warningPath.startsWith(innerPrefix);
+            const bool isSkipped = result->skippedPaths.contains(warning.path);
+            if ((inSelection || isSkipped) && !m_cancel.load(std::memory_order_relaxed))
+            {
+                addStructuredError(OperationErrorInfo{warning.path, warning.reason, 0, 1});
+            }
+        }
+        if (!result->skippedPaths.isEmpty() && result->warnings.empty()
+            && !m_cancel.load(std::memory_order_relaxed))
+        {
+            addStructuredError(OperationErrorInfo{
+                source,
+                QStringLiteral("Extraction skipped %1 entr%2")
+                    .arg(result->skippedPaths.size())
+                    .arg(result->skippedPaths.size() == 1 ? QStringLiteral("y") : QStringLiteral("ies")),
+                0, 1});
         }
     }
-    m_processed.store(m_total.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void Operation::runSetAttributes()
@@ -2832,9 +3416,31 @@ void Operation::run()
     switch (m_request.type)
     {
     case OperationType::Copy:
-    case OperationType::Move:
-        if (involvesVfs())
+    case OperationType::Move: {
+        const auto targetIsArchive = [](const QString& path) { return parseArchivePath(path).isArchive; };
+        QStringList archiveTargets;
+        if (targetIsArchive(m_request.targetDirectory))
         {
+            archiveTargets.append(m_request.targetDirectory);
+        }
+        for (const QString& target : m_request.targetDirectories)
+        {
+            if (targetIsArchive(target))
+            {
+                archiveTargets.append(target);
+            }
+        }
+        if (!archiveTargets.isEmpty())
+        {
+            addStructuredError(OperationErrorInfo{
+                archiveTargets.constFirst(),
+                QStringLiteral("Cannot copy or move files into an archive: %1").arg(archiveTargets.constFirst()),
+                50 /*ERROR_NOT_SUPPORTED*/, 1});
+        }
+        else if (involvesVfs() || involvesArchive())
+        {
+            // Streaming engine for VFS and archive:// sources (downloads,
+            // archive entries and spools stream chunk by chunk).
             runVfsCopyOrMove();
         }
         else
@@ -2842,6 +3448,7 @@ void Operation::run()
             runCopyOrMove();
         }
         break;
+    }
     case OperationType::Delete:
         if (involvesVfs())
         {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,27 @@ std::optional<QString> queryHeaderText(HINTERNET request, DWORD infoLevel)
         buffer.assign(size / sizeof(wchar_t) + 1, L'\0');
     }
     return std::nullopt;
+}
+
+// Leading byte offset of a Content-Range header value
+// ("bytes <first>-<last>/<total|*>"); false when it does not parse.
+bool parseContentRangeStart(const QString& headerText, std::uint64_t& start)
+{
+    const QString trimmed = headerText.trimmed();
+    const qsizetype space = trimmed.indexOf(u' ');
+    if (space <= 0 || trimmed.left(space).compare(QStringLiteral("bytes"), Qt::CaseInsensitive) != 0)
+    {
+        return false;
+    }
+    const QString range = trimmed.mid(space + 1).trimmed();
+    const qsizetype dash = range.indexOf(u'-');
+    if (dash <= 0)
+    {
+        return false;
+    }
+    bool ok = false;
+    start = range.left(dash).trimmed().toULongLong(&ok);
+    return ok;
 }
 
 QString bracketedHost(const QString& host)
@@ -211,7 +233,8 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
                                                                   bool collection, const QByteArray& requestBody,
                                                                   const QStringList& extraHeaders,
                                                                   std::optional<std::uint64_t> maxResponseBytes,
-                                                                  bool overflowIsError) const
+                                                                  bool overflowIsError,
+                                                                  std::optional<std::uint64_t> rangeStart) const
 {
     const QString plainPath = normalizedPath(path, collection);
     if (m_session == nullptr)
@@ -241,6 +264,26 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
     const auto authAllowed = [&](bool secure, const QString& host, int port) {
         return sameOrigin(secure, host, port) && (secure || isLocalHostName(host));
     };
+
+    // Ranged GET (readRange): bounded by maxResponseBytes when the caller
+    // gave one, open-ended otherwise. Re-sent verbatim on every redirect hop.
+    QString rangeHeader;
+    if (rangeStart)
+    {
+        if (maxResponseBytes && *maxResponseBytes > 0)
+        {
+            const std::uint64_t lastByte = *rangeStart >
+                                                   std::numeric_limits<std::uint64_t>::max() - *maxResponseBytes
+                                               ? std::numeric_limits<std::uint64_t>::max()
+                                               : *rangeStart + *maxResponseBytes - 1;
+            rangeHeader = QStringLiteral("Range: bytes=%1-%2")
+                              .arg(QString::number(*rangeStart), QString::number(lastByte));
+        }
+        else
+        {
+            rangeHeader = QStringLiteral("Range: bytes=%1-").arg(QString::number(*rangeStart));
+        }
+    }
 
     for (int hop = 0;; ++hop)
     {
@@ -278,6 +321,10 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
         }
 
         QStringList headers = extraHeaders;
+        if (!rangeHeader.isEmpty())
+        {
+            headers.push_back(rangeHeader);
+        }
         if (!m_authorizationHeader.isEmpty() && authAllowed(currentSecure, currentHost, currentPort))
         {
             headers.push_back(m_authorizationHeader);
@@ -376,6 +423,48 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
             continue; // re-issue method+body; auth re-evaluated per hop
         }
 
+        // Ranged read: decide, from the final status, where the body starts.
+        // 206 honours Range (validate its Content-Range start when sent);
+        // 200 ignored it, so the requested offset is skipped streamingly
+        // below instead of returning the file's leading bytes as the slice;
+        // 416 is the customary "offset at/past EOF" answer and is an empty
+        // success. Anything else is an error, never a guessed slice.
+        std::uint64_t skipBytes = 0;
+        if (rangeStart)
+        {
+            if (status == 416)
+            {
+                return QByteArray{};
+            }
+            if (status != 200 && status != 206)
+            {
+                return std::unexpected(
+                    QStringLiteral("WebDAV HTTP %1 for %2 %3 (range request)").arg(status).arg(method, plainPath));
+            }
+            const std::optional<QString> contentRange =
+                queryHeaderText(request.get(), WINHTTP_QUERY_CONTENT_RANGE);
+            std::uint64_t contentRangeStart = 0;
+            const bool hasContentRange = contentRange.has_value()
+                                         && parseContentRangeStart(*contentRange, contentRangeStart);
+            if (status == 206)
+            {
+                if (contentRange && (!hasContentRange || contentRangeStart != *rangeStart))
+                {
+                    return std::unexpected(QStringLiteral("WebDAV unexpected Content-Range '%1' for %2 %3")
+                                               .arg(contentRange->trimmed(), method, plainPath));
+                }
+            }
+            else // 200: the server ignored Range and sends the whole entity
+            {
+                if (contentRange && (!hasContentRange || contentRangeStart != 0))
+                {
+                    return std::unexpected(QStringLiteral("WebDAV unexpected Content-Range '%1' for %2 %3")
+                                               .arg(contentRange->trimmed(), method, plainPath));
+                }
+                skipBytes = *rangeStart;
+            }
+        }
+
         if (status >= 300)
         {
             // Includes HTTP errors and any redirect not handled above
@@ -398,8 +487,26 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
             {
                 break;
             }
+            // Ranged read against a Range-ignoring server (HTTP 200): drop
+            // the leading `skipBytes` of the body streamingly. Skipped
+            // bytes never count towards maxResponseBytes, which bounds the
+            // returned slice in range mode.
+            DWORD appendOffset = 0;
+            DWORD appendCount = available;
+            if (skipBytes > 0)
+            {
+                const std::uint64_t skipped =
+                    std::min<std::uint64_t>(skipBytes, static_cast<std::uint64_t>(available));
+                skipBytes -= skipped;
+                appendOffset += static_cast<DWORD>(skipped);
+                appendCount -= static_cast<DWORD>(skipped);
+                if (appendCount == 0)
+                {
+                    continue;
+                }
+            }
             if (maxResponseBytes.has_value() &&
-                static_cast<std::uint64_t>(response.size()) + available > *maxResponseBytes)
+                static_cast<std::uint64_t>(response.size()) + appendCount > *maxResponseBytes)
             {
                 if (overflowIsError)
                 {
@@ -407,10 +514,11 @@ std::expected<QByteArray, QString> WebDavProvider::performRequest(const QString&
                                                .arg(method, plainPath, QString::number(*maxResponseBytes)));
                 }
                 const std::uint64_t room = *maxResponseBytes - static_cast<std::uint64_t>(response.size());
-                response.append(buffer.data(), static_cast<qsizetype>(std::min<std::uint64_t>(available, room)));
+                response.append(buffer.data() + appendOffset,
+                                static_cast<qsizetype>(std::min<std::uint64_t>(appendCount, room)));
                 break;
             }
-            response.append(buffer.data(), static_cast<qsizetype>(available));
+            response.append(buffer.data() + appendOffset, static_cast<qsizetype>(appendCount));
         }
         return response;
     }
@@ -545,6 +653,21 @@ std::expected<QByteArray, QString> WebDavProvider::readFile(const QString& path,
         limit = maxBytes;
     }
     return performRequest(QStringLiteral("GET"), path, /*collection=*/false, {}, {}, limit, overflowIsError);
+}
+
+std::expected<QByteArray, QString> WebDavProvider::readRange(const QString& path, std::uint64_t offset,
+                                                             std::uint64_t length)
+{
+    if (length == 0)
+    {
+        return QByteArray{};
+    }
+    // One ranged GET: performRequest() adds the Range header on every hop
+    // (auth rules unchanged), validates a 206 Content-Range, streams past
+    // `offset` when a server answers 200 instead, maps 416 to EOF, and
+    // truncates the returned slice at `length` without a whole-file cap.
+    return performRequest(QStringLiteral("GET"), path, /*collection=*/false, {}, {}, length,
+                          /*overflowIsError=*/false, offset);
 }
 
 std::expected<void, QString> WebDavProvider::writeFile(const QString& path, const QByteArray& data)

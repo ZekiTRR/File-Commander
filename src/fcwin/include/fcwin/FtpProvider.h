@@ -49,6 +49,18 @@ public:
     listDirectory(const QString& path) override;
     [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& path,
                                                               std::uint64_t maxBytes) override;
+    // Native ranged read. WinINet's FtpOpenFileW has no offset parameter, so
+    // a nonzero offset is handed to the server as an FTP REST restart point
+    // first (FtpCommandW "REST <offset>", binary transfer type, the same
+    // secure session ftps:// already uses) and the file is then opened and
+    // read for at most `length` bytes; offset 0 opens directly. A server
+    // that refuses REST (or the open after it) yields an explicit error --
+    // readRange never silently falls back to reading the whole file and
+    // slicing it. Short results mean EOF. The 512 MiB readFile cap does not
+    // apply here because the caller bounds `length` (fcops streams in
+    // 256 KiB chunks through forEachChunk).
+    [[nodiscard]] std::expected<QByteArray, QString> readRange(const QString& path, std::uint64_t offset,
+                                                               std::uint64_t length) override;
     [[nodiscard]] std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) override;
     [[nodiscard]] std::expected<void, QString> makeDirectory(const QString& path) override;
     [[nodiscard]] std::expected<void, QString> removePath(const QString& path, bool recursive) override;

@@ -10,12 +10,15 @@ add_library(fcwin STATIC
     include/fcwin/Hash.h
     include/fcwin/IconLibrary.h
     include/fcwin/LinkCreator.h
+    include/fcwin/LibrariesProvider.h
+    include/fcwin/MasterPasswordStore.h
     include/fcwin/MtpProvider.h
     include/fcwin/PeInspector.h
     include/fcwin/RegistryProvider.h
     include/fcwin/SendToItems.h
     include/fcwin/SftpProvider.h
     include/fcwin/ShellProperties.h
+    include/fcwin/SmbProvider.h
     include/fcwin/ShellShortcut.h
     include/fcwin/SignatureVerifier.h
     include/fcwin/UsnJournal.h
@@ -23,11 +26,14 @@ add_library(fcwin STATIC
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
     include/fcwin/WdxHost.h
+    include/fcwin/WslProvider.h
     include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
     src/DirectoryChangeWatcher.cpp
     src/JumpList.cpp
+    src/LibrariesProvider.cpp
+    src/MasterPasswordStore.cpp
     src/DirectoryReader.cpp
     src/FileLocks.cpp
     src/FileMetadata.cpp
@@ -41,6 +47,7 @@ add_library(fcwin STATIC
     src/SendToItems.cpp
     src/SftpProvider.cpp
     src/ShellActions.cpp
+    src/SmbProvider.cpp
     src/ShellContextMenu.cpp
     src/ShellIcons.cpp
     src/ShellProperties.cpp
@@ -51,7 +58,8 @@ add_library(fcwin STATIC
     src/VolumeWatcher.cpp
     src/WicImage.cpp
     src/WebDavProvider.cpp
-    src/WdxHost.cpp)
+    src/WdxHost.cpp
+    src/WslProvider.cpp)
 
 # FTP/MTP provider sources land from their subagents; pick them up when present.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/FtpProvider.cpp)
@@ -75,6 +83,9 @@ target_include_directories(fcwin PUBLIC include)
 target_link_libraries(fcwin
     PUBLIC fccore Qt6::Core Qt6::Gui
     PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs rstrtmgr dbghelp)
+
+# NetShareEnum (SmbProvider server-root share listing) lives in netapi32.
+target_link_libraries(fcwin PRIVATE netapi32)
 
 if(TARGET libssh2)
     target_link_libraries(fcwin PRIVATE libssh2)

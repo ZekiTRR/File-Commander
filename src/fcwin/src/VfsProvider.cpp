@@ -1,8 +1,11 @@
 #include "fcwin/VfsProvider.h"
 
+#include "fcwin/LibrariesProvider.h"
 #include "fcwin/RegistryProvider.h"
 #include "fcwin/SftpProvider.h"
+#include "fcwin/SmbProvider.h"
 #include "fcwin/WebDavProvider.h"
+#include "fcwin/WslProvider.h"
 #ifdef FCWIN_HAVE_FTP
 #include "fcwin/FtpProvider.h"
 #endif
@@ -129,7 +132,8 @@ QString vfsSchemeOf(const QString& path)
 {
     static const QStringList schemes = {QStringLiteral("webdav"), QStringLiteral("webdavs"),
                                         QStringLiteral("ftp"), QStringLiteral("ftps"), QStringLiteral("sftp"),
-                                        QStringLiteral("mtp"), QStringLiteral("registry")};
+                                        QStringLiteral("mtp"), QStringLiteral("registry"), QStringLiteral("smb"),
+                                        QStringLiteral("wsl"), QStringLiteral("libraries")};
     const qsizetype separator = path.indexOf(QStringLiteral("://"));
     if (separator <= 0)
     {
@@ -236,6 +240,24 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
     if (scheme == QStringLiteral("registry"))
     {
         return createRegistryProvider(authority);
+    }
+
+    // Local-delegation providers: no credentials are consulted (SMB uses the
+    // Windows logon session, WSL and Libraries are accessed as the current
+    // user by construction), so they never prompt or abort creation.
+    if (scheme == QStringLiteral("smb"))
+    {
+        return createSmbProvider(authority);
+    }
+
+    if (scheme == QStringLiteral("wsl"))
+    {
+        return createWslProvider(authority);
+    }
+
+    if (scheme == QStringLiteral("libraries"))
+    {
+        return createLibrariesProvider(authority);
     }
 
     if (scheme == QStringLiteral("mtp"))

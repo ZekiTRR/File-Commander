@@ -17,6 +17,7 @@
 #include <QRandomGenerator>
 #include <QGuiApplication>
 #include <QImage>
+#include <QProcess>
 #include <QProcessEnvironment>
 #include <QMimeData>
 #include <QTimeZone>
@@ -88,6 +89,8 @@ private slots:
     void signatureVerificationSystemDll();
     void fileSecurityInfoTempFile();
     void registryProviderRoundtrip();
+    void registryHklmWriteRefused();
+    void deletePathDoesNotFollowJunction();
     void iconLibraryFormats();
     void directoryWatcherReportsChanges();
     void jumpListUpdateIsSafe();
@@ -521,6 +524,84 @@ void FcwinTest::registryProviderRoundtrip()
     QCOMPARE(*otherData, QByteArrayLiteral("x"));
     QVERIFY(provider->makeDirectory(keyPath + QStringLiteral("/Sub")).has_value());
     cleanup();
+}
+
+void FcwinTest::registryHklmWriteRefused()
+{
+    // HKLM is a system hive: every mutating RegistryProvider operation must
+    // be refused with an explicit error before touching the registry, even
+    // for a process running elevated. The refusal happens in the provider,
+    // so these calls are safe to make from an unprivileged test process.
+    fc::win::RegistryProvider provider(QStringLiteral("registry://HKLM"));
+    QVERIFY(provider.hiveKind() == fc::win::RegistryHiveKind::LocalMachine);
+
+    const QString unique = QStringLiteral("Software/FileCommanderRegistryRefusedTest_%1")
+                               .arg(QRandomGenerator::global()->generate());
+    // Best-effort cleanup in case a regression ever lets a write through.
+    const auto cleanup = [&unique] {
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, unique.toStdWString().c_str());
+    };
+
+    const auto written = provider.writeFile(u'/' + unique + QStringLiteral("/Value"),
+                                            QByteArrayLiteral("must not land"));
+    QVERIFY(!written.has_value());
+    QVERIFY2(written.error().contains(QStringLiteral("refused"), Qt::CaseInsensitive),
+             qPrintable(written.error()));
+
+    const auto created = provider.makeDirectory(u'/' + unique);
+    QVERIFY(!created.has_value());
+    QVERIFY2(created.error().contains(QStringLiteral("refused"), Qt::CaseInsensitive),
+             qPrintable(created.error()));
+
+    const auto removed = provider.removePath(u'/' + unique, true);
+    QVERIFY(!removed.has_value());
+    QVERIFY2(removed.error().contains(QStringLiteral("refused"), Qt::CaseInsensitive),
+             qPrintable(removed.error()));
+
+    cleanup();
+}
+
+void FcwinTest::deletePathDoesNotFollowJunction()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString target = temp.path() + QStringLiteral("/jtarget");
+    const QString parent = temp.path() + QStringLiteral("/jparent");
+    QVERIFY(QDir().mkpath(target));
+    QVERIFY(QDir().mkpath(parent));
+    const QString sentinel = createTempFile(target, QStringLiteral("sentinel.txt"));
+    QVERIFY(!sentinel.isEmpty());
+    QVERIFY(!createTempFile(parent, QStringLiteral("own.txt")).isEmpty());
+
+    const QString junction = parent + QStringLiteral("/link");
+    // mklink /J creates a junction without SeCreateSymbolicLinkPrivilege,
+    // but some sessions still refuse; that is an environment limitation,
+    // not a deletePath failure, so skip instead of failing.
+    if (QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                           QDir::toNativeSeparators(junction), QDir::toNativeSeparators(target)}) != 0)
+    {
+        QSKIP("cannot create a junction in this session (mklink /J failed)");
+    }
+    const auto junctionAttrs = fc::win::getPathAttributes(junction);
+    QVERIFY(junctionAttrs.has_value());
+    QVERIFY(junctionAttrs->attributes & attrReparsePoint);
+
+    const auto result = fc::win::deletePath(parent, [](std::uint64_t, std::uint64_t) { return true; });
+    if (!result)
+    {
+        QFAIL(qPrintable(QStringLiteral("deletePath(parent) failed: %1").arg(result.error().message)));
+    }
+    QVERIFY(!QFileInfo::exists(parent));
+
+    // The junction itself is gone with the parent, but its target tree and
+    // the sentinel inside it must be untouched.
+    QFile sentinelFile(sentinel);
+    QVERIFY(sentinelFile.open(QIODevice::ReadOnly));
+    QCOMPARE(sentinelFile.readAll(), QByteArrayLiteral("fcwin test"));
+
+    forceRemove(sentinel);
+    forceRemove(target);
 }
 
 void FcwinTest::iconLibraryFormats()

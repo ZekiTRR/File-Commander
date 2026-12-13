@@ -38,6 +38,7 @@ private slots:
     void deletesRecursively();
     void deleteDoesNotFollowJunction();
     void deleteHonoursCancel();
+    void deleteTreeHonoursCancelFlag();
     void createsDirectory();
     void splitsAndCombines();
     void wipesFile();
@@ -353,6 +354,49 @@ void FileOperationsTest::deleteHonoursCancel()
     QVERIFY(!result.has_value());
     QVERIFY(QDir(victim).entryList(QDir::Files).size() < 5);
     QVERIFY(QDir(victim).entryList(QDir::Files).size() >= 3);
+}
+
+void FileOperationsTest::deleteTreeHonoursCancelFlag()
+{
+    // Operation-level counterpart of deleteHonoursCancel (which drives the
+    // raw win::deletePath progress callback): cancel via requestCancel()
+    // mid-run -- signalled from the synchronous progress emission after the
+    // first element is removed -- must stop the element-by-element tree
+    // walk and leave the remaining entries in place.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString victim = dir.filePath(QStringLiteral("victim"));
+    QVERIFY(QDir().mkpath(victim + QStringLiteral("/deep")));
+    constexpr int fileCount = 6;
+    for (int i = 0; i < fileCount; ++i)
+    {
+        writeFile(victim + QStringLiteral("/file%1.txt").arg(i), "x");
+    }
+    writeFile(victim + QStringLiteral("/deep/nested.txt"), "y");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Delete;
+    request.sources = {victim};
+    fc::Operation operation(std::move(request));
+    connect(&operation, &fc::Operation::progressChanged, &operation,
+            [&operation] {
+                if (operation.processedBytes() > 0)
+                {
+                    operation.requestCancel();
+                }
+            });
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Cancelled);
+    QVERIFY(QDir(victim).exists());
+    // At most the first element (plus possibly empty directories freed
+    // alongside it) is gone; the remaining files must survive.
+    const QStringList remaining =
+        QDir(victim).entryList(QStringList{QStringLiteral("*.txt")}, QDir::Files);
+    QVERIFY2(remaining.size() >= fileCount - 1,
+             qPrintable(QStringLiteral("expected most files to survive, found %1/%2")
+                            .arg(remaining.size())
+                            .arg(fileCount)));
 }
 
 void FileOperationsTest::createsDirectory()

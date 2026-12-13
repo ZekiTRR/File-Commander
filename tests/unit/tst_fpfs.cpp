@@ -2,6 +2,7 @@
 
 #include "fccore/Settings.h"
 
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -22,6 +23,16 @@ bool writeTextFile(const QString& path, const QByteArray& content)
 {
     QFile file(path);
     return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(content) == content.size();
+}
+
+bool setModificationTime(const QString& path, const QDateTime& time)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadWrite))
+    {
+        return false;
+    }
+    return file.setFileTime(time, QFileDevice::FileModificationTime);
 }
 
 QByteArray readWholeFile(const QString& path)
@@ -114,6 +125,10 @@ private slots:
     void xzBzip2Streams();
     void encryptedSevenZip();
     void multiVolumeSevenZip();
+    void extractWithReportPreservesTimesAndFiles();
+    void archiveEditRoundTrip();
+    void streamedReadsMatchReadFile();
+    void multiVolumeZipOpens();
     void multiMemberGzip();
     void misnamedArchiveOpensByContent();
     void openedArchiveDoesNotLockFile();
@@ -904,6 +919,313 @@ if ($mode -eq "add") {
     QVERIFY(!blocked.has_value());
     QVERIFY2(blocked.error().contains(QStringLiteral("read-only")), qPrintable(blocked.error()));
     QVERIFY(!QFileInfo::exists(readOnlyArchivePath));
+}
+
+void FpfsTest::extractWithReportPreservesTimesAndFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+
+    // Even second: ZIP DOS time has 2-second granularity, TAR 1 second.
+    const QDateTime rootTime = QDateTime::fromString(QStringLiteral("2020-01-02T03:04:06.000Z"), Qt::ISODateWithMs);
+    const QDateTime nestedTime =
+        QDateTime::fromString(QStringLiteral("2021-06-07T08:09:10.000Z"), Qt::ISODateWithMs);
+    QVERIFY(rootTime.isValid() && nestedTime.isValid());
+    QVERIFY(setModificationTime(sourceDir + QStringLiteral("/root.txt"), rootTime));
+    QVERIFY(setModificationTime(sourceDir + QStringLiteral("/sub/nested.txt"), nestedTime));
+
+    for (const auto& testCase : {std::pair{CreateArchiveOptions::Format::Zip, QStringLiteral("times.zip")},
+                                 std::pair{CreateArchiveOptions::Format::Tar, QStringLiteral("times.tar")}})
+    {
+        const QString archivePath = temp.path() + u'/' + testCase.second;
+        CreateArchiveOptions options;
+        options.format = testCase.first;
+        QVERIFY2(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": create failed")));
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY2(opened.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": ")
+                            + (opened ? QString{} : opened.error())));
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        const ArchiveEntry* rootEntry = findEntry(*provider, QStringLiteral("root.txt"));
+        QVERIFY(rootEntry != nullptr);
+        QVERIFY2(rootEntry->modifiedTicks > 0,
+                 qPrintable(testCase.second + QStringLiteral(": entry carries no timestamp to preserve")));
+
+        const QString extractDir = temp.path() + QStringLiteral("/extract-") + testCase.second;
+        const auto report = provider->extractWithReport(QString{}, extractDir);
+        QVERIFY2(report.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": extract: ")
+                            + (report ? QString{} : report.error())));
+        QCOMPARE(report->filesExtracted, std::uint64_t{2});
+        QCOMPARE(report->bytesWritten, std::uint64_t{31}); // 13 + 18 payload bytes
+        for (const ArchiveWarning& warning : report->warnings)
+        {
+            QVERIFY2(!warning.reason.contains(QStringLiteral("modification time"), Qt::CaseInsensitive),
+                     qPrintable(testCase.second + QStringLiteral(": ") + warning.path + u": " + warning.reason));
+        }
+
+        const QString extractedRoot = extractDir + QStringLiteral("/src/root.txt");
+        const QString extractedNested = extractDir + QStringLiteral("/src/sub/nested.txt");
+        QCOMPARE(readWholeFile(extractedRoot), QByteArrayLiteral("hello archive"));
+        QCOMPARE(readWholeFile(extractedNested), QByteArrayLiteral("nested payload 123"));
+
+        const auto restoredRoot = QFileInfo(extractedRoot).lastModified().toSecsSinceEpoch();
+        const auto restoredNested = QFileInfo(extractedNested).lastModified().toSecsSinceEpoch();
+        QVERIFY2(qAbs(restoredRoot - rootTime.toSecsSinceEpoch()) <= 2,
+                 qPrintable(testCase.second + QStringLiteral(": root mtime not preserved")));
+        QVERIFY2(qAbs(restoredNested - nestedTime.toSecsSinceEpoch()) <= 2,
+                 qPrintable(testCase.second + QStringLiteral(": nested mtime not preserved")));
+
+        // Extraction may restore a read-only bit; make cleanup reliable.
+        for (const QString& extracted : {extractedRoot, extractedNested})
+        {
+            QFile file(extracted);
+            file.setPermissions(file.permissions() | QFileDevice::WriteOwner);
+        }
+    }
+}
+
+void FpfsTest::archiveEditRoundTrip()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+
+    const QString extraPath = temp.path() + QStringLiteral("/extra.txt");
+    QVERIFY(writeTextFile(extraPath, QByteArrayLiteral("extra payload")));
+    const QString replacementDir = temp.path() + QStringLiteral("/repl");
+    QVERIFY(QDir().mkpath(replacementDir));
+    const QString replacementPath = replacementDir + QStringLiteral("/extra.txt");
+    QVERIFY(writeTextFile(replacementPath, QByteArrayLiteral("extra payload v2")));
+
+    const auto filePathsOf = [](const ArchiveProvider& provider) {
+        QStringList paths;
+        for (const ArchiveEntry& entry : provider.entries())
+        {
+            if (!entry.isDirectory)
+            {
+                paths.append(entry.path);
+            }
+        }
+        return paths;
+    };
+
+    for (const auto& testCase : {std::pair{CreateArchiveOptions::Format::Zip, QStringLiteral("edit.zip")},
+                                 std::pair{CreateArchiveOptions::Format::Tar, QStringLiteral("edit.tar")}})
+    {
+        const QString archivePath = temp.path() + u'/' + testCase.second;
+        CreateArchiveOptions options;
+        options.format = testCase.first;
+        QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+        // addFiles: a new root-level entry appears, the originals stay intact.
+        const auto added = ArchiveProvider::addFiles(archivePath, {extraPath});
+        QVERIFY2(added.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": addFiles: ")
+                            + (added ? QString{} : added.error())));
+        {
+            auto opened = ArchiveProvider::open(archivePath);
+            QVERIFY(opened.has_value());
+            const auto extraData = (*opened)->readFile(QStringLiteral("extra.txt"));
+            QVERIFY2(extraData.has_value(), qPrintable(extraData ? QString{} : extraData.error()));
+            QCOMPARE(*extraData, QByteArrayLiteral("extra payload"));
+            const auto rootData = (*opened)->readFile(QStringLiteral("src/root.txt"));
+            QVERIFY(rootData.has_value());
+            QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
+        }
+
+        // addFiles again with the same leaf name replaces the root entry.
+        const auto replaced = ArchiveProvider::addFiles(archivePath, {replacementPath});
+        QVERIFY2(replaced.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": addFiles replace: ")
+                            + (replaced ? QString{} : replaced.error())));
+        {
+            auto opened = ArchiveProvider::open(archivePath);
+            QVERIFY(opened.has_value());
+            const auto extraData = (*opened)->readFile(QStringLiteral("extra.txt"));
+            QVERIFY(extraData.has_value());
+            QCOMPARE(*extraData, QByteArrayLiteral("extra payload v2"));
+        }
+
+        // Renaming onto an existing entry is refused and leaves the
+        // archive untouched.
+        QVERIFY(!ArchiveProvider::renameEntry(archivePath, QStringLiteral("extra.txt"),
+                                              QStringLiteral("src/root.txt"))
+                     .has_value());
+
+        // renameEntry into a new subfolder.
+        const auto renamed = ArchiveProvider::renameEntry(archivePath, QStringLiteral("extra.txt"),
+                                                          QStringLiteral("moved/extra.txt"));
+        QVERIFY2(renamed.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": renameEntry: ")
+                            + (renamed ? QString{} : renamed.error())));
+        {
+            auto opened = ArchiveProvider::open(archivePath);
+            QVERIFY(opened.has_value());
+            QVERIFY(!filePathsOf(**opened).contains(QStringLiteral("extra.txt")));
+            const auto movedData = (*opened)->readFile(QStringLiteral("moved/extra.txt"));
+            QVERIFY2(movedData.has_value(), qPrintable(movedData ? QString{} : movedData.error()));
+            QCOMPARE(*movedData, QByteArrayLiteral("extra payload v2"));
+            QVERIFY((*opened)->verify().has_value());
+        }
+
+        // Deleting a missing entry is refused.
+        QVERIFY(!ArchiveProvider::deleteEntries(archivePath, {QStringLiteral("nosuchfile.txt")}).has_value());
+
+        // deleteEntries removes the renamed entry; everything else survives.
+        const auto deleted = ArchiveProvider::deleteEntries(archivePath, {QStringLiteral("moved/extra.txt")});
+        QVERIFY2(deleted.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": deleteEntries: ")
+                            + (deleted ? QString{} : deleted.error())));
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY(opened.has_value());
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        QVERIFY(!filePathsOf(*provider).contains(QStringLiteral("moved/extra.txt")));
+        const ArchiveEntry* root = findEntry(*provider, QStringLiteral("root.txt"));
+        QVERIFY(root != nullptr);
+        const auto rootData = provider->readFile(root->path);
+        QVERIFY(rootData.has_value());
+        QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
+        const ArchiveEntry* nested = findEntry(*provider, QStringLiteral("nested.txt"));
+        QVERIFY(nested != nullptr);
+        const auto nestedData = provider->readFile(nested->path);
+        QVERIFY(nestedData.has_value());
+        QCOMPARE(*nestedData, QByteArrayLiteral("nested payload 123"));
+        QVERIFY(provider->verify().has_value());
+    }
+}
+
+void FpfsTest::streamedReadsMatchReadFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QByteArray payload(200 * 1024 + 123, '\0');
+    for (qsizetype index = 0; index < payload.size(); ++index)
+    {
+        payload[index] = static_cast<char>(index % 251);
+    }
+    const QString sourceDir = temp.path() + QStringLiteral("/src");
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/payload.bin"), payload));
+
+    for (const auto& testCase : {std::pair{CreateArchiveOptions::Format::Zip, QStringLiteral("stream.zip")},
+                                 std::pair{CreateArchiveOptions::Format::Tar, QStringLiteral("stream.tar")}})
+    {
+        const QString archivePath = temp.path() + u'/' + testCase.second;
+        CreateArchiveOptions options;
+        options.format = testCase.first;
+        QVERIFY(ArchiveProvider::createArchive(archivePath, {sourceDir}, options).has_value());
+
+        auto opened = ArchiveProvider::open(archivePath);
+        QVERIFY2(opened.has_value(),
+                 qPrintable(testCase.second + QStringLiteral(": ")
+                            + (opened ? QString{} : opened.error())));
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        const ArchiveEntry* entry = findEntry(*provider, QStringLiteral("payload.bin"));
+        QVERIFY(entry != nullptr);
+        const QString innerPath = entry->path;
+
+        const auto whole = provider->readFile(innerPath);
+        QVERIFY(whole.has_value());
+        QCOMPARE(*whole, payload);
+
+        // Streaming in small chunks concatenates to exactly readFile().
+        QByteArray streamed;
+        int chunkCount = 0;
+        const auto streamResult = provider->streamFile(
+            innerPath,
+            [&streamed, &chunkCount](const QByteArray& chunk) -> std::expected<void, QString> {
+                streamed.append(chunk);
+                ++chunkCount;
+                return {};
+            },
+            {}, 0, -1, 8192);
+        QVERIFY2(streamResult.has_value(),
+                 qPrintable(streamResult ? QString{} : streamResult.error()));
+        QVERIFY2(chunkCount > 1, "entry must arrive in more than one chunk at 8 KiB");
+        QCOMPARE(streamed, payload);
+
+        // A ranged stream yields exactly the requested slice.
+        QByteArray rangedStream;
+        const auto rangedResult = provider->streamFile(
+            innerPath,
+            [&rangedStream](const QByteArray& chunk) -> std::expected<void, QString> {
+                rangedStream.append(chunk);
+                return {};
+            },
+            {}, 100000, 12345, 4096);
+        QVERIFY(rangedResult.has_value());
+        QCOMPARE(rangedStream, payload.mid(100000, 12345));
+
+        // readRange: interior slice, tail clamped to the entry end, and an
+        // offset past the end is an error.
+        const auto interior = provider->readRange(innerPath, 1000, 5000);
+        QVERIFY(interior.has_value());
+        QCOMPARE(*interior, payload.mid(1000, 5000));
+
+        const auto tail = provider->readRange(innerPath,
+                                              static_cast<std::uint64_t>(payload.size() - 10), 5000);
+        QVERIFY(tail.has_value());
+        QCOMPARE(*tail, payload.right(10));
+
+        QVERIFY(!provider->readRange(innerPath, static_cast<std::uint64_t>(payload.size()) + 1, 10).has_value());
+    }
+}
+
+void FpfsTest::multiVolumeZipOpens()
+{
+    // The provider has no split-ZIP creation API (volumeSizeBytes only
+    // routes 7Z creation through 7z.exe), so the fixture set is built with
+    // 7z.exe directly, like the other external-tool fixtures above. A
+    // stored (level 0), ~200 KiB incompressible payload split at 48 KiB
+    // must produce several "vol.zip.001"-style volumes.
+    const QString sevenZip = find7z();
+    if (sevenZip.isEmpty())
+    {
+        QSKIP("7z.exe not available to create a multi-volume ZIP fixture "
+              "(ArchiveProvider cannot write split ZIP sets itself)");
+    }
+    QVERIFY(ArchiveProvider::isSupportedArchive(QStringLiteral("vol.zip.001")));
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QByteArray payload;
+    payload.resize(200 * 1024);
+    quint32 state = 0x12345678u;
+    for (qsizetype index = 0; index < payload.size(); ++index)
+    {
+        state = state * 1664525u + 1013904223u;
+        payload[index] = static_cast<char>((state >> 24) & 0xFFu);
+    }
+    const QString sourcePath = temp.path() + QStringLiteral("/payload.bin");
+    QVERIFY(writeTextFile(sourcePath, payload));
+
+    const QString archivePath = temp.path() + QStringLiteral("/vol.zip");
+    QVERIFY2(run7z(sevenZip,
+                   {QStringLiteral("a"), QStringLiteral("-tzip"), QStringLiteral("-mx=0"),
+                    QStringLiteral("-v48k"), archivePath, sourcePath}),
+             "7z could not create the split ZIP fixture");
+    const QString firstVolume = archivePath + QStringLiteral(".001");
+    QVERIFY(QFileInfo::exists(firstVolume));
+    QVERIFY(QFileInfo::exists(archivePath + QStringLiteral(".002")));
+
+    auto opened = ArchiveProvider::open(firstVolume);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+    QVERIFY(provider->info().isMultiVolume);
+    QVERIFY(provider->info().volumePaths.size() >= 2);
+
+    const ArchiveEntry* entry = findEntry(*provider, QStringLiteral("payload.bin"));
+    QVERIFY(entry != nullptr);
+    const auto data = provider->readFile(entry->path);
+    QVERIFY2(data.has_value(), qPrintable(data ? QString{} : data.error()));
+    QCOMPARE(*data, payload);
+    QVERIFY(provider->verify().has_value());
 }
 
 QTEST_GUILESS_MAIN(FpfsTest)

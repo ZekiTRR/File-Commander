@@ -246,9 +246,10 @@ public:
     // delegates to that command (append semantics are the archiver's
     // business); deleteEntries()/renameEntry() always fail for them.
     //
-    // addFiles() stores each disk source relative to its parent (same rules
-    // as createArchive()), recursing into directories, and replaces an
-    // existing entry of the same inner path. deleteEntries() removes files
+    // addFiles() stores each disk source at the archive root under its base
+    // name (recursing into directories), replacing an existing root entry of
+    // the same name; to place a file into a subfolder, add it and then
+    // renameEntry() it there. deleteEntries() removes files
     // or whole subtrees; every named entry must exist. renameEntry()
     // renames one file/subtree inside the archive; the new path must be a
     // safe archive-relative path and must not already exist.

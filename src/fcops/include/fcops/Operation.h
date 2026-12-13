@@ -248,10 +248,13 @@ private:
     void runCopyOrMove();
     void runDelete(bool recycle);
     void runCreateDirectory();
-    // Whole-file transfers involving a VFS location (either side). The
-    // local-only paths above keep their streaming/progress machinery; VFS
-    // transfers read and write complete files through the provider.
+    // Transfers involving a VFS location (either side) or an archive://
+    // source. Downloads and archive entries stream chunk by chunk;
+    // uploads go through a spool file plus the provider's whole-file
+    // writeFile() (see runVfsCopyOrMove). The local-only paths above keep
+    // their streaming/progress machinery.
     [[nodiscard]] bool involvesVfs() const;
+    [[nodiscard]] bool involvesArchive() const;
     void runVfsCopyOrMove();
     // `recycle` comes from a Recycle operation involving a VFS location:
     // remote entries are then refused with a structured error instead of

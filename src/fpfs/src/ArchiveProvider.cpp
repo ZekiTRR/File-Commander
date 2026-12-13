@@ -199,9 +199,11 @@ bool applyFileTimesWin(const QString& path, std::int64_t filetimeTicks)
         return false;
     }
     const std::wstring wide = toWin32Path(path).toStdWString();
+    // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle;
+    // without it CreateFileW fails on directory entries.
     const HANDLE handle = CreateFileW(wide.c_str(), FILE_WRITE_ATTRIBUTES,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+                                      FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }

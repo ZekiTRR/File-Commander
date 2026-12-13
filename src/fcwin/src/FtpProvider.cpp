@@ -50,6 +50,26 @@ QString lastWinError(const QString& context)
     return winErrorWithContext(context, GetLastError());
 }
 
+// Text of the last FTP server response WinINet recorded (e.g. the "550 ..."
+// behind a failed RETR/REST), empty when WinINet has none. Diagnostic only.
+QString lastFtpServerResponse()
+{
+    DWORD errorNumber = 0;
+    DWORD bufferLength = 0;
+    if (InternetGetLastResponseInfoW(&errorNumber, nullptr, &bufferLength) == FALSE || bufferLength == 0 ||
+        bufferLength > 64 * 1024)
+    {
+        return {};
+    }
+    std::vector<wchar_t> buffer(static_cast<std::size_t>(bufferLength) + 1, L'\0');
+    DWORD size = static_cast<DWORD>(buffer.size());
+    if (InternetGetLastResponseInfoW(&errorNumber, buffer.data(), &size) == FALSE)
+    {
+        return {};
+    }
+    return QString::fromWCharArray(buffer.data()).trimmed();
+}
+
 // RAII wrapper for a single HINTERNET handle (session, connect, find or
 // open-file handle). Ownership is released explicitly for the write path,
 // where a close failure must be reported instead of silently succeeding.
@@ -1068,6 +1088,94 @@ std::expected<QByteArray, QString> FtpProvider::readFile(const QString& path, st
     const std::uint64_t cap = maxBytes == 0 ? defaultReadCap : maxBytes;
     return readAllFromInternetHandle(fileGuard.get(), cap,
                                      QStringLiteral("Reading FTP file '%1'").arg(normalized));
+}
+
+std::expected<QByteArray, QString> FtpProvider::readRange(const QString& path, std::uint64_t offset,
+                                                          std::uint64_t length)
+{
+    if (length == 0)
+    {
+        return QByteArray{};
+    }
+    if (const std::expected<void, QString> connected = ensureConnected(); !connected)
+    {
+        return std::unexpected(connected.error());
+    }
+    const QString normalized = normalizeProviderPath(path);
+    if (normalized.isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Cannot read the FTP provider root as a file"));
+    }
+
+    const HINTERNET connectHandle = static_cast<HINTERNET>(m_connect);
+    if (offset > 0)
+    {
+        // FtpOpenFileW has no offset parameter: hand the restart point to
+        // the server first. REST takes no data connection (hence
+        // fExpectResponse == FALSE and no data handle), and the RETR that
+        // FtpOpenFileW issues next on this same control session starts at
+        // the restart point. A server without REST answers the command
+        // itself with an error, which is reported as-is -- there is no
+        // whole-file fallback that could return wrong bytes.
+        const std::wstring restCommand =
+            (QStringLiteral("REST ") + QString::number(offset)).toStdWString();
+        if (FtpCommandW(connectHandle, FALSE, FTP_TRANSFER_TYPE_BINARY, restCommand.c_str(), 0, nullptr) == FALSE)
+        {
+            const DWORD error = GetLastError();
+            const QString response = lastFtpServerResponse();
+            return std::unexpected(
+                QStringLiteral("FTP server does not support REST offset reads for '%1' at offset %2: %3%4")
+                    .arg(normalized)
+                    .arg(offset)
+                    .arg(winErrorWithContext(QStringLiteral("Sending REST"), error),
+                         response.isEmpty() ? QString{} : QStringLiteral("; server response: ") + response));
+        }
+    }
+
+    const std::wstring serverPathWide = serverPathFor(normalized).toStdWString();
+    HINTERNET rawFile = FtpOpenFileW(connectHandle,
+                                     serverPathWide.c_str(),
+                                     GENERIC_READ,
+                                     INTERNET_FLAG_PASSIVE | INTERNET_FLAG_RELOAD |
+                                         (m_useTls ? INTERNET_FLAG_SECURE : 0),
+                                     0);
+    if (rawFile == nullptr)
+    {
+        const DWORD error = GetLastError();
+        const QString response = lastFtpServerResponse();
+        return std::unexpected(
+            QStringLiteral("Opening FTP file '%1' for ranged reading at offset %2 failed: %3%4")
+                .arg(normalized)
+                .arg(offset)
+                .arg(winErrorWithContext(QStringLiteral("Opening FTP file"), error),
+                     response.isEmpty() ? QString{} : QStringLiteral("; server response: ") + response));
+    }
+
+    const InternetHandleGuard fileGuard(rawFile);
+    const QString context =
+        QStringLiteral("Reading FTP range of '%1' at offset %2").arg(normalized).arg(offset);
+    QByteArray data;
+    const std::uint64_t reserveBytes = std::min<std::uint64_t>(length, 1024ull * 1024);
+    data.reserve(static_cast<qsizetype>(reserveBytes));
+
+    std::array<char, 64 * 1024> buffer{};
+    while (static_cast<std::uint64_t>(data.size()) < length)
+    {
+        const std::uint64_t remaining = length - static_cast<std::uint64_t>(data.size());
+        const DWORD toRead =
+            static_cast<DWORD>(std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(buffer.size())));
+        DWORD readBytes = 0;
+        if (InternetReadFile(fileGuard.get(), buffer.data(), toRead, &readBytes) == FALSE)
+        {
+            return std::unexpected(lastWinError(context));
+        }
+        if (readBytes == 0)
+        {
+            break; // EOF: a short result is the contract, not an error
+        }
+        data.append(buffer.data(), static_cast<qsizetype>(readBytes));
+    }
+    return data;
 }
 
 std::expected<void, QString> FtpProvider::writeFile(const QString& path, const QByteArray& data)
