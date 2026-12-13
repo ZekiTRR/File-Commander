@@ -142,6 +142,7 @@ private slots:
     void deleteKeyMirrorsF8();
     void flatViewUpEntryAndExitToCursor();
     void flatViewHotkeyIsRebindable();
+    void selectionPreservedAcrossRefresh();
     void imageViewerWidgetZoomAndTransform();
     void imageDecodeServiceLoadsAndCaches();
     void viewerNavigatesFolderImages();
@@ -1708,6 +1709,51 @@ void PanelWidgetTest::flatViewHotkeyIsRebindable()
     }
     QVERIFY(flatAction != nullptr);
     QVERIFY(flatAction->shortcuts().contains(QKeySequence(QStringLiteral("Ctrl+Alt+B"))));
+}
+
+void PanelWidgetTest::selectionPreservedAcrossRefresh()
+{
+    // Reloading the same folder (watcher refresh after creating a
+    // file, operation-finished refresh) must keep the selection on
+    // the same path instead of dropping it.
+    fc::IconService icons;
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    for (const auto* name : {"a.txt", "b.txt"})
+    {
+        QFile file(QDir(temp.path()).filePath(QString::fromLatin1(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("x") == 1);
+    }
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(temp.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000); // ".." + a.txt + b.txt
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    int aRow = -1;
+    for (int row = 0; row < panel.model()->rowCount(); ++row)
+    {
+        if (panel.model()->nameView(panel.model()->index(row, fc::FileTableModel::NameColumn))
+                == QStringView(QStringLiteral("a.txt")))
+        {
+            aRow = row;
+            break;
+        }
+    }
+    QVERIFY(aRow > 0);
+    const QModelIndex aIndex = panel.model()->index(aRow, fc::FileTableModel::NameColumn);
+    table->setCurrentIndex(aIndex);
+    table->selectionModel()->select(aIndex, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    const QString aPath = QDir::cleanPath(temp.path() + QStringLiteral("/a.txt"));
+    QCOMPARE(panel.currentItemPath(), aPath);
+
+    panel.refresh();
+    QTRY_VERIFY_WITH_TIMEOUT(panel.currentItemPath() == aPath, 5000);
 }
 
 void PanelWidgetTest::imageViewerWidgetZoomAndTransform()

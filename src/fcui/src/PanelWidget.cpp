@@ -2783,6 +2783,60 @@ void PanelWidget::queueSelectPath(const QString& path)
     m_pendingSelectPath = QDir::cleanPath(path);
 }
 
+void PanelWidget::selectPathsExact(const QStringList& paths)
+{
+    if (m_view == nullptr || m_model == nullptr || paths.isEmpty())
+    {
+        return;
+    }
+    QItemSelectionModel* selection = m_view->selectionModel();
+    if (selection == nullptr)
+    {
+        return;
+    }
+    bool first = true;
+    bool any = false;
+    for (const QString& path : paths)
+    {
+        const QString target = QDir::cleanPath(path);
+        for (int row = 0; row < m_model->rowCount(); ++row)
+        {
+            const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+            if (m_model->entryAt(index) == nullptr)
+            {
+                continue;
+            }
+            const QStringView name = m_model->nameView(index);
+            if (name.isEmpty())
+            {
+                continue;
+            }
+            const QString candidate = isVirtualFolderPath()
+                                          ? name.toString()
+                                          : QDir::cleanPath(joinPath(m_currentPath, name.toString()));
+            if (candidate.compare(target, Qt::CaseInsensitive) != 0)
+            {
+                continue;
+            }
+            const QItemSelectionModel::SelectionFlags flags =
+                first ? (QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows)
+                      : (QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            selection->select(index, flags);
+            if (first)
+            {
+                m_view->setCurrentIndex(index);
+            }
+            first = false;
+            any = true;
+            break;
+        }
+    }
+    if (any)
+    {
+        m_view->scrollTo(m_view->currentIndex(), QAbstractItemView::EnsureVisible);
+    }
+}
+
 void PanelWidget::selectPathRow(const QString& path)
 {
     if (m_view == nullptr || m_model == nullptr)
@@ -3227,6 +3281,16 @@ void PanelWidget::loadDirectory(const QString& path)
         {
             m_loadedPath = path;
             m_navInFlight = false;
+            // Capture the outgoing selection by path so a reload of
+            // the same folder (watcher refresh after creating a file,
+            // operation finished, ...) keeps it instead of dropping
+            // to whatever row the reset model picks. An explicit
+            // pending select (create-file flow) takes precedence.
+            const QStringList previouslySelected =
+                (m_pendingSelectPath.isEmpty() && m_viewStack != nullptr
+                 && m_viewStack->currentWidget() == m_view)
+                    ? selectedPaths()
+                    : QStringList{};
             // ".." row: always in Flat view (it marks the flat root),
             // otherwise everywhere except at a drive root.
             m_model->setShowUpEntry(m_flatActive || !isRootPath(m_currentPath));
@@ -3254,6 +3318,10 @@ void PanelWidget::loadDirectory(const QString& path)
                 const QString target = m_pendingSelectPath;
                 m_pendingSelectPath.clear();
                 selectPathRow(target);
+            }
+            else if (!previouslySelected.isEmpty())
+            {
+                selectPathsExact(previouslySelected);
             }
 
             if (m_watchedPath != m_currentPath)

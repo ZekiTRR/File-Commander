@@ -153,6 +153,7 @@ private:
     void exitFlatToCursorItem();
     void selectFirstEntryRow();
     void selectPathRow(const QString& path);
+    void selectPathsExact(const QStringList& paths);
     void enterFlatListing(const QString& rootPath);
     void exitFlatListing();
     void syncTreeListRoot();

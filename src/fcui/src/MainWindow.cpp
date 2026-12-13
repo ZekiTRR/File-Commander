@@ -1709,10 +1709,17 @@ QString promptNewItemName(QWidget* parent, const QString& title, const QString& 
     QString entered = defaultName;
     while (true)
     {
-        bool accepted = false;
-        const QString raw = QInputDialog::getText(
-            parent, title, QCoreApplication::translate("MainWindow", "Name:"), QLineEdit::Normal, entered,
-            &accepted);
+        QInputDialog dialog(parent);
+        dialog.setWindowTitle(title);
+        dialog.setLabelText(QCoreApplication::translate("MainWindow", "Name:"));
+        dialog.setTextEchoMode(QLineEdit::Normal);
+        dialog.setTextValue(entered);
+        // Twice the default dialog size: the stock QInputDialog is
+        // cramped for long file/folder names.
+        dialog.adjustSize();
+        dialog.resize(dialog.width() * 2, dialog.height() * 2);
+        const bool accepted = dialog.exec() == QDialog::Accepted;
+        const QString raw = dialog.textValue();
         if (!accepted)
         {
             return {};
