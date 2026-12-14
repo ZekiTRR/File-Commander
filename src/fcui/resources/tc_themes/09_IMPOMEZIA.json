@@ -1,0 +1,130 @@
+{
+  "window": "#346585",
+  "windowText": "#c4c4ff",
+  "base": "#185074",
+  "alternateBase": "#1a547b",
+  "text": "#c4c4ff",
+  "button": "#457094",
+  "buttonText": "#c4c4ff",
+  "brightText": "#ffff00",
+  "highlight": "#6788c9",
+  "highlightedText": "#000000",
+  "tooltipBase": "#185074",
+  "tooltipText": "#c4c4ff",
+  "link": "#6788c9",
+  "placeholderText": "#7790c0",
+  "disabledText": "#7790c0",
+  "disabledWindowText": "#8399c8",
+  "disabledButtonText": "#8b9ecf",
+  "disabledHighlight": "#3c699a",
+  "disabledHighlightedText": "#1e344d",
+  "markColor": "#ffff00",
+  "treeLineColor": "#5479a5",
+  "name": "09 IMPOMEZIA Total Commander",
+  "colorFilters": [
+    {
+      "mask": ">atribyte: Сжатый файл (папка).new",
+      "color": "#ffccff"
+    },
+    {
+      "mask": ">atribyte: Сжатый файл (папка)",
+      "color": "#ff80ff"
+    },
+    {
+      "mask": ">type: Временные файлы.new",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">type: Временные файлы",
+      "color": "#747474"
+    },
+    {
+      "mask": ">type: Архивы.new",
+      "color": "#a4bce3"
+    },
+    {
+      "mask": ">type: Архивы",
+      "color": "#5884cd"
+    },
+    {
+      "mask": ">specfile: Folder icons",
+      "color": "#0000be"
+    },
+    {
+      "mask": ">specfile: SpecFile Name",
+      "color": "#0000be"
+    },
+    {
+      "mask": ">type: загрузочные файлы winnt",
+      "color": "#0000be"
+    },
+    {
+      "mask": ">type: msDOS boot files",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">type: Исполняемые.new",
+      "color": "#fcabbd"
+    },
+    {
+      "mask": ">type: Исполняемые",
+      "color": "#fa7492"
+    },
+    {
+      "mask": ">type: Библиотеки, драйвера.new",
+      "color": "#f7b6a6"
+    },
+    {
+      "mask": ">type: Плагины tcmd.new",
+      "color": "#f7b6a6"
+    },
+    {
+      "mask": ">type: Библиотеки, драйвера",
+      "color": "#f28a71"
+    },
+    {
+      "mask": ">type: Плагины tcmd",
+      "color": "#f28a71"
+    },
+    {
+      "mask": ">type: Текстовые файлы.new",
+      "color": "#9b9bff"
+    },
+    {
+      "mask": ">type: Текстовые файлы",
+      "color": "#7373ff"
+    },
+    {
+      "mask": ">type: Текстовые файлы (web).new",
+      "color": "#86d2f7"
+    },
+    {
+      "mask": ">type: Текстовые файлы (web)",
+      "color": "#22adf0"
+    },
+    {
+      "mask": ">size: более 2 Gb",
+      "color": "#000000"
+    },
+    {
+      "mask": ">type: Новый файл (каталог)",
+      "color": "#f8f8f8"
+    },
+    {
+      "mask": ">type: Аудио файлы",
+      "color": "#bfd6ff"
+    },
+    {
+      "mask": ">type: Видео файлы",
+      "color": "#bfd6ff"
+    },
+    {
+      "mask": ">type: Изображения",
+      "color": "#bfd6ff"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#8080ff"
+    }
+  ]
+}

@@ -4,7 +4,10 @@
 #include "fcwin/CrashDump.h"
 #include "fcwin/JumpList.h"
 #include "fcui/ExternalPreviewer.h"
+#include "fcui/TcSettingsImport.h"
+#include "fcui/TcUsercmdImport.h"
 #include "fcui/ThemeManager.h"
+#include "fcui/ToolbarDefinitions.h"
 
 #include <QApplication>
 #include <QCommandLineOption>
@@ -15,6 +18,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLocale>
+#include <QTextStream>
 #include <QTranslator>
 
 namespace {
@@ -113,6 +117,21 @@ int main(int argc, char* argv[])
         {QStringLiteral("w"), QStringLiteral("new-window")},
         QStringLiteral("Open the paths in a new window (when forwarding to a running instance)"));
     parser.addOption(newWindowOption);
+    const QCommandLineOption importTcOption(
+        QStringLiteral("import-tc"),
+        QStringLiteral("Print the Total Commander settings of a Wincmd.ini that can be imported, then exit"),
+        QStringLiteral("wincmd.ini"));
+    parser.addOption(importTcOption);
+    const QCommandLineOption importUsercmdOption(
+        QStringLiteral("import-usercmd"),
+        QStringLiteral("Print what a Total Commander Usercmd.ini would import into the toolbars, then exit"),
+        QStringLiteral("usercmd.ini"));
+    parser.addOption(importUsercmdOption);
+    const QCommandLineOption importTcApplyOption(
+        QStringLiteral("apply"),
+        QStringLiteral("With --import-tc/--import-usercmd: write the imported settings (the active profile is "
+                       "backed up first)"));
+    parser.addOption(importTcApplyOption);
     parser.addPositionalArgument(QStringLiteral("path"),
                                  QStringLiteral("Folder to open in the active panel"),
                                  QStringLiteral("[path1] [path2]"));
@@ -134,6 +153,91 @@ int main(int argc, char* argv[])
     }
     fc::ThemeManager::initialize();
     fc::ThemeManager::applyFromSettings();
+
+    // Headless Total Commander settings import (no window is created):
+    //   filecommander.exe --import-tc E:\TCPU\Wincmd.ini [--apply]
+    // Without --apply it only prints the mappable settings.
+    if (parser.isSet(importTcOption))
+    {
+        QTextStream out(stdout);
+        const fc::TcImportScanResult result = fc::TcSettingsImport::scan(parser.value(importTcOption));
+        out << "Mappable settings: " << result.changes.size() << "\n";
+        for (const fc::TcSettingChange& change : result.changes)
+        {
+            out << change.tcSource << " -> " << change.fcKey << " = " << change.newValue.toString()
+                << " (current: " << change.currentValue.toString() << ")\n";
+        }
+        out << "Without File Commander equivalent: " << result.unmapped.size() << "\n";
+        for (const QString& warning : result.warnings)
+        {
+            out << "warning: " << warning << "\n";
+        }
+        if (parser.isSet(importTcApplyOption) && !result.changes.isEmpty())
+        {
+            const QString backup = fc::TcSettingsImport::backupActiveProfile();
+            out << "Backup: " << backup << "\n";
+            if (backup.isEmpty())
+            {
+                out << "Nothing applied: the backup failed.\n";
+                return 1;
+            }
+            out << "Applied: " << fc::TcSettingsImport::apply(result.changes) << "\n";
+        }
+        return 0;
+    }
+
+    // Headless Total Commander user-command import:
+    //   filecommander.exe --import-usercmd E:\TCPU\Usercmd.ini [--apply]
+    // Commands become toolbar buttons, chunked into compact bars placed at
+    // the bottom edge so the main toolbar stays usable.
+    if (parser.isSet(importUsercmdOption))
+    {
+        QTextStream out(stdout);
+        const fc::TcUsercmdImportResult result =
+            fc::importTcUsercmdFile(parser.value(importUsercmdOption));
+        out << "Imported commands: " << result.importedCommands
+            << ", actions: " << result.importedActions << ", skipped: " << result.skipped << "\n";
+        for (const QString& warning : result.warnings)
+        {
+            out << "warning: " << warning << "\n";
+        }
+        if (!parser.isSet(importTcApplyOption))
+        {
+            return result.toolbars.isEmpty() ? 1 : 0;
+        }
+        if (result.toolbars.isEmpty())
+        {
+            out << "Nothing to apply.\n";
+            return 1;
+        }
+        const QString backup = fc::TcSettingsImport::backupActiveProfile();
+        out << "Backup: " << backup << "\n";
+        QList<fc::ToolbarDef> toolbars = fc::ToolbarDefinitions::load();
+        if (toolbars.isEmpty())
+        {
+            toolbars = fc::ToolbarDefinitions::defaultMainToolbar();
+        }
+        int chunkIndex = 1;
+        for (const fc::ToolbarDef& imported : result.toolbars)
+        {
+            for (int start = 0; start < imported.buttons.size(); start += 30)
+            {
+                fc::ToolbarDef chunk = imported;
+                chunk.buttons = imported.buttons.mid(start, 30);
+                chunk.name = QStringLiteral("%1 %2").arg(imported.name).arg(chunkIndex++);
+                chunk.position = QStringLiteral("bottom");
+                chunk.breakBefore = true;
+                toolbars.append(chunk);
+            }
+        }
+        if (!fc::ToolbarDefinitions::save(toolbars))
+        {
+            out << "Could not save the toolbars.\n";
+            return 1;
+        }
+        out << "Saved " << toolbars.size() << " toolbar(s) to " << fc::ToolbarDefinitions::filePath() << "\n";
+        return 0;
+    }
 
     // Optional single-instance mode: a second launch forwards its paths to
     // the running primary window (optionally in a new secondary window)

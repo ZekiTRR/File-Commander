@@ -271,6 +271,18 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // library (nothing else references its symbols).
     Q_INIT_RESOURCE(resources);
     setWindowIcon(QIcon(QStringLiteral(":/resources/file_commander.png")));
+    // Layout option ported from Total Commander ([Layout] StatusBar).
+    const auto applyStatusBarVisibility = [this] {
+        statusBar()->setVisible(
+            Settings::instance().value(QStringLiteral("layout/statusBar"), true).toBool());
+    };
+    applyStatusBarVisibility();
+    connect(&Settings::instance(), &Settings::changed, this, [applyStatusBarVisibility](const QString& key) {
+        if (key == QStringLiteral("layout/statusBar"))
+        {
+            applyStatusBarVisibility();
+        }
+    });
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
     // Global live index: one long-lived index + one tree watcher, created
@@ -397,6 +409,25 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_rightColumn->addWidget(m_panes[1]);
     connectPane(m_panes[0]);
     connectPane(m_panes[1]);
+
+    // Layout option ported from Total Commander ([Layout] TabHeader).
+    const auto applyTabHeaderVisibility = [this] {
+        const bool visible = Settings::instance().value(QStringLiteral("layout/tabHeader"), true).toBool();
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                pane->setTabHeaderVisible(visible);
+            }
+        }
+    };
+    applyTabHeaderVisibility();
+    connect(&Settings::instance(), &Settings::changed, this, [applyTabHeaderVisibility](const QString& key) {
+        if (key == QStringLiteral("layout/tabHeader"))
+        {
+            applyTabHeaderVisibility();
+        }
+    });
 
     // Panel command line under the panes: external commands run in the
     // active panel folder through cmd.exe, `cd <path>` navigates the panel.
@@ -2306,6 +2337,13 @@ void MainWindow::deleteSelected(bool permanent)
         // (no Recycle Bin); permanent/recycle makes no difference here.
         deleteSelectedFromArchive();
         return;
+    }
+    // Total Commander's UseTrash: when disabled, a normal delete goes
+    // straight to permanent deletion (the confirmation below still runs).
+    if (!permanent
+        && !Settings::instance().value(QStringLiteral("operations/useRecycleBin"), true).toBool())
+    {
+        permanent = true;
     }
     const bool anyRemote = std::any_of(sources.cbegin(), sources.cend(),
                                        [](const QString& path) { return win::isVfsPath(path); });

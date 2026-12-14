@@ -1,0 +1,54 @@
+{
+  "window": "#1f1fa7",
+  "windowText": "#00ffff",
+  "base": "#00009b",
+  "alternateBase": "#000fa1",
+  "text": "#00ffff",
+  "button": "#1b3ab2",
+  "buttonText": "#00ffff",
+  "brightText": "#ffff00",
+  "highlight": "#008080",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#00009b",
+  "tooltipText": "#00ffff",
+  "link": "#5aa0ff",
+  "placeholderText": "#008cd2",
+  "disabledText": "#008cd2",
+  "disabledWindowText": "#0e9ad7",
+  "disabledButtonText": "#0ca6dc",
+  "disabledHighlight": "#003a8f",
+  "disabledHighlightedText": "#809cc7",
+  "markColor": "#ffff00",
+  "treeLineColor": "#0059be",
+  "name": "26 Far (SsSneikeSsS)",
+  "colorFilters": [
+    {
+      "mask": ">Directories",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">System_Files",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">Executeable_Files",
+      "color": "#00ff00"
+    },
+    {
+      "mask": ">Archives_Files",
+      "color": "#ff80ff"
+    },
+    {
+      "mask": ">Temporary_Files",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">Hidden",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

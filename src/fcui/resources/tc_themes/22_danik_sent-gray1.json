@@ -1,0 +1,142 @@
+{
+  "window": "#b8b8b8",
+  "windowText": "#000000",
+  "base": "#c0c0c0",
+  "alternateBase": "#b4b4b4",
+  "text": "#000000",
+  "button": "#a2a2a2",
+  "buttonText": "#000000",
+  "brightText": "#7974a7",
+  "highlight": "#000080",
+  "highlightedText": "#00ff00",
+  "tooltipBase": "#c0c0c0",
+  "tooltipText": "#000000",
+  "link": "#000080",
+  "placeholderText": "#565656",
+  "disabledText": "#565656",
+  "disabledWindowText": "#535353",
+  "disabledButtonText": "#494949",
+  "disabledHighlight": "#6a6aa3",
+  "disabledHighlightedText": "#35b452",
+  "markColor": "#7974a7",
+  "treeLineColor": "#7d7d7d",
+  "name": "22 dAnIK SeNT-Gray1",
+  "colorFilters": [
+    {
+      "mask": ">Hidden",
+      "color": "#808080"
+    },
+    {
+      "mask": ">System (By Attr)",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Temporary",
+      "color": "#808080"
+    },
+    {
+      "mask": ">System (By Ext)",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Directories",
+      "color": "#400040"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#000080"
+    },
+    {
+      "mask": ">Archive",
+      "color": "#004080"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Common Image files",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Icons & Cursors",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Rare Image files",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Video",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Configuration",
+      "color": "#800040"
+    },
+    {
+      "mask": ">Description",
+      "color": "#800040"
+    },
+    {
+      "mask": ">Text",
+      "color": "#800040"
+    },
+    {
+      "mask": ">HTML",
+      "color": "#400080"
+    },
+    {
+      "mask": ">Document",
+      "color": "#400080"
+    },
+    {
+      "mask": ">Dynamic Libraries",
+      "color": "#808040"
+    },
+    {
+      "mask": ">Source",
+      "color": "#000040"
+    },
+    {
+      "mask": ">Script",
+      "color": "#000040"
+    },
+    {
+      "mask": ">Server Script",
+      "color": "#000040"
+    },
+    {
+      "mask": ">Web Misc",
+      "color": "#000040"
+    },
+    {
+      "mask": ">Empty",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Today",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Weekly",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Big files",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Small files",
+      "color": "#000000"
+    },
+    {
+      "mask": ">All",
+      "color": "#000000"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

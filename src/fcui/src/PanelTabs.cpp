@@ -1048,6 +1048,14 @@ void PanelTabs::refreshAll()
     }
 }
 
+void PanelTabs::setTabHeaderVisible(bool visible)
+{
+    if (m_tabs != nullptr && m_tabs->tabBar() != nullptr)
+    {
+        m_tabs->tabBar()->setVisible(visible);
+    }
+}
+
 void PanelTabs::setTabPinned(int index, bool pinned)
 {
     QWidget* widget = (index >= 0 && index < m_tabs->count()) ? m_tabs->widget(index) : nullptr;

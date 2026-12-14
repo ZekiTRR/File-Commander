@@ -25,7 +25,9 @@ class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QSpinBox;
+class QStackedWidget;
 class QTableWidget;
+class QTreeWidget;
 
 namespace fc {
 
@@ -111,6 +113,15 @@ private:
     void saveCustomPlacesNow();
     bool editCustomPlaceDialog(QString& name, QString& path);
 
+    // Total Commander import page helpers.
+    void scanTcSettings();
+    void applyTcSettings();
+    void importTcUsercmd();
+    // Appearance page: apply a TC color scheme (built-in or loaded file)
+    // as the custom theme, or load a scheme file into the combo.
+    void applyTcColorScheme();
+    void loadTcColorSchemeFile();
+
     // Plugins page helpers (WDX/WLX live hosts; WCX/WFX probe-only).
     // Actions apply immediately on the shared PluginManager and persist
     // through fc::Settings (exe-local INI).
@@ -132,6 +143,11 @@ private:
         QKeySequence defaultSequence;
         QKeySequenceEdit* edit = nullptr;
     };
+
+    // Vertical page navigation (grouped tree + search + page stack).
+    QTreeWidget* m_pagesTree = nullptr;       // NOLINT: Qt-parented widget
+    QLineEdit* m_pagesSearch = nullptr;       // NOLINT: Qt-parented widget
+    QStackedWidget* m_pagesStack = nullptr;   // NOLINT: Qt-parented widget
 
     QComboBox* m_themeCombo = nullptr;
     QFontComboBox* m_fontCombo = nullptr;
@@ -166,6 +182,19 @@ private:
     QComboBox* m_paneCountCombo = nullptr;
     QCheckBox* m_highlightNewItemsCheck = nullptr;
     QSpinBox* m_highlightNewMaxAgeSpin = nullptr;
+    QCheckBox* m_showCenturyCheck = nullptr;    // NOLINT: Qt-parented widget
+    QCheckBox* m_dirBracketsCheck = nullptr;    // NOLINT: Qt-parented widget
+    QCheckBox* m_spaceMovesDownCheck = nullptr; // NOLINT: Qt-parented widget
+    QSpinBox* m_historyLenSpin = nullptr;       // NOLINT: Qt-parented widget
+    QCheckBox* m_statusBarCheck = nullptr;      // NOLINT: Qt-parented widget
+    QCheckBox* m_tabHeaderCheck = nullptr;      // NOLINT: Qt-parented widget
+
+    // Total Commander import page state.
+    QLineEdit* m_tcIniPathEdit = nullptr;     // NOLINT: Qt-parented widget
+    QLineEdit* m_tcUsercmdPathEdit = nullptr; // NOLINT: Qt-parented widget
+    QTreeWidget* m_tcChangesTree = nullptr;   // NOLINT: Qt-parented widget
+    QLabel* m_tcScanSummary = nullptr;        // NOLINT: Qt-parented widget
+    QComboBox* m_tcSchemeCombo = nullptr;     // NOLINT: Qt-parented widget
 
     QCheckBox* m_searchUseIndexCheck = nullptr;
 
@@ -173,6 +202,10 @@ private:
     QLineEdit* m_editorCommandEdit = nullptr;
     QLineEdit* m_unrarPathEdit = nullptr;
     QSpinBox* m_viewerCacheSpin = nullptr;
+    QCheckBox* m_viewerWordWrapCheck = nullptr; // NOLINT: Qt-parented widget
+    QCheckBox* m_viewerShrinkCheck = nullptr;   // NOLINT: Qt-parented widget
+    QCheckBox* m_viewerCenterCheck = nullptr;   // NOLINT: Qt-parented widget
+    QSpinBox* m_viewerMarginSpin = nullptr;     // NOLINT: Qt-parented widget
     QSpinBox* m_slideshowIntervalSpin = nullptr;
     QComboBox* m_profileCombo = nullptr;
     // Master password (vault) section state (Config page).
@@ -194,6 +227,7 @@ private:
     QSpinBox* m_speedLimitSpin = nullptr; // MiB/s; 0 = unlimited
     QCheckBox* m_resumeCopiesCheck = nullptr;
     QCheckBox* m_copyAclCheck = nullptr;
+    QCheckBox* m_useRecycleBinCheck = nullptr; // NOLINT: Qt-parented widget
 
     QTableWidget* m_shortcutTable = nullptr;
     std::vector<ShortcutRow> m_shortcutRows;

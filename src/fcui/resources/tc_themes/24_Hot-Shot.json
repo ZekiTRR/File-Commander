@@ -1,0 +1,118 @@
+{
+  "window": "#585858",
+  "windowText": "#ffffff",
+  "base": "#414141",
+  "alternateBase": "#454545",
+  "text": "#ffffff",
+  "button": "#6c6c6c",
+  "buttonText": "#ffffff",
+  "brightText": "#c0c0c0",
+  "highlight": "#ff8c55",
+  "highlightedText": "#000000",
+  "tooltipBase": "#414141",
+  "tooltipText": "#ffffff",
+  "link": "#ff8c55",
+  "placeholderText": "#aaaaaa",
+  "disabledText": "#aaaaaa",
+  "disabledWindowText": "#b4b4b4",
+  "disabledButtonText": "#bdbdbd",
+  "disabledHighlight": "#96634a",
+  "disabledHighlightedText": "#4b3225",
+  "markColor": "#c0c0c0",
+  "treeLineColor": "#848484",
+  "name": "24 Total Commander Hot-Shot",
+  "colorFilters": [
+    {
+      "mask": ">Изменён за последний день",
+      "color": "#e8e800"
+    },
+    {
+      "mask": ">Изменён за последний час",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">!Folder",
+      "color": "#00ff00"
+    },
+    {
+      "mask": ">FOLDER",
+      "color": "#fadca0"
+    },
+    {
+      "mask": ">EXE",
+      "color": "#ff8040"
+    },
+    {
+      "mask": ">EXEC",
+      "color": "#ff8080"
+    },
+    {
+      "mask": ">ViDEO",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">AUDiO",
+      "color": "#32aae1"
+    },
+    {
+      "mask": ">iMAGE",
+      "color": "#b2b2b2"
+    },
+    {
+      "mask": ">DOCUMENTS",
+      "color": "#8080c0"
+    },
+    {
+      "mask": ">TEXT",
+      "color": "#05da85"
+    },
+    {
+      "mask": ">SYSTEM",
+      "color": "#408080"
+    },
+    {
+      "mask": ">TEMP",
+      "color": "#828282"
+    },
+    {
+      "mask": ">DiSK iMAGE",
+      "color": "#80ffff"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#000000"
+    },
+    {
+      "mask": ">HTML",
+      "color": "#fa8c46"
+    },
+    {
+      "mask": ">MS WORD",
+      "color": "#aabefa"
+    },
+    {
+      "mask": ">MS EXCEL",
+      "color": "#739b5f"
+    },
+    {
+      "mask": ">AUTOCAD",
+      "color": "#d2b400"
+    },
+    {
+      "mask": ">COREL DRAW",
+      "color": "#91be41"
+    },
+    {
+      "mask": ">TORRENT",
+      "color": "#68d555"
+    },
+    {
+      "mask": ">ARC",
+      "color": "#ffffa8"
+    },
+    {
+      "mask": ">EBOOK",
+      "color": "#969664"
+    }
+  ]
+}

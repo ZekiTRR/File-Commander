@@ -1,5 +1,7 @@
 #include "fcui/ImageViewerWidget.h"
 
+#include "fccore/Settings.h"
+
 #include <QCursor>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -50,6 +52,35 @@ ImageViewerWidget::ImageViewerWidget(QWidget* parent)
 {
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
+
+    // Total Commander [Lister] ports: ShrinkBitmap, CenterBitmap and the
+    // Left/Right/Top/BottomMargin block (one shared pixel value). Unset keys
+    // keep the widget's historical behaviour.
+    m_shrinkToFit = Settings::instance().value(QStringLiteral("viewer/shrinkToFit"), true).toBool();
+    m_centerImage = Settings::instance().value(QStringLiteral("viewer/centerImage"), true).toBool();
+    m_contentMargin = qMax(0, Settings::instance().value(QStringLiteral("viewer/marginsPx"), 0).toInt());
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("viewer/shrinkToFit"))
+        {
+            m_shrinkToFit = Settings::instance().value(key, true).toBool();
+        }
+        else if (key == QStringLiteral("viewer/centerImage"))
+        {
+            m_centerImage = Settings::instance().value(key, true).toBool();
+        }
+        else if (key == QStringLiteral("viewer/marginsPx"))
+        {
+            m_contentMargin = qMax(0, Settings::instance().value(key, 0).toInt());
+        }
+        else
+        {
+            return;
+        }
+        clampPan();
+        invalidateCache();
+        emit zoomChanged(effectiveZoom(), m_zoomMode);
+        update();
+    });
 }
 
 ImageViewerWidget::~ImageViewerWidget() = default;
@@ -293,7 +324,7 @@ void ImageViewerWidget::zoomStep(bool zoomIn)
 {
     const double current = effectiveZoom();
     const double next = zoomIn ? current * 1.25 : current / 1.25;
-    applyZoomAt(QPointF(width() / 2.0, height() / 2.0), next / current);
+    applyZoomAt(contentRect().center(), next / current);
 }
 
 void ImageViewerWidget::zoomFit()
@@ -314,18 +345,22 @@ double ImageViewerWidget::zoomFactor() const
 double ImageViewerWidget::effectiveZoom() const
 {
     const QSize imageSize = transformedSize();
-    if (imageSize.isEmpty() || width() <= 0 || height() <= 0)
+    const QSizeF area = contentRect().size();
+    if (imageSize.isEmpty() || area.width() <= 0.0 || area.height() <= 0.0)
     {
         return m_zoomMode == ZoomMode::Custom ? m_customZoom : 1.0;
     }
     switch (m_zoomMode)
     {
-    case ZoomMode::Fit:
-        return std::min(static_cast<double>(width()) / imageSize.width(),
-                        static_cast<double>(height()) / imageSize.height());
+    case ZoomMode::Fit: {
+        const double fit = std::min(area.width() / imageSize.width(), area.height() / imageSize.height());
+        // ShrinkBitmap=0 in TC: large images stay at 100% (and can be
+        // panned) instead of being scaled down; smaller images still fill
+        // the view exactly as before.
+        return m_shrinkToFit ? fit : std::max(1.0, fit);
+    }
     case ZoomMode::Fill:
-        return std::max(static_cast<double>(width()) / imageSize.width(),
-                        static_cast<double>(height()) / imageSize.height());
+        return std::max(area.width() / imageSize.width(), area.height() / imageSize.height());
     case ZoomMode::Actual:
         return 1.0;
     case ZoomMode::Custom:
@@ -350,16 +385,39 @@ QSizeF ImageViewerWidget::displaySize() const
     return QSizeF(imageSize.width() * zoom, imageSize.height() * zoom);
 }
 
+QRectF ImageViewerWidget::contentRect() const
+{
+    const int availableWidth = width() - 2 * m_contentMargin;
+    const int availableHeight = height() - 2 * m_contentMargin;
+    if (m_contentMargin <= 0 || availableWidth <= 0 || availableHeight <= 0)
+    {
+        return QRectF(rect()); // no margin configured, or it leaves no room
+    }
+    return QRectF(m_contentMargin, m_contentMargin, availableWidth, availableHeight);
+}
+
 QPointF ImageViewerWidget::displayTopLeft() const
 {
     const QSizeF shown = displaySize();
-    return QPointF((width() - shown.width()) / 2.0 + m_pan.x(),
-                   (height() - shown.height()) / 2.0 + m_pan.y());
+    const QRectF area = contentRect();
+    const auto axis = [](double shownSize, double areaStart, double areaSize, double pan, bool center) {
+        // Overflowing content keeps the centered pan origin (clampPan
+        // bounds the pan to the overflow); content that fits is centered
+        // or, with CenterBitmap off, aligned to the top-left corner.
+        if (shownSize > areaSize)
+        {
+            return areaStart + (areaSize - shownSize) / 2.0 + pan;
+        }
+        return areaStart + (center ? (areaSize - shownSize) / 2.0 : 0.0);
+    };
+    return QPointF(axis(shown.width(), area.left(), area.width(), m_pan.x(), m_centerImage),
+                   axis(shown.height(), area.top(), area.height(), m_pan.y(), m_centerImage));
 }
 
 void ImageViewerWidget::clampPan()
 {
     const QSizeF shown = displaySize();
+    const QSizeF area = contentRect().size();
     const auto clampAxis = [](double pan, double shownSize, double viewSize) {
         if (shownSize <= viewSize)
         {
@@ -368,8 +426,8 @@ void ImageViewerWidget::clampPan()
         const double limit = (shownSize - viewSize) / 2.0;
         return std::clamp(pan, -limit, limit);
     };
-    m_pan.setX(clampAxis(m_pan.x(), shown.width(), width()));
-    m_pan.setY(clampAxis(m_pan.y(), shown.height(), height()));
+    m_pan.setX(clampAxis(m_pan.x(), shown.width(), area.width()));
+    m_pan.setY(clampAxis(m_pan.y(), shown.height(), area.height()));
 }
 
 void ImageViewerWidget::applyZoomAt(const QPointF& anchorWidgetPos, double factor)
@@ -395,8 +453,9 @@ void ImageViewerWidget::applyZoomAt(const QPointF& anchorWidgetPos, double facto
     const QSizeF newShown = displaySize();
     const QPointF newTopLeft(anchorWidgetPos.x() - relative.x() * newShown.width(),
                              anchorWidgetPos.y() - relative.y() * newShown.height());
-    m_pan = newTopLeft - QPointF((width() - newShown.width()) / 2.0,
-                                 (height() - newShown.height()) / 2.0);
+    const QRectF area = contentRect();
+    m_pan = newTopLeft - QPointF(area.left() + (area.width() - newShown.width()) / 2.0,
+                                 area.top() + (area.height() - newShown.height()) / 2.0);
     clampPan();
     invalidateCache();
     emit zoomChanged(m_customZoom, m_zoomMode);
@@ -453,11 +512,15 @@ void ImageViewerWidget::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     painter.fillRect(rect(), palette().base());
 
+    const QRectF content = contentRect();
+    painter.setClipRect(content);
+
     if (!hasImage())
     {
         if (!m_statusText.isEmpty())
         {
-            painter.drawText(rect().adjusted(24, 24, -24, -24),
+            const QRectF textRect = content.adjusted(24, 24, -24, -24);
+            painter.drawText(textRect.isValid() ? textRect : content,
                              Qt::AlignCenter | Qt::TextWordWrap, m_statusText);
         }
         return;
@@ -467,7 +530,7 @@ void ImageViewerWidget::paintEvent(QPaintEvent* event)
     if (source.hasAlphaChannel())
     {
         static const QPixmap checker = makeCheckerboardTile();
-        painter.fillRect(rect(), QBrush(checker));
+        painter.fillRect(content, QBrush(checker));
     }
 
     ensurePixmapCache();

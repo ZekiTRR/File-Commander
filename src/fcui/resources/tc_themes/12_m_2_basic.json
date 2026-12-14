@@ -1,0 +1,246 @@
+{
+  "window": "#f5f5f5",
+  "windowText": "#000000",
+  "base": "#ffffff",
+  "alternateBase": "#f5f5f5",
+  "text": "#000000",
+  "button": "#d8d8d8",
+  "buttonText": "#000000",
+  "brightText": "#009500",
+  "highlight": "#6a006a",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#ffffff",
+  "tooltipText": "#000000",
+  "link": "#6a006a",
+  "placeholderText": "#737373",
+  "disabledText": "#737373",
+  "disabledWindowText": "#6e6e6e",
+  "disabledButtonText": "#616161",
+  "disabledHighlight": "#bc8cbc",
+  "disabledHighlightedText": "#dec6de",
+  "markColor": "#009500",
+  "treeLineColor": "#a6a6a6",
+  "name": "12 m^2 (basic)",
+  "colorFilters": [
+    {
+      "mask": ">Torrents",
+      "color": "#a19d00"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#db0047"
+    },
+    {
+      "mask": ">Executable (directories)",
+      "color": "#db0047"
+    },
+    {
+      "mask": ">Scripts-executable",
+      "color": "#ae001b"
+    },
+    {
+      "mask": ">Scripts-executable (directories)",
+      "color": "#ae001b"
+    },
+    {
+      "mask": ">Sources",
+      "color": "#9f189f"
+    },
+    {
+      "mask": ">Projects",
+      "color": "#76288f"
+    },
+    {
+      "mask": ">Scripts",
+      "color": "#7a2286"
+    },
+    {
+      "mask": ">Develpoment rubbish",
+      "color": "#6b496f"
+    },
+    {
+      "mask": ">DLL etc.",
+      "color": "#0077a4"
+    },
+    {
+      "mask": ">Plugins",
+      "color": "#006d97"
+    },
+    {
+      "mask": ">Encrypted (by extension)",
+      "color": "#892e2e"
+    },
+    {
+      "mask": ">Office",
+      "color": "#b50489"
+    },
+    {
+      "mask": ">Emails",
+      "color": "#d704a3"
+    },
+    {
+      "mask": ">Linux archives",
+      "color": "#7a7700"
+    },
+    {
+      "mask": ">Games' archives",
+      "color": "#7a7700"
+    },
+    {
+      "mask": ">Binhexs",
+      "color": "#7a7700"
+    },
+    {
+      "mask": ">CD/DVD images",
+      "color": "#a19d00"
+    },
+    {
+      "mask": ">Video",
+      "color": "#0054c6"
+    },
+    {
+      "mask": ">Audio (directories)",
+      "color": "#350cc3"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#350cc3"
+    },
+    {
+      "mask": ">Audio modules",
+      "color": "#350cc3"
+    },
+    {
+      "mask": ">Chords",
+      "color": "#350cc2"
+    },
+    {
+      "mask": ">Playlists",
+      "color": "#3e278a"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#7a7700"
+    },
+    {
+      "mask": ">Icons",
+      "color": "#c67000"
+    },
+    {
+      "mask": ">Cursors",
+      "color": "#c67000"
+    },
+    {
+      "mask": ">Fonts",
+      "color": "#c67000"
+    },
+    {
+      "mask": ">Graphics",
+      "color": "#c67000"
+    },
+    {
+      "mask": ">Graphics(rare)",
+      "color": "#c67000"
+    },
+    {
+      "mask": ">Graphics 3D",
+      "color": "#c66f00"
+    },
+    {
+      "mask": ">Faxes",
+      "color": "#c77000"
+    },
+    {
+      "mask": ">CAD/CAM/CAE",
+      "color": "#c77000"
+    },
+    {
+      "mask": ">Graphics (directories)",
+      "color": "#c77000"
+    },
+    {
+      "mask": ">Skins",
+      "color": "#c77000"
+    },
+    {
+      "mask": ">Diagrams",
+      "color": "#c77500"
+    },
+    {
+      "mask": ">Databases",
+      "color": "#7a7700"
+    },
+    {
+      "mask": ">Text",
+      "color": "#509f00"
+    },
+    {
+      "mask": ">Logs",
+      "color": "#509f00"
+    },
+    {
+      "mask": ">Descriptions",
+      "color": "#509f00"
+    },
+    {
+      "mask": ">Config (directories)",
+      "color": "#00751e"
+    },
+    {
+      "mask": ">Config",
+      "color": "#00751e"
+    },
+    {
+      "mask": ">Language",
+      "color": "#00751e"
+    },
+    {
+      "mask": ">HTML / XML",
+      "color": "#509f00"
+    },
+    {
+      "mask": ">Help",
+      "color": "#509f00"
+    },
+    {
+      "mask": ">Books",
+      "color": "#b60389"
+    },
+    {
+      "mask": ">Game saves",
+      "color": "#779000"
+    },
+    {
+      "mask": ">Checksums",
+      "color": "#5f5f5f"
+    },
+    {
+      "mask": ">Encrypted (by attribute)",
+      "color": "#892e2e"
+    },
+    {
+      "mask": ">Backup",
+      "color": "#5f5f5f"
+    },
+    {
+      "mask": ">Temporary",
+      "color": "#767676"
+    },
+    {
+      "mask": ">Temporary2",
+      "color": "#767676"
+    },
+    {
+      "mask": ">Empty",
+      "color": "#5f5f5f"
+    },
+    {
+      "mask": ">Compressed directories",
+      "color": "#7f7c00"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

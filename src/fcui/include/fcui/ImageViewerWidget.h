@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QPixmap>
 #include <QPointF>
+#include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QWidget>
@@ -110,6 +111,9 @@ private:
     [[nodiscard]] QSize transformedSize() const;
     [[nodiscard]] double effectiveZoom() const;
     [[nodiscard]] QSizeF displaySize() const;
+    // Area the image may occupy: the widget minus m_contentMargin on every
+    // side (the full widget when the margin leaves no room).
+    [[nodiscard]] QRectF contentRect() const;
     [[nodiscard]] QPointF displayTopLeft() const;
     void clampPan();
     void applyZoomAt(const QPointF& anchorWidgetPos, double factor);
@@ -136,6 +140,12 @@ private:
     QPointF m_pan; // offset of image center from viewport center
     bool m_dragging = false;
     QPoint m_lastDragPos;
+    // Total Commander [Lister] ports, kept live from fc::Settings:
+    // ShrinkBitmap, CenterBitmap and the Left/Right/Top/BottomMargin block
+    // (collapsed into one pixel value; 0 = no extra margin).
+    bool m_shrinkToFit = true;
+    bool m_centerImage = true;
+    int m_contentMargin = 0;
 };
 
 } // namespace fc

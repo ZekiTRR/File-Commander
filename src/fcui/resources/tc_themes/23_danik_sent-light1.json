@@ -1,0 +1,170 @@
+{
+  "window": "#d9d9d9",
+  "windowText": "#000000",
+  "base": "#e2e2e2",
+  "alternateBase": "#d4d4d4",
+  "text": "#000000",
+  "button": "#bfbfbf",
+  "buttonText": "#000000",
+  "brightText": "#0083c1",
+  "highlight": "#800000",
+  "highlightedText": "#00ffff",
+  "tooltipBase": "#e2e2e2",
+  "tooltipText": "#000000",
+  "link": "#800000",
+  "placeholderText": "#666666",
+  "disabledText": "#666666",
+  "disabledWindowText": "#626262",
+  "disabledButtonText": "#565656",
+  "disabledHighlight": "#b67c7c",
+  "disabledHighlightedText": "#5bbebe",
+  "markColor": "#0083c1",
+  "treeLineColor": "#939393",
+  "name": "23 dAnIK SeNT-Light1",
+  "colorFilters": [
+    {
+      "mask": ">Hidden",
+      "color": "#808080"
+    },
+    {
+      "mask": ">System (By Attr)",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Temporary",
+      "color": "#808080"
+    },
+    {
+      "mask": ">System (By Ext)",
+      "color": "#808080"
+    },
+    {
+      "mask": ">PGP files",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Digital security",
+      "color": "#7a6a95"
+    },
+    {
+      "mask": ">Directories",
+      "color": "#400040"
+    },
+    {
+      "mask": ">Link",
+      "color": "#000080"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#000080"
+    },
+    {
+      "mask": ">Archive",
+      "color": "#004080"
+    },
+    {
+      "mask": ">Common Image files",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Fonts",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Icons & Cursors",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Rare Image files",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Video",
+      "color": "#400000"
+    },
+    {
+      "mask": ">Configuration",
+      "color": "#800040"
+    },
+    {
+      "mask": ">Description",
+      "color": "#800040"
+    },
+    {
+      "mask": ">Text",
+      "color": "#800040"
+    },
+    {
+      "mask": ">HTML",
+      "color": "#400080"
+    },
+    {
+      "mask": ">Help",
+      "color": "#400080"
+    },
+    {
+      "mask": ">Document",
+      "color": "#400080"
+    },
+    {
+      "mask": ">Dynamic Libraries",
+      "color": "#808040"
+    },
+    {
+      "mask": ">Plugin Libraries",
+      "color": "#808040"
+    },
+    {
+      "mask": ">Source",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Client Script",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Server Script",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Web Misc",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Database",
+      "color": "#008040"
+    },
+    {
+      "mask": ">Empty",
+      "color": "#808080"
+    },
+    {
+      "mask": ">Today",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Weekly",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Big files",
+      "color": "#000000"
+    },
+    {
+      "mask": ">Small files",
+      "color": "#000000"
+    },
+    {
+      "mask": ">All",
+      "color": "#000000"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

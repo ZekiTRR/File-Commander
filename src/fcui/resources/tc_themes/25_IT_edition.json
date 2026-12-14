@@ -1,0 +1,82 @@
+{
+  "window": "#b8b8b8",
+  "windowText": "#000000",
+  "base": "#c0c0c0",
+  "alternateBase": "#d3d3d3",
+  "text": "#000000",
+  "button": "#a2a2a2",
+  "buttonText": "#000000",
+  "brightText": "#92b623",
+  "highlight": "#0000ff",
+  "highlightedText": "#401768",
+  "tooltipBase": "#c0c0c0",
+  "tooltipText": "#000000",
+  "link": "#0000ff",
+  "placeholderText": "#565656",
+  "disabledText": "#565656",
+  "disabledWindowText": "#535353",
+  "disabledButtonText": "#494949",
+  "disabledHighlight": "#6a6adc",
+  "disabledHighlightedText": "#5540a2",
+  "markColor": "#92b623",
+  "treeLineColor": "#7d7d7d",
+  "name": "25 Total Commander IT Edition",
+  "colorFilters": [
+    {
+      "mask": ">Архивы",
+      "color": "#d56a00"
+    },
+    {
+      "mask": ">Видео",
+      "color": "#ff00ff"
+    },
+    {
+      "mask": ">Acronis Backup,VirtualBox",
+      "color": "#9400d3"
+    },
+    {
+      "mask": ">Шрифты",
+      "color": "#8080ff"
+    },
+    {
+      "mask": ">Библиотеки",
+      "color": "#ff6cff"
+    },
+    {
+      "mask": ">Конфигурационные",
+      "color": "#00b9b9"
+    },
+    {
+      "mask": ">Исходники",
+      "color": "#008080"
+    },
+    {
+      "mask": ">Temporary",
+      "color": "#808080"
+    },
+    {
+      "mask": ">CD/DVD Образы",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Исполняемые",
+      "color": "#ff0080"
+    },
+    {
+      "mask": ">Документы",
+      "color": "#808000"
+    },
+    {
+      "mask": ">Папки",
+      "color": "#643200"
+    },
+    {
+      "mask": ">Изображения",
+      "color": "#800080"
+    },
+    {
+      "mask": ">Музыка",
+      "color": "#400040"
+    }
+  ]
+}

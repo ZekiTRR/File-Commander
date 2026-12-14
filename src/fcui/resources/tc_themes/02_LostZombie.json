@@ -1,0 +1,318 @@
+{
+  "window": "#343434",
+  "windowText": "#eeeeee",
+  "base": "#181818",
+  "alternateBase": "#161616",
+  "text": "#eeeeee",
+  "button": "#4a4a4a",
+  "buttonText": "#eeeeee",
+  "brightText": "#0078d7",
+  "highlight": "#ff8728",
+  "highlightedText": "#000000",
+  "tooltipBase": "#181818",
+  "tooltipText": "#eeeeee",
+  "link": "#ff8728",
+  "placeholderText": "#8e8e8e",
+  "disabledText": "#8e8e8e",
+  "disabledWindowText": "#9a9a9a",
+  "disabledButtonText": "#a4a4a4",
+  "disabledHighlight": "#804a1f",
+  "disabledHighlightedText": "#402510",
+  "markColor": "#0078d7",
+  "treeLineColor": "#464646",
+  "name": "02 Dark Color Theme by Lost Zombie",
+  "colorFilters": [
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">Loader",
+      "color": "#442222"
+    },
+    {
+      "mask": ">{Время} Изменен за последних 15 мин",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">Ссылка",
+      "color": "#5959ff"
+    },
+    {
+      "mask": ">{System Attributes} Hidden & System",
+      "color": "#a21717"
+    },
+    {
+      "mask": ">{System Attributes} System",
+      "color": "#ca0000"
+    },
+    {
+      "mask": ">{System Attributes} Hidden",
+      "color": "#b2b2b2"
+    },
+    {
+      "mask": ">{Пустой файл} Пустой файл",
+      "color": "#5d5d5d"
+    },
+    {
+      "mask": ">totalcmd.exe",
+      "color": "#004bff"
+    },
+    {
+      "mask": ">wincmd.ini",
+      "color": "#004bff"
+    },
+    {
+      "mask": ">Каталог TCPU",
+      "color": "#004bff"
+    },
+    {
+      "mask": ">Каталог Пустой",
+      "color": "#808080"
+    },
+    {
+      "mask": ">{Программирование} Код JAVA",
+      "color": "#d0702f"
+    },
+    {
+      "mask": ">{Бинарные} Образы HDDCDDVD",
+      "color": "#924836"
+    },
+    {
+      "mask": ">{Шрифты} Шрифты",
+      "color": "#a8a8ff"
+    },
+    {
+      "mask": ">{Бинарные} Базы данных",
+      "color": "#804000"
+    },
+    {
+      "mask": ">{Программирование} Код CC++",
+      "color": "#971717"
+    },
+    {
+      "mask": ">{Бинарные} Абстрактные данные",
+      "color": "#503230"
+    },
+    {
+      "mask": ">{Гипертекст} Индексные страницы",
+      "color": "#ffb76f"
+    },
+    {
+      "mask": ">{Гипертекст} Таблицы стилей",
+      "color": "#ffb164"
+    },
+    {
+      "mask": ">{Бинарные} Временные файлы",
+      "color": "#666666"
+    },
+    {
+      "mask": ">{Программирование} Код C#",
+      "color": "#ff80c0"
+    },
+    {
+      "mask": ">{Гипертекст} XML",
+      "color": "#ffaa55"
+    },
+    {
+      "mask": ">{Аудио} Lossy",
+      "color": "#00ff00"
+    },
+    {
+      "mask": ">{Аудио} Lossless",
+      "color": "#80ff00"
+    },
+    {
+      "mask": ">{Аудио} Звуковые файлы",
+      "color": "#80ff80"
+    },
+    {
+      "mask": ">{Программирование} Код DelphiPascal",
+      "color": "#008000"
+    },
+    {
+      "mask": ">{Аудио} Нотные форматы",
+      "color": "#00ce00"
+    },
+    {
+      "mask": ">{Аудио} Трекерные форматы",
+      "color": "#66cc00"
+    },
+    {
+      "mask": ">{Текст} Плейлисты",
+      "color": "#80ff80"
+    },
+    {
+      "mask": ">{Исполняемые} Скрипты",
+      "color": "#dcffdc"
+    },
+    {
+      "mask": ">{Исполняемые} Исполняемые",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Изображения} Bitmaps",
+      "color": "#ff9b37"
+    },
+    {
+      "mask": ">{Изображения} Векторная графика",
+      "color": "#ee6911"
+    },
+    {
+      "mask": ">{Изображения} Редкие форматы",
+      "color": "#ec7600"
+    },
+    {
+      "mask": ">{Изображения} Популярные форматы",
+      "color": "#ff962d"
+    },
+    {
+      "mask": ">{Изображения} Иконки",
+      "color": "#c89191"
+    },
+    {
+      "mask": ">{Изображения} Курсоры",
+      "color": "#c58b8b"
+    },
+    {
+      "mask": ">{Текст} Описания",
+      "color": "#ceeeff"
+    },
+    {
+      "mask": ">{Текст} Отчёты",
+      "color": "#aee4ff"
+    },
+    {
+      "mask": ">{Текст} Текст",
+      "color": "#ff8080"
+    },
+    {
+      "mask": ">{Текст} Субтитры",
+      "color": "#bbbbff"
+    },
+    {
+      "mask": ">{Текст} Прочее",
+      "color": "#a8e2ff"
+    },
+    {
+      "mask": ">{Ссылки} Интернет-ссылки",
+      "color": "#91ffff"
+    },
+    {
+      "mask": ">{Конфигурационные файлы} Ключ реестра",
+      "color": "#9bcdff"
+    },
+    {
+      "mask": ">{Конфигурационные файлы} Конфигурационные файлы",
+      "color": "#93dcff"
+    },
+    {
+      "mask": ">{Гипертекст} HTML",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">{Гипертекст} WEB-архивы",
+      "color": "#00dddd"
+    },
+    {
+      "mask": ">{Документ} Adobe PDF",
+      "color": "#d3a8ff"
+    },
+    {
+      "mask": ">{Хэш-файлы} Хэш-файлы",
+      "color": "#804040"
+    },
+    {
+      "mask": ">{Документ} DeJaVu",
+      "color": "#cb97ff"
+    },
+    {
+      "mask": ">{Документ} Книги FictionBook",
+      "color": "#c488ff"
+    },
+    {
+      "mask": ">{Исполняемые} Библиотеки",
+      "color": "#9f5000"
+    },
+    {
+      "mask": ">{Видео} Сжатое видео",
+      "color": "#1188ff"
+    },
+    {
+      "mask": ">{Flash} Flash video",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">{Видео} HD-видео",
+      "color": "#5f43fe"
+    },
+    {
+      "mask": ">{Торрент} недокачанный",
+      "color": "#7429fe"
+    },
+    {
+      "mask": ">{Видео} HDRip-видео",
+      "color": "#5469de"
+    },
+    {
+      "mask": ">{Видео} DVD",
+      "color": "#0080c0"
+    },
+    {
+      "mask": ">{MS Office} Word",
+      "color": "#a6ffff"
+    },
+    {
+      "mask": ">{Документ} OpenOffice",
+      "color": "#7edbfe"
+    },
+    {
+      "mask": ">{MS Office} Excel",
+      "color": "#93ffc9"
+    },
+    {
+      "mask": ">{MS Office} Power Point",
+      "color": "#77bbff"
+    },
+    {
+      "mask": ">{DVD-descriptor} DVD-descriptor",
+      "color": "#0000ff"
+    },
+    {
+      "mask": ">{DVD-descriptor} DVD-descriptor backup",
+      "color": "#0000ff"
+    },
+    {
+      "mask": ">{Архивы} RAR",
+      "color": "#808000"
+    },
+    {
+      "mask": ">{Архивы} ZIP",
+      "color": "#808000"
+    },
+    {
+      "mask": ">{Архивы} Инсталляционные архивы",
+      "color": "#a8a800"
+    },
+    {
+      "mask": ">{Архивы} Популярные форматы",
+      "color": "#808000"
+    },
+    {
+      "mask": ">{Архивы} Редкие форматы",
+      "color": "#646400"
+    },
+    {
+      "mask": ">{Бинарные} ДампыФайлы подкачки",
+      "color": "#808080"
+    },
+    {
+      "mask": ">{Торрент}",
+      "color": "#408080"
+    },
+    {
+      "mask": ">{Бинарные} Образы CDDVD",
+      "color": "#af6161"
+    }
+  ]
+}

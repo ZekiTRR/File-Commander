@@ -1,0 +1,106 @@
+{
+  "window": "#f5f5f5",
+  "windowText": "#000000",
+  "base": "#ffffff",
+  "alternateBase": "#f0f0f0",
+  "text": "#000000",
+  "button": "#d8d8d8",
+  "buttonText": "#000000",
+  "brightText": "#ff0000",
+  "highlight": "#006ad5",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#ffffff",
+  "tooltipText": "#000000",
+  "link": "#006ad5",
+  "placeholderText": "#737373",
+  "disabledText": "#737373",
+  "disabledWindowText": "#6e6e6e",
+  "disabledButtonText": "#616161",
+  "disabledHighlight": "#8cbcec",
+  "disabledHighlightedText": "#c6def6",
+  "markColor": "#ff0000",
+  "treeLineColor": "#a6a6a6",
+  "name": "08 Total Commander Grey Pack",
+  "colorFilters": [
+    {
+      "mask": ">Неверная дата",
+      "color": "#ff15c5"
+    },
+    {
+      "mask": ">Не старше 1 часа",
+      "color": "#006ad5"
+    },
+    {
+      "mask": ">Не старше 1 дня",
+      "color": "#0000d5"
+    },
+    {
+      "mask": ">Не старше 3 дней",
+      "color": "#5500aa"
+    },
+    {
+      "mask": ">Service.Running",
+      "color": "#0000a0"
+    },
+    {
+      "mask": ">Большие",
+      "color": "#d56a00"
+    },
+    {
+      "mask": ">Видео",
+      "color": "#ab057d"
+    },
+    {
+      "mask": ">Изображения",
+      "color": "#550044"
+    },
+    {
+      "mask": ">Архивы",
+      "color": "#484800"
+    },
+    {
+      "mask": ">Исполняемые",
+      "color": "#800000"
+    },
+    {
+      "mask": ">Task.System",
+      "color": "#606060"
+    },
+    {
+      "mask": ">Только чтение",
+      "color": "#808000"
+    },
+    {
+      "mask": ">Избранные каталоги",
+      "color": "#008000"
+    },
+    {
+      "mask": ">Страницы интернета",
+      "color": "#00486a"
+    },
+    {
+      "mask": ">Системные",
+      "color": "#387272"
+    },
+    {
+      "mask": ">Текстовые",
+      "color": "#004f00"
+    },
+    {
+      "mask": ">Временные файлы",
+      "color": "#7e7e7e"
+    },
+    {
+      "mask": ">Временные папки",
+      "color": "#8a8a8a"
+    },
+    {
+      "mask": ">Плагины TC",
+      "color": "#880088"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#000000"
+    }
+  ]
+}

@@ -1,0 +1,972 @@
+{
+  "window": "#1f1f1f",
+  "windowText": "#00ffff",
+  "base": "#000000",
+  "alternateBase": "#000000",
+  "text": "#00ffff",
+  "button": "#1b3a3a",
+  "buttonText": "#00ffff",
+  "brightText": "#0000ff",
+  "highlight": "#0080c0",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#000000",
+  "tooltipText": "#00ffff",
+  "link": "#0080c0",
+  "placeholderText": "#008c8c",
+  "disabledText": "#008c8c",
+  "disabledWindowText": "#0e9a9a",
+  "disabledButtonText": "#0ca6a6",
+  "disabledHighlight": "#003a56",
+  "disabledHighlightedText": "#809caa",
+  "markColor": "#0000ff",
+  "treeLineColor": "#005959",
+  "name": "11 Total Commander Ultima Prime",
+  "colorFilters": [
+    {
+      "mask": "*.htm *.html *.php *.css *.mht *.url",
+      "color": "#9595ff"
+    },
+    {
+      "mask": "*.cbr *.cbz *.csv *.txt *.diz *.nfo *.ini *.log *.ion *.inf *.lst *.dir *.hlp *.chm *.nsi *.reg *.cfg *.bar *.doc *.docx *.dot *.sub *.svb *.rtf *.pdf *.xml *.xls *.xlsx *.xlt *.pps *.ppt *.amc *.lng *.mnu *.inc *.ods *.odt *.nsh",
+      "color": "#ffff42"
+    },
+    {
+      "mask": "*.7zip *.7z *.bzip *.cpio *.arj *.ace *.rar *.cab *.zip *.lzh *.ace *.tar *.uue *.GZip *uc2 *.uha *.arc *.zoo *.lha *.ha *.bz2 *.gz *.tgz",
+      "color": "#b0b000"
+    },
+    {
+      "mask": "*.br2 *.exe *.com *.pif *.bat *.scr *.lnk *.cmd *.dll *.dat *.sfx *.manifest *.ocx *.sys *.vxd *.wxd *.wbx *.wcx *.wdx *.wfx *.wlx",
+      "color": "#b95c00"
+    },
+    {
+      "mask": "*.iso *.nrg *.cue *.bin *.gho",
+      "color": "#8f8f8f"
+    },
+    {
+      "mask": "*.asx;*.m3u;*.m3u8;*.plc;*.pls;*.wvx;*.wpl;*.pls;*.lsx",
+      "color": "#ff9b37"
+    },
+    {
+      "mask": "*.aac *.aif *.au *.snd *.mid *.rmi *.med *.mp3 *.wav *.mpc *.ogg *.flac *.wma *.386 *.ac3 *.mp2 *.voc",
+      "color": "#00a4a4"
+    },
+    {
+      "mask": "*.3gp *.avi *.divx *.mkv *.flv *.mpg *.mpeg *.mov *.ra *.qt *.asf *.swf *.wmv *.rmvb *.vob *.m1v *.m2v *.m4v *.mp4 *.mpv *.mts *.fbr *.h264 *.webm",
+      "color": "#0093d9"
+    },
+    {
+      "mask": "*.ani *.awd *.bmp *.dib *.cam *.cdr *.cur *.clp *.dcm *.acr *.dcx *.djvu *.iw44 *.emf *.eps *.fpx *.g3 *.gif *.icl *.ico *.iff *.lbm *.img *.jpg *.jpeg *.kdc *.ldf *.lwf *.pbm *.pcd *.pcx *.pgm *.png *.ppm *.psd *.psp *.ras *.sun *.rle *.sff *.sfw *.sgi *.rgb *.tga *.svg *.webp *.dng *.crw *.cr2 *.bay *.raw *.erf *.raf *.3fr *.fff *.dcs *.dcr *.drf *.k25 *.kdc *.tif *.mos *.pxn *.mef *.mrw *.nef *.nrw *.rw2 *.ptx *.pef *.cap *.iiq *.eip *.rwz *.r3d *.srw *.x3f *.arw *.srf *.sr2",
+      "color": "#80ff00"
+    },
+    {
+      "mask": "*.torrent *.!ut *.bc!",
+      "color": "#ff1a1a"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "*.htm",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.html",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.php",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.css",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.mht",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.url",
+      "color": "#9595ff"
+    },
+    {
+      "pattern": "*.cbr",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.cbz",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.csv",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.txt",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.diz",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.nfo",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.ini",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.log",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.ion",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.inf",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.lst",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.dir",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.hlp",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.chm",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.nsi",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.reg",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.cfg",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.bar",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.doc",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.docx",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.dot",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.sub",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.svb",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.rtf",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.pdf",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.xml",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.xls",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.xlsx",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.xlt",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.pps",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.ppt",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.amc",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.lng",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.mnu",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.inc",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.ods",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.odt",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.nsh",
+      "color": "#ffff42"
+    },
+    {
+      "pattern": "*.7zip",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.7z",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.bzip",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.cpio",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.arj",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.ace",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.rar",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.cab",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.zip",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.lzh",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.ace",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.tar",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.uue",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.GZip",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*uc2",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.uha",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.arc",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.zoo",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.lha",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.ha",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.bz2",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.gz",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.tgz",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.br2",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.exe",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.com",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.pif",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.bat",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.scr",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.lnk",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.cmd",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.dll",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.dat",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.sfx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.manifest",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.ocx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.sys",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.vxd",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wxd",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wbx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wcx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wdx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wfx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.wlx",
+      "color": "#b95c00"
+    },
+    {
+      "pattern": "*.iso",
+      "color": "#8f8f8f"
+    },
+    {
+      "pattern": "*.nrg",
+      "color": "#8f8f8f"
+    },
+    {
+      "pattern": "*.cue",
+      "color": "#8f8f8f"
+    },
+    {
+      "pattern": "*.bin",
+      "color": "#8f8f8f"
+    },
+    {
+      "pattern": "*.gho",
+      "color": "#8f8f8f"
+    },
+    {
+      "pattern": "*.asx",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.m3u",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.m3u8",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.plc",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.pls",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.wvx",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.wpl",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.pls",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.lsx",
+      "color": "#ff9b37"
+    },
+    {
+      "pattern": "*.aac",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.aif",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.au",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.snd",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.mid",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.rmi",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.med",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.mp3",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.wav",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.mpc",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.ogg",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.flac",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.wma",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.386",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.ac3",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.mp2",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.voc",
+      "color": "#00a4a4"
+    },
+    {
+      "pattern": "*.3gp",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.avi",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.divx",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mkv",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.flv",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mpg",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mpeg",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mov",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.ra",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.qt",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.asf",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.swf",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.wmv",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.rmvb",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.vob",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.m1v",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.m2v",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.m4v",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mp4",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mpv",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.mts",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.fbr",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.h264",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.webm",
+      "color": "#0093d9"
+    },
+    {
+      "pattern": "*.ani",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.awd",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.bmp",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dib",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.cam",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.cdr",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.cur",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.clp",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dcm",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.acr",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dcx",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.djvu",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.iw44",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.emf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.eps",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.fpx",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.g3",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.gif",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.icl",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.ico",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.iff",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.lbm",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.img",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.jpg",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.jpeg",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.kdc",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.ldf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.lwf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pbm",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pcd",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pcx",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pgm",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.png",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.ppm",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.psd",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.psp",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.ras",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.sun",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.rle",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.sff",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.sfw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.sgi",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.rgb",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.tga",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.svg",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.webp",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dng",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.crw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.cr2",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.bay",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.raw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.erf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.raf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.3fr",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.fff",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dcs",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.dcr",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.drf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.k25",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.kdc",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.tif",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.mos",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pxn",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.mef",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.mrw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.nef",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.nrw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.rw2",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.ptx",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.pef",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.cap",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.iiq",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.eip",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.rwz",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.r3d",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.srw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.x3f",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.arw",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.srf",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.sr2",
+      "color": "#80ff00"
+    },
+    {
+      "pattern": "*.torrent",
+      "color": "#ff1a1a"
+    },
+    {
+      "pattern": "*.!ut",
+      "color": "#ff1a1a"
+    },
+    {
+      "pattern": "*.bc!",
+      "color": "#ff1a1a"
+    }
+  ]
+}

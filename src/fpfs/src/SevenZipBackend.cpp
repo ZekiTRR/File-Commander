@@ -2,6 +2,7 @@
 #include "ArchiveUtils.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -11,6 +12,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 
+#include <algorithm>
 #include <chrono>
 #include <vector>
 
@@ -20,6 +22,25 @@ namespace {
 QStringList passwordArgs(const QString& password)
 {
     return password.isEmpty() ? QStringList{} : QStringList{QStringLiteral("-p") + password};
+}
+
+// Packer settings honored by 7z.exe creation (Total Commander [Packer]
+// 7zSolid/7zThreads equivalents). Read on every call so a changed setting
+// applies without a restart.
+constexpr char sevenZipSolidSettingsKey[] = "archives/sevenZipSolid";
+constexpr char sevenZipThreadsSettingsKey[] = "archives/sevenZipThreads";
+
+bool sevenZipSolidEnabled()
+{
+    return Settings::instance().value(QString::fromLatin1(sevenZipSolidSettingsKey), false).toBool();
+}
+
+// 0 = leave the archiver default (no -mmt switch), clamped to 0..64.
+int sevenZipThreadCount()
+{
+    bool ok = false;
+    const int configured = Settings::instance().value(QString::fromLatin1(sevenZipThreadsSettingsKey), 0).toInt(&ok);
+    return std::clamp(ok ? configured : 0, 0, 64);
 }
 
 QString firstLineOf(const QString& text)
@@ -336,6 +357,14 @@ std::expected<void, QString> createSevenZipArchive(const QString& archivePath, c
     }
     const QString commonParent = commonParentOf(sourcePaths);
     QStringList arguments{QStringLiteral("a"), QStringLiteral("-y")};
+    // Solid mode is always passed explicitly: 7z.exe defaults to solid for the
+    // 7z format, the setting's documented default is false (non-solid).
+    arguments.append(QStringLiteral("-ms=")
+                     + (sevenZipSolidEnabled() ? QStringLiteral("on") : QStringLiteral("off")));
+    if (const int threads = sevenZipThreadCount(); threads > 0)
+    {
+        arguments.append(QStringLiteral("-mmt=") + QString::number(threads));
+    }
     if (!options.password.isEmpty())
     {
         arguments.append(QStringLiteral("-mhe=on"));

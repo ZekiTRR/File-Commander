@@ -1501,6 +1501,70 @@ std::expected<void, QString> ArchiveProvider::verify(const ArchiveProgressCallba
     return {};
 }
 
+namespace {
+
+// "archives/*" packer settings consumed by the creation path (the keys mapped
+// from Total Commander's [Packer] section). Read on every call so a changed
+// setting applies without a restart.
+constexpr char zipCompressionLevelSettingsKey[] = "archives/zipCompressionLevel";
+constexpr char verifyAfterCreateSettingsKey[] = "archives/verifyAfterCreate";
+
+// Compression level actually handed to the ZIP writers: an explicit choice
+// (0 = store, 1..9) wins; the "default" sentinel (-1, also used by the
+// rewrite/repack paths) maps to the configured level, clamped to the range
+// miniz and libarchive accept.
+int effectiveZipCompressionLevel(int requestedLevel)
+{
+    if (requestedLevel >= 0)
+    {
+        return requestedLevel;
+    }
+    bool ok = false;
+    const int configured =
+        Settings::instance().value(QString::fromLatin1(zipCompressionLevelSettingsKey), 6).toInt(&ok);
+    return std::clamp(ok ? configured : 6, 0, 9);
+}
+
+// Re-opens a freshly written archive and streams every entry through the
+// backend once, which validates the CRCs/checksums the format provides.
+// Multi-volume 7z creation writes "<name>.001", ... instead of <name>.
+std::expected<void, QString> verifyCreatedArchive(const QString& archivePath, const QString& password)
+{
+    QString openPath = archivePath;
+    if (!QFileInfo::exists(openPath))
+    {
+        const QString firstVolume = archivePath + QStringLiteral(".001");
+        if (QFileInfo::exists(firstVolume))
+        {
+            openPath = firstVolume;
+        }
+    }
+    const std::expected<std::shared_ptr<ArchiveProvider>, QString> opened =
+        ArchiveProvider::open(openPath, password);
+    if (!opened)
+    {
+        return std::unexpected(
+            QStringLiteral("Archive was created but cannot be reopened for verification: %1").arg(opened.error()));
+    }
+    if (const std::expected<void, QString> verified = (*opened)->verify(); !verified)
+    {
+        return std::unexpected(QStringLiteral("Archive verification failed: %1").arg(verified.error()));
+    }
+    return {};
+}
+
+// Tail shared by every creation path: verifies only when the setting is on.
+std::expected<void, QString> verifyCreatedArchiveIfRequested(const QString& archivePath, const QString& password)
+{
+    if (!Settings::instance().value(QString::fromLatin1(verifyAfterCreateSettingsKey), false).toBool())
+    {
+        return {};
+    }
+    return verifyCreatedArchive(archivePath, password);
+}
+
+}  // namespace
+
 std::expected<void, QString> ArchiveProvider::createArchive(const QString& archivePath,
                                                             const QStringList& sourcePaths,
                                                             const CreateArchiveOptions& options)
@@ -1525,31 +1589,50 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
                     QStringLiteral("external archiver for .%1 is read-only (no add command configured)")
                         .arg(QFileInfo(archivePath).suffix().toLower()));
             }
-            return detail::createExternalArchiverArchive(archivePath, sourcePaths, options);
+            const std::expected<void, QString> created =
+                detail::createExternalArchiverArchive(archivePath, sourcePaths, options);
+            if (!created) {
+                return created;
+            }
+            return verifyCreatedArchiveIfRequested(archivePath, options.password);
         }
     }
+    std::expected<void, QString> created;
     switch (options.format) {
-    case CreateArchiveOptions::Format::Zip:
+    case CreateArchiveOptions::Format::Zip: {
+        const int compressionLevel = effectiveZipCompressionLevel(options.compressionLevel);
         if (!options.password.isEmpty()) {
-            return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
+            CreateArchiveOptions zipOptions = options;
+            zipOptions.compressionLevel = compressionLevel;
+            created = detail::createLibarchiveArchive(archivePath, sourcePaths, zipOptions);
+            break;
         }
-        return detail::createZipArchive(archivePath, sourcePaths, options.compressionLevel, options.recursive);
+        created = detail::createZipArchive(archivePath, sourcePaths, compressionLevel, options.recursive);
+        break;
+    }
     case CreateArchiveOptions::Format::Tar:
-        return detail::createTarArchive(archivePath, sourcePaths, false, options.compressionLevel,
-                                        options.recursive);
+        created = detail::createTarArchive(archivePath, sourcePaths, false, options.compressionLevel,
+                                           options.recursive);
+        break;
     case CreateArchiveOptions::Format::TarGz:
-        return detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
-                                        options.recursive);
+        created = detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
+                                           options.recursive);
+        break;
     case CreateArchiveOptions::Format::SevenZip:
         // libarchive cannot write split 7z volumes, so multi-volume (and
         // encrypted) creation goes through 7z.exe even without a password.
         if (!options.password.isEmpty() || options.volumeSizeBytes > 0)
         {
-            return detail::createSevenZipArchive(archivePath, sourcePaths, options);
+            created = detail::createSevenZipArchive(archivePath, sourcePaths, options);
+            break;
         }
-        return detail::createLibarchiveArchive(archivePath, sourcePaths, options);
+        created = detail::createLibarchiveArchive(archivePath, sourcePaths, options);
+        break;
     }
-    return std::unexpected(QStringLiteral("Unsupported archive creation format"));
+    if (!created) {
+        return created;
+    }
+    return verifyCreatedArchiveIfRequested(archivePath, options.password);
 }
 
 namespace {

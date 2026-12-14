@@ -1,0 +1,478 @@
+{
+  "window": "#f5f5f5",
+  "windowText": "#000000",
+  "base": "#ffffff",
+  "alternateBase": "#f0f0f0",
+  "text": "#000000",
+  "button": "#d8d8d8",
+  "buttonText": "#000000",
+  "brightText": "#009500",
+  "highlight": "#6a006a",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#ffffff",
+  "tooltipText": "#000000",
+  "link": "#6a006a",
+  "placeholderText": "#737373",
+  "disabledText": "#737373",
+  "disabledWindowText": "#6e6e6e",
+  "disabledButtonText": "#616161",
+  "disabledHighlight": "#bc8cbc",
+  "disabledHighlightedText": "#dec6de",
+  "markColor": "#009500",
+  "treeLineColor": "#a6a6a6",
+  "name": "13 m^2 (ext)",
+  "colorFilters": [
+    {
+      "mask": ">Torrents-new",
+      "color": "#b5b000"
+    },
+    {
+      "mask": ">Torrents",
+      "color": "#a49f00"
+    },
+    {
+      "mask": ">Executable-new",
+      "color": "#f40050"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#df0048"
+    },
+    {
+      "mask": ">Scripts-executable-new",
+      "color": "#ca001f"
+    },
+    {
+      "mask": ">Scripts-executable",
+      "color": "#aa001a"
+    },
+    {
+      "mask": ">Executable (directories)-new",
+      "color": "#f40050"
+    },
+    {
+      "mask": ">Executable (directories)",
+      "color": "#df0048"
+    },
+    {
+      "mask": ">Scripts-executable (directories)-new",
+      "color": "#ca001f"
+    },
+    {
+      "mask": ">Scripts-executable (directories)",
+      "color": "#aa001a"
+    },
+    {
+      "mask": ">Sources-new",
+      "color": "#bb24bb"
+    },
+    {
+      "mask": ">Sources",
+      "color": "#991199"
+    },
+    {
+      "mask": ">Projects-new",
+      "color": "#8f31ae"
+    },
+    {
+      "mask": ">Projects",
+      "color": "#6d2585"
+    },
+    {
+      "mask": ">Scripts-new",
+      "color": "#9229a0"
+    },
+    {
+      "mask": ">Scripts",
+      "color": "#762282"
+    },
+    {
+      "mask": ">Develpoment rubbish-new",
+      "color": "#7c5582"
+    },
+    {
+      "mask": ">Develpoment rubbish",
+      "color": "#69486c"
+    },
+    {
+      "mask": ">DLL etc.-new",
+      "color": "#008cc1"
+    },
+    {
+      "mask": ">DLL etc.",
+      "color": "#00729d"
+    },
+    {
+      "mask": ">Plugins-new",
+      "color": "#007eae"
+    },
+    {
+      "mask": ">Plugins",
+      "color": "#006c95"
+    },
+    {
+      "mask": ">Encrypted (by extension)-new",
+      "color": "#a63838"
+    },
+    {
+      "mask": ">Encrypted (by extension)",
+      "color": "#802b2b"
+    },
+    {
+      "mask": ">Office-new",
+      "color": "#d60a9d"
+    },
+    {
+      "mask": ">Office",
+      "color": "#bf0086"
+    },
+    {
+      "mask": ">Emails-new",
+      "color": "#d60a9d"
+    },
+    {
+      "mask": ">Emails",
+      "color": "#bf0086"
+    },
+    {
+      "mask": ">Games' archives-new",
+      "color": "#918d00"
+    },
+    {
+      "mask": ">Games' archives",
+      "color": "#757200"
+    },
+    {
+      "mask": ">Linux archives-new",
+      "color": "#918d00"
+    },
+    {
+      "mask": ">Linux archives",
+      "color": "#757200"
+    },
+    {
+      "mask": ">Binhexs-new",
+      "color": "#918d00"
+    },
+    {
+      "mask": ">Binhexs",
+      "color": "#757200"
+    },
+    {
+      "mask": ">CD/DVD images-new",
+      "color": "#b5b000"
+    },
+    {
+      "mask": ">CD/DVD images",
+      "color": "#a49f00"
+    },
+    {
+      "mask": ">Video (directories)-new",
+      "color": "#0052ea"
+    },
+    {
+      "mask": ">Video (directories)",
+      "color": "#0041bb"
+    },
+    {
+      "mask": ">Video-new",
+      "color": "#0052ea"
+    },
+    {
+      "mask": ">Video",
+      "color": "#0041bb"
+    },
+    {
+      "mask": ">Audio-new",
+      "color": "#400fea"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#320cb6"
+    },
+    {
+      "mask": ">Audio modules-new",
+      "color": "#400fea"
+    },
+    {
+      "mask": ">Audio modules",
+      "color": "#320cb6"
+    },
+    {
+      "mask": ">Chords-new",
+      "color": "#400fea"
+    },
+    {
+      "mask": ">Chords",
+      "color": "#320cb6"
+    },
+    {
+      "mask": ">Playlists-new",
+      "color": "#492fa4"
+    },
+    {
+      "mask": ">Playlists",
+      "color": "#3c2684"
+    },
+    {
+      "mask": ">Audio (directories)-new",
+      "color": "#400fea"
+    },
+    {
+      "mask": ">Audio (directories)",
+      "color": "#320cb6"
+    },
+    {
+      "mask": ">Faxes-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Faxes",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Cursors-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Cursors",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Fonts-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Fonts",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Diagrams-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Diagrams",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Graphics-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Graphics",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Graphics(rare)-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Graphics(rare)",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Graphics 3D-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Graphics 3D",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Graphics (directories)-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Graphics (directories)",
+      "color": "#bf6f00"
+    },
+    {
+      "mask": ">Icons-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Icons",
+      "color": "#be6f00"
+    },
+    {
+      "mask": ">Skins-new",
+      "color": "#ea8100"
+    },
+    {
+      "mask": ">Skins",
+      "color": "#bf6f00"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#757200"
+    },
+    {
+      "mask": ">Archives-new",
+      "color": "#918d00"
+    },
+    {
+      "mask": ">Databases-new",
+      "color": "#918d00"
+    },
+    {
+      "mask": ">Databases",
+      "color": "#757200"
+    },
+    {
+      "mask": ">Text-new",
+      "color": "#55aa00"
+    },
+    {
+      "mask": ">Text",
+      "color": "#458a00"
+    },
+    {
+      "mask": ">Logs-new",
+      "color": "#55aa00"
+    },
+    {
+      "mask": ">Logs",
+      "color": "#458a00"
+    },
+    {
+      "mask": ">Descriptions-new",
+      "color": "#55aa00"
+    },
+    {
+      "mask": ">Descriptions",
+      "color": "#458a00"
+    },
+    {
+      "mask": ">Config (directories)-new",
+      "color": "#007d20"
+    },
+    {
+      "mask": ">Config (directories)",
+      "color": "#00681b"
+    },
+    {
+      "mask": ">Config-new",
+      "color": "#007d20"
+    },
+    {
+      "mask": ">Config",
+      "color": "#00681b"
+    },
+    {
+      "mask": ">Language-new",
+      "color": "#007d20"
+    },
+    {
+      "mask": ">Language",
+      "color": "#00681b"
+    },
+    {
+      "mask": ">HTML / XML-new",
+      "color": "#55aa00"
+    },
+    {
+      "mask": ">HTML / XML",
+      "color": "#458a00"
+    },
+    {
+      "mask": ">Help-new",
+      "color": "#55aa00"
+    },
+    {
+      "mask": ">Help",
+      "color": "#458a00"
+    },
+    {
+      "mask": ">Books-new",
+      "color": "#d60aa3"
+    },
+    {
+      "mask": ">Books",
+      "color": "#aa0080"
+    },
+    {
+      "mask": ">Game saves-new",
+      "color": "#8caa00"
+    },
+    {
+      "mask": ">Game saves",
+      "color": "#728a00"
+    },
+    {
+      "mask": ">Checksums-new",
+      "color": "#696969"
+    },
+    {
+      "mask": ">Checksums",
+      "color": "#616161"
+    },
+    {
+      "mask": ">Encrypted (by attribute)-new",
+      "color": "#a63838"
+    },
+    {
+      "mask": ">Encrypted (by attribute)",
+      "color": "#802b2b"
+    },
+    {
+      "mask": ">Backup-new",
+      "color": "#696969"
+    },
+    {
+      "mask": ">Backup",
+      "color": "#616161"
+    },
+    {
+      "mask": ">Temporary-new",
+      "color": "#898989"
+    },
+    {
+      "mask": ">Temporary",
+      "color": "#747474"
+    },
+    {
+      "mask": ">Temporary2-new",
+      "color": "#898989"
+    },
+    {
+      "mask": ">Temporary2",
+      "color": "#747474"
+    },
+    {
+      "mask": ">Empty-new",
+      "color": "#696969"
+    },
+    {
+      "mask": ">Empty",
+      "color": "#616161"
+    },
+    {
+      "mask": ">Compressed directories-new",
+      "color": "#8caa00"
+    },
+    {
+      "mask": ">Compressed directories",
+      "color": "#728a00"
+    },
+    {
+      "mask": ">No older than 1 hour",
+      "color": "#416f83"
+    },
+    {
+      "mask": ">No older than 1 day",
+      "color": "#346765"
+    },
+    {
+      "mask": ">No older than 3 days",
+      "color": "#285544"
+    },
+    {
+      "mask": ">No older than 1 month",
+      "color": "#204025"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

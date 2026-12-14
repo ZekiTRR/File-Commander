@@ -1,0 +1,218 @@
+{
+  "window": "#1f1f1f",
+  "windowText": "#ffffff",
+  "base": "#000000",
+  "alternateBase": "#000000",
+  "text": "#ffffff",
+  "button": "#3a3a3a",
+  "buttonText": "#ffffff",
+  "brightText": "#fef3a7",
+  "highlight": "#ff003d",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#000000",
+  "tooltipText": "#ffffff",
+  "link": "#ff003d",
+  "placeholderText": "#8c8c8c",
+  "disabledText": "#8c8c8c",
+  "disabledWindowText": "#9a9a9a",
+  "disabledButtonText": "#a6a6a6",
+  "disabledHighlight": "#73001b",
+  "disabledHighlightedText": "#b9808d",
+  "markColor": "#fef3a7",
+  "treeLineColor": "#18e403",
+  "name": "03 Total Commander PowerUser от Sadvinik",
+  "colorFilters": [
+    {
+      "mask": ">{Время} Изменён за последние 10 минут",
+      "color": "#ff5e5e"
+    },
+    {
+      "mask": ">{Время} Изменён за последний 1 час",
+      "color": "#ff9a95"
+    },
+    {
+      "mask": ">{Время} Изменён за последний 1 день",
+      "color": "#ffd2d2"
+    },
+    {
+      "mask": ">{Аудио} Lossy",
+      "color": "#ff79bc"
+    },
+    {
+      "mask": ">{Аудио} Lossless",
+      "color": "#ff79bc"
+    },
+    {
+      "mask": ">{Аудио} Звуковые файлы",
+      "color": "#ff79bc"
+    },
+    {
+      "mask": ">{Аудио} Нотные форматы",
+      "color": "#ff79bc"
+    },
+    {
+      "mask": ">{Аудио} Трекерные форматы",
+      "color": "#ff79bc"
+    },
+    {
+      "mask": ">{Исполняемые} Системные",
+      "color": "#8effff"
+    },
+    {
+      "mask": ">{Исполняемые} Исполняемые",
+      "color": "#bfffff"
+    },
+    {
+      "mask": ">{Исполняемые} Скрипты",
+      "color": "#bfffff"
+    },
+    {
+      "mask": ">{Исполняемые} Плагины TC",
+      "color": "#bfffff"
+    },
+    {
+      "mask": ">{Ссылки} Ярлык",
+      "color": "#aad5ff"
+    },
+    {
+      "mask": ">{Изображения} Популярные форматы",
+      "color": "#8a8aff"
+    },
+    {
+      "mask": ">{Изображения} Bitmaps",
+      "color": "#8a8aff"
+    },
+    {
+      "mask": ">{Изображения} Курсоры",
+      "color": "#8a8aff"
+    },
+    {
+      "mask": ">{Изображения} Редкие форматы",
+      "color": "#8a8aff"
+    },
+    {
+      "mask": ">{Изображения} Векторная графика",
+      "color": "#b599ff"
+    },
+    {
+      "mask": ">{Изображения} Иконки",
+      "color": "#d1b3ff"
+    },
+    {
+      "mask": ">{Текст} Описания",
+      "color": "#00c800"
+    },
+    {
+      "mask": ">{Текст} Отчёты",
+      "color": "#00c800"
+    },
+    {
+      "mask": ">{Текст} Текст",
+      "color": "#00c800"
+    },
+    {
+      "mask": ">{Конфигурационные файлы} Конфигурационные файлы",
+      "color": "#59ff59"
+    },
+    {
+      "mask": ">{Текст} Субтитры",
+      "color": "#b5ffb5"
+    },
+    {
+      "mask": ">{Текст} Прочее",
+      "color": "#b5ffb5"
+    },
+    {
+      "mask": ">{Текст} Плейлисты",
+      "color": "#ff00ff"
+    },
+    {
+      "mask": ">{Видео} Сжатое видео",
+      "color": "#06aeff"
+    },
+    {
+      "mask": ">{Видео} HD-видео",
+      "color": "#75baff"
+    },
+    {
+      "mask": ">{Видео} HDRip-видео",
+      "color": "#519fff"
+    },
+    {
+      "mask": ">{Видео} DVD",
+      "color": "#0073ff"
+    },
+    {
+      "mask": ">{MS Office} Excel",
+      "color": "#ffddaa"
+    },
+    {
+      "mask": ">{Документ} Adobe PDF",
+      "color": "#ffe373"
+    },
+    {
+      "mask": ">{MS Office} Other",
+      "color": "#ffddaa"
+    },
+    {
+      "mask": ">{MS Office} Power Point",
+      "color": "#ffddaa"
+    },
+    {
+      "mask": ">{MS Office} Word",
+      "color": "#ffddaa"
+    },
+    {
+      "mask": ">{Документ} OpenOffice",
+      "color": "#ffeed5"
+    },
+    {
+      "mask": ">{Гипертекст} HTML",
+      "color": "#bfbf00"
+    },
+    {
+      "mask": ">{Гипертекст} XML",
+      "color": "#eaea00"
+    },
+    {
+      "mask": ">{Архивы} RAR",
+      "color": "#ff8951"
+    },
+    {
+      "mask": ">{Архивы} ZIP",
+      "color": "#ff8951"
+    },
+    {
+      "mask": ">{Архивы} Редкие форматы",
+      "color": "#ff8951"
+    },
+    {
+      "mask": ">{Архивы} Инсталляционные архивы",
+      "color": "#ffb577"
+    },
+    {
+      "mask": ">{Архивы} Популярные форматы",
+      "color": "#ffb482"
+    },
+    {
+      "mask": ">{Бинарные} Образы CDDVD",
+      "color": "#caa062"
+    },
+    {
+      "mask": ">{Справка} Справочный файл",
+      "color": "#a4ff0b"
+    },
+    {
+      "mask": ">{Каталог} Пустой каталог",
+      "color": "#62ffb0"
+    },
+    {
+      "mask": ">{Пустой файл} Пустой файл",
+      "color": "#62ffb0"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#000000"
+    }
+  ]
+}

@@ -37,6 +37,7 @@
 #include <QStatusBar>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QTextDocument>
 #include <QTimer>
 #include <QToolBar>
 #include <QUrl>
@@ -367,10 +368,15 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
 
     m_text = new QPlainTextEdit(this);
     m_text->setReadOnly(true);
-    m_text->setLineWrapMode(QPlainTextEdit::NoWrap);
     QFont textFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     textFont.setPointSize(10);
     m_text->setFont(textFont);
+    // Total Commander [Lister] ports for the Text page: Wrap and the
+    // Left/Right/Top/BottomMargin block. The widget's own default document
+    // margin is remembered so marginsPx=0 can restore it live.
+    m_defaultTextMargin = m_text->document()->documentMargin();
+    applyTextWordWrap(Settings::instance().value(QStringLiteral("viewer/wordWrap"), false).toBool());
+    applyTextMargins(Settings::instance().value(QStringLiteral("viewer/marginsPx"), 0).toInt());
     connect(m_text, &QPlainTextEdit::textChanged, this, [this] { refreshSaveState(); });
     auto* textSaveShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), m_text);
     connect(textSaveShortcut, &QShortcut::activated, this, [this] { saveWithConfirmation(); });
@@ -481,6 +487,14 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
         {
             m_imageService->setCacheBudgetMb(
                 Settings::instance().value(key, 256).toInt());
+        }
+        else if (key == QStringLiteral("viewer/wordWrap"))
+        {
+            applyTextWordWrap(Settings::instance().value(key, false).toBool());
+        }
+        else if (key == QStringLiteral("viewer/marginsPx"))
+        {
+            applyTextMargins(Settings::instance().value(key, 0).toInt());
         }
     });
     connect(m_imageView, &ImageViewerWidget::transformModifiedChanged, this, [this](bool modified) {
@@ -1328,6 +1342,26 @@ void ViewerWindow::refreshSaveState()
     }
     setWindowTitle(modified ? QStringLiteral("*") + QDir::toNativeSeparators(m_path)
                             : QDir::toNativeSeparators(m_path));
+}
+
+void ViewerWindow::applyTextWordWrap(bool wrap)
+{
+    if (m_text == nullptr)
+    {
+        return;
+    }
+    m_text->setLineWrapMode(wrap ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+}
+
+void ViewerWindow::applyTextMargins(int pixels)
+{
+    if (m_text == nullptr || m_text->document() == nullptr)
+    {
+        return;
+    }
+    // Document margin is the content margin inside the viewport; the
+    // widget's built-in default is kept when the setting is unset or 0.
+    m_text->document()->setDocumentMargin(pixels > 0 ? static_cast<qreal>(pixels) : m_defaultTextMargin);
 }
 
 std::optional<QString> ViewerWindow::saveTextBuffer()

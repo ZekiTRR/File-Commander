@@ -1,0 +1,106 @@
+{
+  "window": "#1f1f7c",
+  "windowText": "#ffffff",
+  "base": "#00006a",
+  "alternateBase": "#0f0f73",
+  "text": "#ffffff",
+  "button": "#3a3a8c",
+  "buttonText": "#ffffff",
+  "brightText": "#ff0000",
+  "highlight": "#00ff00",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#00006a",
+  "tooltipText": "#ffffff",
+  "link": "#00ff00",
+  "placeholderText": "#8c8cbc",
+  "disabledText": "#8c8cbc",
+  "disabledWindowText": "#9a9ac4",
+  "disabledButtonText": "#a6a6cb",
+  "disabledHighlight": "#00733a",
+  "disabledHighlightedText": "#80b99c",
+  "markColor": "#ff0000",
+  "treeLineColor": "#59599e",
+  "name": "29 Aborigen (totalcmd.nm.ru)",
+  "colorFilters": [
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    },
+    {
+      "mask": ">Directories",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">System_Files",
+      "color": "#80ff80"
+    },
+    {
+      "mask": ">Executeable_Files",
+      "color": "#00ff80"
+    },
+    {
+      "mask": ">Programming_Files",
+      "color": "#ea4d00"
+    },
+    {
+      "mask": ">Pictures_Files",
+      "color": "#ff8080"
+    },
+    {
+      "mask": ">Archives_Files",
+      "color": "#ffff9d"
+    },
+    {
+      "mask": ">Video_Files",
+      "color": "#b7b962"
+    },
+    {
+      "mask": ">Audio_Files",
+      "color": "#f09d42"
+    },
+    {
+      "mask": ">Text_Files",
+      "color": "#e1ffe1"
+    },
+    {
+      "mask": ">Help_Files",
+      "color": "#d5d500"
+    },
+    {
+      "mask": ">Html_Files",
+      "color": "#ff8000"
+    },
+    {
+      "mask": ">Module_Files",
+      "color": "#d12e16"
+    },
+    {
+      "mask": ">Temporary_Files",
+      "color": "#ff80ff"
+    },
+    {
+      "mask": ">Databases_Files",
+      "color": "#dbdbdb"
+    },
+    {
+      "mask": ">Hidden",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">Empty_Files",
+      "color": "#cefcff"
+    },
+    {
+      "mask": ">Old_Files",
+      "color": "#ff80c0"
+    },
+    {
+      "mask": ">Last_Files",
+      "color": "#a6ffff"
+    },
+    {
+      "mask": ">Last_5_day_Files",
+      "color": "#eaffff"
+    }
+  ]
+}

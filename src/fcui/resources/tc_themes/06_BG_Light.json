@@ -1,0 +1,202 @@
+{
+  "window": "#eaeef1",
+  "windowText": "#000046",
+  "base": "#f4f8fb",
+  "alternateBase": "#dbe0ea",
+  "text": "#000046",
+  "button": "#ced1dc",
+  "buttonText": "#000046",
+  "brightText": "#0080ff",
+  "highlight": "#ff0000",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#f4f8fb",
+  "tooltipText": "#000046",
+  "link": "#ff0000",
+  "placeholderText": "#6e7097",
+  "disabledText": "#6e7097",
+  "disabledWindowText": "#696b93",
+  "disabledButtonText": "#5d5e8a",
+  "disabledHighlight": "#f9888a",
+  "disabledHighlightedText": "#fcc4c4",
+  "markColor": "#0080ff",
+  "treeLineColor": "#18e403",
+  "name": "06 BG Light",
+  "colorFilters": [
+    {
+      "mask": ">{Время} Изменён за последний 1 час",
+      "color": "#ff1a8c"
+    },
+    {
+      "mask": ">{Время} Изменён за последний 1 день",
+      "color": "#ff1a1a"
+    },
+    {
+      "mask": ">{Аудио} Lossy",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Lossless",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Звуковые файлы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Нотные форматы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Трекерные форматы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Исполняемые} Скрипты",
+      "color": "#008080"
+    },
+    {
+      "mask": ">{Исполняемые} Исполняемые",
+      "color": "#008080"
+    },
+    {
+      "mask": ">{Изображения} Bitmaps",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Изображения} Векторная графика",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Изображения} Редкие форматы",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Изображения} Иконки",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Изображения} Курсоры",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Изображения} Популярные форматы",
+      "color": "#cd35e8"
+    },
+    {
+      "mask": ">{Текст} Описания",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Текст} Отчёты",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Текст} Текст",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Текст} Субтитры",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Текст} Прочее",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Текст} Плейлисты",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Конфигурационные файлы} Конфигурационные файлы",
+      "color": "#009d00"
+    },
+    {
+      "mask": ">{Видео} Сжатое видео",
+      "color": "#800040"
+    },
+    {
+      "mask": ">{Видео} HD-видео",
+      "color": "#800040"
+    },
+    {
+      "mask": ">{Видео} HDRip-видео",
+      "color": "#800040"
+    },
+    {
+      "mask": ">{Видео} DVD",
+      "color": "#800040"
+    },
+    {
+      "mask": ">{Flash} Flash video",
+      "color": "#800040"
+    },
+    {
+      "mask": ">{MS Office} Excel",
+      "color": "#4242ff"
+    },
+    {
+      "mask": ">{MS Office} Other",
+      "color": "#4242ff"
+    },
+    {
+      "mask": ">{MS Office} Power Point",
+      "color": "#4242ff"
+    },
+    {
+      "mask": ">{MS Office} Word",
+      "color": "#4242ff"
+    },
+    {
+      "mask": ">{Документ} OpenOffice",
+      "color": "#4242ff"
+    },
+    {
+      "mask": ">{Архивы} RAR",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">{Архивы} ZIP",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">{Архивы} Инсталляционные архивы",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">{Архивы} Популярные форматы",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">{Архивы} Редкие форматы",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">{Бинарные} Образы CDDVD",
+      "color": "#df3800"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#6f6511"
+    },
+    {
+      "mask": ">{Документ} Adobe PDF",
+      "color": "#800000"
+    },
+    {
+      "mask": ">{Документ} DeJaVu",
+      "color": "#800000"
+    },
+    {
+      "mask": ">{Документ} Книги FictionBook",
+      "color": "#800000"
+    },
+    {
+      "mask": ">{Гипертекст} HTML",
+      "color": "#800000"
+    },
+    {
+      "mask": ">{Гипертекст} WEB-архивы",
+      "color": "#800000"
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "window": "#1f1f1f",
+  "windowText": "#259500",
+  "base": "#000000",
+  "alternateBase": "#0a0a0a",
+  "text": "#259500",
+  "button": "#202d1b",
+  "buttonText": "#259500",
+  "brightText": "#c80d0d",
+  "highlight": "#259500",
+  "highlightedText": "#c2c212",
+  "tooltipBase": "#000000",
+  "tooltipText": "#259500",
+  "link": "#259500",
+  "placeholderText": "#145200",
+  "disabledText": "#145200",
+  "disabledWindowText": "#22600e",
+  "disabledButtonText": "#23660c",
+  "disabledHighlight": "#114300",
+  "disabledHighlightedText": "#6a8209",
+  "markColor": "#c80d0d",
+  "treeLineColor": "#0d3400",
+  "name": "07 Total Commander DreamLair",
+  "colorFilters": [
+    {
+      "mask": ">-© Autostart",
+      "color": "#00aa00"
+    },
+    {
+      "mask": ">Пометить цветом выделенные объекты",
+      "color": "#f04de8"
+    },
+    {
+      "mask": ">Пустая папка",
+      "color": "#3fbdc0"
+    },
+    {
+      "mask": ">© 10 minutes older",
+      "color": "#f8eadc"
+    },
+    {
+      "mask": ">© 1 hour older",
+      "color": "#edcaa7"
+    },
+    {
+      "mask": ">© Execute Files",
+      "color": "#d5d500"
+    },
+    {
+      "mask": ">© Audio Files",
+      "color": "#c212c2"
+    },
+    {
+      "mask": ">© Video Files",
+      "color": "#8810af"
+    },
+    {
+      "mask": ">© Images",
+      "color": "#1550ff"
+    },
+    {
+      "mask": ">© Archivers",
+      "color": "#a86017"
+    },
+    {
+      "mask": ">© Internet",
+      "color": "#00eaea"
+    },
+    {
+      "mask": ">© Text Files",
+      "color": "#00aaaa"
+    },
+    {
+      "mask": ">© Office Files",
+      "color": "#00aaaa"
+    },
+    {
+      "mask": ">© Torrents",
+      "color": "#40ff00"
+    },
+    {
+      "mask": ">© Temp Files",
+      "color": "#aaaaaa"
+    },
+    {
+      "mask": "© >DIR<",
+      "color": "#259500"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "©",
+      "color": "#259500"
+    },
+    {
+      "pattern": ">DIR<",
+      "color": "#259500"
+    }
+  ]
+}

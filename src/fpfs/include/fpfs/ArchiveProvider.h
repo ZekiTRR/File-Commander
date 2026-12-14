@@ -156,7 +156,10 @@ struct CreateArchiveOptions
 {
     enum class Format { Zip, Tar, TarGz, SevenZip };
     Format format = Format::Zip;
-    int compressionLevel = -1; // -1 = default, 0 = store, 1..9 (zip/tar.gz); clamped per format
+    // -1 = default (ZIP: the configured "archives/zipCompressionLevel", 0..9,
+    // default 6; other formats: the writer default), 0 = store, 1..9
+    // (zip/tar.gz); clamped per format.
+    int compressionLevel = -1;
     QString password; // empty = no encryption (ZIP only for now)
     bool recursive = true;
     // Multi-volume split size in bytes for 7Z (0 = single volume). When > 0
@@ -223,7 +226,12 @@ public:
     // creation goes through its "add" command instead (options.format and
     // options.recursive then have no effect) and fails as read-only when the
     // definition has no "add" command. When the suffix is not built-in and
-    // matches no definition, an explicit error is returned.
+    // matches no definition, an explicit error is returned. ZIP creation at
+    // the default compression level (-1) uses "archives/zipCompressionLevel"
+    // (0..9, default 6); when "archives/verifyAfterCreate" is enabled, a
+    // successfully created archive is reopened and verified before this
+    // returns (a verification failure is reported as an error, the archive
+    // file itself is kept).
     static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                       const CreateArchiveOptions& options = {});
 

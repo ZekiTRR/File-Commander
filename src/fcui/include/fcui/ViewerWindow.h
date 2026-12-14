@@ -158,6 +158,10 @@ private:
     // the file. Returns an error string on failure.
     [[nodiscard]] std::optional<QString> saveTextBuffer();
     void refreshSaveState();
+    // Total Commander [Lister] ports for the Text page: Wrap and the
+    // Left/Right/Top/BottomMargin block (one shared pixel value).
+    void applyTextWordWrap(bool wrap);
+    void applyTextMargins(int pixels);
     // Image editing: kind 0=rotate CW, 1=rotate CCW, 2=flip horizontal,
     // 3=flip vertical. saveImageBuffer returns an error string on failure.
     void transformImage(int kind);
@@ -230,6 +234,9 @@ private:
     bool m_imageModified = false;
     QAction* m_saveImageAction = nullptr;
     QList<QAction*> m_imageTransformActions;
+    // Document margin the text view had before any viewer/marginsPx
+    // override (restored when the setting is unset or 0).
+    qreal m_defaultTextMargin = 0.0;
 };
 
 } // namespace fc

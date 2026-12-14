@@ -4,6 +4,9 @@
 #include "fcui/ActionIcons.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/IconPickerDialog.h"
+#include "fcui/TcColorScheme.h"
+#include "fcui/TcSettingsImport.h"
+#include "fcui/TcUsercmdImport.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ToolbarEditorDialog.h"
 #include "fcui/ToolbarTcBar.h"
@@ -13,6 +16,7 @@
 #include "fcwin/MasterPasswordStore.h"
 #include "fcwin/PluginSdk.h"
 
+#include <QAbstractButton>
 #include <QCheckBox>
 #include <QColor>
 #include <QColorDialog>
@@ -41,9 +45,12 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSet>
 #include <QSpinBox>
-#include <QTabWidget>
+#include <QSplitter>
+#include <QStackedWidget>
 #include <QTableWidget>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -243,6 +250,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_themeCombo->addItem(tr("System"), QStringLiteral("system"));
     m_themeCombo->addItem(tr("Light"), QStringLiteral("light"));
     m_themeCombo->addItem(tr("Dark"), QStringLiteral("dark"));
+    m_themeCombo->addItem(tr("Custom (TC color scheme)"), QStringLiteral("custom"));
 
     m_fontCombo = new QFontComboBox(this);
     m_fontSizeSpin = new QSpinBox(this);
@@ -306,6 +314,25 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     appearanceForm->addRow(tr("Accent color:"), accentRow);
 
+    // Total Commander color schemes as themes: every combo item carries
+    // its palette JSON; applying selects the "custom" theme.
+    m_tcSchemeCombo = new QComboBox(this);
+    for (const QString& name : TcColorScheme::builtinSchemeNames())
+    {
+        const QJsonObject palette = TcColorScheme::builtinScheme(name);
+        m_tcSchemeCombo->addItem(
+            name, QString::fromUtf8(QJsonDocument(palette).toJson(QJsonDocument::Compact)));
+    }
+    auto* applySchemeButton = new QPushButton(tr("Apply as Theme"), this);
+    auto* loadSchemeButton = new QPushButton(tr("Load Scheme File..."), this);
+    auto* schemeRow = new QHBoxLayout();
+    schemeRow->addWidget(m_tcSchemeCombo, 1);
+    schemeRow->addWidget(applySchemeButton);
+    schemeRow->addWidget(loadSchemeButton);
+    connect(applySchemeButton, &QPushButton::clicked, this, &SettingsDialog::applyTcColorScheme);
+    connect(loadSchemeButton, &QPushButton::clicked, this, &SettingsDialog::loadTcColorSchemeFile);
+    appearanceForm->addRow(tr("TC color scheme:"), schemeRow);
+
     m_showHiddenCheck = new QCheckBox(tr("Show hidden and system files"), this);
     m_confirmDeleteCheck = new QCheckBox(tr("Confirm permanent deletion"), this);
     m_indexFilesCheck = new QCheckBox(tr("Index files for fast search"), this);
@@ -318,6 +345,16 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_smartWorkspaceCheck->setToolTip(tr("Takes effect on the next start"));
     m_thumbnailsCheck = new QCheckBox(tr("Generate thumbnails"), this);
     m_showCommandLineCheck = new QCheckBox(tr("Show panel command line"), this);
+    // Ported from Total Commander's Wincmd.ini ([Configuration]
+    // ShowCentury/DirBrackets and the SpaceMovesDown behavior).
+    m_showCenturyCheck = new QCheckBox(tr("Show century in dates (four-digit year)"), this);
+    m_dirBracketsCheck = new QCheckBox(tr("Show directory names in brackets"), this);
+    m_spaceMovesDownCheck = new QCheckBox(tr("Space moves the cursor down after marking"), this);
+    m_historyLenSpin = new QSpinBox(this);
+    m_historyLenSpin->setRange(5, 500);
+    m_historyLenSpin->setToolTip(tr("How many recently visited folders are kept in the history"));
+    m_statusBarCheck = new QCheckBox(tr("Show status bar"), this);
+    m_tabHeaderCheck = new QCheckBox(tr("Show tab header"), this);
     m_verifySftpHostKeysCheck = new QCheckBox(tr("Verify SFTP host keys (trust on first use)"), this);
     m_verifySftpHostKeysCheck->setToolTip(
         tr("Keys are stored in %1 (under the executable folder); a changed key blocks the connection. "
@@ -374,6 +411,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(m_indexFilesCheck);
     panelsForm->addRow(m_countFolderSizesCheck);
     panelsForm->addRow(m_exactFileSizesCheck);
+    panelsForm->addRow(m_showCenturyCheck);
+    panelsForm->addRow(m_dirBracketsCheck);
+    panelsForm->addRow(m_spaceMovesDownCheck);
+    panelsForm->addRow(tr("History length:"), m_historyLenSpin);
+    panelsForm->addRow(m_statusBarCheck);
+    panelsForm->addRow(m_tabHeaderCheck);
     panelsForm->addRow(m_showNavButtonsCheck);
     panelsForm->addRow(m_showRefreshButtonCheck);
     panelsForm->addRow(m_showTreeButtonCheck);
@@ -409,6 +452,15 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_slideshowIntervalSpin->setRange(1, 3600);
     m_slideshowIntervalSpin->setSuffix(tr(" s"));
     m_slideshowIntervalSpin->setToolTip(tr("Seconds between images in the viewer slideshow"));
+    // Ported from the Total Commander Lister ([Lister] Wrap, ShrinkBitmap,
+    // CenterBitmap and the margins).
+    m_viewerWordWrapCheck = new QCheckBox(tr("Wrap long lines in the text viewer"), this);
+    m_viewerShrinkCheck = new QCheckBox(tr("Shrink large images to fit the viewer"), this);
+    m_viewerCenterCheck = new QCheckBox(tr("Center images in the viewer"), this);
+    m_viewerMarginSpin = new QSpinBox(this);
+    m_viewerMarginSpin->setRange(0, 200);
+    m_viewerMarginSpin->setSuffix(tr(" px"));
+    m_viewerMarginSpin->setToolTip(tr("Content margin around text and images (0 = no margin)"));
     auto* browsePreviewButton = new QPushButton(tr("Browse..."), this);
     auto* detectPreviewButton = new QPushButton(tr("Detect"), this);
     auto* previewRow = new QHBoxLayout();
@@ -452,6 +504,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_copyAclCheck = new QCheckBox(tr("Copy ACLs (owner/group/permissions) with streamed copies"), this);
     m_copyAclCheck->setToolTip(
         tr("Apply the source file's security descriptor to the copied file instead of inheriting the target folder's"));
+    // Total Commander's [Configuration] UseTrash.
+    m_useRecycleBinCheck = new QCheckBox(tr("Move deleted files to the Recycle Bin"), this);
+    m_useRecycleBinCheck->setToolTip(tr("When off, Delete removes files permanently (with confirmation)"));
 
     auto* operationsPage = new QWidget(this);
     auto* operationsForm = new QFormLayout(operationsPage);
@@ -463,6 +518,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     operationsForm->addRow(tr("Copy speed limit:"), m_speedLimitSpin);
     operationsForm->addRow(m_resumeCopiesCheck);
     operationsForm->addRow(m_copyAclCheck);
+    operationsForm->addRow(m_useRecycleBinCheck);
 
     m_unrarPathEdit = new QLineEdit(this);
     m_unrarPathEdit->setPlaceholderText(tr("Auto-detected when empty (UnRAR.exe)"));
@@ -492,6 +548,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     previewForm->addRow(tr("Used to open RAR archives when the built-in reader cannot."), new QWidget(this));
     previewForm->addRow(tr("Image viewer cache:"), m_viewerCacheSpin);
     previewForm->addRow(tr("Slideshow interval:"), m_slideshowIntervalSpin);
+    previewForm->addRow(m_viewerWordWrapCheck);
+    previewForm->addRow(m_viewerShrinkCheck);
+    previewForm->addRow(m_viewerCenterCheck);
+    previewForm->addRow(tr("Content margin:"), m_viewerMarginSpin);
 
     connect(browsePreviewButton, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, tr("Select Previewer"), QString(),
@@ -1517,19 +1577,255 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_removePluginButton->setAccessibleName(tr("Remove plugin"));
     m_togglePluginButton->setAccessibleName(tr("Enable or disable plugin"));
 
-    auto* tabs = new QTabWidget(this);
-    tabs->setAccessibleName(tr("Settings pages"));
-    tabs->addTab(appearancePage, tr("Appearance"));
-    tabs->addTab(panelsPage, tr("Panels"));
-    tabs->addTab(placesPage, tr("Places"));
-    tabs->addTab(toolbarsPage, tr("Toolbars && Icons"));
-    tabs->addTab(contextMenuPage, tr("Context Menu"));
-    tabs->addTab(searchPage, tr("Search"));
-    tabs->addTab(previewPage, tr("Preview"));
-    tabs->addTab(operationsPage, tr("Operations"));
-    tabs->addTab(hotkeysPage, tr("Hotkeys"));
-    tabs->addTab(pluginsPage, tr("Plugins"));
-    tabs->addTab(configPage, tr("Config"));
+    // Total Commander import page: compatible Wincmd.ini settings (with a
+    // backup of the active profile) and Usercmd.ini user commands as
+    // toolbar buttons; color schemes live on the Appearance page.
+    m_tcIniPathEdit = new QLineEdit(this);
+    m_tcIniPathEdit->setPlaceholderText(tr("Path to Wincmd.ini"));
+    m_tcUsercmdPathEdit = new QLineEdit(this);
+    m_tcUsercmdPathEdit->setPlaceholderText(tr("Path to Usercmd.ini"));
+    if (QFileInfo::exists(QStringLiteral("E:/TCPU/Wincmd.ini")))
+    {
+        m_tcIniPathEdit->setText(QDir::toNativeSeparators(QStringLiteral("E:/TCPU/Wincmd.ini")));
+    }
+    if (QFileInfo::exists(QStringLiteral("E:/TCPU/Usercmd.ini")))
+    {
+        m_tcUsercmdPathEdit->setText(QDir::toNativeSeparators(QStringLiteral("E:/TCPU/Usercmd.ini")));
+    }
+    auto* browseTcIniButton = new QPushButton(tr("Browse..."), this);
+    auto* scanTcButton = new QPushButton(tr("Scan"), this);
+    auto* tcIniRow = new QHBoxLayout();
+    tcIniRow->addWidget(m_tcIniPathEdit, 1);
+    tcIniRow->addWidget(browseTcIniButton);
+    tcIniRow->addWidget(scanTcButton);
+    connect(browseTcIniButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Select Wincmd.ini"), QFileInfo(m_tcIniPathEdit->text()).absolutePath(),
+            tr("INI files (*.ini);;All files (*.*)"));
+        if (!path.isEmpty())
+        {
+            m_tcIniPathEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+    connect(scanTcButton, &QPushButton::clicked, this, &SettingsDialog::scanTcSettings);
+
+    m_tcChangesTree = new QTreeWidget(this);
+    m_tcChangesTree->setColumnCount(4);
+    m_tcChangesTree->setHeaderLabels(
+        {tr("Import"), tr("Total Commander"), tr("File Commander"), tr("New value")});
+    m_tcChangesTree->setRootIsDecorated(false);
+    m_tcChangesTree->setAlternatingRowColors(true);
+    m_tcChangesTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_tcChangesTree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_tcChangesTree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    m_tcChangesTree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_tcScanSummary =
+        new QLabel(tr("Scan a Total Commander installation to see which settings can be imported."), this);
+    m_tcScanSummary->setWordWrap(true);
+    auto* selectAllTcButton = new QPushButton(tr("Select All"), this);
+    auto* selectNoneTcButton = new QPushButton(tr("Select None"), this);
+    auto* applyTcButton = new QPushButton(tr("Apply Selected..."), this);
+    connect(selectAllTcButton, &QPushButton::clicked, this, [this] {
+        for (int row = 0; row < m_tcChangesTree->topLevelItemCount(); ++row)
+        {
+            m_tcChangesTree->topLevelItem(row)->setCheckState(0, Qt::Checked);
+        }
+    });
+    connect(selectNoneTcButton, &QPushButton::clicked, this, [this] {
+        for (int row = 0; row < m_tcChangesTree->topLevelItemCount(); ++row)
+        {
+            m_tcChangesTree->topLevelItem(row)->setCheckState(0, Qt::Unchecked);
+        }
+    });
+    connect(applyTcButton, &QPushButton::clicked, this, &SettingsDialog::applyTcSettings);
+
+    auto* browseUsercmdButton = new QPushButton(tr("Browse..."), this);
+    auto* importUsercmdButton = new QPushButton(tr("Import to Toolbars"), this);
+    connect(browseUsercmdButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Select Usercmd.ini"), QFileInfo(m_tcUsercmdPathEdit->text()).absolutePath(),
+            tr("INI files (*.ini);;All files (*.*)"));
+        if (!path.isEmpty())
+        {
+            m_tcUsercmdPathEdit->setText(QDir::toNativeSeparators(path));
+        }
+    });
+    connect(importUsercmdButton, &QPushButton::clicked, this, &SettingsDialog::importTcUsercmd);
+    auto* usercmdRow = new QHBoxLayout();
+    usercmdRow->addWidget(m_tcUsercmdPathEdit, 1);
+    usercmdRow->addWidget(browseUsercmdButton);
+    usercmdRow->addWidget(importUsercmdButton);
+
+    auto* importPage = new QWidget(this);
+    auto* importLayout = new QVBoxLayout(importPage);
+    importLayout->addWidget(
+        new QLabel(tr("Settings from Wincmd.ini (the active profile is backed up before applying):"), this));
+    importLayout->addLayout(tcIniRow);
+    importLayout->addWidget(m_tcScanSummary);
+    importLayout->addWidget(m_tcChangesTree, 1);
+    auto* tcChangesButtons = new QHBoxLayout();
+    tcChangesButtons->addWidget(selectAllTcButton);
+    tcChangesButtons->addWidget(selectNoneTcButton);
+    tcChangesButtons->addStretch(1);
+    tcChangesButtons->addWidget(applyTcButton);
+    importLayout->addLayout(tcChangesButtons);
+    importLayout->addWidget(new QLabel(tr("User commands (Usercmd.ini) become toolbar buttons:"), this));
+    importLayout->addLayout(usercmdRow);
+    auto* tcImportHint = new QLabel(
+        tr("Imported values are written to the active profile. Some settings apply after restarting FileCommander."),
+        this);
+    tcImportHint->setWordWrap(true);
+    importLayout->addWidget(tcImportHint);
+
+    // Vertical page navigation instead of horizontal tabs: a grouped tree
+    // on the left, the current page on the right. The search box filters
+    // pages by their title and by the captions of their controls, and
+    // focuses the first matching control of the opened page.
+    m_pagesTree = new QTreeWidget(this);
+    m_pagesTree->setHeaderHidden(true);
+    m_pagesTree->setUniformRowHeights(true);
+    m_pagesTree->setAccessibleName(tr("Settings pages"));
+    m_pagesSearch = new QLineEdit(this);
+    m_pagesSearch->setPlaceholderText(tr("Search settings..."));
+    m_pagesSearch->setClearButtonEnabled(true);
+    m_pagesSearch->setAccessibleName(tr("Search settings"));
+    m_pagesStack = new QStackedWidget(this);
+
+    const struct PageDef
+    {
+        const char* group;
+        QWidget* page;
+        const char* title;
+    } pageDefs[] = {
+        {"View", appearancePage, "Appearance"},
+        {"Panels", panelsPage, "Panels"},
+        {"Panels", placesPage, "Places"},
+        {"Files", operationsPage, "Operations"},
+        {"Tools", searchPage, "Search"},
+        {"Tools", previewPage, "Preview"},
+        {"Interface", toolbarsPage, "Toolbars && Icons"},
+        {"Interface", contextMenuPage, "Context Menu"},
+        {"Tools", importPage, "Total Commander"},
+        {"System", hotkeysPage, "Hotkeys"},
+        {"System", pluginsPage, "Plugins"},
+        {"System", configPage, "Config"},
+    };
+    QHash<QString, QTreeWidgetItem*> groupItems;
+    for (const PageDef& def : pageDefs)
+    {
+        const QString group = tr(def.group);
+        QTreeWidgetItem* groupItem = groupItems.value(group);
+        if (groupItem == nullptr)
+        {
+            groupItem = new QTreeWidgetItem(m_pagesTree, {group});
+            groupItem->setFlags(groupItem->flags() & ~Qt::ItemIsSelectable);
+            QFont groupFont = groupItem->font(0);
+            groupFont.setBold(true);
+            groupItem->setFont(0, groupFont);
+            groupItems.insert(group, groupItem);
+        }
+        auto* item = new QTreeWidgetItem(groupItem, {tr(def.title)});
+        item->setData(0, Qt::UserRole, m_pagesStack->count());
+        // Searchable text: the page title plus every label, button and
+        // group-box caption on the page.
+        QStringList texts{tr(def.title)};
+        for (QWidget* child : def.page->findChildren<QWidget*>())
+        {
+            if (const auto* label = qobject_cast<QLabel*>(child))
+            {
+                texts.append(label->text());
+            }
+            else if (const auto* button = qobject_cast<QAbstractButton*>(child))
+            {
+                texts.append(button->text());
+            }
+            else if (const auto* box = qobject_cast<QGroupBox*>(child))
+            {
+                texts.append(box->title());
+            }
+        }
+        item->setData(0, Qt::UserRole + 1, texts.join(u' '));
+        m_pagesStack->addWidget(def.page);
+    }
+    m_pagesTree->expandAll();
+
+    connect(m_pagesTree, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem* current, QTreeWidgetItem*) {
+                if (current == nullptr)
+                {
+                    return;
+                }
+                const QVariant index = current->data(0, Qt::UserRole);
+                if (!index.isValid())
+                {
+                    return;
+                }
+                m_pagesStack->setCurrentIndex(index.toInt());
+                const QString needle = m_pagesSearch->text().trimmed();
+                if (needle.isEmpty())
+                {
+                    return;
+                }
+                // Focus the first control on the page whose caption matches.
+                const auto captions = [](QWidget* widget) {
+                    if (const auto* label = qobject_cast<QLabel*>(widget))
+                    {
+                        return label->text();
+                    }
+                    if (const auto* button = qobject_cast<QAbstractButton*>(widget))
+                    {
+                        return button->text();
+                    }
+                    if (const auto* box = qobject_cast<QGroupBox*>(widget))
+                    {
+                        return box->title();
+                    }
+                    return QString();
+                };
+                for (QWidget* child : m_pagesStack->currentWidget()->findChildren<QWidget*>())
+                {
+                    if (child->focusPolicy() != Qt::NoFocus
+                        && captions(child).contains(needle, Qt::CaseInsensitive))
+                    {
+                        child->setFocus();
+                        break;
+                    }
+                }
+            });
+    connect(m_pagesSearch, &QLineEdit::textChanged, this, [this](const QString& text) {
+        const QString needle = text.trimmed();
+        for (int groupRow = 0; groupRow < m_pagesTree->topLevelItemCount(); ++groupRow)
+        {
+            QTreeWidgetItem* groupItem = m_pagesTree->topLevelItem(groupRow);
+            int visibleChildren = 0;
+            for (int row = 0; row < groupItem->childCount(); ++row)
+            {
+                QTreeWidgetItem* item = groupItem->child(row);
+                const bool matches = needle.isEmpty()
+                    || item->data(0, Qt::UserRole + 1).toString().contains(needle, Qt::CaseInsensitive);
+                item->setHidden(!matches);
+                visibleChildren += matches ? 1 : 0;
+            }
+            groupItem->setHidden(visibleChildren == 0);
+        }
+        if (!needle.isEmpty())
+        {
+            m_pagesTree->expandAll();
+        }
+    });
+
+    auto* pagesNav = new QWidget(this);
+    auto* pagesNavLayout = new QVBoxLayout(pagesNav);
+    pagesNavLayout->setContentsMargins(0, 0, 0, 0);
+    pagesNavLayout->addWidget(m_pagesSearch);
+    pagesNavLayout->addWidget(m_pagesTree, 1);
+    auto* pagesSplitter = new QSplitter(Qt::Horizontal, this);
+    pagesSplitter->setChildrenCollapsible(false);
+    pagesSplitter->addWidget(pagesNav);
+    pagesSplitter->addWidget(m_pagesStack);
+    pagesSplitter->setStretchFactor(0, 0);
+    pagesSplitter->setStretchFactor(1, 1);
+    pagesSplitter->setSizes({220, 660});
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
@@ -1563,8 +1859,25 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
 
     auto* layout = new QVBoxLayout(this);
-    layout->addWidget(tabs);
+    layout->addWidget(pagesSplitter, 1);
     layout->addWidget(buttons);
+
+    // Restore the page that was open the last time the dialog was used.
+    const int lastPage = Settings::instance().value(QStringLiteral("settingsDialog/lastPage"), 0).toInt();
+    for (int groupRow = 0; groupRow < m_pagesTree->topLevelItemCount(); ++groupRow)
+    {
+        QTreeWidgetItem* groupItem = m_pagesTree->topLevelItem(groupRow);
+        for (int row = 0; row < groupItem->childCount(); ++row)
+        {
+            QTreeWidgetItem* item = groupItem->child(row);
+            if (item->data(0, Qt::UserRole).toInt() == lastPage)
+            {
+                m_pagesTree->setCurrentItem(item);
+                groupRow = m_pagesTree->topLevelItemCount();
+                break;
+            }
+        }
+    }
 
     // Live preview: widget changes write their Settings key immediately
     // and re-apply (guarded by m_previewEnabled during load()). Cancel
@@ -1595,6 +1908,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_indexFilesCheck, QLatin1String(settingsKey::behaviorIndexFiles));
     connectCheck(m_countFolderSizesCheck, QLatin1String(settingsKey::behaviorCountFolderSizes));
     connectCheck(m_exactFileSizesCheck, QLatin1String(settingsKey::behaviorExactFileSizes));
+    connectCheck(m_showCenturyCheck, QStringLiteral("panels/showCentury"));
+    connectCheck(m_dirBracketsCheck, QStringLiteral("panels/dirBrackets"));
+    connectCheck(m_spaceMovesDownCheck, QStringLiteral("panels/spaceMovesDown"));
+    connectSpin(m_historyLenSpin, QStringLiteral("panels/historyLen"));
+    connectCheck(m_statusBarCheck, QStringLiteral("layout/statusBar"));
+    connectCheck(m_tabHeaderCheck, QStringLiteral("layout/tabHeader"));
     connectCheck(m_showNavButtonsCheck, QLatin1String(settingsKey::behaviorShowNavButtons));
     connectCheck(m_showRefreshButtonCheck, QLatin1String(settingsKey::behaviorShowRefreshButton));
     connectCheck(m_showTreeButtonCheck, QLatin1String(settingsKey::behaviorShowTreeButton));
@@ -1628,6 +1947,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     connectSpin(m_viewerCacheSpin, QStringLiteral("viewer/cacheMb"));
     connectSpin(m_slideshowIntervalSpin, QStringLiteral("viewer/slideshowIntervalSec"));
+    connectCheck(m_viewerWordWrapCheck, QStringLiteral("viewer/wordWrap"));
+    connectCheck(m_viewerShrinkCheck, QStringLiteral("viewer/shrinkToFit"));
+    connectCheck(m_viewerCenterCheck, QStringLiteral("viewer/centerImage"));
+    connectSpin(m_viewerMarginSpin, QStringLiteral("viewer/marginsPx"));
     connectSpin(m_maxParallelSpin, QStringLiteral("operations/maxParallel"));
     connectSpin(m_retryCountSpin, QStringLiteral("operations/retryCount"));
     connectSpin(m_retryDelaySpin, QStringLiteral("operations/retryDelayMs"));
@@ -1639,6 +1962,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     connectCheck(m_resumeCopiesCheck, QStringLiteral("operations/resumeCopies"));
     connectCheck(m_copyAclCheck, QStringLiteral("operations/copyAcl"));
+    connectCheck(m_useRecycleBinCheck, QStringLiteral("operations/useRecycleBin"));
     connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
@@ -1664,6 +1988,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 void SettingsDialog::done(int result)
 {
     Settings::instance().setValue(QStringLiteral("settingsDialog/geometry"), saveGeometry());
+    if (m_pagesStack != nullptr)
+    {
+        Settings::instance().setValue(QStringLiteral("settingsDialog/lastPage"), m_pagesStack->currentIndex());
+    }
     QDialog::done(result);
 }
 
@@ -2015,12 +2343,16 @@ void SettingsDialog::load()
     const QStringList snapshotKeys = {
         QLatin1String(settingsKey::appearanceTheme), QLatin1String(settingsKey::appearanceFontFamily),
         QLatin1String(settingsKey::appearanceFontSize), QStringLiteral("appearance/accentColor"),
+        QStringLiteral("appearance/customPaletteV1"), QStringLiteral("view/fileColorsV1"),
         QStringLiteral("view/fontZoom"), QStringLiteral("view/synchronizeZoom"),
         QLatin1String(settingsKey::behaviorShowHidden),
         QLatin1String(settingsKey::behaviorConfirmPermanentDelete),
         QLatin1String(settingsKey::behaviorIndexFiles),
         QLatin1String(settingsKey::behaviorCountFolderSizes),
         QLatin1String(settingsKey::behaviorExactFileSizes),
+        QStringLiteral("panels/showCentury"), QStringLiteral("panels/dirBrackets"),
+        QStringLiteral("panels/spaceMovesDown"), QStringLiteral("panels/historyLen"),
+        QStringLiteral("layout/statusBar"), QStringLiteral("layout/tabHeader"),
         QLatin1String(settingsKey::behaviorShowNavButtons),
         QLatin1String(settingsKey::behaviorShowRefreshButton),
         QLatin1String(settingsKey::behaviorShowTreeButton),
@@ -2037,6 +2369,7 @@ void SettingsDialog::load()
         QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
         QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
         QStringLiteral("operations/resumeCopies"), QStringLiteral("operations/copyAcl"),
+        QStringLiteral("operations/useRecycleBin"),
         QStringLiteral("toolbars/driveBar"),
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
@@ -2047,7 +2380,9 @@ void SettingsDialog::load()
         QStringLiteral("places/mode"), QStringLiteral("places/customPlaces"),
         QStringLiteral("view/placesFontZoom"), QStringLiteral("view/highlightNewItems"),
         QStringLiteral("view/highlightNewMaxAgeHours"), QStringLiteral("viewer/cacheMb"),
-        QStringLiteral("viewer/slideshowIntervalSec"),
+        QStringLiteral("viewer/slideshowIntervalSec"), QStringLiteral("viewer/wordWrap"),
+        QStringLiteral("viewer/shrinkToFit"), QStringLiteral("viewer/centerImage"),
+        QStringLiteral("viewer/marginsPx"),
     };
     for (const QString& key : snapshotKeys)
     {
@@ -2071,6 +2406,17 @@ void SettingsDialog::load()
     const QString theme =
         settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("system")).toString();
     m_themeCombo->setCurrentIndex(std::max(0, m_themeCombo->findData(theme)));
+    {
+        const QString paletteJson = settings.value(QStringLiteral("appearance/customPaletteV1")).toString();
+        if (!paletteJson.isEmpty())
+        {
+            const int schemeIndex = m_tcSchemeCombo->findData(paletteJson);
+            if (schemeIndex >= 0)
+            {
+                m_tcSchemeCombo->setCurrentIndex(schemeIndex);
+            }
+        }
+    }
 
     const QFont currentFont = font();
     m_fontCombo->setCurrentFont(
@@ -2091,6 +2437,12 @@ void SettingsDialog::load()
         settings.value(QLatin1String(settingsKey::behaviorCountFolderSizes), false).toBool());
     m_exactFileSizesCheck->setChecked(
         settings.value(QLatin1String(settingsKey::behaviorExactFileSizes), true).toBool());
+    m_showCenturyCheck->setChecked(settings.value(QStringLiteral("panels/showCentury"), true).toBool());
+    m_dirBracketsCheck->setChecked(settings.value(QStringLiteral("panels/dirBrackets"), false).toBool());
+    m_spaceMovesDownCheck->setChecked(settings.value(QStringLiteral("panels/spaceMovesDown"), true).toBool());
+    m_historyLenSpin->setValue(std::clamp(settings.value(QStringLiteral("panels/historyLen"), 20).toInt(), 5, 500));
+    m_statusBarCheck->setChecked(settings.value(QStringLiteral("layout/statusBar"), true).toBool());
+    m_tabHeaderCheck->setChecked(settings.value(QStringLiteral("layout/tabHeader"), true).toBool());
     m_showNavButtonsCheck->setChecked(
         settings.value(QLatin1String(settingsKey::behaviorShowNavButtons), true).toBool());
     m_showRefreshButtonCheck->setChecked(
@@ -2140,6 +2492,11 @@ void SettingsDialog::load()
         std::clamp(settings.value(QStringLiteral("viewer/cacheMb"), 256).toInt(), 16, 2048));
     m_slideshowIntervalSpin->setValue(
         std::clamp(settings.value(QStringLiteral("viewer/slideshowIntervalSec"), 3).toInt(), 1, 3600));
+    m_viewerWordWrapCheck->setChecked(settings.value(QStringLiteral("viewer/wordWrap"), false).toBool());
+    m_viewerShrinkCheck->setChecked(settings.value(QStringLiteral("viewer/shrinkToFit"), true).toBool());
+    m_viewerCenterCheck->setChecked(settings.value(QStringLiteral("viewer/centerImage"), true).toBool());
+    m_viewerMarginSpin->setValue(
+        std::clamp(settings.value(QStringLiteral("viewer/marginsPx"), 0).toInt(), 0, 200));
     setComboBoxData(m_driveBarCombo,
                     settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
     setComboBoxData(m_hotPathsBarCombo,
@@ -2215,6 +2572,7 @@ void SettingsDialog::load()
     }
     m_resumeCopiesCheck->setChecked(settings.value(QStringLiteral("operations/resumeCopies"), true).toBool());
     m_copyAclCheck->setChecked(settings.value(QStringLiteral("operations/copyAcl"), false).toBool());
+    m_useRecycleBinCheck->setChecked(settings.value(QStringLiteral("operations/useRecycleBin"), true).toBool());
 
     for (ShortcutRow& row : m_shortcutRows) {
         if (row.edit == nullptr) {
@@ -3021,6 +3379,12 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::behaviorIndexFiles), m_indexFilesCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorCountFolderSizes), m_countFolderSizesCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorExactFileSizes), m_exactFileSizesCheck->isChecked());
+    settings.setValue(QStringLiteral("panels/showCentury"), m_showCenturyCheck->isChecked());
+    settings.setValue(QStringLiteral("panels/dirBrackets"), m_dirBracketsCheck->isChecked());
+    settings.setValue(QStringLiteral("panels/spaceMovesDown"), m_spaceMovesDownCheck->isChecked());
+    settings.setValue(QStringLiteral("panels/historyLen"), m_historyLenSpin->value());
+    settings.setValue(QStringLiteral("layout/statusBar"), m_statusBarCheck->isChecked());
+    settings.setValue(QStringLiteral("layout/tabHeader"), m_tabHeaderCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowNavButtons), m_showNavButtonsCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowRefreshButton), m_showRefreshButtonCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowTreeButton), m_showTreeButtonCheck->isChecked());
@@ -3058,6 +3422,10 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::editorCommand), m_editorCommandEdit->text().trimmed());
     settings.setValue(QStringLiteral("viewer/cacheMb"), m_viewerCacheSpin->value());
     settings.setValue(QStringLiteral("viewer/slideshowIntervalSec"), m_slideshowIntervalSpin->value());
+    settings.setValue(QStringLiteral("viewer/wordWrap"), m_viewerWordWrapCheck->isChecked());
+    settings.setValue(QStringLiteral("viewer/shrinkToFit"), m_viewerShrinkCheck->isChecked());
+    settings.setValue(QStringLiteral("viewer/centerImage"), m_viewerCenterCheck->isChecked());
+    settings.setValue(QStringLiteral("viewer/marginsPx"), m_viewerMarginSpin->value());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());
     settings.setValue(QStringLiteral("operations/retryCount"), m_retryCountSpin->value());
     settings.setValue(QStringLiteral("operations/retryDelayMs"), m_retryDelaySpin->value());
@@ -3068,6 +3436,7 @@ void SettingsDialog::save()
                       static_cast<qlonglong>(m_speedLimitSpin->value()) * 1024 * 1024);
     settings.setValue(QStringLiteral("operations/resumeCopies"), m_resumeCopiesCheck->isChecked());
     settings.setValue(QStringLiteral("operations/copyAcl"), m_copyAclCheck->isChecked());
+    settings.setValue(QStringLiteral("operations/useRecycleBin"), m_useRecycleBinCheck->isChecked());
 
     for (const ShortcutRow& row : m_shortcutRows) {
         if (row.edit != nullptr) {
@@ -3205,6 +3574,203 @@ void SettingsDialog::importConfig()
     QMessageBox::information(this, tr("Import Settings"),
                              tr("Settings imported. Restart FileCommander for the imported settings to take "
                                 "effect."));
+}
+
+void SettingsDialog::scanTcSettings()
+{
+    const QString path = m_tcIniPathEdit->text().trimmed();
+    if (path.isEmpty() || !QFileInfo::exists(path))
+    {
+        QMessageBox::warning(this, tr("Total Commander Import"),
+                             tr("The Wincmd.ini file was not found:\n%1").arg(path));
+        return;
+    }
+    const TcImportScanResult result = TcSettingsImport::scan(path);
+    m_tcChangesTree->clear();
+    for (const TcSettingChange& change : result.changes)
+    {
+        auto* item = new QTreeWidgetItem(
+            m_tcChangesTree, {QString(), change.tcSource, change.fcKey, change.newValue.toString()});
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        // Pre-tick only values that actually differ from the current ones.
+        item->setCheckState(0, change.newValue == change.currentValue ? Qt::Unchecked : Qt::Checked);
+        item->setData(0, Qt::UserRole, change.newValue);
+        item->setData(0, Qt::UserRole + 1, change.currentValue);
+        if (!change.note.isEmpty())
+        {
+            item->setToolTip(0, change.note);
+            item->setToolTip(2, change.note);
+        }
+    }
+    m_tcScanSummary->setText(
+        tr("%n compatible setting(s) found; %1 Total Commander key(s) have no File Commander equivalent.",
+           nullptr, result.changes.size())
+            .arg(result.unmapped.size()));
+    m_tcScanSummary->setToolTip(result.warnings.join(u'\n'));
+}
+
+void SettingsDialog::applyTcSettings()
+{
+    QList<TcSettingChange> selected;
+    for (int row = 0; row < m_tcChangesTree->topLevelItemCount(); ++row)
+    {
+        QTreeWidgetItem* item = m_tcChangesTree->topLevelItem(row);
+        if (item->checkState(0) != Qt::Checked)
+        {
+            continue;
+        }
+        TcSettingChange change;
+        change.tcSource = item->text(1);
+        change.fcKey = item->text(2);
+        change.newValue = item->data(0, Qt::UserRole);
+        change.currentValue = item->data(0, Qt::UserRole + 1);
+        selected.append(change);
+    }
+    if (selected.isEmpty())
+    {
+        QMessageBox::information(this, tr("Total Commander Import"),
+                                 tr("Nothing is selected. Scan first and tick the settings to import."));
+        return;
+    }
+    if (QMessageBox::question(
+            this, tr("Total Commander Import"),
+            tr("Apply %n setting(s)? The current profile is backed up first.", nullptr, selected.size()))
+        != QMessageBox::Yes)
+    {
+        return;
+    }
+    const QString backup = TcSettingsImport::backupActiveProfile();
+    if (backup.isEmpty())
+    {
+        QMessageBox::critical(this, tr("Total Commander Import"),
+                              tr("Could not back up the current settings file; nothing was imported."));
+        return;
+    }
+    const int applied = TcSettingsImport::apply(selected);
+    // The dialog widgets still hold the pre-import values: do not let OK
+    // write them back over the imported file (same contract as Import
+    // Settings above).
+    m_configImported = true;
+    QMessageBox::information(this, tr("Total Commander Import"),
+                             tr("Imported %1 setting(s).\nBackup of the previous settings:\n%2\n\nRestart "
+                                "FileCommander to apply everything.")
+                                 .arg(applied)
+                                 .arg(backup));
+    emit settingsApplied();
+}
+
+void SettingsDialog::importTcUsercmd()
+{
+    const QString path = m_tcUsercmdPathEdit->text().trimmed();
+    if (path.isEmpty() || !QFileInfo::exists(path))
+    {
+        QMessageBox::warning(this, tr("Import User Commands"),
+                             tr("The Usercmd.ini file was not found:\n%1").arg(path));
+        return;
+    }
+    const TcUsercmdImportResult result = importTcUsercmdFile(path);
+    if (result.toolbars.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Import User Commands"),
+                             tr("No toolbar could be created from:\n%1\n\n%2")
+                                 .arg(path, result.warnings.join(u'\n')));
+        return;
+    }
+    commitToolbarSettings();
+    const int firstImported = m_toolbars.size();
+    // Chunk long command lists into compact bottom bars so the main
+    // toolbar stays usable (the same split is used by --import-usercmd).
+    int chunkIndex = 1;
+    for (const ToolbarDef& imported : result.toolbars)
+    {
+        for (int start = 0; start < imported.buttons.size(); start += 30)
+        {
+            ToolbarDef chunk = imported;
+            chunk.buttons = imported.buttons.mid(start, 30);
+            chunk.name = uniqueSettingsToolbarName(QStringLiteral("%1 %2").arg(imported.name).arg(chunkIndex++));
+            chunk.position = QStringLiteral("bottom");
+            chunk.breakBefore = true;
+            m_toolbars.append(chunk);
+        }
+    }
+    m_currentSettingsToolbar = firstImported;
+    refreshSettingsToolbarList();
+    QString message = tr("Imported %1 command(s) and %2 action(s) into the toolbar.")
+                          .arg(result.importedCommands)
+                          .arg(result.importedActions);
+    if (result.skipped > 0)
+    {
+        message += u'\n' + tr("%n command(s) skipped.", nullptr, result.skipped);
+    }
+    QMessageBox::information(this, tr("Import User Commands"), message);
+}
+
+void SettingsDialog::applyTcColorScheme()
+{
+    const QString json = m_tcSchemeCombo->currentData().toString();
+    if (json.isEmpty())
+    {
+        QMessageBox::warning(this, tr("TC Color Scheme"), tr("Select a color scheme first."));
+        return;
+    }
+    m_themeCombo->setCurrentIndex(std::max(0, m_themeCombo->findData(QStringLiteral("custom"))));
+    previewSetValue(QStringLiteral("appearance/theme"), QStringLiteral("custom"));
+    previewSetValue(QStringLiteral("appearance/customPaletteV1"), json);
+
+    // TC color filters of the scheme become File Commander file colors
+    // (patterns that already exist keep the user's current color).
+    const QJsonArray schemeFilters = QJsonDocument::fromJson(json.toUtf8())
+                                         .object()
+                                         .value(QStringLiteral("fcFileColorsV1"))
+                                         .toArray();
+    if (schemeFilters.isEmpty())
+    {
+        return;
+    }
+    QJsonArray merged;
+    const QJsonDocument existingDoc = QJsonDocument::fromJson(
+        Settings::instance().value(QStringLiteral("view/fileColorsV1")).toString().toUtf8());
+    if (existingDoc.isArray())
+    {
+        merged = existingDoc.array();
+    }
+    QSet<QString> patterns;
+    for (const QJsonValue& value : merged)
+    {
+        patterns.insert(value.toObject().value(QStringLiteral("pattern")).toString());
+    }
+    for (const QJsonValue& value : schemeFilters)
+    {
+        const QString pattern = value.toObject().value(QStringLiteral("pattern")).toString();
+        if (!pattern.isEmpty() && !patterns.contains(pattern))
+        {
+            merged.append(value);
+        }
+    }
+    previewSetValue(QStringLiteral("view/fileColorsV1"),
+                    QString::fromUtf8(QJsonDocument(merged).toJson(QJsonDocument::Compact)));
+}
+
+void SettingsDialog::loadTcColorSchemeFile()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Load TC Color Scheme"), QString(), tr("INI files (*.ini);;All files (*.*)"));
+    if (path.isEmpty())
+    {
+        return;
+    }
+    QString error;
+    const QJsonObject palette = TcColorScheme::fromTcSchemeFile(path, &error);
+    if (palette.isEmpty())
+    {
+        QMessageBox::warning(this, tr("TC Color Scheme"),
+                             error.isEmpty() ? tr("Could not read a color scheme from this file.") : error);
+        return;
+    }
+    const QString name = palette.value(QStringLiteral("name")).toString(QFileInfo(path).completeBaseName());
+    m_tcSchemeCombo->addItem(name, QString::fromUtf8(QJsonDocument(palette).toJson(QJsonDocument::Compact)));
+    m_tcSchemeCombo->setCurrentIndex(m_tcSchemeCombo->count() - 1);
+    applyTcColorScheme();
 }
 
 }  // namespace fc

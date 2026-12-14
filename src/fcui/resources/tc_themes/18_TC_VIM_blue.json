@@ -1,0 +1,144 @@
+{
+  "window": "#1f1f89",
+  "windowText": "#00f900",
+  "base": "#000079",
+  "alternateBase": "#003166",
+  "text": "#00f900",
+  "button": "#1b3979",
+  "buttonText": "#00f900",
+  "brightText": "#e53935",
+  "highlight": "#0078d7",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#000079",
+  "tooltipText": "#00f900",
+  "link": "#5aa0ff",
+  "placeholderText": "#008936",
+  "disabledText": "#008936",
+  "disabledWindowText": "#0e973e",
+  "disabledButtonText": "#0ca336",
+  "disabledHighlight": "#0036a3",
+  "disabledHighlightedText": "#809ad1",
+  "markColor": "#e53935",
+  "treeLineColor": "#00574f",
+  "name": "18 TC_VIM_blue",
+  "colorFilters": [
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#ff00ff"
+    },
+    {
+      "mask": ">Пометить цветом выделенные объекты",
+      "color": "#f04de8"
+    },
+    {
+      "mask": ">Пустая папка",
+      "color": "#3fbdc0"
+    },
+    {
+      "mask": ">Не старше 1 часа",
+      "color": "#fef3fb"
+    },
+    {
+      "mask": ">Не старше 3 часов",
+      "color": "#febcfb"
+    },
+    {
+      "mask": ">DiskImages",
+      "color": "#4d8cb7"
+    },
+    {
+      "mask": ">Video",
+      "color": "#f951f4"
+    },
+    {
+      "mask": "*.ini",
+      "color": "#b18ff8"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#bc5c7e"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#fdc502"
+    },
+    {
+      "mask": ">Pictures",
+      "color": "#4f4fff"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#00e1e1"
+    },
+    {
+      "mask": "~*.*;*.~~~;$*.*;*.$??;*.bak;*.log;*.old;*.org;*.pk;*.swp;*.tmp;*.temp;*.wbk",
+      "color": "#646464"
+    },
+    {
+      "mask": "*.torrent",
+      "color": "#00a400"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "*.ini",
+      "color": "#b18ff8"
+    },
+    {
+      "pattern": "~*.*",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.~~~",
+      "color": "#646464"
+    },
+    {
+      "pattern": "$*.*",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.$??",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.bak",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.log",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.old",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.org",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.pk",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.swp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.tmp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.temp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.wbk",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.torrent",
+      "color": "#00a400"
+    }
+  ]
+}

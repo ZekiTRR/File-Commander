@@ -5,4 +5,37 @@
         <file>resources/file_commander.png</file>
         <file>resources/tc_icon_map.json</file>
     </qresource>
+    <qresource prefix="/tc_themes">
+        <file alias="00_Clean.json">resources/tc_themes/00_Clean.json</file>
+        <file alias="01_PowerUser.json">resources/tc_themes/01_PowerUser.json</file>
+        <file alias="02_LostZombie.json">resources/tc_themes/02_LostZombie.json</file>
+        <file alias="03_PowerUser_Sadvinik.json">resources/tc_themes/03_PowerUser_Sadvinik.json</file>
+        <file alias="04_BG_Dark_Grey.json">resources/tc_themes/04_BG_Dark_Grey.json</file>
+        <file alias="05_BG_Grey.json">resources/tc_themes/05_BG_Grey.json</file>
+        <file alias="06_BG_Light.json">resources/tc_themes/06_BG_Light.json</file>
+        <file alias="07_DreamLair.json">resources/tc_themes/07_DreamLair.json</file>
+        <file alias="08_Grey.json">resources/tc_themes/08_Grey.json</file>
+        <file alias="09_IMPOMEZIA.json">resources/tc_themes/09_IMPOMEZIA.json</file>
+        <file alias="10_PodarokEdition.json">resources/tc_themes/10_PodarokEdition.json</file>
+        <file alias="11_UltimaPrime.json">resources/tc_themes/11_UltimaPrime.json</file>
+        <file alias="12_m_2_basic.json">resources/tc_themes/12_m_2_basic.json</file>
+        <file alias="13_m_2_ext.json">resources/tc_themes/13_m_2_ext.json</file>
+        <file alias="14_freemen.json">resources/tc_themes/14_freemen.json</file>
+        <file alias="15_TC_Image.json">resources/tc_themes/15_TC_Image.json</file>
+        <file alias="16_TC_VIM_Antique_White.json">resources/tc_themes/16_TC_VIM_Antique_White.json</file>
+        <file alias="17_TC_VIM_black.json">resources/tc_themes/17_TC_VIM_black.json</file>
+        <file alias="18_TC_VIM_blue.json">resources/tc_themes/18_TC_VIM_blue.json</file>
+        <file alias="19_TC_VIM_light_blue.json">resources/tc_themes/19_TC_VIM_light_blue.json</file>
+        <file alias="20_TC_VIM_white.json">resources/tc_themes/20_TC_VIM_white.json</file>
+        <file alias="21_iNorbert.json">resources/tc_themes/21_iNorbert.json</file>
+        <file alias="22_danik_sent-gray1.json">resources/tc_themes/22_danik_sent-gray1.json</file>
+        <file alias="23_danik_sent-light1.json">resources/tc_themes/23_danik_sent-light1.json</file>
+        <file alias="24_Hot-Shot.json">resources/tc_themes/24_Hot-Shot.json</file>
+        <file alias="25_IT_edition.json">resources/tc_themes/25_IT_edition.json</file>
+        <file alias="26_SsSneikeSsS_FAR.json">resources/tc_themes/26_SsSneikeSsS_FAR.json</file>
+        <file alias="27_total_xp.json">resources/tc_themes/27_total_xp.json</file>
+        <file alias="28_zaforas.json">resources/tc_themes/28_zaforas.json</file>
+        <file alias="29_aborigen.json">resources/tc_themes/29_aborigen.json</file>
+        <file alias="30_Titan_BMW.json">resources/tc_themes/30_Titan_BMW.json</file>
+    </qresource>
 </RCC>

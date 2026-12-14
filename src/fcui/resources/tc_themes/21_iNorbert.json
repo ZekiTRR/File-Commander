@@ -1,0 +1,210 @@
+{
+  "window": "#1f464f",
+  "windowText": "#ffffff",
+  "base": "#002d37",
+  "alternateBase": "#002832",
+  "text": "#ffffff",
+  "button": "#3a5c64",
+  "buttonText": "#ffffff",
+  "brightText": "#c0c0c0",
+  "highlight": "#c0c0c0",
+  "highlightedText": "#000000",
+  "tooltipBase": "#002d37",
+  "tooltipText": "#ffffff",
+  "link": "#c0c0c0",
+  "placeholderText": "#8ca0a5",
+  "disabledText": "#8ca0a5",
+  "disabledWindowText": "#9aacb0",
+  "disabledButtonText": "#a6b6b9",
+  "disabledHighlight": "#566f75",
+  "disabledHighlightedText": "#2b383a",
+  "markColor": "#c0c0c0",
+  "treeLineColor": "#59767d",
+  "name": "21 iNorbert",
+  "colorFilters": [
+    {
+      "mask": ">!*",
+      "color": "#ff4646"
+    },
+    {
+      "mask": ">Encode",
+      "color": "#ffff3c"
+    },
+    {
+      "mask": ">Folders",
+      "color": "#fadca0"
+    },
+    {
+      "mask": ">music1",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">music2",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">music_tracker",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">music_playlist",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">music_lossless",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">document",
+      "color": "#8080c0"
+    },
+    {
+      "mask": ">word",
+      "color": "#89a5ff"
+    },
+    {
+      "mask": ">excel",
+      "color": "#739b5f"
+    },
+    {
+      "mask": ">image",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": ">icon",
+      "color": "#cfcfcf"
+    },
+    {
+      "mask": ">html",
+      "color": "#ff8040"
+    },
+    {
+      "mask": ">video_container",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_subtitle",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_flic",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_DVD",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_quicktime",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_win_media_player",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_blink_and_smacker",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_realscript",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_realmedia",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_mpeg",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_mpeg4",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">video_other",
+      "color": "#00befa"
+    },
+    {
+      "mask": ">tex",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">text",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">ini",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">Fortran & Cobol",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">java",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">installation",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">Basic",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">xml",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">OtherText",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">WebLang",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">Pascal & Delphi",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">Cpp & Asm",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">NFO/Diz",
+      "color": "#00b42d"
+    },
+    {
+      "mask": ">eXe",
+      "color": "#ff8080"
+    },
+    {
+      "mask": ">dll",
+      "color": "#408080"
+    },
+    {
+      "mask": ">tmp",
+      "color": "#838383"
+    },
+    {
+      "mask": ">ISO",
+      "color": "#80ffff"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">Archives2",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}

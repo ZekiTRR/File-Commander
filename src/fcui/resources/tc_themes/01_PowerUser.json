@@ -1,0 +1,178 @@
+{
+  "window": "#1f1f1f",
+  "windowText": "#00d200",
+  "base": "#000000",
+  "alternateBase": "#080808",
+  "text": "#00d200",
+  "button": "#1b341b",
+  "buttonText": "#00d200",
+  "brightText": "#ff0000",
+  "highlight": "#ff0000",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#000000",
+  "tooltipText": "#00d200",
+  "link": "#ff0000",
+  "placeholderText": "#007400",
+  "disabledText": "#007400",
+  "disabledWindowText": "#0e810e",
+  "disabledButtonText": "#0c8b0c",
+  "disabledHighlight": "#730000",
+  "disabledHighlightedText": "#b98080",
+  "markColor": "#ff0000",
+  "treeLineColor": "#18e403",
+  "name": "01 Total Commander PowerUser",
+  "colorFilters": [
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Время} Изменён за последний 1 час",
+      "color": "#ff9a95"
+    },
+    {
+      "mask": ">{Время} Изменён за последний 1 день",
+      "color": "#ffd2d2"
+    },
+    {
+      "mask": ">{Аудио} Lossy",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Lossless",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Звуковые файлы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Нотные форматы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Аудио} Трекерные форматы",
+      "color": "#178bff"
+    },
+    {
+      "mask": ">{Исполняемые} Скрипты",
+      "color": "#ff8000"
+    },
+    {
+      "mask": ">{Исполняемые} Исполняемые",
+      "color": "#ff8000"
+    },
+    {
+      "mask": ">{Изображения} Bitmaps",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Изображения} Векторная графика",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Изображения} Редкие форматы",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Изображения} Иконки",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Изображения} Курсоры",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Изображения} Популярные форматы",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": ">{Текст} Описания",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Текст} Отчёты",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Текст} Текст",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Конфигурационные файлы} Конфигурационные файлы",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Текст} Субтитры",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Текст} Прочее",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Текст} Плейлисты",
+      "color": "#ffffff"
+    },
+    {
+      "mask": ">{Видео} Сжатое видео",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">{Видео} HD-видео",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">{Видео} HDRip-видео",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">{Видео} DVD",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">{MS Office} Excel",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": ">{MS Office} Other",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": ">{MS Office} Power Point",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": ">{MS Office} Word",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": ">{Документ} OpenOffice",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": ">{Архивы} RAR",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">{Архивы} ZIP",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">{Архивы} Инсталляционные архивы",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">{Архивы} Популярные форматы",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">{Архивы} Редкие форматы",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">{Бинарные} Образы CDDVD",
+      "color": "#ffff00"
+    }
+  ]
+}

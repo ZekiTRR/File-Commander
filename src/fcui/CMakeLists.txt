@@ -24,6 +24,9 @@ add_library(fcui STATIC
     include/fcui/ToolbarTcBar.h
     include/fcui/ToolbarDcBar.h
     include/fcui/ToolbarHost.h
+    include/fcui/TcColorScheme.h
+    include/fcui/TcSettingsImport.h
+    include/fcui/TcUsercmdImport.h
     include/fcui/TreeExportDialog.h
     include/fcui/ExternalPreviewer.h
     include/fcui/CompareDialog.h
@@ -91,6 +94,9 @@ add_library(fcui STATIC
     src/ToolbarTcBar.cpp
     src/ToolbarDcBar.cpp
     src/ToolbarHost.cpp
+    src/TcColorScheme.cpp
+    src/TcSettingsImport.cpp
+    src/TcUsercmdImport.cpp
     src/TreeExportDialog.cpp
     src/ExternalPreviewer.cpp
     src/CompareDialog.cpp

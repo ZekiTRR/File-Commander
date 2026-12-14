@@ -539,6 +539,33 @@ void FileTableModel::setExactFileSizes(bool exact)
     }
 }
 
+void FileTableModel::setShowCentury(bool show)
+{
+    if (show == m_showCentury)
+    {
+        return;
+    }
+    m_showCentury = show;
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, ModifiedColumn),
+                         index(static_cast<int>(m_displayRows.size()) - 1, ModifiedColumn));
+    }
+}
+
+void FileTableModel::setDirBrackets(bool brackets)
+{
+    if (brackets == m_dirBrackets)
+    {
+        return;
+    }
+    m_dirBrackets = brackets;
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, NameColumn), index(static_cast<int>(m_displayRows.size()) - 1, NameColumn));
+    }
+}
+
 void FileTableModel::setFilter(const QString& filter)
 {
     if (m_filter == filter)
@@ -1221,6 +1248,10 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             // Zero-copy for untagged rows: wraps the arena pointer without
             // allocating. Tagged rows append their tag names in brackets.
             QString nameText = QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
+            if (m_dirBrackets && entry.isDirectory())
+            {
+                nameText = u'[' + nameText + u']';
+            }
             const QStringList tags = FileTags::tagsForPath(joinPath(m_directory, nameText));
             if (!tags.isEmpty())
             {
@@ -1259,7 +1290,8 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         case TypeColumn:
             return typeText(entry, name);
         case ModifiedColumn:
-            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+            return fileTimeToDateTime(entry.times.modified)
+                .toString(m_showCentury ? QStringLiteral("dd.MM.yyyy HH:mm") : QStringLiteral("dd.MM.yy HH:mm"));
         case AttributesColumn:
             return attributesText(entry.attributes);
         case OwnerColumn:

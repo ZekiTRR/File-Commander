@@ -1,0 +1,252 @@
+{
+  "window": "#f5f5f5",
+  "windowText": "#0c0c0c",
+  "base": "#ffffff",
+  "alternateBase": "#ececff",
+  "text": "#0c0c0c",
+  "button": "#d9d9d9",
+  "buttonText": "#0c0c0c",
+  "brightText": "#6b00d7",
+  "highlight": "#000080",
+  "highlightedText": "#ffff28",
+  "tooltipBase": "#ffffff",
+  "tooltipText": "#0c0c0c",
+  "link": "#000080",
+  "placeholderText": "#797979",
+  "disabledText": "#797979",
+  "disabledWindowText": "#757575",
+  "disabledButtonText": "#686868",
+  "disabledHighlight": "#8c8cc6",
+  "disabledHighlightedText": "#c6c677",
+  "markColor": "#6b00d7",
+  "treeLineColor": "#aaaaaa",
+  "name": "15 Total Commander Image",
+  "colorFilters": [
+    {
+      "mask": ">{autorun (не удаляйте эту строку!)}",
+      "color": "#000000"
+    },
+    {
+      "mask": ">{Комментарии}_Комментарии_####",
+      "color": "#c2c2c2"
+    },
+    {
+      "mask": ">{Время}_Папки_с_изменениями_менее_180_минут",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Время}_Файлы_с_изменениями_менее_180_минут",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Время}_Папки_с_изменениями_менее_48_часов",
+      "color": "#ff00ff"
+    },
+    {
+      "mask": ">{Время}_Файлы_с_изменениями_менее_48_часов",
+      "color": "#ff00ff"
+    },
+    {
+      "mask": ">{Торрент}_Недокаченные_Торрент_файлы",
+      "color": "#aaaaaa"
+    },
+    {
+      "mask": ">{Видео}_Видеофайлы",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Каталог}_Папки_AkelPad",
+      "color": "#008040"
+    },
+    {
+      "mask": ">{TC_Image}_Редактируемые_файлы_TC_Image",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Программные}_Ключ_реестра",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">{Справка}_Справочный_файл",
+      "color": "#b7b700"
+    },
+    {
+      "mask": ">{Атрибуты}_Скрытые_и_Системные",
+      "color": "#535353"
+    },
+    {
+      "mask": "*.dll",
+      "color": "#5c5c5c"
+    },
+    {
+      "mask": ">{Программирование}_Скрипты",
+      "color": "#9b004e"
+    },
+    {
+      "mask": ">{Программные}_Дампы_Файлы_подкачки",
+      "color": "#808080"
+    },
+    {
+      "mask": ">{Ссылки}_Ярлык",
+      "color": "#f0c20b"
+    },
+    {
+      "mask": ">{Каталог}_Пустой_каталог",
+      "color": "#939393"
+    },
+    {
+      "mask": ">{Программные}_Backup",
+      "color": "#854b80"
+    },
+    {
+      "mask": ">{Диски}_Образы_CD_DVD",
+      "color": "#9b9b00"
+    },
+    {
+      "mask": ">{Торент}_Торент_файлы",
+      "color": "#209f30"
+    },
+    {
+      "mask": ">{Кеш}_Кеш_Оперы",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">{Каталог}_Каталоги_с_тремя_плюсами",
+      "color": "#808000"
+    },
+    {
+      "mask": ">{TC_Image}_Папки_Плагинов_WLX",
+      "color": "#0080ff"
+    },
+    {
+      "mask": "*.wlx;*wlx64",
+      "color": "#0080ff"
+    },
+    {
+      "mask": ">{TC_Image}_Папки_Плагинов_WFX",
+      "color": "#8000ff"
+    },
+    {
+      "mask": "*.wfx;*.wfx64",
+      "color": "#8000ff"
+    },
+    {
+      "mask": ">{TC_Image}_Папки_Плагинов_WDX",
+      "color": "#4ab603"
+    },
+    {
+      "mask": "*.wdx;*.wdx64",
+      "color": "#4ab603"
+    },
+    {
+      "mask": ">{TC_Image}_Папки_Плагинов_WCX",
+      "color": "#ff0080"
+    },
+    {
+      "mask": "*.wcx;*.wcx64",
+      "color": "#ff0080"
+    },
+    {
+      "mask": ">{Каталог}_Папки_системные_и_скрытые",
+      "color": "#ff75ff"
+    },
+    {
+      "mask": ">{TC_Image}_Папки_TC_Image",
+      "color": "#1111ff"
+    },
+    {
+      "mask": ">{TC_Image}_Каталог_TC_Image",
+      "color": "#0000ff"
+    },
+    {
+      "mask": ">{Каталог}_Каталог",
+      "color": "#232323"
+    },
+    {
+      "mask": ">{Гипертекст}_Интернет_страницы",
+      "color": "#fb7d00"
+    },
+    {
+      "mask": ">{Аудио}_Звуковые_файлы",
+      "color": "#eb8dbc"
+    },
+    {
+      "mask": ">{Аудио}_Аудио_All",
+      "color": "#c41ebf"
+    },
+    {
+      "mask": ">{Шрифты}_Шрифты",
+      "color": "#4392a3"
+    },
+    {
+      "mask": ">{Текст}_Электронные книги",
+      "color": "#400080"
+    },
+    {
+      "mask": ">{Программные}_Исполняемые_файлы",
+      "color": "#0e9a1c"
+    },
+    {
+      "mask": ">{Графика}_Файлы_со_значками",
+      "color": "#8c0000"
+    },
+    {
+      "mask": ">{Текст_MS_Office}_All",
+      "color": "#008040"
+    },
+    {
+      "mask": ">{Графика}_Изображения",
+      "color": "#0000a0"
+    },
+    {
+      "mask": ">{Архивы}_Архивы",
+      "color": "#0ba4c4"
+    },
+    {
+      "mask": ">{Аудио}_Нотные_форматы",
+      "color": "#b9d614"
+    },
+    {
+      "mask": ">{Текст}_Текстовые_файлы_ALL",
+      "color": "#008200"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "*.dll",
+      "color": "#5c5c5c"
+    },
+    {
+      "pattern": "*.wlx",
+      "color": "#0080ff"
+    },
+    {
+      "pattern": "*wlx64",
+      "color": "#0080ff"
+    },
+    {
+      "pattern": "*.wfx",
+      "color": "#8000ff"
+    },
+    {
+      "pattern": "*.wfx64",
+      "color": "#8000ff"
+    },
+    {
+      "pattern": "*.wdx",
+      "color": "#4ab603"
+    },
+    {
+      "pattern": "*.wdx64",
+      "color": "#4ab603"
+    },
+    {
+      "pattern": "*.wcx",
+      "color": "#ff0080"
+    },
+    {
+      "pattern": "*.wcx64",
+      "color": "#ff0080"
+    }
+  ]
+}

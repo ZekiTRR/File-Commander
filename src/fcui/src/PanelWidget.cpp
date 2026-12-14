@@ -899,6 +899,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_model->setExactFileSizes(Settings::instance()
                                     .value(QLatin1String(settingsKey::behaviorExactFileSizes), true)
                                     .toBool());
+    m_model->setShowCentury(Settings::instance().value(QStringLiteral("panels/showCentury"), true).toBool());
+    m_model->setDirBrackets(Settings::instance().value(QStringLiteral("panels/dirBrackets"), false).toBool());
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QLatin1String(settingsKey::behaviorCountFolderSizes))
         {
@@ -919,6 +921,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {
             applyHeaderButtonVisibility();
             scheduleBreadcrumbUpdate();
+        }
+        else if (key == QStringLiteral("panels/showCentury") || key == QStringLiteral("panels/dirBrackets"))
+        {
+            m_model->setShowCentury(Settings::instance().value(QStringLiteral("panels/showCentury"), true).toBool());
+            m_model->setDirBrackets(
+                Settings::instance().value(QStringLiteral("panels/dirBrackets"), false).toBool());
         }
         else if (key == QStringLiteral("behavior/thumbnails")
                  && !Settings::instance().value(key, true).toBool()
@@ -1333,7 +1341,10 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         // space in the address bar and quick filter.
         auto* toggleShortcut = new QShortcut(QKeySequence(Qt::Key_Space), view);
         toggleShortcut->setContext(Qt::WidgetShortcut);
-        connect(toggleShortcut, &QShortcut::activated, this, [this] { toggleCurrentSelection(true); });
+        connect(toggleShortcut, &QShortcut::activated, this, [this] {
+            toggleCurrentSelection(
+                Settings::instance().value(QStringLiteral("panels/spaceMovesDown"), true).toBool());
+        });
 
         auto* toggleCtrlShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Space), view);
         toggleCtrlShortcut->setContext(Qt::WidgetShortcut);
@@ -4102,7 +4113,10 @@ void PanelWidget::recordRecentDirectory(const QString& path)
     QStringList recent = settings.value(QLatin1String(settingsKey::navigationRecent)).toStringList();
     recent.removeAll(storedPath);
     recent.prepend(storedPath);
-    while (recent.size() > 20)
+    // Total Commander's HistoryLen: how many recent folders are kept.
+    const int historyLen =
+        std::clamp(Settings::instance().value(QStringLiteral("panels/historyLen"), 20).toInt(), 5, 500);
+    while (recent.size() > historyLen)
     {
         recent.removeLast();
     }

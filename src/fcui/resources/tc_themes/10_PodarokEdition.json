@@ -1,0 +1,432 @@
+{
+  "window": "#1f1f1f",
+  "windowText": "#00ff00",
+  "base": "#000000",
+  "alternateBase": "#000000",
+  "text": "#00ff00",
+  "button": "#1b3a1b",
+  "buttonText": "#00ff00",
+  "brightText": "#ff0000",
+  "highlight": "#808000",
+  "highlightedText": "#808000",
+  "tooltipBase": "#000000",
+  "tooltipText": "#00ff00",
+  "link": "#808000",
+  "placeholderText": "#008c00",
+  "disabledText": "#008c00",
+  "disabledWindowText": "#0e9a0e",
+  "disabledButtonText": "#0ca60c",
+  "disabledHighlight": "#3a3a00",
+  "disabledHighlightedText": "#5d5d00",
+  "markColor": "#ff0000",
+  "treeLineColor": "#005900",
+  "name": "10 Total Commander Podarok Edition",
+  "colorFilters": [
+    {
+      "mask": "Video_ts.ifo",
+      "color": "#ffff00"
+    },
+    {
+      "mask": "*.kgb",
+      "color": "#4f4fff"
+    },
+    {
+      "mask": ">Не старше 1 часа",
+      "color": "#ff80ff"
+    },
+    {
+      "mask": ">Не старше 1 дня",
+      "color": "#ff55ff"
+    },
+    {
+      "mask": "*.jpeg",
+      "color": "#ff8aff"
+    },
+    {
+      "mask": "*.pcx",
+      "color": "#ff93ff"
+    },
+    {
+      "mask": "*.tif",
+      "color": "#ff7dff"
+    },
+    {
+      "mask": "*.tiff",
+      "color": "#ff93ff"
+    },
+    {
+      "mask": "*.raw",
+      "color": "#ff8aff"
+    },
+    {
+      "mask": "*.psd",
+      "color": "#ff91ff"
+    },
+    {
+      "mask": "*.ai",
+      "color": "#ff7dff"
+    },
+    {
+      "mask": "*.gif",
+      "color": "#ff82ff"
+    },
+    {
+      "mask": "*.png",
+      "color": "#ff82ff"
+    },
+    {
+      "mask": "*.bmp",
+      "color": "#ff84ff"
+    },
+    {
+      "mask": "*.jpg",
+      "color": "#ff8cff"
+    },
+    {
+      "mask": "*.com",
+      "color": "#ff8000"
+    },
+    {
+      "mask": "*.exe",
+      "color": "#ff8000"
+    },
+    {
+      "mask": "*.pif",
+      "color": "#ff8000"
+    },
+    {
+      "mask": "*.jsc",
+      "color": "#ff8000"
+    },
+    {
+      "mask": "*.scr",
+      "color": "#ff8000"
+    },
+    {
+      "mask": "*.key",
+      "color": "#b0fdba"
+    },
+    {
+      "mask": "*.mpg",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mpv",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.ogm",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.qt",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.wav",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.ram",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.rm",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.rv",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.vob",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.vm",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.wmv",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.avi",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mpeg",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.asf",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.divx",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.m1v",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.m2v",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mkv",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mov",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mp4",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mpe",
+      "color": "#00ffff"
+    },
+    {
+      "mask": "*.mp3",
+      "color": "#37faff"
+    },
+    {
+      "mask": "*.doc",
+      "color": "#b7b7ff"
+    },
+    {
+      "mask": "*.xls",
+      "color": "#b0b0ff"
+    },
+    {
+      "mask": "*.ini",
+      "color": "#b0b000"
+    },
+    {
+      "mask": "*.bat",
+      "color": "#c0c0c0"
+    },
+    {
+      "mask": "*.txt",
+      "color": "#ffffff"
+    },
+    {
+      "mask": "*.zip",
+      "color": "#ffff00"
+    },
+    {
+      "mask": "*.rar",
+      "color": "#ffff00"
+    },
+    {
+      "mask": "*.arj",
+      "color": "#ffff00"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#000000"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "Video_ts.ifo",
+      "color": "#ffff00"
+    },
+    {
+      "pattern": "*.kgb",
+      "color": "#4f4fff"
+    },
+    {
+      "pattern": "*.jpeg",
+      "color": "#ff8aff"
+    },
+    {
+      "pattern": "*.pcx",
+      "color": "#ff93ff"
+    },
+    {
+      "pattern": "*.tif",
+      "color": "#ff7dff"
+    },
+    {
+      "pattern": "*.tiff",
+      "color": "#ff93ff"
+    },
+    {
+      "pattern": "*.raw",
+      "color": "#ff8aff"
+    },
+    {
+      "pattern": "*.psd",
+      "color": "#ff91ff"
+    },
+    {
+      "pattern": "*.ai",
+      "color": "#ff7dff"
+    },
+    {
+      "pattern": "*.gif",
+      "color": "#ff82ff"
+    },
+    {
+      "pattern": "*.png",
+      "color": "#ff82ff"
+    },
+    {
+      "pattern": "*.bmp",
+      "color": "#ff84ff"
+    },
+    {
+      "pattern": "*.jpg",
+      "color": "#ff8cff"
+    },
+    {
+      "pattern": "*.com",
+      "color": "#ff8000"
+    },
+    {
+      "pattern": "*.exe",
+      "color": "#ff8000"
+    },
+    {
+      "pattern": "*.pif",
+      "color": "#ff8000"
+    },
+    {
+      "pattern": "*.jsc",
+      "color": "#ff8000"
+    },
+    {
+      "pattern": "*.scr",
+      "color": "#ff8000"
+    },
+    {
+      "pattern": "*.key",
+      "color": "#b0fdba"
+    },
+    {
+      "pattern": "*.mpg",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mpv",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.ogm",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.qt",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.wav",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.ram",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.rm",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.rv",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.vob",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.vm",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.wmv",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.avi",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mpeg",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.asf",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.divx",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.m1v",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.m2v",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mkv",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mov",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mp4",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mpe",
+      "color": "#00ffff"
+    },
+    {
+      "pattern": "*.mp3",
+      "color": "#37faff"
+    },
+    {
+      "pattern": "*.doc",
+      "color": "#b7b7ff"
+    },
+    {
+      "pattern": "*.xls",
+      "color": "#b0b0ff"
+    },
+    {
+      "pattern": "*.ini",
+      "color": "#b0b000"
+    },
+    {
+      "pattern": "*.bat",
+      "color": "#c0c0c0"
+    },
+    {
+      "pattern": "*.txt",
+      "color": "#ffffff"
+    },
+    {
+      "pattern": "*.zip",
+      "color": "#ffff00"
+    },
+    {
+      "pattern": "*.rar",
+      "color": "#ffff00"
+    },
+    {
+      "pattern": "*.arj",
+      "color": "#ffff00"
+    }
+  ]
+}

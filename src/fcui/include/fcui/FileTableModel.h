@@ -138,6 +138,12 @@ public:
     // lossy human format ("3.0 KB"); folders use it too (behavior/exactFileSizes).
     void setExactFileSizes(bool exact);
     [[nodiscard]] bool exactFileSizes() const { return m_exactFileSizes; }
+    // Display toggles ported from Total Commander: ShowCentury (four-digit
+    // years in the Modified column) and DirBrackets ([folder] in the name).
+    void setShowCentury(bool show);
+    [[nodiscard]] bool showCentury() const { return m_showCentury; }
+    void setDirBrackets(bool brackets);
+    [[nodiscard]] bool dirBrackets() const { return m_dirBrackets; }
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);
@@ -220,6 +226,8 @@ private:
     QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
     [[nodiscard]] bool hasNewDescendant(const QString& dirPathLower) const;
     bool m_exactFileSizes = false;
+    bool m_showCentury = true;
+    bool m_dirBrackets = false;
     std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
     bool m_showUpEntry = false;
 };

@@ -1,0 +1,140 @@
+{
+  "window": "#b1d8e5",
+  "windowText": "#000048",
+  "base": "#b8e1ef",
+  "alternateBase": "#d6eef5",
+  "text": "#000048",
+  "button": "#9cbed2",
+  "buttonText": "#000048",
+  "brightText": "#e53935",
+  "highlight": "#0078d7",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#b8e1ef",
+  "tooltipText": "#000048",
+  "link": "#0078d7",
+  "placeholderText": "#536593",
+  "disabledText": "#536593",
+  "disabledWindowText": "#50618f",
+  "disabledButtonText": "#465686",
+  "disabledHighlight": "#65b2e4",
+  "disabledHighlightedText": "#b2d8f2",
+  "markColor": "#e53935",
+  "treeLineColor": "#7892b5",
+  "name": "19 TC_VIM_light_blue",
+  "colorFilters": [
+    {
+      "mask": ">autorun (�� �������� ��� ������!)",
+      "color": "#00ffff"
+    },
+    {
+      "mask": ">�������� ������ ���������� �������",
+      "color": "#f04de8"
+    },
+    {
+      "mask": ">������ �����",
+      "color": "#3fbdc0"
+    },
+    {
+      "mask": ">�� ������ 1 ����",
+      "color": "#6a0aba"
+    },
+    {
+      "mask": ">DiskImages",
+      "color": "#4d8cb7"
+    },
+    {
+      "mask": ">Video",
+      "color": "#e124f7"
+    },
+    {
+      "mask": "-.ini",
+      "color": "#8000ff"
+    },
+    {
+      "mask": ">Audio",
+      "color": "#943649"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#ff8000"
+    },
+    {
+      "mask": ">Pictures",
+      "color": "#0000ff"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#005b5b"
+    },
+    {
+      "mask": "~*.*;*.~~~;$*.*;*.$??;*.bak;*.log;*.old;*.org;*.pk;*.swp;*.tmp;*.temp;*.wbk",
+      "color": "#808080"
+    },
+    {
+      "mask": "*.torrent",
+      "color": "#00a400"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "-.ini",
+      "color": "#8000ff"
+    },
+    {
+      "pattern": "~*.*",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.~~~",
+      "color": "#808080"
+    },
+    {
+      "pattern": "$*.*",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.$??",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.bak",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.log",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.old",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.org",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.pk",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.swp",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.tmp",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.temp",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.wbk",
+      "color": "#808080"
+    },
+    {
+      "pattern": "*.torrent",
+      "color": "#00a400"
+    }
+  ]
+}

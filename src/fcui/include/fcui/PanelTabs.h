@@ -85,6 +85,9 @@ public:
     // hook on the PanelWidget side, which is outside this widget.
     void navigateTo(const QString& path);
     void refreshAll();
+    // Hides/shows the tab header row while keeping the tab pages intact
+    // (Total Commander's [Layout] TabHeader option).
+    void setTabHeaderVisible(bool visible);
 
     void closeTab(int index);
     // Closes every tab except the one at index (the "close others"

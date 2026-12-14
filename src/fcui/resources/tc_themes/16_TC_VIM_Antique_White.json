@@ -1,0 +1,116 @@
+{
+  "window": "#f0e2ce",
+  "windowText": "#003c00",
+  "base": "#faebd7",
+  "alternateBase": "#f8e2c7",
+  "text": "#003c00",
+  "button": "#d3ceb5",
+  "buttonText": "#003c00",
+  "brightText": "#e53935",
+  "highlight": "#0078d7",
+  "highlightedText": "#ffffff",
+  "tooltipBase": "#faebd7",
+  "tooltipText": "#003c00",
+  "link": "#0078d7",
+  "placeholderText": "#708b61",
+  "disabledText": "#708b61",
+  "disabledWindowText": "#6c875d",
+  "disabledButtonText": "#5f7e51",
+  "disabledHighlight": "#8ab7d7",
+  "disabledHighlightedText": "#c4dbeb",
+  "markColor": "#e53935",
+  "treeLineColor": "#a2ae8c",
+  "name": "16 TC_VIM_Antique_White",
+  "colorFilters": [
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    },
+    {
+      "mask": ">Пометить цветом выделенные объекты",
+      "color": "#f04de8"
+    },
+    {
+      "mask": ">Не старше 1 часа",
+      "color": "#3fbdc0"
+    },
+    {
+      "mask": ">DiskImages",
+      "color": "#8a4500"
+    },
+    {
+      "mask": "*.ini",
+      "color": "#0000ff"
+    },
+    {
+      "mask": ">Archives",
+      "color": "#804040"
+    },
+    {
+      "mask": ">Executable",
+      "color": "#006c6c"
+    },
+    {
+      "mask": "~*.*;*.~~~;$*.*;*.$??;*.bak;*.log;*.old;*.org;*.pk;*.swp;*.tmp;*.temp;*.wbk",
+      "color": "#646464"
+    }
+  ],
+  "fcFileColorsV1": [
+    {
+      "pattern": "*.ini",
+      "color": "#0000ff"
+    },
+    {
+      "pattern": "~*.*",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.~~~",
+      "color": "#646464"
+    },
+    {
+      "pattern": "$*.*",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.$??",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.bak",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.log",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.old",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.org",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.pk",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.swp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.tmp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.temp",
+      "color": "#646464"
+    },
+    {
+      "pattern": "*.wbk",
+      "color": "#646464"
+    }
+  ]
+}

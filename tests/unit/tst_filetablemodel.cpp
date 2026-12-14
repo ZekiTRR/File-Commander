@@ -16,6 +16,7 @@ struct TestEntry
     bool directory;
     std::uint64_t size;
     std::uint32_t attributes = 0;
+    std::int64_t modified = 0;
 };
 
 fc::DirectorySnapshotPtr makeSnapshot(const std::vector<TestEntry>& items)
@@ -30,6 +31,7 @@ fc::DirectorySnapshotPtr makeSnapshot(const std::vector<TestEntry>& items)
         entry.nameLength = static_cast<std::uint16_t>(name.size());
         entry.size = item.size;
         entry.attributes = item.attributes;
+        entry.times.modified = item.modified;
         entry.kind = item.directory ? fc::EntryKind::Directory : fc::EntryKind::File;
         names.insert(names.end(), name.utf16(), name.utf16() + name.size());
         entries.push_back(entry);
@@ -73,6 +75,8 @@ private slots:
     void headerClickSortsByColumn();
     void rowForPathFindsDisplayRow();
     void sortMapsPersistentIndexWithUpRow();
+    void directoryBrackets();
+    void dateCenturyToggle();
 };
 
 void FileTableModelTest::filtersByName()
@@ -413,6 +417,38 @@ void FileTableModelTest::sortMapsPersistentIndexWithUpRow()
     }
     QVERIFY(expectedRow >= 0);
     QCOMPARE(tracked.row(), expectedRow);
+}
+
+void FileTableModelTest::directoryBrackets()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+
+    model.setDirBrackets(true);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("[subdir]"));
+    // Files keep their plain names.
+    QVERIFY(!nameAt(model, 1).startsWith(u'['));
+
+    model.setDirBrackets(false);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+}
+
+void FileTableModelTest::dateCenturyToggle()
+{
+    fc::FileTableModel model;
+    // A valid FILETIME is required for the Modified column to render.
+    model.setSnapshot(makeSnapshot({{u"dated.txt", false, 1, 0, 133000000000000000LL}}));
+    const QModelIndex modified = model.index(0, fc::FileTableModel::ModifiedColumn);
+    const QString withCentury = modified.data().toString();
+    QCOMPARE(withCentury.size(), 16); // dd.MM.yyyy HH:mm
+
+    model.setShowCentury(false);
+    QCOMPARE(modified.data().toString().size(), 14); // dd.MM.yy HH:mm
+
+    model.setShowCentury(true);
+    QCOMPARE(modified.data().toString(), withCentury);
 }
 
 QTEST_MAIN(FileTableModelTest)

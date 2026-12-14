@@ -4,6 +4,7 @@
 #include "ArchiveUtils.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -53,6 +54,18 @@ QString archiveError(archive* handle)
 {
     const char* message = handle != nullptr ? archive_error_string(handle) : nullptr;
     return message != nullptr ? QString::fromUtf8(message) : QStringLiteral("libarchive error");
+}
+
+// "archives/sevenZipThreads" (TC [Packer] 7zThreads): 0 = writer default,
+// clamped to 0..64. Read on every call so a changed setting applies without a
+// restart.
+int sevenZipThreadCount()
+{
+    bool ok = false;
+    const int configured = Settings::instance()
+                               .value(QStringLiteral("archives/sevenZipThreads"), 0)
+                               .toInt(&ok);
+    return std::clamp(ok ? configured : 0, 0, 64);
 }
 
 std::expected<ArchivePtr, QString> openReadArchive(const QString& path, const QString& password)
@@ -460,6 +473,21 @@ std::expected<void, QString> createLibarchiveArchive(const QString& archivePath,
             const std::string levelOption =
                 "compression-level=" + std::to_string(std::clamp(options.compressionLevel, 1, 9));
             if (archive_write_set_options(archive.get(), levelOption.c_str()) != ARCHIVE_OK)
+            {
+                return std::unexpected(archiveError(archive.get()));
+            }
+        }
+    }
+    if (sevenZip)
+    {
+        // The vendored 7z writer accepts "threads=N" (see the option parser in
+        // archive_write_set_format_7zip.c); it currently feeds the threaded
+        // zstd encoder only. 0 keeps the writer default.
+        const int threads = sevenZipThreadCount();
+        if (threads > 0)
+        {
+            const std::string threadsOption = "threads=" + std::to_string(threads);
+            if (archive_write_set_options(archive.get(), threadsOption.c_str()) != ARCHIVE_OK)
             {
                 return std::unexpected(archiveError(archive.get()));
             }

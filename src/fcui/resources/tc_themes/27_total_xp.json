@@ -1,0 +1,82 @@
+{
+  "window": "#f5f5f5",
+  "windowText": "#000000",
+  "base": "#ffffff",
+  "alternateBase": "#ffffff",
+  "text": "#000000",
+  "button": "#d8d8d8",
+  "buttonText": "#000000",
+  "brightText": "#d5ffff",
+  "highlight": "#0000ff",
+  "highlightedText": "#d50000",
+  "tooltipBase": "#ffffff",
+  "tooltipText": "#000000",
+  "link": "#0000ff",
+  "placeholderText": "#737373",
+  "disabledText": "#737373",
+  "disabledWindowText": "#6e6e6e",
+  "disabledButtonText": "#616161",
+  "disabledHighlight": "#8c8cff",
+  "disabledHighlightedText": "#b04680",
+  "markColor": "#d5ffff",
+  "treeLineColor": "#a6a6a6",
+  "name": "27 Total Commander eXtended Pack",
+  "colorFilters": [
+    {
+      "mask": ">Service.Running",
+      "color": "#0000a0"
+    },
+    {
+      "mask": ">Task.System",
+      "color": "#606060"
+    },
+    {
+      "mask": ">Wrong date",
+      "color": "#ff0000"
+    },
+    {
+      "mask": ">Read only",
+      "color": "#636300"
+    },
+    {
+      "mask": ">Big",
+      "color": "#880088"
+    },
+    {
+      "mask": ">Not older than 1 hour",
+      "color": "#0055aa"
+    },
+    {
+      "mask": ">Not older than 1 day",
+      "color": "#0000a0"
+    },
+    {
+      "mask": ">Not older than 3 days",
+      "color": "#4a0095"
+    },
+    {
+      "mask": ">Favorite folders",
+      "color": "#880088"
+    },
+    {
+      "mask": ">Texts",
+      "color": "#004f00"
+    },
+    {
+      "mask": ">Exitables",
+      "color": "#630000"
+    },
+    {
+      "mask": ">Temp files",
+      "color": "#7e7e7e"
+    },
+    {
+      "mask": ">Plugins TC",
+      "color": "#880088"
+    },
+    {
+      "mask": ">autorun (не удаляйте эту строку!)",
+      "color": "#35b59e"
+    }
+  ]
+}
