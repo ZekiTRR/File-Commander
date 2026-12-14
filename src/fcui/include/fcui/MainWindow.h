@@ -141,6 +141,7 @@ private:
     // Cancelling simply leaves the vault locked for this session.
     void unlockMasterPasswordAtStartup();
     void openSettings();
+    void refreshAppearance();
     void applySettings();
     // Global live index maintenance: keeps m_liveIndex/m_liveIndexWatcher
     // pointed at the active panel's root when that root already has an

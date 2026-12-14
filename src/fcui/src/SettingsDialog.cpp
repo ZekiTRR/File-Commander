@@ -1,4 +1,5 @@
 #include "fcui/SettingsDialog.h"
+#include "AppearanceEditor.h"
 
 #include "fccore/Settings.h"
 #include "fcui/ActionIcons.h"
@@ -45,6 +46,8 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QScrollArea>
+#include <QSignalBlocker>
+#include <QTabWidget>
 #include <QPushButton>
 #include <QSet>
 #include <QSpinBox>
@@ -276,21 +279,44 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     connect(m_accentColorButton, &QPushButton::clicked, this, [this] {
         const QColor initial = m_accentColor.isEmpty() ? QColor(QStringLiteral("#3daee9")) : QColor(m_accentColor);
-        const QColor chosen = QColorDialog::getColor(initial, this, tr("Select Accent Color"));
-        if (chosen.isValid()) {
+        const QString key = QStringLiteral("appearance/accentColor");
+        const QVariant original = Settings::instance().value(key);
+        auto* dialog = new QColorDialog(initial, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setOption(QColorDialog::DontUseNativeDialog);
+        dialog->setWindowTitle(tr("Select Accent Color"));
+        const auto apply = [this, key](const QColor& chosen) {
             m_accentColor = chosen.name(QColor::HexRgb);
             updateAccentColorUi();
-            previewSetValue(QStringLiteral("appearance/accentColor"), m_accentColor);
-        }
+            previewSetValue(key, m_accentColor);
+        };
+        connect(dialog, &QColorDialog::currentColorChanged, this, apply);
+        connect(dialog, &QColorDialog::colorSelected, this, apply);
+        connect(dialog, &QDialog::rejected, this, [this, key, original] {
+            if (Settings::instance().value(key) == m_accentColor)
+            {
+                previewSetValue(key, original);
+            }
+            m_accentColor = Settings::instance().value(key).toString();
+            updateAccentColorUi();
+        });
+        dialog->QDialog::open();
     });
     connect(m_accentColorResetButton, &QPushButton::clicked, this, [this] {
         m_accentColor.clear();
         updateAccentColorUi();
-        previewSetValue(QStringLiteral("appearance/accentColor"), m_accentColor);
+        previewSetValue(QStringLiteral("appearance/accentColor"), {});
     });
 
-    auto* appearancePage = new QWidget(this);
-    auto* appearanceForm = new QFormLayout(appearancePage);
+    auto* appearancePage = new QTabWidget(this);
+    auto* generalAppearance = new QWidget(appearancePage);
+    appearancePage->addTab(generalAppearance, tr("General"));
+    auto* appearanceForm = new QFormLayout(generalAppearance);
+    appearanceForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    appearancePage->addTab(fcappearance::createEditor(appearancePage,
+        [](const QString& key) { return Settings::instance().value(key); },
+        [this](const QString& key, const QVariant& value) { previewSetValue(key, value); }),
+        tr("Fonts and colors"));
     appearanceForm->addRow(tr("Theme:"), m_themeCombo);
     appearanceForm->addRow(tr("Font:"), m_fontCombo);
     appearanceForm->addRow(tr("Font size:"), m_fontSizeSpin);
@@ -300,20 +326,30 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_resetZoomButton = new QPushButton(tr("Reset Zoom (font + panel icons + Places)"), this);
     appearanceForm->addRow(QString(), m_resetZoomButton);
     connect(m_resetZoomButton, &QPushButton::clicked, this, [this] {
-        Settings& settings = Settings::instance();
-        for (int paneIndex = 0; paneIndex < 4; ++paneIndex)
+        if (!m_previewEnabled || m_configImported)
         {
-            settings.remove(QStringLiteral("view/fontZoomPane%1").arg(paneIndex));
+            return;
         }
-        settings.remove(QStringLiteral("view/placesFontZoom"));
-        settings.remove(QStringLiteral("view/iconSizePx"));
-        settings.setValue(QStringLiteral("view/fontZoom"), 100);
+        const QSignalBlocker zoomBlocker(m_fontZoomSpin);
+        const QSignalBlocker iconBlocker(m_iconSizeSpin);
         m_fontZoomSpin->setValue(100);
         m_iconSizeSpin->setValue(48);
-        m_zoomResetPending = true;
-        emit settingsApplied();
+        QSignalBlocker batch(this);
+        for (int paneIndex = 0; paneIndex < 4; ++paneIndex)
+        {
+            previewSetValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex), {});
+        }
+        previewSetValue(QStringLiteral("view/placesFontZoom"), {});
+        previewSetValue(QStringLiteral("view/iconSizePx"), {});
+        previewSetValue(QStringLiteral("view/fontZoom"), 100);
+        batch.unblock();
+        emit appearancePreview();
     });
     appearanceForm->addRow(tr("Accent color:"), accentRow);
+    auto* accentHint = new QLabel(tr("A custom accent overrides the highlight color in all themes, including TC schemes. "
+                                     "Click Default to restore the theme’s highlight color."), generalAppearance);
+    accentHint->setWordWrap(true);
+    appearanceForm->addRow(accentHint);
 
     // Total Commander color schemes as themes: every combo item carries
     // its palette JSON; applying selects the "custom" theme.
@@ -1919,10 +1955,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         save();
         accept();
     });
-    connect(buttons, &QDialogButtonBox::rejected, this, [this] {
-        restorePreviewSnapshot();
-        reject();
-    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(pagesSplitter, 1);
@@ -1947,7 +1980,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     // Live preview: widget changes write their Settings key immediately
     // and re-apply (guarded by m_previewEnabled during load()). Cancel
-    // restores the snapshot taken in load().
+    // restores only the keys edited by this dialog.
     const auto connectCombo = [this](QComboBox* combo, const QString& key) {
         connect(combo, &QComboBox::currentIndexChanged, this, [this, combo, key](int) {
             previewSetValue(key, combo->currentData());
@@ -1991,12 +2024,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_minimizeToTrayCheck, QStringLiteral("behavior/minimizeToTray"));
     connectCheck(m_vaultEnabledCheck, QStringLiteral("vault/enabled"));
     connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
-    connect(m_iconSizeSpin, &QSpinBox::valueChanged, this, [this](int value) {
-        if (!m_zoomResetPending)
-        {
-            previewSetValue(QStringLiteral("view/iconSizePx"), value);
-        }
-    });
+    connectSpin(m_iconSizeSpin, QStringLiteral("view/iconSizePx"));
     connectCombo(m_orientationCombo, QStringLiteral("layout/orientation"));
     connectCombo(m_paneCountCombo, QStringLiteral("layout/paneCount"));
     connectCheck(m_highlightNewItemsCheck, QStringLiteral("view/highlightNewItems"));
@@ -2043,6 +2071,15 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     }
 
     load();
+    connect(m_tcSchemeCombo, &QComboBox::currentIndexChanged, this, &SettingsDialog::applyTcColorScheme);
+    // Re-selecting the displayed scheme also switches back from a built-in theme.
+    connect(m_tcSchemeCombo, &QComboBox::activated, this, [this] {
+        if (m_themeCombo->currentData().toString() != QStringLiteral("custom")
+            || Settings::instance().value(QStringLiteral("appearance/customPaletteV1")) != m_tcSchemeCombo->currentData())
+        {
+            applyTcColorScheme();
+        }
+    });
     refreshPluginList();
     if (!restoreGeometry(Settings::instance().value(QStringLiteral("settingsDialog/geometry")).toByteArray()))
     {
@@ -2050,8 +2087,29 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     }
 }
 
+SettingsDialog::~SettingsDialog()
+{
+    // Parent destruction can bypass done(). Avoid callbacks into partially
+    // destroyed windows, including those connected directly to Settings.
+    if (m_previewEnabled && !m_configImported && !m_previewSnapshot.isEmpty())
+    {
+        const QSignalBlocker blocker(Settings::instance());
+        restorePreviewSnapshot(false);
+    }
+}
+
 void SettingsDialog::done(int result)
 {
+    if (result != QDialog::Accepted)
+    {
+        restorePreviewSnapshot(true);
+    }
+    m_previewEnabled = false;
+    if (m_configImported)
+    {
+        QDialog::done(result);
+        return;
+    }
     Settings::instance().setValue(QStringLiteral("settingsDialog/geometry"), saveGeometry());
     if (m_pagesStack != nullptr)
     {
@@ -2123,11 +2181,7 @@ void SettingsDialog::pickActionIcon()
     {
         m_actionIconOverrides.insert(id, actionIcons::IconOverride{picker.iconPath(), picker.iconIndex()});
     }
-    if (m_previewEnabled)
-    {
-        actionIcons::saveIconOverrides(m_actionIconOverrides);
-        emit settingsApplied();
-    }
+    previewActionIcons();
     refreshActionIconList();
     m_actionIconList->setCurrentRow(row);
 }
@@ -2140,13 +2194,21 @@ void SettingsDialog::resetActionIcon()
         return;
     }
     m_actionIconOverrides.remove(m_actionIconTargets.at(row).first);
-    if (m_previewEnabled)
-    {
-        actionIcons::saveIconOverrides(m_actionIconOverrides);
-        emit settingsApplied();
-    }
+    previewActionIcons();
     refreshActionIconList();
     m_actionIconList->setCurrentRow(row);
+}
+
+void SettingsDialog::previewActionIcons()
+{
+    if (m_previewEnabled && !m_configImported)
+    {
+        const QString key = QStringLiteral("actions/iconOverridesV1");
+        const QVariant before = Settings::instance().value(key);
+        actionIcons::saveIconOverrides(m_actionIconOverrides);
+        recordPreview(key, before, Settings::instance().value(key));
+        emit settingsApplied();
+    }
 }
 
 void SettingsDialog::refreshContextMenuList()
@@ -2189,9 +2251,12 @@ void SettingsDialog::refreshContextMenuList()
     m_deleteContextMenuButton->setEnabled(hasSelection);
     m_moveContextUpButton->setEnabled(hasSelection && row > 0);
     m_moveContextDownButton->setEnabled(hasSelection && row + 1 < m_contextMenuItems.size());
-    if (m_previewEnabled)
+    if (m_previewEnabled && !m_configImported)
     {
+        const QString key = QStringLiteral("contextMenu/customItemsV1");
+        const QVariant before = Settings::instance().value(key);
         saveContextMenuCustomItems(m_contextMenuItems);
+        recordPreview(key, before, Settings::instance().value(key));
     }
 }
 
@@ -2403,70 +2468,6 @@ void SettingsDialog::load()
 {
     const Settings& settings = Settings::instance();
 
-    // Snapshot every key the live preview can touch, for Cancel revert.
-    m_previewSnapshot.clear();
-    const QStringList snapshotKeys = {
-        QLatin1String(settingsKey::appearanceTheme), QLatin1String(settingsKey::appearanceFontFamily),
-        QLatin1String(settingsKey::appearanceFontSize), QStringLiteral("appearance/accentColor"),
-        QStringLiteral("appearance/customPaletteV1"), QStringLiteral("view/fileColorsV1"),
-        QStringLiteral("view/fontZoom"), QStringLiteral("view/synchronizeZoom"),
-        QLatin1String(settingsKey::behaviorShowHidden),
-        QLatin1String(settingsKey::behaviorConfirmPermanentDelete),
-        QLatin1String(settingsKey::behaviorIndexFiles),
-        QLatin1String(settingsKey::behaviorCountFolderSizes),
-        QLatin1String(settingsKey::behaviorExactFileSizes),
-        QStringLiteral("panels/showCentury"), QStringLiteral("panels/dirBrackets"),
-        QStringLiteral("panels/spaceMovesDown"), QStringLiteral("panels/historyLen"),
-        QStringLiteral("layout/statusBar"), QStringLiteral("layout/tabHeader"),
-        QLatin1String(settingsKey::behaviorShowNavButtons),
-        QLatin1String(settingsKey::behaviorShowRefreshButton),
-        QLatin1String(settingsKey::behaviorShowTreeButton),
-        QStringLiteral("behavior/smartWorkspaceRestore"), QStringLiteral("behavior/thumbnails"),
-        QStringLiteral("behavior/showCommandLine"),
-        QStringLiteral("sftp/verifyHostKeys"), QStringLiteral("behavior/singleInstance"),
-        QStringLiteral("behavior/minimizeToTray"),
-        QStringLiteral("view/iconSizePx"),
-        QStringLiteral("view/modeV2"), QStringLiteral("layout/orientation"),
-        QStringLiteral("layout/paneCount"), QStringLiteral("search/useIndex"),
-        QLatin1String(settingsKey::previewCommand), QLatin1String(settingsKey::editorCommand),
-        QStringLiteral("archives/unrarPath"),
-        QStringLiteral("operations/maxParallel"), QStringLiteral("operations/retryCount"),
-        QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
-        QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
-        QStringLiteral("operations/resumeCopies"), QStringLiteral("operations/copyAcl"),
-        QStringLiteral("operations/useRecycleBin"),
-        QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
-        QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
-        QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
-        QStringLiteral("vault/enabled"),
-        QStringLiteral("places/density"), QStringLiteral("places/indentation"),
-        QStringLiteral("places/recentCount"), QStringLiteral("places/showIcons"),
-        QStringLiteral("places/mode"), QStringLiteral("places/customPlaces"),
-        QStringLiteral("view/placesFontZoom"), QStringLiteral("view/highlightNewItems"),
-        QStringLiteral("view/highlightNewMaxAgeHours"), QStringLiteral("viewer/cacheMb"),
-        QStringLiteral("viewer/slideshowIntervalSec"), QStringLiteral("viewer/wordWrap"),
-        QStringLiteral("viewer/shrinkToFit"), QStringLiteral("viewer/centerImage"),
-        QStringLiteral("viewer/marginsPx"),
-    };
-    for (const QString& key : snapshotKeys)
-    {
-        m_previewSnapshot.insert(key, settings.value(key));
-    }
-    for (const ShortcutRow& row : m_shortcutRows)
-    {
-        const QString key = QStringLiteral("shortcuts/%1").arg(row.id);
-        m_previewSnapshot.insert(key, settings.value(key));
-    }
-    const QStringList sectionIds = {QStringLiteral("quickAccess"), QStringLiteral("custom"),
-                                    QStringLiteral("pinned"),       QStringLiteral("drives"),
-                                    QStringLiteral("recent"),       QStringLiteral("system"),
-                                    QStringLiteral("remote"),       QStringLiteral("smart"),
-                                    QStringLiteral("collections")};
-    for (const QString& id : sectionIds)
-    {
-        const QString key = QStringLiteral("places/sections/%1").arg(id);
-        m_previewSnapshot.insert(key, settings.value(key));
-    }
     // Gray (dark) is the default for a fresh profile; "light" from older
     // profiles is no longer offered and maps to gray via ThemeManager.
     const QString theme =
@@ -2869,47 +2870,145 @@ void SettingsDialog::toggleSelectedPlugin()
     refreshPluginList();
 }
 
+void SettingsDialog::recordPreview(const QString& key, const QVariant& before, const QVariant& after)
+{
+    if (before == after)
+    {
+        return;
+    }
+    auto it = m_previewSnapshot.find(key);
+    if (it == m_previewSnapshot.end() || it->written != before)
+    {
+        // Another window may have changed this key since our last edit.
+        m_previewSnapshot.insert(key, PreviewChange{before, after});
+    }
+    else if (it->original == after)
+    {
+        m_previewSnapshot.erase(it);
+    }
+    else
+    {
+        it->written = after;
+    }
+}
+
+static bool isAppearancePreviewKey(const QString& key)
+{
+    return key.startsWith(QStringLiteral("appearance/")) || key.startsWith(QStringLiteral("view/fontZoom"))
+        || key == QStringLiteral("view/synchronizeZoom") || key == QStringLiteral("view/iconSizePx");
+}
+
+// Places and the viewer observe Settings::changed for both edits and rollback.
+static bool isDirectPreviewKey(const QString& key)
+{
+    return key == QStringLiteral("places/density") || key == QStringLiteral("places/indentation")
+        || key == QStringLiteral("view/placesFontZoom") || key == QStringLiteral("viewer/marginsPx")
+        || key == QStringLiteral("viewer/shrinkToFit");
+}
+
 void SettingsDialog::previewSetValue(const QString& key, const QVariant& value)
 {
     if (!m_previewEnabled || m_configImported)
     {
         return;
     }
-    Settings::instance().setValue(key, value);
+    Settings& settings = Settings::instance();
+    const QVariant before = settings.value(key);
+    if (before == value)
+    {
+        return;
+    }
+    recordPreview(key, before, value);
+    if (value.isValid())
+    {
+        settings.setValue(key, value);
+    }
+    else
+    {
+        settings.remove(key);
+    }
+    if (isDirectPreviewKey(key))
+    {
+        return;
+    }
     if (key.startsWith(QStringLiteral("appearance/")))
     {
         ThemeManager::applyFromSettings();
     }
+    if (isAppearancePreviewKey(key))
+    {
+        emit appearancePreview();
+        return;
+    }
     emit settingsApplied();
 }
 
-void SettingsDialog::restorePreviewSnapshot()
+void SettingsDialog::restorePreviewSnapshot(bool notifyUi)
 {
     if (!m_previewEnabled || m_configImported)
     {
         return;
     }
+    m_previewEnabled = false;
     Settings& settings = Settings::instance();
+    bool appearanceRestored = false;
+    bool otherRestored = false;
+    bool directRestored = false;
     for (auto it = m_previewSnapshot.cbegin(); it != m_previewSnapshot.cend(); ++it)
     {
-        if (it.value().isValid())
+        if (settings.value(it.key()) != it->written)
         {
-            settings.setValue(it.key(), it.value());
+            continue;
+        }
+        if (isDirectPreviewKey(it.key()))
+        {
+            directRestored = true;
+        }
+        else if (isAppearancePreviewKey(it.key()))
+        {
+            appearanceRestored = true;
+        }
+        else
+        {
+            otherRestored = true;
+        }
+        if (it->original.isValid())
+        {
+            settings.setValue(it.key(), it->original);
         }
         else
         {
             settings.remove(it.key());
         }
     }
-    ThemeManager::applyFromSettings();
-    emit toolbarsPreview(m_snapshotToolbars);
-    emit settingsApplied();
+    if (!notifyUi)
+    {
+        if (appearanceRestored || otherRestored || directRestored)
+        {
+            settings.sync();
+        }
+        return;
+    }
+    if (appearanceRestored)
+    {
+        ThemeManager::applyFromSettings();
+        emit appearancePreview();
+    }
+    if (otherRestored)
+    {
+        emit settingsApplied();
+    }
+    if (m_toolbarsPreviewed)
+    {
+        emit toolbarsPreview(m_snapshotToolbars);
+    }
 }
 
 void SettingsDialog::emitToolbarsPreview()
 {
-    if (m_previewEnabled)
+    if (m_previewEnabled && !m_configImported)
     {
+        m_toolbarsPreviewed = true;
         emit toolbarsPreview(m_toolbars);
     }
 }
@@ -2938,7 +3037,7 @@ void SettingsDialog::saveCustomPlacesNow()
         object.insert(QStringLiteral("path"), path);
         array.append(object);
     }
-    Settings::instance().setValue(
+    previewSetValue(
         QStringLiteral("places/customPlaces"),
         QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
 }
@@ -3435,12 +3534,8 @@ void SettingsDialog::save()
     }
 
     Settings& settings = Settings::instance();
-    settings.setValue(QLatin1String(settingsKey::appearanceTheme), m_themeCombo->currentData().toString());
-    settings.setValue(QLatin1String(settingsKey::appearanceFontFamily), m_fontCombo->currentFont().family());
-    settings.setValue(QLatin1String(settingsKey::appearanceFontSize), m_fontSizeSpin->value());
-    settings.setValue(QStringLiteral("appearance/accentColor"), m_accentColor);
-    settings.setValue(QStringLiteral("view/fontZoom"), m_fontZoomSpin->value());
-    settings.setValue(QStringLiteral("view/synchronizeZoom"), m_synchronizeZoomCheck->isChecked());
+    // Appearance and zoom edits are already in Settings. Replaying the
+    // controls here would overwrite newer changes from another window.
     settings.setValue(QLatin1String(settingsKey::behaviorShowHidden), m_showHiddenCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), m_confirmDeleteCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorIndexFiles), m_indexFilesCheck->isChecked());
@@ -3463,15 +3558,6 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("behavior/singleInstance"), m_singleInstanceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/minimizeToTray"), m_minimizeToTrayCheck->isChecked());
     settings.setValue(QStringLiteral("vault/enabled"), m_vaultEnabledCheck->isChecked());
-    if (m_zoomResetPending)
-    {
-        // Reset Zoom removed the override; do not resurrect it from the spin.
-        settings.remove(QStringLiteral("view/iconSizePx"));
-    }
-    else
-    {
-        settings.setValue(QStringLiteral("view/iconSizePx"), m_iconSizeSpin->value());
-    }
     settings.setValue(QStringLiteral("layout/orientation"), m_orientationCombo->currentData().toInt());
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());
     settings.setValue(QStringLiteral("view/highlightNewItems"), m_highlightNewItemsCheck->isChecked());
@@ -3489,9 +3575,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("viewer/cacheMb"), m_viewerCacheSpin->value());
     settings.setValue(QStringLiteral("viewer/slideshowIntervalSec"), m_slideshowIntervalSpin->value());
     settings.setValue(QStringLiteral("viewer/wordWrap"), m_viewerWordWrapCheck->isChecked());
-    settings.setValue(QStringLiteral("viewer/shrinkToFit"), m_viewerShrinkCheck->isChecked());
     settings.setValue(QStringLiteral("viewer/centerImage"), m_viewerCenterCheck->isChecked());
-    settings.setValue(QStringLiteral("viewer/marginsPx"), m_viewerMarginSpin->value());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());
     settings.setValue(QStringLiteral("operations/retryCount"), m_retryCountSpin->value());
     settings.setValue(QStringLiteral("operations/retryDelayMs"), m_retryDelaySpin->value());
@@ -3563,6 +3647,8 @@ void SettingsDialog::exportConfig()
                              tr("The export file must not be the active settings file itself."));
         return;
     }
+    // Flush outstanding preview writes before replacing the profile file.
+    Settings::instance().sync();
     if (QFile::exists(destinationPath) && !QFile::remove(destinationPath)) {
         QMessageBox::critical(this, tr("Export Settings"),
                               tr("Cannot overwrite the selected file:\n%1").arg(destinationPath));
@@ -3717,6 +3803,8 @@ void SettingsDialog::applyTcSettings()
     // write them back over the imported file (same contract as Import
     // Settings above).
     m_configImported = true;
+    ThemeManager::applyFromSettings();
+    emit appearancePreview();
     QMessageBox::information(this, tr("Total Commander Import"),
                              tr("Imported %1 setting(s).\nBackup of the previous settings:\n%2\n\nRestart "
                                 "FileCommander to apply everything.")
@@ -3779,9 +3867,9 @@ void SettingsDialog::applyTcColorScheme()
         QMessageBox::warning(this, tr("TC Color Scheme"), tr("Select a color scheme first."));
         return;
     }
+    previewSetValue(QStringLiteral("appearance/customPaletteV1"), json);
     m_themeCombo->setCurrentIndex(std::max(0, m_themeCombo->findData(QStringLiteral("custom"))));
     previewSetValue(QStringLiteral("appearance/theme"), QStringLiteral("custom"));
-    previewSetValue(QStringLiteral("appearance/customPaletteV1"), json);
 
     // TC color filters of the scheme become File Commander file colors
     // (patterns that already exist keep the user's current color).
@@ -3836,7 +3924,6 @@ void SettingsDialog::loadTcColorSchemeFile()
     const QString name = palette.value(QStringLiteral("name")).toString(QFileInfo(path).completeBaseName());
     m_tcSchemeCombo->addItem(name, QString::fromUtf8(QJsonDocument(palette).toJson(QJsonDocument::Compact)));
     m_tcSchemeCombo->setCurrentIndex(m_tcSchemeCombo->count() - 1);
-    applyTcColorScheme();
 }
 
 }  // namespace fc

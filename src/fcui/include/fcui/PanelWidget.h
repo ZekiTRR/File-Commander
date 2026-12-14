@@ -2,6 +2,7 @@
 
 #include "fccore/CancelToken.h"
 
+#include <QElapsedTimer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -105,6 +106,7 @@ public:
     [[nodiscard]] int currentViewMode() const;
     // Font zoom for Details/List/Tree renderings (50..250, persisted).
     void setFontZoomPercent(int percent);
+    void refreshAppearance();
     [[nodiscard]] int fontZoomPercent() const;
     void focusView();
     // Marks this panel active/inactive for painting: the header bar is
@@ -182,6 +184,8 @@ protected:
 
 private:
     void fitNameColumn();
+    void commitColumnWidth(int logical);
+    void fitVisibleColumn(int logical);
     // One-time smart column sizing on the first loaded directory: widths are
     // derived from the actual content on display instead of pixel widths
     // saved by a previous session at a different window size.
@@ -226,6 +230,11 @@ private:
     void loadVirtualDirectory(const QString& path, quint64 generation);
     [[nodiscard]] QString parentOfCurrentPath() const;
     void activateIndex(const QModelIndex& index);
+    // Hash-cell activation: copies the digest to the clipboard, requesting it
+    // first when it is not computed yet. Returns false for a non-hashable index.
+    bool copyHashForIndex(const QModelIndex& index);
+    // EntryInfoService::hashReady handler for a pending Hash-cell copy.
+    void onHashReady(const QString& path);
     void recordHistoryEntry(const QString& path);
     // Restores path/history/UI to the last successfully loaded directory
     // after a failed navigation (no-op when no navigation is in flight).
@@ -258,10 +267,10 @@ private:
 
     // Guards against reacting to our own programmatic column resizes.
     bool m_applyingColumnFit = false;
-    // State of an in-progress inverted Name-column drag (see the
-    // sectionResized handler): sizes are traded against the neighboring
-    // column from these drag-start snapshots, never accumulated per emit.
-    bool m_nameDragActive = false;
+    int m_draggedColumn = -1;
+    int m_dragNeighbor = -1;
+    int m_dragPairWidth = 0;
+    bool m_manualNameWidth = false;
     bool m_breadcrumbUpdatePending = false;
     // Last rendered breadcrumb signature: identical path+width+font
     // skips the teardown/rebuild that made the path visibly blink.
@@ -269,9 +278,6 @@ private:
     int m_breadcrumbCacheWidth = -1;
     QFont m_breadcrumbCacheFont;
     bool m_breadcrumbCacheValid = false;
-    int m_nameDragStartName = 0;
-    int m_nameDragNeighbor = -1;
-    int m_nameDragNeighborStart = 0;
     bool m_firstSnapshotLoaded = false;
     bool m_autoFitApplied = false;
     bool m_userResizedColumns = false;
@@ -307,11 +313,16 @@ private:
     GitStatusService* m_gitStatuses = nullptr;
     QToolButton* m_filterButton = nullptr;
     bool m_flatActive = false;
+    bool m_loadedFlat = false; // mode of the last committed local snapshot
     QString m_flatRoot;
     int m_modeBeforeFlat = DetailsMode;
     bool m_flatCursorToTopPending = false;
     bool m_flatAtTop = false;
     QString m_pendingSelectPath;
+    bool m_pendingSelectCreated = false;
+    // Path whose hash is awaited before copying it to the clipboard (Hash
+    // column activation); cleared on algorithm changes.
+    QString m_pendingHashPath;
     QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session (painted red)
     QTimer* m_appearedExpiryTimer = nullptr;
     int m_iconPixelSize = 48;
@@ -349,6 +360,19 @@ private:
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;
     CancelSource m_loadCancelSource;
+    // Debounce for bursts of navigation (held arrows, fast clicks): while a
+    // read is running or a debounce is pending, only the newest path is kept
+    // and read after a short settle; the superseded read is cancelled.
+    QTimer* m_loadDebounceTimer = nullptr; // NOLINT: Qt-parented timer
+    QString m_pendingLoadPath;
+    // Free-space label cache: QStorageInfo can block on dead shares, so it is
+    // never queried synchronously in the load path.
+    QString m_volumeCacheRoot;
+    QString m_volumeCacheText;
+    QElapsedTimer m_volumeCacheTimer; // monotonic TTL clock for the label cache
+    bool m_volumeCacheValid = false;
+    quint64 m_volumeRequestId = 0;
+    QString m_volumeRequestRoot;
     // Cooperative cancel flag for a Smart-Folder sync search running in a
     // load worker; set (and dropped) when a newer load supersedes it.
     std::shared_ptr<std::atomic<bool>> m_virtualSearchCancel;

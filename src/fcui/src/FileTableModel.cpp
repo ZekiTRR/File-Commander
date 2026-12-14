@@ -1,5 +1,6 @@
 #include "fcui/FileTableModel.h"
 
+#include "AppearanceRuntime.h"
 #include "fccore/NameUtils.h"
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
@@ -134,8 +135,10 @@ const QIcon& upRowIcon()
 // Key normalisation for the path -> row index. Local paths are cleaned so
 // equivalent spellings ("C:\\a\\b", "C:/a/./b", "C:/a/b") hit the same row
 // (services are fed cleaned paths from some callers, joinPath() output from
-// others). Scheme paths (archive://, vfs://, virtual folders) must stay
-// verbatim: QDir::cleanPath would collapse their "://" authority.
+// others). Case is preserved: a case-sensitive share (Samba/WSL) can hold
+// both "readme" and "README", and lowercasing would collapse them. Scheme
+// paths (archive://, vfs://, virtual folders) must stay verbatim: QDir::
+// cleanPath would collapse their "://" authority.
 QString rowIndexKey(const QString& path)
 {
     if (path.contains(QStringLiteral("://")))
@@ -144,6 +147,14 @@ QString rowIndexKey(const QString& path)
     }
     return QDir::cleanPath(QDir::fromNativeSeparators(path));
 }
+
+// Per-entry paint flags (see rebuildEntryPaintFlags()).
+enum EntryPaintFlag : std::uint8_t
+{
+    EntryPaintCut = 0x1,      // path is cut to the clipboard: gray
+    EntryPaintNew = 0x2,      // appeared this session or created within the window: red
+    EntryPaintNewChild = 0x4  // directory containing a new item: red
+};
 
 } // namespace
 
@@ -157,7 +168,29 @@ void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
     beginResetModel();
     m_snapshot = std::move(snapshot);
     buildNameKeys();
+    rebuildEntryKeys();
     rebuildUnsafe();
+    rebuildEntryStyles();
+    rebuildEntryPaintFlags();
+    endResetModel();
+}
+
+void FileTableModel::setListing(const QString& directory, const DirectorySnapshotPtr& snapshot,
+                                bool showUpEntry)
+{
+    if (m_directory == directory && m_snapshot == snapshot && m_showUpEntry == showUpEntry)
+    {
+        return;
+    }
+    beginResetModel();
+    m_directory = directory;
+    m_snapshot = snapshot;
+    m_showUpEntry = showUpEntry;
+    buildNameKeys();
+    rebuildEntryKeys();
+    rebuildUnsafe(); // one filter pass, one sort, one display-row/row-index build
+    rebuildEntryStyles();
+    rebuildEntryPaintFlags();
     endResetModel();
 }
 
@@ -175,6 +208,9 @@ void FileTableModel::setDirectory(const QString& directory)
     m_directory = directory;
     // The row index keys are joined paths; a directory change alone (no new
     // snapshot yet) would leave them pointing at the old directory.
+    rebuildEntryKeys();
+    rebuildEntryStyles(); // tag lookup keys off the full path
+    rebuildEntryPaintFlags();
     rebuildRowIndex();
 }
 
@@ -247,6 +283,7 @@ void FileTableModel::setCutPaths(const QStringList& paths)
         return;
     }
     m_cutPaths = std::move(next);
+    rebuildEntryPaintFlags();
     if (rowCount() > 0)
     {
         emit dataChanged(index(0, 0), index(rowCount() - 1, ColumnCount - 1));
@@ -455,6 +492,7 @@ void FileTableModel::setFileColorRules(const QList<FileColorRule>& rules)
                                 QRegularExpression::CaseInsensitiveOption),
              QBrush(rule.color)});
     }
+    rebuildEntryStyles();
     if (!m_displayRows.isEmpty())
     {
         emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
@@ -472,6 +510,7 @@ void FileTableModel::setHighlightNewItems(bool enabled, int maxAgeHours)
     }
     m_highlightNewItems = enabled;
     m_newItemThresholdTicks = threshold;
+    rebuildEntryPaintFlags();
     if (!m_displayRows.isEmpty())
     {
         emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
@@ -486,43 +525,23 @@ void FileTableModel::setAppearedPaths(const QSet<QString>& paths)
     {
         normalized.insert(QDir::cleanPath(path).toLower());
     }
-    if (normalized == m_appearedPaths)
+    setAppearedPathsNormalized(normalized);
+}
+
+void FileTableModel::setAppearedPathsNormalized(const QSet<QString>& paths)
+{
+    // Same set: nothing to repaint (the panel hands the accumulated set on
+    // every change, already normalized).
+    if (paths == m_appearedPaths)
     {
         return;
     }
-    m_appearedPaths = std::move(normalized);
+    m_appearedPaths = paths;
+    rebuildEntryPaintFlags();
     if (!m_displayRows.isEmpty())
     {
         emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
     }
-}
-
-bool FileTableModel::hasNewDescendant(const QString& dirPathLower) const
-{
-    const QString prefix = dirPathLower + u'/';
-    for (const QString& path : m_appearedPaths)
-    {
-        if (path.startsWith(prefix))
-        {
-            return true;
-        }
-    }
-    if (m_highlightNewItems && m_snapshot != nullptr)
-    {
-        for (const Entry& entry : m_snapshot->entries())
-        {
-            if (entry.times.creation > 0 && entry.times.creation >= m_newItemThresholdTicks)
-            {
-                const QString childPath =
-                    QDir::cleanPath(joinPath(m_directory, m_snapshot->name(entry).toString())).toLower();
-                if (childPath.startsWith(prefix))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 void FileTableModel::setExactFileSizes(bool exact)
@@ -970,6 +989,7 @@ void FileTableModel::buildDisplayRows()
 {
     m_displayRows.clear();
     m_displayRows.reserve(static_cast<qsizetype>(m_order.size()) + 8);
+    m_listingTotals = {};
     if (m_showUpEntry && m_snapshot != nullptr)
     {
         m_displayRows.append(DisplayRow{false, 0, {}, true});
@@ -989,6 +1009,16 @@ void FileTableModel::buildDisplayRows()
             }
         }
         m_displayRows.append(DisplayRow{false, entryIndex, {}});
+        const Entry& entry = m_snapshot->entries()[entryIndex];
+        if (entry.isDirectory())
+        {
+            ++m_listingTotals.dirCount;
+        }
+        else
+        {
+            ++m_listingTotals.fileCount;
+            m_listingTotals.fileBytes += entry.size;
+        }
     }
 
     // Pending async notifications referred to the previous display rows.
@@ -1003,32 +1033,246 @@ void FileTableModel::buildDisplayRows()
     rebuildRowIndex();
 }
 
+void FileTableModel::rebuildEntryKeys()
+{
+    m_entryKeys.clear();
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    const std::span<const Entry> entries = m_snapshot->entries();
+    m_entryKeys.reserve(entries.size());
+    // Normalize the directory ONCE (instead of per entry): local paths are
+    // cleaned to forward slashes, exactly like rowIndexKey() would do for
+    // each joined path. Entry names never contain separators or "." segments,
+    // so joining onto the cleaned base is equivalent. Case is kept (the row
+    // index is exact-case; see rowIndexKey()). Scheme paths stay verbatim
+    // (authority and case are significant).
+    const bool schemePath = m_directory.contains(QStringLiteral("://"));
+    const QString base =
+        schemePath ? m_directory : QDir::cleanPath(QDir::fromNativeSeparators(m_directory));
+    const bool needsSeparator = !base.isEmpty() && !base.endsWith(u'/');
+    for (const Entry& entry : entries)
+    {
+        const QStringView name = m_snapshot->name(entry);
+        QString path;
+        path.reserve(base.size() + 1 + name.size());
+        path += base;
+        if (needsSeparator)
+        {
+            path += u'/';
+        }
+        path += QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
+        m_entryKeys.push_back(std::move(path));
+    }
+}
+
+void FileTableModel::rebuildEntryStyles()
+{
+    m_entryStyles.clear();
+    m_entryStyleIndex.assign(m_entryKeys.size(), 0);
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    // One brush per distinct color, not per entry: a match-all color rule on
+    // a 100k folder must not overflow the per-entry 16-bit index.
+    QHash<QRgb, std::uint16_t> palette;
+    const auto brushIndexFor = [this, &palette](const QBrush& brush) -> std::uint16_t {
+        const QRgb key = brush.color().rgba();
+        const auto it = palette.constFind(key);
+        if (it != palette.cend())
+        {
+            return *it;
+        }
+        const auto index = static_cast<std::uint16_t>(m_entryStyles.size() + 1);
+        m_entryStyles.append(brush);
+        palette.insert(key, index);
+        return index;
+    };
+    const std::span<const Entry> entries = m_snapshot->entries();
+    for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
+    {
+        const QStringView name = m_snapshot->name(entries[i]);
+        QBrush brush;
+        for (const CompiledColorRule& rule : m_compiledColorRules)
+        {
+            if (rule.pattern.match(name.toString()).hasMatch())
+            {
+                brush = rule.brush;
+                break;
+            }
+        }
+        if (brush.style() == Qt::NoBrush)
+        {
+            // Tags are keyed by full path; m_entryKeys already holds it, so
+            // this costs one normalization per entry instead of one per
+            // painted cell.
+            const QStringList tags = FileTags::tagsForPath(m_entryKeys[i]);
+            if (!tags.isEmpty())
+            {
+                if (const QColor tagColor = FileTags::colorForTag(tags.constFirst()); tagColor.isValid())
+                {
+                    brush = QBrush(tagColor);
+                }
+            }
+        }
+        if (brush.style() != Qt::NoBrush)
+        {
+            m_entryStyleIndex[i] = brushIndexFor(brush);
+        }
+    }
+}
+
+void FileTableModel::rebuildEntryPaintFlags()
+{
+    m_entryPaintFlags.assign(m_entryKeys.size(), 0);
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    const std::span<const Entry> entries = m_snapshot->entries();
+    const bool checkPaths = !m_appearedPaths.isEmpty() || !m_cutPaths.isEmpty();
+    const bool needDescendants = !m_appearedPaths.isEmpty() || m_highlightNewItems;
+
+    // A directory is "new-containing" when a new item path is a proper
+    // descendant. Instead of scanning the snapshot once per directory (the
+    // old hasNewDescendant()), walk each new path's ancestors through this
+    // hash: O(new paths * depth). Keys are lowercase; only directories pay
+    // the fold, and only while the highlight can actually apply.
+    QHash<QString, std::uint32_t> dirByLowerPath;
+    if (needDescendants)
+    {
+        dirByLowerPath.reserve(static_cast<int>(entries.size() / 8) + 16);
+        for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
+        {
+            if (!entries[i].isDirectory())
+            {
+                continue;
+            }
+            dirByLowerPath.insert(m_entryKeys[i].toLower(), static_cast<std::uint32_t>(i));
+        }
+    }
+
+    for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
+    {
+        const Entry& entry = entries[i];
+        std::uint8_t flags = 0;
+        const bool creationNew = m_highlightNewItems && entry.times.creation > 0
+            && entry.times.creation >= m_newItemThresholdTicks;
+        if (creationNew)
+        {
+            flags = static_cast<std::uint8_t>(flags | EntryPaintNew);
+        }
+        if (checkPaths)
+        {
+            // The appeared/cut sets are lowercase absolute paths; fold this
+            // entry's path once per rebuild, never while painting.
+            const QString lowered = m_entryKeys[i].toLower();
+            if (!m_cutPaths.isEmpty() && m_cutPaths.contains(lowered))
+            {
+                flags = static_cast<std::uint8_t>(flags | EntryPaintCut);
+            }
+            if (!m_appearedPaths.isEmpty() && m_appearedPaths.contains(lowered))
+            {
+                flags = static_cast<std::uint8_t>(flags | EntryPaintNew);
+            }
+        }
+        m_entryPaintFlags[i] = flags;
+    }
+
+    if (!needDescendants)
+    {
+        return;
+    }
+    // Marks every directory ancestor of a new path. Stops climbing as soon as
+    // an ancestor is already marked: everything above it was marked then too.
+    const auto markAncestors = [this, &dirByLowerPath](QString path) {
+        qsizetype slash = path.lastIndexOf(u'/');
+        while (slash > 0)
+        {
+            path.truncate(slash);
+            const auto it = dirByLowerPath.constFind(path);
+            if (it != dirByLowerPath.cend())
+            {
+                std::uint8_t& flags = m_entryPaintFlags[*it];
+                if ((flags & EntryPaintNewChild) != 0)
+                {
+                    return;
+                }
+                flags = static_cast<std::uint8_t>(flags | EntryPaintNewChild);
+            }
+            slash = path.lastIndexOf(u'/');
+        }
+    };
+    for (const QString& appeared : m_appearedPaths)
+    {
+        markAncestors(appeared);
+    }
+    if (m_highlightNewItems)
+    {
+        for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
+        {
+            const Entry& entry = entries[i];
+            if (entry.times.creation > 0 && entry.times.creation >= m_newItemThresholdTicks)
+            {
+                markAncestors(m_entryKeys[i].toLower());
+            }
+        }
+    }
+}
+
 void FileTableModel::rebuildRowIndex()
 {
     // Path -> display row index for O(1) async-result lookup (replaces the
     // former linear scan per size/info/hash result). Rebuilt whenever the
     // display rows or the directory change: snapshot, filter, sort,
     // grouping, hidden/extension/attribute filters and setDirectory().
+    // The keys are precomputed once per snapshot (m_entryKeys), so this is
+    // a plain hash build, without any per-row path joining.
     m_rowByPath.clear();
     if (m_snapshot == nullptr)
     {
         return;
     }
+    m_rowByPath.reserve(static_cast<qsizetype>(m_displayRows.size()));
     for (int row = 0; row < m_displayRows.size(); ++row)
     {
         const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
-        if (displayRow.isGroup || displayRow.isUp)
+        if (displayRow.isGroup || displayRow.isUp || displayRow.entryIndex >= m_entryKeys.size())
         {
             continue;
         }
-        const Entry& entry = m_snapshot->entries()[displayRow.entryIndex];
-        m_rowByPath.insert(rowIndexKey(joinPath(m_directory, m_snapshot->name(entry).toString())), row);
+        m_rowByPath.insert(m_entryKeys[displayRow.entryIndex], row);
     }
 }
 
 int FileTableModel::rowForPath(const QString& path) const
 {
-    return m_rowByPath.value(rowIndexKey(path), -1);
+    const QString key = rowIndexKey(path);
+    const auto exact = m_rowByPath.constFind(key);
+    if (exact != m_rowByPath.cend())
+    {
+        return *exact;
+    }
+    // Fallback for a spelling that differs only in case (Windows paths are
+    // normally case-insensitive): accepted only when exactly one row matches.
+    // Two entries differing only by case (possible on case-sensitive shares)
+    // stay ambiguous instead of silently picking one.
+    int match = -1;
+    for (auto it = m_rowByPath.cbegin(); it != m_rowByPath.cend(); ++it)
+    {
+        if (it.key().compare(key, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        if (match >= 0)
+        {
+            return -1; // ambiguous
+        }
+        match = it.value();
+    }
+    return match;
 }
 
 void FileTableModel::scheduleChangeFlush()
@@ -1169,6 +1413,11 @@ const Entry& FileTableModel::entryForRow(int row) const noexcept
     return m_snapshot->entries()[m_displayRows.at(static_cast<std::size_t>(row)).entryIndex];
 }
 
+std::uint32_t FileTableModel::entryIndexForRow(int row) const noexcept
+{
+    return m_displayRows.at(static_cast<std::size_t>(row)).entryIndex;
+}
+
 QStringView FileTableModel::nameView(const QModelIndex& index) const noexcept
 {
     if (!index.isValid() || m_snapshot == nullptr || isGroupRow(index.row()) || isUpRow(index.row()))
@@ -1185,6 +1434,95 @@ const Entry* FileTableModel::entryAt(const QModelIndex& index) const noexcept
         return nullptr;
     }
     return &entryForRow(index.row());
+}
+
+QString FileTableModel::widthSampleText(int row, int column) const
+{
+    if (m_snapshot == nullptr || row < 0 || row >= static_cast<int>(m_displayRows.size()) || column < 0
+        || column >= ColumnCount)
+    {
+        return {};
+    }
+    const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
+    if (displayRow.isUp)
+    {
+        return column == NameColumn ? QStringLiteral("..") : QString{};
+    }
+    if (displayRow.isGroup)
+    {
+        return column == NameColumn ? displayRow.groupTitle : QString{};
+    }
+    const Entry& entry = m_snapshot->entries()[displayRow.entryIndex];
+    const QStringView name = m_snapshot->name(entry);
+    // Only this row's text matters, so the exact-case path is built here;
+    // unlike data() this never requests anything from a lazy service.
+    const auto exactPath = [this, name] { return joinPath(m_directory, name.toString()); };
+    switch (column)
+    {
+    case NameColumn:
+    {
+        QString text = name.toString();
+        if (m_dirBrackets && entry.isDirectory())
+        {
+            text = u'[' + text + u']';
+        }
+        return text; // tag annotations are omitted: Name is the flexible column
+    }
+    case SizeColumn:
+        if (!entry.isDirectory())
+        {
+            return formatSize(entry.size, m_exactFileSizes);
+        }
+        if (m_directorySizes != nullptr)
+        {
+            if (const auto size = m_directorySizes->cachedSize(exactPath()))
+            {
+                return formatSize(*size, m_exactFileSizes);
+            }
+        }
+        return QStringLiteral("<DIR>");
+    case TypeColumn:
+        return typeText(entry, name);
+    case ModifiedColumn:
+        return fileTimeToDateTime(entry.times.modified)
+            .toString(m_showCentury ? QStringLiteral("dd.MM.yyyy HH:mm") : QStringLiteral("dd.MM.yy HH:mm"));
+    case AttributesColumn:
+        return attributesText(entry.attributes);
+    case HashColumn:
+        if (entry.isDirectory() || m_entryInfos == nullptr)
+        {
+            return {};
+        }
+        return m_entryInfos->cachedHash(exactPath()).value_or(QString{});
+    case GitColumn:
+        if (m_gitStatuses == nullptr)
+        {
+            return {};
+        }
+        return m_gitStatuses->cachedStatus(m_directory, exactPath()).value_or(QString{});
+    default: // Owner/Version/Manufacturer/Count: cached entry info only
+        if (m_entryInfos == nullptr)
+        {
+            return {};
+        }
+        if (const auto info = m_entryInfos->cachedInfo(exactPath()))
+        {
+            switch (column)
+            {
+            case OwnerColumn:
+                return info->owner;
+            case VersionColumn:
+                return info->version;
+            case ManufacturerColumn:
+                return info->manufacturer;
+            case CountColumn:
+                return entry.isDirectory() && info->hasChildCount ? QString::number(info->childCount) : QString{};
+            default:
+                return {};
+            }
+        }
+        return {};
+    }
 }
 
 int FileTableModel::rowCount(const QModelIndex& parent) const
@@ -1366,34 +1704,38 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         }
     case Qt::ForegroundRole:
     {
-        const QString nameText = name.toString();
-        const QString selfPath = QDir::cleanPath(joinPath(m_directory, nameText)).toLower();
-        if (!m_cutPaths.isEmpty() && m_cutPaths.contains(selfPath))
+        // Everything is precomputed per entry (rebuildEntryPaintFlags /
+        // rebuildEntryStyles): no path joining, case folding or snapshot
+        // scan happens while painting.
+        const std::uint32_t entryIndex = entryIndexForRow(index.row());
+        if (entryIndex >= m_entryPaintFlags.size() || entryIndex >= m_entryStyleIndex.size())
         {
-            return QBrush(QColor(128, 128, 128));
+            return {};
+        }
+        const std::uint8_t flags = m_entryPaintFlags[entryIndex];
+        if ((flags & EntryPaintCut) != 0)
+        {
+            return QBrush(fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("CutFile"),
+                                                    QColor(128, 128, 128)));
         }
         // New = created within the highlight window, or appeared this
         // session; a folder is new-red too when a new item lives in it.
-        const bool creationNew = m_highlightNewItems && entry.times.creation > 0
-            && entry.times.creation >= m_newItemThresholdTicks;
-        if (creationNew || m_appearedPaths.contains(selfPath)
-            || (entry.isDirectory() && hasNewDescendant(selfPath)))
+        if ((flags & (EntryPaintNew | EntryPaintNewChild)) != 0)
         {
-            return QBrush(QColor(255, 0, 0));
+            return QBrush(fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("NewFile"),
+                                                    QColor(255, 0, 0)));
         }
-        for (const CompiledColorRule& rule : m_compiledColorRules)
+        const std::uint16_t style = m_entryStyleIndex[entryIndex];
+        if (style != 0 && style <= m_entryStyles.size())
         {
-            if (rule.pattern.match(nameText).hasMatch())
-            {
-                return rule.brush;
-            }
+            return m_entryStyles.at(style - 1);
         }
-        const QStringList tags = FileTags::tagsForPath(joinPath(m_directory, nameText));
-        if (!tags.isEmpty())
+        if (index.column() == NameColumn && entry.isDirectory())
         {
-            if (const QColor tagColor = FileTags::colorForTag(tags.constFirst()); tagColor.isValid())
+            const QColor folder = fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("Folder"), {});
+            if (folder.isValid())
             {
-                return QBrush(tagColor);
+                return QBrush(folder);
             }
         }
         return {};

@@ -1,4 +1,5 @@
 #include "fcui/MainWindow.h"
+#include "AppearanceRuntime.h"
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
@@ -133,6 +134,7 @@
 #include <QToolButton>
 #include <QFileIconProvider>
 #include <QFrame>
+#include <atomic>
 #include <memory>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -152,6 +154,53 @@
 
 namespace fc {
 namespace {
+
+QPointer<SettingsDialog> settingsDialog;
+
+struct IconSnapshot
+{
+    QPointer<PanelWidget> panel;
+    std::optional<int> original;
+    int lastApplied;
+};
+
+// The dialog connections own the snapshots. Tabs opened during preview inherit
+// the global size until a user changes their size independently.
+std::weak_ptr<QList<IconSnapshot>> activeIconSnapshots;
+
+// An automatic Gallery/Thumbnails size and an explicit 48 px both report 48.
+int panelIconOverride(PanelWidget* panel)
+{
+    return panel->iconPixelSize() == 48 && panel->property("fcAutomaticIconSize").toBool()
+        ? -1 : panel->iconPixelSize();
+}
+
+void setPanelIconOverride(PanelWidget* panel, int pixels)
+{
+    panel->setProperty("fcAutomaticIconSize", pixels < 0);
+    if (pixels < 0)
+    {
+        panel->resetIconPixelSize();
+    }
+    else
+    {
+        panel->setIconPixelSize(pixels);
+    }
+}
+
+QFont interfaceFont(int percent)
+{
+    QFont font = fcappearance::effectiveFont(QStringLiteral("interface"));
+    if (font.pixelSize() > 0)
+    {
+        font.setPixelSize(std::max(1, qRound(font.pixelSize() * percent / 100.0)));
+    }
+    else if (font.pointSizeF() > 0)
+    {
+        font.setPointSizeF(std::max(6.0, font.pointSizeF() * percent / 100.0));
+    }
+    return font;
+}
 
 ConflictPolicy defaultConflictPolicyFromSettings()
 {
@@ -182,14 +231,23 @@ ConflictPolicy defaultConflictPolicyFromSettings()
 
 // Best-effort total size for the conflict dialog's free-space hint. The
 // engine re-checks authoritatively before starting; here we stop after a
-// bounded number of entries so a huge tree cannot freeze the UI.
-std::uint64_t estimateTransferBytes(const QStringList& sources)
+// bounded number of entries so a huge tree cannot freeze the UI. Runs on a
+// background thread (see prepareCopyOrMoveConflicts) and gives up as soon as
+// the dialog is closed.
+std::uint64_t estimateTransferBytes(const QStringList& sources, const std::atomic_bool* cancelled)
 {
     std::uint64_t total = 0;
     qsizetype visited = 0;
     constexpr qsizetype maxVisited = 200000;
+    const auto isCancelled = [cancelled] {
+        return cancelled != nullptr && cancelled->load(std::memory_order_relaxed);
+    };
     for (const QString& source : sources)
     {
+        if (isCancelled())
+        {
+            return total;
+        }
         const QFileInfo info(source);
         if (info.isFile())
         {
@@ -203,6 +261,10 @@ std::uint64_t estimateTransferBytes(const QStringList& sources)
         QDirIterator iterator(source, QDirIterator::Subdirectories);
         while (iterator.hasNext() && visited < maxVisited)
         {
+            if ((visited & 0x3ff) == 0 && isCancelled())
+            {
+                return total;
+            }
             iterator.next();
             ++visited;
             const QFileInfo entry = iterator.fileInfo();
@@ -217,6 +279,41 @@ std::uint64_t estimateTransferBytes(const QStringList& sources)
         }
     }
     return total;
+}
+
+// Mirrors ConflictDialog's size formatting for its free-space hint.
+QString formatByteSize(std::uint64_t bytes)
+{
+    constexpr const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit + 1 < 5)
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+    return QStringLiteral("%1 %2").arg(QString::number(value, 'f', 1), QLatin1String(units[unit]));
+}
+
+// ConflictDialog owns its free-space hint label privately and is outside this
+// change's scope. It is the only QLabel placed directly in the dialog's main
+// layout, so locate it structurally (its text is empty when free space is
+// unknown, which rules out matching on text).
+QLabel* conflictSpaceLabel(ConflictDialog& dialog)
+{
+    auto* layout = qobject_cast<QVBoxLayout*>(dialog.layout());
+    if (layout == nullptr)
+    {
+        return nullptr;
+    }
+    for (int index = 0; index < layout->count(); ++index)
+    {
+        if (auto* label = qobject_cast<QLabel*>(layout->itemAt(index)->widget()))
+        {
+            return label;
+        }
+    }
+    return nullptr;
 }
 
 // Sane windowed size/position for when there is no usable saved geometry
@@ -277,6 +374,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             Settings::instance().value(QStringLiteral("layout/statusBar"), true).toBool());
     };
     applyStatusBarVisibility();
+    statusBar()->setProperty("fcAppearanceId", QStringLiteral("main.statusBar"));
     connect(&Settings::instance(), &Settings::changed, this, [applyStatusBarVisibility](const QString& key) {
         if (key == QStringLiteral("layout/statusBar"))
         {
@@ -288,10 +386,15 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         // only push it when it actually changed, otherwise it marks every
         // panel as "user set" and replaces natural Thumbnails/Gallery sizes.
         const QVariant initialIconSize = Settings::instance().value(QStringLiteral("view/iconSizePx"));
-        m_lastAppliedIconSize = initialIconSize.isValid() ? initialIconSize.toInt() : -1;
+        m_lastAppliedIconSize = initialIconSize.isValid() ? std::clamp(initialIconSize.toInt(), 16, 256) : -1;
     }
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
+    // The snapshot is written in the background; a failure must not stay
+    // silent (the queue also logs it and emits the signal).
+    connect(m_queue, &OperationQueue::queueSnapshotSaveFailed, this, [this](const QString& error) {
+        statusBar()->showMessage(tr("Could not save the operation queue: %1").arg(error), 8000);
+    });
     // Global live index: one long-lived index + one tree watcher, created
     // before any panel exists so early pathChanged/setActivePanel calls
     // during session restore already find them. Only roots that already
@@ -337,12 +440,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     qApp->installEventFilter(this);
     m_fontZoom = std::clamp(Settings::instance().value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
     m_zoomSyncState = Settings::instance().value(QStringLiteral("view/synchronizeZoom"), false).toBool();
-    if (m_fontZoom != 100)
-    {
-        QFont scaled = QGuiApplication::font();
-        scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
-        setFont(scaled);
-    }
+    setFont(interfaceFont(m_fontZoom));
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
                    QMainWindow::GroupedDragging);
     // Flat TC-like top: no bright separator line under the toolbars.
@@ -458,6 +556,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     // Created before the backing QLineEdit below so that lookups by the
     // shared "Command line" accessible name find the bar's edit first.
     m_commandLineBar = new CommandLineBar(central);
+    m_commandLineBar->setProperty("fcAppearanceId", QStringLiteral("main.commandLine"));
     m_commandLineBar->setVisible(
         Settings::instance().value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     connect(m_commandLineBar, &CommandLineBar::commandEntered, this, [this](const QString& expandedText) {
@@ -595,6 +694,7 @@ void MainWindow::createOperationsDock()
 {
     auto* dock = new QDockWidget(tr("Operations"), this);
     dock->setObjectName(QStringLiteral("operationsDock"));
+    dock->setProperty("fcAppearanceId", QStringLiteral("main.operationsDock"));
     auto* operationsPanel = new OperationsPanel(m_queue, dock);
     connect(operationsPanel, &OperationsPanel::undoRequested, this, &MainWindow::undoLastOperation);
     connect(operationsPanel, &OperationsPanel::redoRequested, this, &MainWindow::redoLastOperation);
@@ -606,7 +706,41 @@ void MainWindow::createOperationsDock()
     dock->hide();
     m_operationsDock = dock;
 
-    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) { refreshAllPanes(); });
+    // A burst of finished operations must not reload the panes once per
+    // operation: coalesce them into one deferred refresh. Only the active tab
+    // of each visible pane reloads; the other tabs are marked stale and
+    // reload when activated, and hidden panes are left alone. The pending
+    // flag lives in a dynamic property because MainWindow's header is not
+    // part of this change.
+    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) {
+        if (property("paneRefreshPending").toBool())
+        {
+            return;
+        }
+        setProperty("paneRefreshPending", true);
+        QTimer::singleShot(200, this, [this] {
+            setProperty("paneRefreshPending", false);
+            for (PanelTabs* pane : m_panes)
+            {
+                if (pane == nullptr)
+                {
+                    continue;
+                }
+                if (pane->isVisible())
+                {
+                    pane->refreshActive();
+                    pane->markStale();
+                }
+                else
+                {
+                    // No reloads for off-screen panes; the tabs (including the
+                    // current one) are reloaded when the pane is shown again
+                    // (PanelTabs::showEvent) or a tab is activated.
+                    pane->markStale(true);
+                }
+            }
+        });
+    });
 
     auto* stagingDock = new QDockWidget(tr("Staging"), this);
     stagingDock->setObjectName(QStringLiteral("stagingDock"));
@@ -655,6 +789,14 @@ void MainWindow::createOperationsDock()
     quickAccessDock->setWidget(quickAccess);
     addDockWidget(Qt::LeftDockWidgetArea, quickAccessDock);
     quickAccessDock->hide(); // see Operations dock: hidden on fresh profiles
+    // While hidden the panel is not fed the active directory (see
+    // connectPanel); catch up as soon as the dock is shown again.
+    connect(quickAccessDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        if (visible && m_quickAccess != nullptr && m_activePanel)
+        {
+            m_quickAccess->setActiveDirectory(m_activePanel->currentPath());
+        }
+    });
 }
 
 QMenu* MainWindow::buildFileTagsMenu(const QStringList& paths, int dataOffset)
@@ -773,6 +915,13 @@ QString findGitBashExecutable()
 
 void MainWindow::connectPanel(PanelWidget* panel)
 {
+    const bool automatic = !Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
+    panel->setProperty("fcAutomaticIconSize", automatic);
+    if (const auto icons = activeIconSnapshots.lock())
+    {
+        icons->append(IconSnapshot{panel, std::nullopt, panelIconOverride(panel)});
+    }
+    panel->refreshAppearance();
     panel->model()->setShowHidden(
         Settings::instance().value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool());
     panel->model()->setCutPaths(m_clipboardIsMove ? m_clipboardPaths : QStringList{});
@@ -830,14 +979,16 @@ void MainWindow::connectPanel(PanelWidget* panel)
             updateWindowTitle();
             syncTerminalToPanel(panel);
             updateLiveIndexForPath(path);
-            if (m_quickAccess != nullptr)
+            // The panel only tracks the path while it is on screen; a hidden
+            // dock catches up when shown (see the visibilityChanged hook).
+            if (m_quickAccess != nullptr && m_quickAccess->isVisible())
             {
                 m_quickAccess->setActiveDirectory(panel->currentPath());
             }
         }
     });
     connect(panel, &PanelWidget::navigationStarted, this, [this, panel](const QString& path) {
-        if (panel == m_activePanel && m_quickAccess != nullptr)
+        if (panel == m_activePanel && m_quickAccess != nullptr && m_quickAccess->isVisible())
         {
             m_quickAccess->setActiveDirectory(path);
         }
@@ -1347,7 +1498,7 @@ void MainWindow::setActivePanel(PanelWidget* panel)
         }
     }
     updateWindowTitle();
-    if (m_quickAccess != nullptr && panel != nullptr)
+    if (m_quickAccess != nullptr && panel != nullptr && m_quickAccess->isVisible())
     {
         m_quickAccess->setActiveDirectory(panel->currentPath());
     }
@@ -1548,6 +1699,12 @@ void MainWindow::applyDetachedTabState(MainWindow* target, const TabSessionState
 
 void MainWindow::connectPane(PanelTabs* pane)
 {
+    pane->setProperty("fcAppearanceScope", QStringLiteral("pane.%1").arg(paneIndexOf(pane)));
+    for (PanelWidget* panel : pane->panels())
+    {
+        panel->refreshAppearance();
+    }
+
     // PanelTabs::navigateTo() consults this before refusing a locked tab;
     // approving unlocks the tab there and navigates. Gestures inside the
     // panel arrive via PanelWidget::lockedNavigationRefused (connectPanel).
@@ -2904,9 +3061,7 @@ void MainWindow::setFontZoomAll(int percent)
 {
     m_fontZoom = std::clamp(percent, 50, 250);
     Settings::instance().setValue(QStringLiteral("view/fontZoom"), m_fontZoom);
-    QFont scaled = QGuiApplication::font();
-    scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
-    setFont(scaled); // cascades to menu bar, toolbars and undecorated widgets
+    setFont(interfaceFont(m_fontZoom));
     for (PanelTabs* pane : m_panes)
     {
         if (pane != nullptr)
@@ -2956,15 +3111,17 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
                 {
                     for (PanelWidget* panel : pane->panels())
                     {
-                        panel->setIconPixelSize(next);
+                        setPanelIconOverride(panel, next);
                     }
                 }
             }
         }
         else
         {
-            target->setIconPixelSize(next);
+            setPanelIconOverride(target, next);
         }
+        // The setter persists the size even for an independent wheel step.
+        m_lastAppliedIconSize = next;
         if (m_toolbarHost != nullptr)
         {
             QTimer::singleShot(0, this, [this] {
@@ -3019,11 +3176,16 @@ void MainWindow::zoomReset()
             {
                 for (PanelWidget* panel : pane->panels())
                 {
-                    panel->resetIconPixelSize();
+                    setPanelIconOverride(panel, -1);
                 }
             }
         }
         Settings::instance().remove(QStringLiteral("view/iconSizePx"));
+        m_lastAppliedIconSize = -1;
+        for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
+        {
+            Settings::instance().remove(QStringLiteral("view/fontZoomPane%1").arg(index));
+        }
         setFontZoomAll(100);
         return;
     }
@@ -3033,8 +3195,9 @@ void MainWindow::zoomReset()
         const int mode = target->currentViewMode();
         if (mode >= PanelWidget::IconsMode && mode <= PanelWidget::CompactMode)
         {
-            target->resetIconPixelSize();
+            setPanelIconOverride(target, -1);
             Settings::instance().remove(QStringLiteral("view/iconSizePx"));
+            m_lastAppliedIconSize = -1;
             return;
         }
         target->setFontZoomPercent(100);
@@ -3349,11 +3512,46 @@ bool MainWindow::prepareCopyOrMoveConflicts(OperationRequest& request)
         return true;
     }
 
-    const std::uint64_t needed = estimateTransferBytes(request.sources);
     const QStorageInfo storage(request.targetDirectory);
     const qint64 freeBytes = storage.isValid() ? storage.bytesAvailable() : -1;
-    ConflictDialog dialog(conflicts, needed, freeBytes, this);
-    if (dialog.exec() != QDialog::Accepted)
+    // Open the dialog right away with an unknown size; walk the tree on a
+    // background thread and fill the hint in when it finishes. Closing the
+    // dialog cancels the (bounded) walk.
+    ConflictDialog dialog(conflicts, 0, freeBytes, this);
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    QLabel* spaceLabel = conflictSpaceLabel(dialog);
+    auto* estimateWatcher = new QFutureWatcher<std::uint64_t>(&dialog);
+    connect(estimateWatcher, &QFutureWatcher<std::uint64_t>::finished, &dialog,
+            [estimateWatcher, spaceLabel, freeBytes] {
+                if (spaceLabel == nullptr || freeBytes < 0)
+                {
+                    return;
+                }
+                const std::uint64_t needed = estimateWatcher->result();
+                QString text = tr("Free space on target drive: %1")
+                                   .arg(formatByteSize(static_cast<std::uint64_t>(freeBytes)));
+                if (needed > 0)
+                {
+                    text += tr(" — operation needs about %1.").arg(formatByteSize(needed));
+                    if (static_cast<std::int64_t>(needed) > freeBytes)
+                    {
+                        text += tr(" Not enough free space; files may fail partway through.");
+                        spaceLabel->setStyleSheet(QStringLiteral("color: #b00020;"));
+                    }
+                }
+                spaceLabel->setText(text);
+            });
+    estimateWatcher->setFuture(QtConcurrent::run(
+        [sources = request.sources, cancelled] { return estimateTransferBytes(sources, cancelled.get()); }));
+
+    const int dialogResult = dialog.exec();
+    // Cancel the walk and let it drain in the background instead of waiting
+    // here: the task owns everything it touches (a copy of the source list and
+    // the shared cancel token), so no result can reach the destroyed watcher
+    // or dialog, and the UI is not blocked until the bounded walk notices the
+    // flag (it may be stuck in one slow directory read).
+    cancelled->store(true, std::memory_order_relaxed);
+    if (dialogResult != QDialog::Accepted)
     {
         return false;
     }
@@ -5884,7 +6082,8 @@ void MainWindow::createViewMenu()
                 {
                     if (PanelWidget* panel = pane->currentPanel())
                     {
-                        panel->setIconPixelSize(pixels);
+                        setPanelIconOverride(panel, pixels);
+                        m_lastAppliedIconSize = pixels;
                     }
                 }
             }
@@ -6983,6 +7182,7 @@ void MainWindow::createActions()
     connect(keyboardShortcutsAction, &QAction::triggered, this, &MainWindow::showKeyboardShortcuts);
 
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
+    menuBar()->setProperty("fcAppearanceId", QStringLiteral("main.menuBar"));
     fileMenu->addAction(undoAction);
     fileMenu->addAction(redoAction);
     fileMenu->addSeparator();
@@ -7685,6 +7885,11 @@ void MainWindow::updateTrayIcon()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (settingsDialog && settingsDialog->parentWidget() == this)
+    {
+        // Roll back pending previews before saving the workspace or hiding the owner.
+        settingsDialog->reject();
+    }
     if (!m_primary)
     {
         QMainWindow::closeEvent(event);
@@ -8316,12 +8521,33 @@ void MainWindow::unlockMasterPasswordAtStartup()
 
 void MainWindow::openSettings()
 {
-    SettingsDialog dialog(this);
-    dialog.setMasterPasswordStore(m_masterPasswordStore);
+    if (settingsDialog)
+    {
+        if (settingsDialog->isMinimized())
+        {
+            settingsDialog->showNormal();
+        }
+        settingsDialog->show();
+        settingsDialog->raise();
+        settingsDialog->activateWindow();
+        return;
+    }
+    auto* dialog = new SettingsDialog(this);
+    settingsDialog = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowModality(Qt::NonModal);
+    connect(dialog, &QDialog::finished, dialog, [dialog] {
+        if (settingsDialog == dialog)
+        {
+            activeIconSnapshots.reset();
+            settingsDialog.clear();
+        }
+    });
+    dialog->setMasterPasswordStore(m_masterPasswordStore);
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
-    dialog.setToolbarActionIds(knownIds);
-    dialog.setToolbarActionCategories(toolbarActionCategories());
+    dialog->setToolbarActionIds(knownIds);
+    dialog->setToolbarActionCategories(toolbarActionCategories());
     QList<QPair<QString, QString>> iconTargets;
     iconTargets.reserve(m_toolbarActions.size());
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
@@ -8332,9 +8558,89 @@ void MainWindow::openSettings()
               [](const QPair<QString, QString>& lhs, const QPair<QString, QString>& rhs) {
                   return lhs.second.toLower() < rhs.second.toLower();
               });
-    dialog.setActionIconTargets(iconTargets);
-    connect(&dialog, &SettingsDialog::settingsApplied, this, &MainWindow::applySettings);
-    connect(&dialog, &SettingsDialog::toolbarsPreview, this,
+    dialog->setActionIconTargets(iconTargets);
+    const auto icons = std::make_shared<QList<IconSnapshot>>();
+    activeIconSnapshots = icons;
+    const auto windows = [] {
+        QList<QPointer<MainWindow>> result;
+        for (QWidget* widget : QApplication::topLevelWidgets())
+        {
+            if (auto* window = qobject_cast<MainWindow*>(widget))
+            {
+                result.append(QPointer<MainWindow>(window));
+            }
+        }
+        return result;
+    };
+    for (const auto& window : windows())
+    {
+        for (PanelTabs* pane : window->m_panes)
+        {
+            if (pane == nullptr)
+            {
+                continue;
+            }
+            for (PanelWidget* panel : pane->panels())
+            {
+                const int pixels = panelIconOverride(panel);
+                icons->append(IconSnapshot{panel, pixels, pixels});
+            }
+        }
+    }
+    const auto dispatch = [windows, icons](void (MainWindow::*updateWindow)()) {
+        // Wheel/menu edits made between previews become the new rollback values.
+        for (IconSnapshot& entry : *icons)
+        {
+            if (entry.panel && panelIconOverride(entry.panel) != entry.lastApplied)
+            {
+                entry.original = panelIconOverride(entry.panel);
+            }
+        }
+        for (const auto& window : windows())
+        {
+            if (window)
+            {
+                (window.data()->*updateWindow)();
+            }
+        }
+        for (IconSnapshot& entry : *icons)
+        {
+            if (entry.panel)
+            {
+                entry.lastApplied = panelIconOverride(entry.panel);
+            }
+        }
+    };
+    connect(dialog, &SettingsDialog::settingsApplied, dialog, [dispatch] { dispatch(&MainWindow::applySettings); });
+    connect(dialog, &SettingsDialog::appearancePreview, dialog, [dispatch] { dispatch(&MainWindow::refreshAppearance); });
+    connect(dialog, &QDialog::rejected, dialog, [icons] {
+        // done() already restored the global setting. The per-panel setter writes
+        // that same key, so preserve its final value (including an external edit).
+        Settings& settings = Settings::instance();
+        const QString key = QStringLiteral("view/iconSizePx");
+        const QVariant global = settings.value(key);
+        const QSignalBlocker blocker(settings);
+        for (const IconSnapshot& entry : *icons)
+        {
+            if (entry.panel && entry.original && *entry.original != entry.lastApplied
+                && panelIconOverride(entry.panel) == entry.lastApplied)
+            {
+                setPanelIconOverride(entry.panel, *entry.original);
+            }
+        }
+        if (settings.value(key) != global)
+        {
+            if (global.isValid())
+            {
+                settings.setValue(key, global);
+            }
+            else
+            {
+                settings.remove(key);
+            }
+        }
+    });
+    connect(dialog, &SettingsDialog::toolbarsPreview, this,
             [this](const QList<ToolbarDef>& defs) {
                 QTimer::singleShot(0, this, [this, defs] {
                     if (m_toolbarHost != nullptr)
@@ -8345,7 +8651,43 @@ void MainWindow::openSettings()
                     }
                 });
             });
-    dialog.exec();
+    dialog->show();
+}
+
+void MainWindow::refreshAppearance()
+{
+    Settings& settings = Settings::instance();
+    m_fontZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
+    m_zoomSyncState = settings.value(QStringLiteral("view/synchronizeZoom"), false).toBool();
+    setFont(interfaceFont(m_fontZoom));
+
+    const QVariant iconSizeValue = settings.value(QStringLiteral("view/iconSizePx"));
+    const int iconPixels = iconSizeValue.isValid() ? std::clamp(iconSizeValue.toInt(), 16, 256) : -1;
+    const bool iconSizeChanged = iconPixels != m_lastAppliedIconSize;
+    m_lastAppliedIconSize = iconPixels;
+    for (std::size_t index = 0; index < m_panes.size(); ++index)
+    {
+        PanelTabs* pane = m_panes[index];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        // Synchronization temporarily masks independent overrides, including during preview.
+        const int zoom = m_zoomSyncState ? m_fontZoom
+            : settings.value(QStringLiteral("view/fontZoomPane%1").arg(static_cast<int>(index)), m_fontZoom).toInt();
+        for (PanelWidget* panel : pane->panels())
+        {
+            if (panel->fontZoomPercent() != zoom)
+            {
+                panel->setFontZoomPercent(zoom);
+            }
+            if (iconSizeChanged)
+            {
+                setPanelIconOverride(panel, iconPixels);
+            }
+            panel->refreshAppearance();
+        }
+    }
 }
 
 void MainWindow::applySettings()
@@ -8357,39 +8699,7 @@ void MainWindow::applySettings()
     }
     updateTrayIcon();
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
-
-    const int savedZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
-    const bool synchronizeZoom = settings.value(QStringLiteral("view/synchronizeZoom"), false).toBool();
-    if (synchronizeZoom != m_zoomSyncState)
-    {
-        if (synchronizeZoom)
-        {
-            for (int paneIndex = 0; paneIndex < 4; ++paneIndex)
-            {
-                settings.remove(QStringLiteral("view/fontZoomPane%1").arg(paneIndex));
-            }
-            setFontZoomAll(savedZoom); // converge every panel on the global zoom
-        }
-        else
-        {
-            for (int paneIndex = 0; paneIndex < m_paneCount; ++paneIndex)
-            {
-                if (m_panes[static_cast<std::size_t>(paneIndex)] != nullptr)
-                {
-                    if (PanelWidget* panel = m_panes[static_cast<std::size_t>(paneIndex)]->currentPanel())
-                    {
-                        settings.setValue(QStringLiteral("view/fontZoomPane%1").arg(paneIndex),
-                                          panel->fontZoomPercent());
-                    }
-                }
-            }
-        }
-        m_zoomSyncState = synchronizeZoom;
-    }
-    if (savedZoom != m_fontZoom)
-    {
-        setFontZoomAll(savedZoom);
-    }
+    refreshAppearance();
 
     const auto orientation =
         static_cast<Qt::Orientation>(settings.value(QStringLiteral("layout/orientation"),
@@ -8412,14 +8722,6 @@ void MainWindow::applySettings()
 
     const bool showHidden =
         settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
-    // Icon size: only push it when the stored value actually changed.
-    // Applying it on every settings change forced the generic size onto all
-    // panels (marking them "user set") and discarded the natural
-    // Thumbnails/Gallery sizes, even when nothing icon-related was edited.
-    const QVariant iconSizeValue = settings.value(QStringLiteral("view/iconSizePx"));
-    const int iconPixels = iconSizeValue.isValid() ? std::clamp(iconSizeValue.toInt(), 16, 256) : -1;
-    const bool iconSizeChanged = iconPixels != m_lastAppliedIconSize;
-    m_lastAppliedIconSize = iconPixels;
     for (PanelTabs* pane : m_panes)
     {
         if (pane == nullptr)
@@ -8428,20 +8730,12 @@ void MainWindow::applySettings()
         }
         for (PanelWidget* panel : pane->panels())
         {
-            panel->model()->setShowHidden(showHidden);
-            if (iconSizeChanged)
+            // Cancel can emit settingsApplied after rolling back appearance only.
+            if (panel->model()->showHidden() != showHidden)
             {
-                if (iconPixels >= 0)
-                {
-                    panel->setIconPixelSize(iconPixels);
-                }
-                else
-                {
-                    // No stored override: natural per-mode sizes (Gallery/Thumbnails).
-                    panel->resetIconPixelSize();
-                }
+                panel->model()->setShowHidden(showHidden);
+                panel->refresh();
             }
-            panel->refresh();
         }
     }
 

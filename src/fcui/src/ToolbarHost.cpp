@@ -1,5 +1,6 @@
 #include "fcui/ToolbarHost.h"
 
+#include "AppearanceRoles.h"
 #include "fccore/Settings.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/ToolbarEditorDialog.h"
@@ -42,6 +43,43 @@ namespace {
 // Mirrors MainWindow::kMiddleBarThickness (the splitter gutter size);
 // keep the two in sync.
 constexpr int kMiddleBarThickness = 32; // TC vertical bar width
+
+void installFlatButtonStyle(QToolBar* toolbar)
+{
+    const auto refresh = [toolbar] {
+        const auto& settings = Settings::instance();
+        // The application palette also supplies Button and Highlight for stock themes.
+        // Only explicit colors in the toolbar's inheritance chain opt into a fill.
+        const auto configured = [&](const QString& role) {
+            const auto hasColor = [&](const QString& region) {
+                return QColor(settings.value(fcappearance::colorKey(region, role)).toString()).isValid();
+            };
+            return (toolbar->objectName().startsWith(QStringLiteral("userToolbar_fkeys"))
+                    && hasColor(QStringLiteral("functionKeys")))
+                || hasColor(QStringLiteral("toolbar")) || hasColor(QStringLiteral("interface"))
+                || hasColor(QStringLiteral("global"));
+        };
+        const bool button = configured(QStringLiteral("Button"));
+        const bool highlight = configured(QStringLiteral("Highlight"))
+            || QColor(settings.value(QStringLiteral("appearance/accentColor")).toString()).isValid();
+        toolbar->setStyleSheet(
+            QStringLiteral("QToolButton { border: none; background: %1; }"
+                           "QToolButton:pressed { background: %2; }")
+                .arg(button ? QStringLiteral("palette(button); color: palette(button-text)")
+                            : QStringLiteral("transparent"),
+                     highlight ? QStringLiteral("palette(highlight); color: palette(highlighted-text)")
+                               : QStringLiteral("rgba(128,128,128,55)")));
+    };
+    refresh();
+    // Coalesce preview/reset changes and let AppearanceRuntime apply the palette first.
+    auto* timer = new QTimer(toolbar);
+    timer->setSingleShot(true);
+    QObject::connect(timer, &QTimer::timeout, toolbar, refresh);
+    QObject::connect(&Settings::instance(), &Settings::changed, timer, [timer](const QString& key) {
+        if (key.startsWith(QStringLiteral("appearance/")))
+            timer->start(0);
+    });
+}
 
 // Host-layout direction for the between-panels strip: stacked panels
 // get a horizontal strip (LeftToRight), side-by-side panels a vertical
@@ -733,9 +771,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             toolbar->setIconSize(QSize(pixels, pixels));
             toolbar->setToolButtonStyle(toolButtonStyleFor(def.textMode));
             if (def.flat) {
-                toolbar->setStyleSheet(
-                    QStringLiteral("QToolButton { border: none; background: transparent; }"
-                                   "QToolButton:pressed { background: rgba(128,128,128,55); }"));
+                installFlatButtonStyle(toolbar);
             }
             if (def.dynamicDrives) {
                 populateDriveButtons(toolbar);

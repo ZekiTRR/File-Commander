@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QList>
+#include <QSet>
 #include <QStringView>
 #include <QWidget>
 
@@ -11,6 +12,7 @@ class QColor;
 class QEvent;
 class QLayout;
 class QResizeEvent;
+class QShowEvent;
 class QTabWidget;
 class QToolButton;
 
@@ -85,6 +87,13 @@ public:
     // hook on the PanelWidget side, which is outside this widget.
     void navigateTo(const QString& path);
     void refreshAll();
+    // Refreshes only the active tab (one directory read instead of all tabs).
+    void refreshActive();
+    // Marks tabs as stale: a stale tab reloads once, when it next becomes
+    // active. Used after file operations instead of reloading every hidden
+    // tab. With includeActiveTab the current tab is marked too (a hidden pane
+    // skipped the refresh and must catch up when it is shown).
+    void markStale(bool includeActiveTab = false);
     // Hides/shows the tab header row while keeping the tab pages intact
     // (Total Commander's [Layout] TabHeader option).
     void setTabHeaderVisible(bool visible);
@@ -227,7 +236,12 @@ signals:
     void detachTabRequestedWithState(const QString& path, const TabSessionState& state);
 
 private:
-    PanelWidget* createTab(const QString& path, int index);
+    // loadContent=false creates the tab lazily: the path is kept pending and
+    // read on first activation (restoreTabs() uses this for sessions with
+    // many tabs on possibly slow paths).
+    PanelWidget* createTab(const QString& path, int index, bool loadContent = true);
+    // Loads a lazily created tab or reloads a stale one; no-op otherwise.
+    void activatePanel(PanelWidget* panel);
     // Applies one snapshot to the tab at index (pin/lock/color/group/
     // prefix and, when restoreId is set, the stable id). Color/prefix
     // fall back to the Settings "tabs/byId/<id>/..." store when the
@@ -238,6 +252,9 @@ private:
     void positionNewTabButton();
 
     void resizeEvent(QResizeEvent* event) override;
+    // Catches the current tab up when the pane becomes visible again: hidden
+    // panes are only marked stale, they never reload while off screen.
+    void showEvent(QShowEvent* event) override;
     // TC tab colors derived from the current palette (recomputed on
     // theme change): active tab lighter/less saturated than inactive.
     void refreshTabStyle();
@@ -247,6 +264,12 @@ private:
     QTabWidget* m_tabs = nullptr;
     bool m_paneActive = true;
     bool m_paneActiveKnown = false;
+    // Tabs whose directory must be reloaded on next activation (see
+    // markStale). Removed when their tab is closed/detached or activated.
+    QSet<PanelWidget*> m_stalePanels;
+    // restoreTabs(): insertTab makes every new tab current, which must not
+    // load it - the target tab is activated once at the end.
+    bool m_restoringTabs = false;
 
     // Closed-tab undo stack (most recent last, capped in closeTabInternal),
     // as full snapshots so reopenClosedTab() restores the decoration too.

@@ -62,7 +62,24 @@ ImageViewerWidget::ImageViewerWidget(QWidget* parent)
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QStringLiteral("viewer/shrinkToFit"))
         {
-            m_shrinkToFit = Settings::instance().value(key, true).toBool();
+            const bool shrink = Settings::instance().value(key, true).toBool();
+            if (shrink == m_shrinkToFit)
+            {
+                return;
+            }
+            if (m_zoomMode == ZoomMode::Fit)
+            {
+                if (shrink)
+                {
+                    m_panBeforeShrink = m_pan;
+                }
+                else
+                {
+                    m_pan = m_panBeforeShrink;
+                    m_panBeforeShrink = {};
+                }
+            }
+            m_shrinkToFit = shrink;
         }
         else if (key == QStringLiteral("viewer/centerImage"))
         {
@@ -99,6 +116,7 @@ void ImageViewerWidget::setImage(const QImage& image, bool keepViewState)
         m_zoomMode = ZoomMode::Fit;
         m_customZoom = 1.0;
         m_pan = {};
+        m_panBeforeShrink = {};
     }
     ++m_generation;
     invalidateCache();
@@ -115,6 +133,8 @@ void ImageViewerWidget::setErrorText(const QString& text)
 
 void ImageViewerWidget::clearImage()
 {
+    m_panBeforeShrink = {};
+    m_pan = {};
     m_movie.reset();
     m_original = QImage();
     m_display = QImage();
@@ -145,6 +165,7 @@ bool ImageViewerWidget::setAnimatedFile(const QString& path)
     m_zoomMode = ZoomMode::Fit;
     m_customZoom = 1.0;
     m_pan = {};
+    m_panBeforeShrink = {};
     ++m_generation;
     invalidateCache();
     connect(m_movie.get(), &QMovie::frameChanged, this, [this] {
@@ -309,6 +330,7 @@ void ImageViewerWidget::setZoomMode(ZoomMode mode)
     {
         return;
     }
+    m_panBeforeShrink = {};
     m_zoomMode = mode;
     if (mode == ZoomMode::Custom)
     {
@@ -448,6 +470,7 @@ void ImageViewerWidget::applyZoomAt(const QPointF& anchorWidgetPos, double facto
     // Keep the image point under the anchor fixed on screen.
     const QPointF relative((anchorWidgetPos.x() - oldTopLeft.x()) / oldShown.width(),
                            (anchorWidgetPos.y() - oldTopLeft.y()) / oldShown.height());
+    m_panBeforeShrink = {};
     m_zoomMode = ZoomMode::Custom;
     m_customZoom = newCustom;
     const QSizeF newShown = displaySize();

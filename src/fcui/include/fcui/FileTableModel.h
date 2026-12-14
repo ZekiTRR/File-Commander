@@ -83,6 +83,11 @@ public:
 
     void setSnapshot(DirectorySnapshotPtr snapshot);
     [[nodiscard]] DirectorySnapshotPtr snapshot() const noexcept;
+    // Applies directory, snapshot and the synthetic ".." row in ONE model
+    // reset: one filter pass, one sort, one display-row/row-index build.
+    // The separate setters below stay available for callers that change a
+    // single aspect (tests, async services).
+    void setListing(const QString& directory, const DirectorySnapshotPtr& snapshot, bool showUpEntry);
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
     // Display row for an absolute path, or -1. O(1): the model maintains a
@@ -134,6 +139,10 @@ public:
     // appeared (or creation-age-new) path lives under it. Normalized
     // internally to cleaned lowercased absolute paths.
     void setAppearedPaths(const QSet<QString>& paths);
+    // setAppearedPaths() for callers that already keep their set normalized
+    // (cleaned lowercased absolute paths, as PanelWidget does): skips the
+    // re-normalization pass over the whole accumulated set.
+    void setAppearedPathsNormalized(const QSet<QString>& paths);
     // Exact byte counts in the Size column ("3072 B") instead of the
     // lossy human format ("3.0 KB"); folders use it too (behavior/exactFileSizes).
     void setExactFileSizes(bool exact);
@@ -154,6 +163,23 @@ public:
     [[nodiscard]] QStringView nameView(const QModelIndex& index) const noexcept;
     [[nodiscard]] const Entry* entryAt(const QModelIndex& index) const noexcept;
 
+    // Totals over the currently displayed entry rows (group headers and the
+    // ".." row excluded), maintained while display rows are rebuilt: O(1)
+    // status-bar accounting instead of a full row scan.
+    struct ListingTotals
+    {
+        quint64 fileBytes = 0;
+        int fileCount = 0;
+        int dirCount = 0;
+    };
+    [[nodiscard]] ListingTotals listingTotals() const noexcept { return m_listingTotals; }
+
+    // Side-effect-free display text for column-width fitting: the same text
+    // data(DisplayRole) shows, but it never starts a lazy service request
+    // (folder size, owner/version/count, hash, git) and never consults color
+    // roles. Cached service values are still included when already known.
+    [[nodiscard]] QString widthSampleText(int row, int column) const;
+
     [[nodiscard]] int rowCount(const QModelIndex& parent = {}) const override;
     [[nodiscard]] int columnCount(const QModelIndex& parent = {}) const override;
     [[nodiscard]] QVariant data(const QModelIndex& index, int role) const override;
@@ -167,10 +193,21 @@ public:
 
 private:
     [[nodiscard]] const Entry& entryForRow(int row) const noexcept;
+    [[nodiscard]] std::uint32_t entryIndexForRow(int row) const noexcept;
     [[nodiscard]] std::string_view nameKey(std::uint32_t entryIndex) const noexcept;
     [[nodiscard]] int compareEntries(std::uint32_t lhs, std::uint32_t rhs, int column) const noexcept;
     [[nodiscard]] bool matchesFilter(std::uint32_t entryIndex) const;
     void buildNameKeys();
+    // Per-entry full path key (rowIndexKey of directory/name), rebuilt once
+    // per snapshot/directory change; rowIndex, the appeared/cut highlighting
+    // and tag lookup all reuse it instead of re-joining paths per row.
+    void rebuildEntryKeys();
+    // First matching file-color rule / tag color per entry (index into
+    // m_entryStyles), rebuilt on snapshot or rule changes.
+    void rebuildEntryStyles();
+    // Cut / appeared-or-creation-new / contains-new-descendant flags per
+    // entry, rebuilt on snapshot, appeared-set, highlight or cut changes.
+    void rebuildEntryPaintFlags();
     void fillOrder();
     void sortOrder();
     void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
@@ -227,12 +264,19 @@ private:
     QList<CompiledColorRule> m_compiledColorRules;
     bool m_highlightNewItems = false;
     QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
-    [[nodiscard]] bool hasNewDescendant(const QString& dirPathLower) const;
     bool m_exactFileSizes = false;
     bool m_showCentury = true;
     bool m_dirBrackets = false;
     std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
     bool m_showUpEntry = false;
+    // Per-entry caches, all indexed by snapshot entry index (so sorting the
+    // display order never invalidates them). Rebuilt only on the events that
+    // can change them, never from data().
+    std::vector<QString> m_entryKeys;         // rowIndexKey(joinPath(dir, name)), exact case
+    std::vector<std::uint8_t> m_entryPaintFlags; // cut/new/new-descendant, see the .cpp
+    std::vector<std::uint16_t> m_entryStyleIndex; // 0 = none, else 1 + index into m_entryStyles
+    QList<QBrush> m_entryStyles;                 // brushes for color rules/tag colors
+    ListingTotals m_listingTotals;
 };
 
 // Migrations for view settings written before the Extension and Folder Size

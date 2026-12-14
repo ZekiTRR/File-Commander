@@ -9,6 +9,7 @@
 |---|---|---|
 | Архитектура и устройство проекта | [ARCHITECTURE.md](ARCHITECTURE.md) | [en/ARCHITECTURE.md](en/ARCHITECTURE.md) |
 | Команды, кнопки, горячие клавиши и скрипты | [COMMANDS.md](COMMANDS.md) | [en/COMMANDS.md](en/COMMANDS.md) |
+| Оформление, шрифты и цветовые схемы TC | [APPEARANCE.md](APPEARANCE.md) | [en/APPEARANCE.md](en/APPEARANCE.md) |
 | Текущий статус и ограничения | [STATUS.md](STATUS.md) | [en/STATUS.md](en/STATUS.md) |
 
 ## Справочники

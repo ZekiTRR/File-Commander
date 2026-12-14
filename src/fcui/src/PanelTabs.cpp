@@ -1,5 +1,6 @@
 #include "fcui/PanelTabs.h"
 
+#include "AppearanceRuntime.h"
 #include "fccore/Settings.h"
 #include "fcui/PanelWidget.h"
 
@@ -26,6 +27,7 @@
 #include <QPixmap>
 #include <QResizeEvent>
 #include <QStyle>
+#include <QStyleOptionTab>
 #include <QSet>
 #include <QShowEvent>
 #include <QShortcut>
@@ -209,7 +211,32 @@ public:
         setAcceptDrops(true);
     }
 
+    void setAppearanceTextColors(const QColor& active, const QColor& inactive)
+    {
+        if (m_activeText != active || m_inactiveText != inactive)
+        {
+            m_activeText = active;
+            m_inactiveText = inactive;
+            update();
+        }
+    }
+
+private:
+    QColor m_activeText;
+    QColor m_inactiveText;
+
 protected:
+    void initStyleOption(QStyleOptionTab* option, int index) const override
+    {
+        QTabBar::initStyleOption(option, index);
+        const QColor& text = index == currentIndex() ? m_activeText : m_inactiveText;
+        // Keep explicit tab and group decorations ahead of the theme.
+        if (text.isValid() && !tabTextColor(index).isValid())
+        {
+            option->palette.setColor(QPalette::WindowText, text);
+        }
+    }
+
     void tabLayoutChange() override
     {
         QTabBar::tabLayoutChange();
@@ -574,8 +601,13 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     });
 
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) {
+        if (m_restoringTabs)
+        {
+            return; // restoreTabs() activates the target tab once, at the end
+        }
         if (PanelWidget* panel = currentPanel())
         {
+            activatePanel(panel);
             emit currentPanelChanged(panel);
         }
     });
@@ -682,6 +714,15 @@ void PanelTabs::positionNewTabButton()
         return;
     }
     const QTabBar* tabBar = m_tabs->tabBar();
+    // The external "+" is not a child of this pane (it lives in the middle
+    // strip container), so hiding the pane (Quick View) or the tab header
+    // ("Show tab header" off) would otherwise leave it floating over the
+    // viewer: hide it explicitly whenever there is no tab row to sit on.
+    if (!isVisible() || !tabBar->isVisible())
+    {
+        m_newTabButton->setVisible(false);
+        return;
+    }
     if (tabBar->height() <= 0 || width() <= 0)
     {
         return;
@@ -781,11 +822,28 @@ void PanelTabs::resizeEvent(QResizeEvent* event)
     scheduleNewTabButtonPosition();
 }
 
+void PanelTabs::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    // Hidden panes are only marked stale (MainWindow never reloads off
+    // screen); catch the active tab up now that the pane is visible again.
+    // Deferred: reloading during showEvent runs while the window is still
+    // being laid out.
+    QTimer::singleShot(0, this, [this] {
+        PanelWidget* panel = currentPanel();
+        if (panel != nullptr
+            && (m_stalePanels.contains(panel) || !panel->property("fcPendingPath").toString().isEmpty()))
+        {
+            activatePanel(panel);
+        }
+    });
+}
+
 bool PanelTabs::event(QEvent* event)
 {
     const bool handled = QWidget::event(event);
     if (event->type() == QEvent::FontChange || event->type() == QEvent::LayoutRequest
-        || event->type() == QEvent::Show)
+        || event->type() == QEvent::Show || event->type() == QEvent::Hide)
     {
         scheduleNewTabButtonPosition();
     }
@@ -813,7 +871,7 @@ void PanelTabs::refreshTabStyle()
     {
         return;
     }
-    // Tab greys only (no blue anywhere): TC relationship measured on
+    // Default tab greys: TC relationship measured on
     // Total Commander 11.58 - current tab the lightest, other tabs
     // darker, inactive pane overall darker than the active one. All
     // values are additive lightness steps over one palette-derived mid
@@ -837,26 +895,41 @@ void PanelTabs::refreshTabStyle()
     const QColor mid = blend2(blend2(grayButton, grayWindow, 50), grayText, 88);
     const auto shiftedGray = [&mid](int delta) {
         const int gray = qBound(0, mid.red() + delta, 255);
-        return QColor(gray, gray, gray).name();
+        return QColor(gray, gray, gray);
     };
-    QString unselected;
-    QString selected;
-    QString hover;
-    QString scrollButton;
-    if (m_paneActive)
+    const QString region = QStringLiteral("tabs");
+    const QColor inactive = fcappearance::customColor(region, QStringLiteral("InactiveTab"), {});
+    const QColor active = fcappearance::customColor(region, QStringLiteral("ActiveTab"), {});
+    const QColor unselected = inactive.isValid() ? inactive : shiftedGray(m_paneActive ? 8 : 0);
+    const QColor selected = active.isValid() ? active : shiftedGray(m_paneActive ? 26 : 16);
+    const QColor inactiveText = fcappearance::customColor(region, QStringLiteral("InactiveTabText"), {});
+    const QString defaultHover = shiftedGray(m_paneActive ? 16 : 8).name();
+    QString hover = defaultHover;
+    if (inactive.isValid() || active.isValid() || inactiveText.isValid())
     {
-        unselected = shiftedGray(8);
-        selected = shiftedGray(26);
-        hover = shiftedGray(16);
-        scrollButton = shiftedGray(12);
+        // Hover keeps the inactive label. Limit the shift toward the active face
+        // when the two backgrounds have very different brightness.
+        const QColor text = inactiveText.isValid() ? inactiveText : pal.color(QPalette::WindowText);
+        const QColor tint = blend2(unselected, selected, 80);
+        const int brightness = qGray(unselected.rgb());
+        const int textBrightness = qGray(text.rgb());
+        const int shift = qAbs(qGray(tint.rgb()) - brightness);
+        if (shift >= 5 && shift <= 16 && qAbs(qGray(tint.rgb()) - textBrightness) >= 80)
+        {
+            hover = tint.name();
+        }
+        else
+        {
+            // For low contrast, move the background away from the label.
+            const bool lighten = qAbs(brightness - textBrightness) < 100 ? brightness >= textBrightness
+                                                                          : brightness < 128;
+            hover = blend2(unselected, lighten ? Qt::white : Qt::black, 93).name();
+        }
     }
-    else
-    {
-        unselected = shiftedGray(0);
-        selected = shiftedGray(16);
-        hover = shiftedGray(8);
-        scrollButton = shiftedGray(4);
-    }
+    const QString scrollButton = shiftedGray(m_paneActive ? 12 : 4).name();
+    static_cast<PanelTabBar*>(m_tabs->tabBar())->setAppearanceTextColors(
+        fcappearance::customColor(region, QStringLiteral("ActiveTabText"), {}),
+        inactiveText);
     // The single separator line under the toolbars is drawn by MainWindow
     // across the whole central width (fcTopRule); the tab bar keeps a
     // top margin below that line so the tabs never touch it (and the
@@ -867,7 +940,7 @@ void PanelTabs::refreshTabStyle()
     // buttons get a large, contrasting hit area (Double Commander
     // style) instead of the style's tiny arrows.
     const QString separator = grayify(blend2(pal.color(QPalette::WindowText), base, 35)).name();
-    m_tabs->setStyleSheet(
+    const QString sheet =
         QStringLiteral("QTabWidget::pane { border: none; }"
                        "QTabBar { margin-top: 4px; background: %6; border: none; }"
                        "QTabBar::tab { background: %1; border: none; padding: 2px 18px; margin-top: 2px; }"
@@ -877,8 +950,12 @@ void PanelTabs::refreshTabStyle()
                        "QTabBar::tab:selected:hover { background: %2; }"
                        "QTabBar QToolButton { min-width: 22px; min-height: 20px; background: %5;"
                        " border: 1px solid %4; }"
-                       "QTabBar QToolButton:hover { background: %3; }")
-            .arg(unselected, selected, hover, separator, scrollButton, grayWindow.name()));
+                       "QTabBar QToolButton:hover { background: %7; }")
+            .arg(unselected.name(), selected.name(), hover, separator, scrollButton, grayWindow.name(), defaultHover);
+    if (m_tabs->styleSheet() != sheet)
+    {
+        m_tabs->setStyleSheet(sheet);
+    }
 }
 
 PanelTabs::~PanelTabs()
@@ -909,12 +986,15 @@ QString PanelTabs::tabPathAt(int index) const
 {
     if (auto* panel = qobject_cast<PanelWidget*>(m_tabs->widget(index)))
     {
-        return panel->currentPath();
+        const QString path = panel->currentPath();
+        // A lazily restored tab has not read its directory yet; the pending
+        // path is what the session/persistence must see.
+        return path.isEmpty() ? panel->property("fcPendingPath").toString() : path;
     }
     return {};
 }
 
-PanelWidget* PanelTabs::createTab(const QString& path, int index)
+PanelWidget* PanelTabs::createTab(const QString& path, int index, bool loadContent)
 {
     auto* panel = new PanelWidget(m_icons, m_tabs);
     // Every tab gets its stable identity up front (before panelAdded, so
@@ -925,9 +1005,18 @@ PanelWidget* PanelTabs::createTab(const QString& path, int index)
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { emit switchPanelRequested(panel); });
     emit panelAdded(panel);
 
+    if (!loadContent)
+    {
+        // Deferred load: nothing is read from disk until the tab is shown.
+        // Set before insertTab so handlers already see the tab's path.
+        panel->setProperty("fcPendingPath", path);
+    }
     const int inserted = m_tabs->insertTab(index, panel, tr("New Tab"));
     m_tabs->setCurrentIndex(inserted);
-    panel->navigateTo(path);
+    if (loadContent)
+    {
+        panel->navigateTo(path);
+    }
     updateTabTitle(panel);
     return panel;
 }
@@ -956,33 +1045,62 @@ void PanelTabs::removeTabByPath(const QString& path)
 
 void PanelTabs::restoreTabs(const QStringList& paths, int activeIndex)
 {
+    // Lazily: only the active tab reads its directory now; the others load
+    // when first activated. Restoring a session of many tabs on slow paths
+    // otherwise blocks startup for one directory read per tab.
+    m_restoringTabs = true;
     for (const QString& path : paths)
     {
-        addTab(path);
+        createTab(path, m_tabs->count(), false);
     }
-    if (activeIndex >= 0 && activeIndex < m_tabs->count())
+    m_restoringTabs = false;
+
+    // Invalid index keeps the previous behaviour: the last created tab (which
+    // insertTab made current) stays active.
+    const int target = (activeIndex >= 0 && activeIndex < m_tabs->count())
+                           ? activeIndex
+                           : m_tabs->count() - 1;
+    if (target < 0)
     {
-        m_tabs->setCurrentIndex(activeIndex);
+        return; // no tabs at all
+    }
+    if (m_tabs->currentIndex() == target)
+    {
+        // insertTab already made the last tab current, so no currentChanged
+        // fires for the target: activate it directly.
+        if (PanelWidget* panel = currentPanel())
+        {
+            activatePanel(panel);
+            emit currentPanelChanged(panel);
+        }
+    }
+    else
+    {
+        m_tabs->setCurrentIndex(target); // handler loads it and emits
     }
 }
 
 void PanelTabs::resetTabs(const QStringList& paths, int activeIndex)
 {
+    m_stalePanels.clear();
+    m_restoringTabs = true; // removals promote the next tab; do not load it
     while (m_tabs->count() > 0)
     {
         QWidget* widget = m_tabs->widget(0);
         m_tabs->removeTab(0);
         widget->deleteLater();
     }
+    m_restoringTabs = false;
     restoreTabs(paths, activeIndex);
 }
 
 QStringList PanelTabs::tabPaths() const
 {
     QStringList paths;
-    for (PanelWidget* panel : panels())
+    paths.reserve(m_tabs->count());
+    for (int index = 0; index < m_tabs->count(); ++index)
     {
-        paths.append(panel->currentPath());
+        paths.append(tabPathAt(index));
     }
     return paths;
 }
@@ -1046,6 +1164,59 @@ void PanelTabs::refreshAll()
     {
         panel->refresh();
     }
+    m_stalePanels.clear(); // everything was just reloaded
+}
+
+void PanelTabs::refreshActive()
+{
+    PanelWidget* panel = currentPanel();
+    if (panel == nullptr)
+    {
+        return;
+    }
+    m_stalePanels.remove(panel);
+    panel->refresh();
+}
+
+void PanelTabs::markStale(bool includeActiveTab)
+{
+    PanelWidget* current = currentPanel();
+    for (PanelWidget* panel : panels())
+    {
+        if (panel != current || includeActiveTab)
+        {
+            m_stalePanels.insert(panel);
+        }
+    }
+}
+
+void PanelTabs::activatePanel(PanelWidget* panel)
+{
+    if (panel == nullptr)
+    {
+        return;
+    }
+    const QString pendingPath = panel->property("fcPendingPath").toString();
+    if (!pendingPath.isEmpty())
+    {
+        panel->setProperty("fcPendingPath", QString());
+        m_stalePanels.remove(panel);
+        // Apply the restored view mode before navigating: navigate() supports
+        // Flat/Branch chosen at startup (it adopts the target as flat root), and
+        // applying it after navigate() would race with the asynchronous read.
+        const QVariant pendingMode = panel->property("fcPendingViewMode");
+        if (pendingMode.isValid())
+        {
+            panel->setProperty("fcPendingViewMode", QVariant());
+            panel->restoreViewMode(pendingMode.toInt());
+        }
+        panel->navigateTo(pendingPath);
+        return;
+    }
+    if (m_stalePanels.remove(panel))
+    {
+        panel->refresh();
+    }
 }
 
 void PanelTabs::setTabHeaderVisible(bool visible)
@@ -1053,6 +1224,7 @@ void PanelTabs::setTabHeaderVisible(bool visible)
     if (m_tabs != nullptr && m_tabs->tabBar() != nullptr)
     {
         m_tabs->tabBar()->setVisible(visible);
+        scheduleNewTabButtonPosition();
     }
 }
 
@@ -1215,6 +1387,13 @@ QList<TabSessionState> PanelTabs::tabSessionStates() const
         state.id = tabIdAt(index);
         state.prefix = tabPrefix(index);
         state.viewMode = panels().at(index)->currentViewMode();
+        // A lazily restored tab carries its not-yet-applied view mode in a
+        // property; persist that instead of the default the panel shows now.
+        const QVariant pendingMode = panels().at(index)->property("fcPendingViewMode");
+        if (pendingMode.isValid())
+        {
+            state.viewMode = pendingMode.toInt();
+        }
         states.append(state);
     }
     return states;
@@ -1277,7 +1456,20 @@ void PanelTabs::applyStateToTab(int index, const TabSessionState& state, bool re
     {
         if (auto* panel = qobject_cast<PanelWidget*>(widget))
         {
-            panel->restoreViewMode(state.viewMode);
+            const bool needsDirectory =
+                state.viewMode == static_cast<int>(PanelWidget::FlatMode)
+                || state.viewMode == static_cast<int>(PanelWidget::BranchMode);
+            if (needsDirectory && !panel->property("fcPendingPath").toString().isEmpty())
+            {
+                // Lazily restored tab: entering Flat/Branch now would build a
+                // flat view with no root. activatePanel() applies it after the
+                // deferred load instead.
+                panel->setProperty("fcPendingViewMode", state.viewMode);
+            }
+            else
+            {
+                panel->restoreViewMode(state.viewMode);
+            }
         }
     }
     setTabPinned(index, state.pinned);
@@ -1368,7 +1560,8 @@ QString PanelTabs::detachTab(int index)
     // closed-tab stack and the pinned guard does not apply.
     const TabSessionState state = tabSessionStates().at(index);
     QWidget* widget = m_tabs->widget(index);
-    const QString path = static_cast<PanelWidget*>(widget)->currentPath();
+    const QString path = tabPathAt(index);
+    m_stalePanels.remove(static_cast<PanelWidget*>(widget));
     m_tabs->removeTab(index);
     widget->deleteLater();
     emit detachTabRequested(path);
@@ -1465,6 +1658,7 @@ void PanelTabs::closeTabInternal(int index, bool recordClosed)
         }
     }
     m_tabs->removeTab(index);
+    m_stalePanels.remove(static_cast<PanelWidget*>(widget));
     widget->deleteLater();
 }
 
@@ -1500,7 +1694,11 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     {
         return;
     }
-    const QString path = panel->currentPath();
+    QString path = panel->currentPath();
+    if (path.isEmpty())
+    {
+        path = panel->property("fcPendingPath").toString(); // lazy tab not loaded yet
+    }
     QString title = QFileInfo(path).fileName();
     if (title.isEmpty())
     {

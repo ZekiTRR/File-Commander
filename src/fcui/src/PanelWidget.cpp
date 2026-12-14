@@ -1,4 +1,5 @@
 #include "fcui/PanelWidget.h"
+#include "AppearanceRuntime.h"
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
@@ -28,6 +29,7 @@
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/VfsProvider.h"
 
+#include <QClipboard>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QGuiApplication>
@@ -84,6 +86,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <utility>
 
 namespace fc {
 namespace {
@@ -188,6 +191,18 @@ struct VirtualListing
     QList<VirtualRecord> records;
     int missingCount = 0;
 };
+
+void applyDetailsMetrics(QTableView* view, int overridePx, int zoom)
+{
+    const int small = view->style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, view);
+    const int px = overridePx > 0 ? overridePx : std::clamp(qRound(small * zoom / 100.0), 16, 64);
+    view->setIconSize(QSize(px, px));
+    // Scale the row's minimum content box and both insets even when the
+    // platform font has unusually small metrics or the icon size is fixed.
+    const int content = std::max({px, view->fontMetrics().height(), qRound(16 * zoom / 100.0)});
+    const int inset = std::max(2, qRound(3 * zoom / 100.0));
+    view->verticalHeader()->setDefaultSectionSize(content + 2 * inset);
+}
 
 // Table view that accepts files dragged from Explorer or another panel and
 // reports them to the panel, which turns them into queued operations.
@@ -513,7 +528,16 @@ class FlatHeaderView final : public QHeaderView
 public:
     using QHeaderView::QHeaderView;
 
+    bool dragging = false;
+
 protected:
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        dragging = event->buttons().testFlag(Qt::LeftButton);
+        QHeaderView::mouseMoveEvent(event);
+        dragging = false;
+    }
+
     void paintSection(QPainter* painter, const QRect& rect, int logicalIndex) const override
     {
         const QPalette pal = palette();
@@ -593,7 +617,7 @@ protected:
 // grown back by dragging the neighboring border), exactly like in Double
 // Commander, where the AutoFill column is floored at 0. The header's global
 // minimumSectionSize uses the same value, so Qt's own drag clamping and our
-// pair-trade math agree instead of fighting over a larger floor.
+// automatic sizing agree.
 constexpr int minimumColumnWidth = 10;
 
 // Width used when a column is enabled without a meaningful saved width
@@ -660,6 +684,7 @@ struct ColumnProfile
     QList<int> hidden;
     QList<int> widths; // logical order; empty = keep current widths
     bool builtin = false;
+    bool manualName = false;
     bool operator==(const ColumnProfile&) const = default;
 };
 
@@ -675,16 +700,19 @@ QList<ColumnProfile> builtinColumnProfiles()
 QList<ColumnProfile> loadColumnProfiles()
 {
     QList<ColumnProfile> profiles = builtinColumnProfiles();
-    const QString stored = Settings::instance().value(QStringLiteral("view/columnProfilesV1")).toString();
-    if (stored.isEmpty())
+    const auto& settings = Settings::instance();
+    for (ColumnProfile& profile : profiles)
     {
-        return profiles;
+        const QString key = QStringLiteral("view/builtinColumnWidths/") + profile.name;
+        const auto saved = QJsonDocument::fromJson(settings.value(key).toString().toUtf8()).object();
+        for (const auto& width : saved.value(QStringLiteral("widths")).toArray())
+        {
+            profile.widths.append(width.toInt());
+        }
+        profile.manualName = saved.value(QStringLiteral("manualName")).toBool();
     }
+    const QString stored = settings.value(QStringLiteral("view/columnProfilesV1")).toString();
     const QJsonDocument document = QJsonDocument::fromJson(stored.toUtf8());
-    if (!document.isArray())
-    {
-        return profiles;
-    }
     for (const QJsonValue& value : document.array())
     {
         if (!value.isObject())
@@ -694,6 +722,7 @@ QList<ColumnProfile> loadColumnProfiles()
         const QJsonObject object = value.toObject();
         ColumnProfile profile;
         profile.name = object.value(QStringLiteral("name")).toString();
+        profile.manualName = object.value(QStringLiteral("manualName")).toBool();
         if (profile.name.isEmpty())
         {
             continue;
@@ -711,13 +740,24 @@ QList<ColumnProfile> loadColumnProfiles()
     return profiles;
 }
 
-void saveUserColumnProfiles(const QList<ColumnProfile>& profiles)
+void saveColumnProfiles(const QList<ColumnProfile>& profiles)
 {
     QJsonArray array;
     for (const ColumnProfile& profile : profiles)
     {
+        QJsonArray widths;
+        for (const int width : profile.widths)
+        {
+            widths.append(width);
+        }
+        QJsonObject object{{QStringLiteral("widths"), widths}, {QStringLiteral("manualName"), profile.manualName}};
         if (profile.builtin)
         {
+            if (!widths.isEmpty())
+            {
+                Settings::instance().setValue(QStringLiteral("view/builtinColumnWidths/") + profile.name,
+                    QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact)));
+            }
             continue;
         }
         QJsonArray hidden;
@@ -725,14 +765,9 @@ void saveUserColumnProfiles(const QList<ColumnProfile>& profiles)
         {
             hidden.append(column);
         }
-        QJsonArray widths;
-        for (const int width : profile.widths)
-        {
-            widths.append(width);
-        }
-        array.append(QJsonObject{{QStringLiteral("name"), profile.name},
-                                 {QStringLiteral("hidden"), hidden},
-                                 {QStringLiteral("widths"), widths}});
+        object.insert(QStringLiteral("name"), profile.name);
+        object.insert(QStringLiteral("hidden"), hidden);
+        array.append(object);
     }
     Settings::instance().setValue(QStringLiteral("view/columnProfilesV1"),
                                   QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
@@ -845,6 +880,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeButton->setAutoRaise(true);
 
     m_driveCombo = new QComboBox(this);
+    m_driveCombo->setProperty("fcAppearanceId", QStringLiteral("driveCombo"));
     m_driveCombo->setToolTip(tr("Drive"));
     m_driveCombo->setAccessibleName(tr("Drive"));
     m_driveCombo->setMinimumWidth(72);
@@ -856,6 +892,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_volumeLabel->setVisible(false); // updateVolumeLabel() shows it for local paths
 
     m_pathEdit = new QLineEdit(this);
+    m_pathEdit->setProperty("fcAppearanceId", QStringLiteral("pathEdit"));
     m_pathEdit->setPlaceholderText(tr("Path"));
     m_pathEdit->setToolTip(tr("Address bar (Alt+D)"));
     m_pathEdit->setAccessibleName(tr("Address bar"));
@@ -900,6 +937,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
     m_filterEdit = new QLineEdit(this);
+    m_filterEdit->setProperty("fcAppearanceId", QStringLiteral("filterEdit"));
     m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Enter/Down to browse, Esc to clear)"));
     m_filterEdit->setAccessibleName(tr("Quick filter"));
     m_filterEdit->setClearButtonEnabled(true);
@@ -975,14 +1013,16 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_model->setEntryInfoService(m_entryInfos);
     m_gitStatuses = new GitStatusService(this);
     m_model->setGitStatusService(m_gitStatuses);
+    connect(m_entryInfos, &EntryInfoService::hashReady, this, &PanelWidget::onHashReady);
     auto* tableView = new FileTableView(this);
     m_view = tableView;
+    m_view->setProperty("fcAppearanceId", QStringLiteral("files"));
     tableView->setHorizontalHeader(new FlatHeaderView(Qt::Horizontal, tableView));
+    tableView->horizontalHeader()->setProperty("fcAppearanceId", QStringLiteral("header"));
     // The built-in header is clickable; a replacement header is not unless
     // told so, and without it header clicks never reach sortByColumn().
     tableView->horizontalHeader()->setSectionsClickable(true);
     m_view->viewport()->installEventFilter(this); // keeps Name fitted when scrollbars toggle
-    tableView->horizontalHeader()->installEventFilter(this); // Name drag start/end tracking
     tableView->horizontalHeader()->viewport()->installEventFilter(this);
     m_view->setModel(m_model);
     m_view->setItemDelegate(new FileItemDelegate(icons, m_view));
@@ -1014,6 +1054,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     // cannot be mapped reliably (Qt state is opaque), so they are not
     // restored; explicit column widths below still migrate.
     const QByteArray columnState = settings.value(QStringLiteral("view/columnsV5")).toByteArray();
+    m_activeColumnProfile =
+        settings.value(QStringLiteral("view/activeColumnProfile"), QStringLiteral("Default")).toString();
     if (!columnState.isEmpty())
     {
         // Restores column order/visibility (and legacy widths/modes).
@@ -1025,6 +1067,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         // layout, which must not be resurrected.
         auto* header = m_view->horizontalHeader();
         header->setSectionsClickable(true); // restoreState may have reset it
+        header->setStretchLastSection(false);
+        header->setCascadingSectionResizes(false);
         header->setMinimumSectionSize(minimumColumnWidth);
         for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
         {
@@ -1033,13 +1077,20 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         const auto clampWidth = [](int logical, int width) {
             // A saved 0 (the column used to be hidden) must not leave an
             // enabled column at the 10px floor: fall back to its default.
-            const int effective = width <= minimumColumnWidth ? defaultColumnWidthFor(logical) : width;
+            const int effective = width < minimumColumnWidth ? defaultColumnWidthFor(logical) : width;
             return std::clamp(effective, minimumColumnWidth, 4000);
         };
         const QStringList savedWidths = migratedColumnWidths(
             settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts));
         if (static_cast<int>(savedWidths.size()) == FileTableModel::ColumnCount)
         {
+            m_userResizedColumns = settings.value(QStringLiteral("view/manualColumnWidths"), false).toBool();
+            if (m_userResizedColumns)
+            {
+                // Older versions recorded a nonzero offset only for a manual Name resize.
+                const bool legacyManual = settings.value(QStringLiteral("view/columnWidthOffset"), 0).toInt() != 0;
+                m_manualNameWidth = settings.value(QStringLiteral("view/manualNameWidth"), legacyManual).toBool();
+            }
             for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
             {
                 header->resizeSection(logical, clampWidth(logical, savedWidths.at(logical).toInt()));
@@ -1052,86 +1103,88 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
                 header->resizeSection(logical, clampWidth(logical, header->sectionSize(logical)));
             }
         }
+        // The last panel to save V5 may have had different visible sections.
+        // Restore the active profile's pixels without changing V5 order or visibility.
+        for (const auto& profile : loadColumnProfiles())
+        {
+            if (profile.name.compare(m_activeColumnProfile, Qt::CaseInsensitive) != 0
+                || profile.widths.size() != FileTableModel::ColumnCount)
+            {
+                continue;
+            }
+            m_userResizedColumns = true;
+            m_manualNameWidth = profile.manualName && profile.widths.at(FileTableModel::NameColumn) >= minimumColumnWidth;
+            for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
+            {
+                const int width = profile.widths.at(logical);
+                if (width >= minimumColumnWidth)
+                {
+                    header->resizeSection(logical, clampWidth(logical, width));
+                }
+            }
+            break;
+        }
         fitNameColumn();
         if (columnState.isEmpty())
         {
             // No saved header state for the extended column set: start from
             // the active profile's visibility (Default hides the appended
             // metadata columns, preserving the familiar five-column layout).
-            applyColumnProfile(
-                settings.value(QStringLiteral("view/activeColumnProfile"), QStringLiteral("Default")).toString());
+            applyColumnProfile(m_activeColumnProfile);
         }
     }
-    // Column dragging: every column resizes normally (pull right = wider,
-    // pull left = narrower). Name is the AutoFill column, so after dragging
-    // any other column fitNameColumn() gives Name the remaining space.
-    // Dragging Name itself trades its width against the neighboring visible
-    // column, keeping the pane exactly filled. The trade is computed from
-    // drag-start snapshots taken on the first emit: QHeaderView reports
-    // sizes absolute from the grab point, so applying per-emit deltas
-    // against our own corrected sizes would accumulate error and make the
-    // column jump between extremes. Programmatic resizes are flagged and
-    // ignored.
-    connect(m_view->horizontalHeader(), &QHeaderView::sectionResized, this,
-            [this](int logical, int oldSize, int newSize) {
-                if (m_applyingColumnFit || logical < 0 || logical >= FileTableModel::ColumnCount)
+    // Let Qt track the handle without moving its origin under the pointer.
+    auto* flatHeader = static_cast<FlatHeaderView*>(m_view->horizontalHeader());
+    connect(flatHeader, &QHeaderView::sectionResized, this, [this, flatHeader](int logical, int oldSize, int size) {
+        if (!flatHeader->dragging || m_applyingColumnFit)
+        {
+            return;
+        }
+        if (m_draggedColumn != logical)
+        {
+            m_draggedColumn = logical;
+            m_dragNeighbor = -1;
+            if (logical == FileTableModel::NameColumn)
+            {
+                // Qt reports absolute sizes from the grab point. Keep the
+                // original pair width stable even if the cursor reverses.
+                const int visual = flatHeader->visualIndex(logical);
+                // Prefer the next visible section. When Name is last, trade
+                // with the previous visible section instead.
+                for (const int step : {1, -1})
                 {
-                    return;
-                }
-                m_userResizedColumns = true; // manual drag: stop startup auto-fitting
-                auto* header = m_view->horizontalHeader();
-                if (logical != FileTableModel::NameColumn)
-                {
-                    fitNameColumn();
-                    return;
-                }
-                if (!m_nameDragActive)
-                {
-                    m_nameDragActive = true;
-                    m_nameDragStartName = oldSize;
-                    m_nameDragNeighbor = -1;
-                    const int visual = header->visualIndex(logical);
-                    for (int v = visual + 1; v < header->count() && m_nameDragNeighbor < 0; ++v)
+                    for (int v = visual + step; v >= 0 && v < flatHeader->count(); v += step)
                     {
-                        const int candidate = header->logicalIndex(v);
-                        if (!header->isSectionHidden(candidate))
+                        const int candidate = flatHeader->logicalIndex(v);
+                        if (!flatHeader->isSectionHidden(candidate))
                         {
-                            m_nameDragNeighbor = candidate;
+                            m_dragNeighbor = candidate;
+                            break;
                         }
                     }
-                    for (int v = visual - 1; v >= 0 && m_nameDragNeighbor < 0; --v)
+                    if (m_dragNeighbor >= 0)
                     {
-                        const int candidate = header->logicalIndex(v);
-                        if (!header->isSectionHidden(candidate))
-                        {
-                            m_nameDragNeighbor = candidate;
-                        }
+                        m_dragPairWidth = oldSize + flatHeader->sectionSize(m_dragNeighbor);
+                        break;
                     }
-                    m_nameDragNeighborStart =
-                        m_nameDragNeighbor >= 0 ? header->sectionSize(m_nameDragNeighbor) : 0;
                 }
-                const ScopedFitGuard guard(m_applyingColumnFit);
-                if (m_nameDragNeighbor < 0)
-                {
-                    header->resizeSection(FileTableModel::NameColumn, m_nameDragStartName);
-                    return;
-                }
-                // Pair trade: the two columns always keep the sum they had
-                // when the drag started, so the pane stays exactly filled.
-                const int pairSum = m_nameDragStartName + m_nameDragNeighborStart;
-                int nameNew = newSize; // absolute from the grab point, no accumulation
-                int neighborNew = pairSum - nameNew;
-                neighborNew = std::clamp(neighborNew, minimumColumnWidth, 4000);
-                nameNew = pairSum - neighborNew;
-                if (nameNew < minimumColumnWidth)
-                {
-                    nameNew = minimumColumnWidth;
-                    neighborNew = std::clamp(pairSum - nameNew, minimumColumnWidth, 4000);
-                    nameNew = pairSum - neighborNew;
-                }
-                header->resizeSection(m_nameDragNeighbor, neighborNew);
-                header->resizeSection(FileTableModel::NameColumn, nameNew);
-            });
+            }
+        }
+        if (m_dragNeighbor >= 0)
+        {
+            const ScopedFitGuard guard(m_applyingColumnFit);
+            const int neighborWidth = std::clamp(m_dragPairWidth - size, minimumColumnWidth,
+                                                 flatHeader->maximumSectionSize());
+            flatHeader->resizeSection(m_dragNeighbor, neighborWidth);
+            if (m_dragPairWidth - neighborWidth != size)
+            {
+                flatHeader->resizeSection(logical, m_dragPairWidth - neighborWidth);
+            }
+        }
+    });
+    // QTableView's default handler queries arbitrary rows, including lazy metadata.
+    disconnect(flatHeader, &QHeaderView::sectionHandleDoubleClicked, m_view, nullptr);
+    connect(flatHeader, &QHeaderView::sectionHandleDoubleClicked, this, &PanelWidget::fitVisibleColumn);
     // Right-click on the header toggles column visibility (Salamander-style).
     m_view->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_view->horizontalHeader(), &QWidget::customContextMenuRequested, this,
@@ -1239,11 +1292,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     tableView->setDropHandler(handleExternalDrop);
 
     m_tree = new DirectoryTree(this);
+    m_tree->setProperty("fcAppearanceId", QStringLiteral("tree"));
     m_tree->viewport()->installEventFilter(this); // side-button navigation
     m_tree->hide();
 
     auto* listView = new FileListView(this);
     m_listView = listView;
+    m_listView->setProperty("fcAppearanceId", QStringLiteral("files"));
     m_listView->setModel(m_model);
     m_listView->setSelectionModel(m_view->selectionModel());
     m_listView->setItemDelegate(m_view->itemDelegate());
@@ -1260,6 +1315,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
 
     m_treeListModel = new DirectoryTreeListModel(this);
     m_treeListView = new QTreeView(this);
+    m_treeListView->setProperty("fcAppearanceId", QStringLiteral("files"));
     m_treeListView->setModel(m_treeListModel);
     m_treeListView->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_treeListView->setDragEnabled(true);
@@ -1296,6 +1352,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_contentSplitter->setChildrenCollapsible(false);
 
     m_statusLabel = new QLabel(this);
+    m_statusLabel->setProperty("fcAppearanceId", QStringLiteral("statusLabel"));
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -1501,6 +1558,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     });
     connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
         m_reloadTimer->start();
+    });
+
+    // Rapid navigation debounce: when a read is already running (or a
+    // debounce is pending), a new navigation only records its target; the
+    // timer then reads the newest path once the burst settles. A lone
+    // navigation starts immediately (no artificial delay).
+    m_loadDebounceTimer = new QTimer(this);
+    m_loadDebounceTimer->setSingleShot(true);
+    m_loadDebounceTimer->setInterval(60);
+    connect(m_loadDebounceTimer, &QTimer::timeout, this, [this] {
+        const QString pending = std::exchange(m_pendingLoadPath, QString{});
+        if (!pending.isEmpty())
+        {
+            loadDirectory(pending);
+        }
     });
 
     // Session-appeared items stay red for a while, then expire (the
@@ -1804,11 +1876,12 @@ void PanelWidget::setPanelActive(bool active)
         {
             // Subtle tint: mostly the base color with a share of the
             // highlight, so header text stays readable in both themes.
-            const QColor highlight = palette().color(QPalette::Highlight);
-            const QColor base = palette().color(QPalette::Base);
+            const QPalette colors = fcappearance::effectivePalette(QStringLiteral("path"));
+            const QColor highlight = colors.color(QPalette::Highlight);
+            const QColor base = colors.color(QPalette::Base);
             const auto blend = [](int hi, int ba) { return (hi * 30 + ba * 70) / 100; };
             m_headerBar->setStyleSheet(
-                QStringLiteral("background-color: rgb(%1, %2, %3);")
+                QStringLiteral("QWidget#fcHeaderBar { background-color: rgb(%1, %2, %3); }")
                     .arg(blend(highlight.red(), base.red()))
                     .arg(blend(highlight.green(), base.green()))
                     .arg(blend(highlight.blue(), base.blue())));
@@ -1816,55 +1889,133 @@ void PanelWidget::setPanelActive(bool active)
     }
 }
 
+void PanelWidget::fitVisibleColumn(int logical)
+{
+    auto* header = m_view->horizontalHeader();
+    if (logical < 0 || logical >= header->count() || header->isSectionHidden(logical))
+    {
+        return;
+    }
+    QFont caption = header->font();
+    const bool sorted = logical == header->sortIndicatorSection();
+    if (sorted)
+    {
+        caption.setBold(true);
+    }
+    int width = QFontMetrics(caption).horizontalAdvance(
+                    m_model->headerData(logical, Qt::Horizontal, Qt::DisplayRole).toString())
+                + (sorted ? 26 : 16);
+    const int first = m_view->rowAt(0);
+    const int bottom = m_view->rowAt(m_view->viewport()->height() - 1);
+    const int last = bottom < 0 ? m_model->rowCount() - 1 : bottom;
+    const QFontMetrics metrics = m_view->fontMetrics();
+    const int padding = logical == FileTableModel::NameColumn ? 24 + std::max(16, m_view->iconSize().width()) : 20;
+    for (int row = first; row >= 0 && row <= last; ++row)
+    {
+        width = std::max(width, metrics.horizontalAdvance(m_model->widthSampleText(row, logical)) + padding);
+    }
+    m_draggedColumn = logical;
+    header->resizeSection(logical, std::clamp(width, minimumColumnWidth, 4000));
+    m_draggedColumn = -1;
+    commitColumnWidth(logical);
+}
+
+void PanelWidget::commitColumnWidth(int logical)
+{
+    auto* header = m_view->horizontalHeader();
+    m_userResizedColumns = true;
+    if (logical == FileTableModel::NameColumn)
+    {
+        m_manualNameWidth = true;
+    }
+    else
+    {
+        fitNameColumn();
+    }
+    const int width = header->sectionSize(logical);
+    const int neighbor = m_dragNeighbor;
+    m_dragNeighbor = -1;
+    for (auto* panel : window()->findChildren<PanelWidget*>())
+    {
+        if (panel == this || !panel->m_view
+            || panel->m_activeColumnProfile.compare(m_activeColumnProfile, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        auto* other = panel->m_view->horizontalHeader();
+        panel->m_userResizedColumns = true;
+        if (logical == FileTableModel::NameColumn)
+        {
+            panel->m_manualNameWidth = true;
+        }
+        other->resizeSection(logical, width);
+        if (neighbor >= 0)
+        {
+            other->resizeSection(neighbor, header->sectionSize(neighbor));
+        }
+        panel->fitNameColumn();
+    }
+    auto profiles = loadColumnProfiles();
+    for (auto& profile : profiles)
+    {
+        if (profile.name.compare(m_activeColumnProfile, Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        // Seed a new layout once. Other panes may have different auto-fit
+        // widths, so subsequent edits update just the chosen column.
+        if (profile.widths.size() != FileTableModel::ColumnCount)
+        {
+            profile.widths.resize(FileTableModel::ColumnCount);
+            for (int column = 0; column < FileTableModel::ColumnCount; ++column)
+            {
+                if (!header->isSectionHidden(column))
+                {
+                    profile.widths[column] = header->sectionSize(column);
+                }
+            }
+            profile.manualName = m_manualNameWidth;
+        }
+        profile.widths[logical] = width;
+        if (neighbor >= 0)
+        {
+            profile.widths[neighbor] = header->sectionSize(neighbor);
+        }
+        if (logical == FileTableModel::NameColumn)
+        {
+            profile.manualName = true;
+        }
+        saveColumnProfiles(profiles);
+        break;
+    }
+    saveViewState();
+}
+
 void PanelWidget::fitNameColumn()
 {
-    if (m_view == nullptr)
+    if (m_view == nullptr || m_draggedColumn >= 0 || m_manualNameWidth)
     {
         return;
     }
     auto* header = m_view->horizontalHeader();
-    const int viewportWidth = m_view->viewport()->width();
-    if (header == nullptr || viewportWidth <= 0)
+    if (header == nullptr || m_view->viewport()->width() <= 0)
     {
         return;
     }
     const ScopedFitGuard guard(m_applyingColumnFit);
     const int nameColumn = FileTableModel::NameColumn;
 
-    // Double Commander's AutoFillColumns algorithm: Name is the single
-    // variable-size (SizePriority) column and always receives the space the
-    // fixed columns leave (client width minus their sum), floored only at
-    // the small shared minimumColumnWidth - there is no special Name limit,
-    // so it can be made arbitrarily narrow. Other columns keep exactly the
-    // widths the user chose; if they alone overflow, the horizontal
-    // scrollbar handles it instead of silently scaling user widths.
-    std::array<int, FileTableModel::ColumnCount> display{};
-    int total = 0;
-    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
-    {
-        if (!header->isSectionHidden(logical))
-        {
-            display[static_cast<std::size_t>(logical)] = header->sectionSize(logical);
-            total += display[static_cast<std::size_t>(logical)];
-        }
-    }
+    // Name alone absorbs changes in available space. Hidden sections do
+    // not contribute to QHeaderView::length().
     if (!header->isSectionHidden(nameColumn))
     {
-        int& nameWidth = display[static_cast<std::size_t>(nameColumn)];
-        if (total < viewportWidth)
-        {
-            nameWidth += viewportWidth - total;
-        }
-        else if (total > viewportWidth)
-        {
-            nameWidth = std::max(minimumColumnWidth, nameWidth - (total - viewportWidth));
-        }
-        header->resizeSection(nameColumn, nameWidth);
+        const int fixedWidth = header->length() - header->sectionSize(nameColumn);
+        header->resizeSection(nameColumn, std::max(minimumColumnWidth, m_view->viewport()->width() - fixedWidth));
     }
 }
 void PanelWidget::autoFitColumnsOnFirstLoad(bool force)
 {
-    if ((!force && m_autoFitApplied) || (force && m_userResizedColumns) || !m_firstSnapshotLoaded
+    if ((!force && m_autoFitApplied) || m_userResizedColumns || m_draggedColumn >= 0 || !m_firstSnapshotLoaded
         || m_model == nullptr || m_view == nullptr)
     {
         return;
@@ -1893,7 +2044,7 @@ void PanelWidget::autoFitColumnsOnFirstLoad(bool force)
     const QFontMetrics dataMetrics(m_view->font());
     const QFontMetrics headerMetrics(header->font());
     constexpr int cellPadding = 20; // delegate/header inset the text by 8px per side, plus safety
-    constexpr int nameIconAllowance = 20;
+    const int nameIconAllowance = std::max(16, m_view->iconSize().width()) + 4;
     constexpr int sortArrowAllowance = 24;
     constexpr int maxDesiredWidth = 500;
     constexpr int maxSampledRows = 100;
@@ -1918,10 +2069,12 @@ void PanelWidget::autoFitColumnsOnFirstLoad(bool force)
         const int stride = std::max(1, rowCount / maxSampledRows);
         for (int row = 0; row < rowCount; row += stride)
         {
-            int textWidth =
-                dataMetrics.horizontalAdvance(
-                    m_model->data(m_model->index(row, logical), Qt::DisplayRole).toString())
-                + cellPadding;
+            // widthSampleText() returns the same text as the display role
+            // but never starts a lazy service request (folder size,
+            // owner/version/count, hash, git) - the old code asked data()
+            // for every sampled cell and kicked those services off for
+            // nothing (the request result is async and was measured empty).
+            int textWidth = dataMetrics.horizontalAdvance(m_model->widthSampleText(row, logical)) + cellPadding;
             if (logical == FileTableModel::NameColumn)
             {
                 textWidth += nameIconAllowance;
@@ -2009,7 +2162,7 @@ void PanelWidget::scheduleAutoFitColumns(bool allowForcePass)
 void PanelWidget::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
-    if (!m_nameDragActive)
+    if (m_draggedColumn < 0)
     {
         // Until the user drags a column border by hand, keep the smart fit
         // in sync with the pane width (startup layout settles through a
@@ -2030,6 +2183,17 @@ void PanelWidget::showEvent(QShowEvent* event)
         // Panels in hidden tabs load invisibly; fit once they become visible
         // at their real width, after layout settles.
         scheduleAutoFitColumns(!m_autoFitApplied);
+    }
+    // Only a local listing has a place in the directory tree: archive, VFS
+    // and virtual-folder paths would make DirectoryTree create a bogus '/'
+    // root (loadDirectory only syncs the tree on its local branch).
+    if (m_tree != nullptr && !m_tree->isHidden() && !m_currentPath.isEmpty() && !isArchivePath()
+        && !win::isVfsPath(m_currentPath) && !isVirtualFolderPath())
+    {
+        // A listing loaded while this tab was hidden skipped the tree sync
+        // (see loadDirectory); catch up now. isHidden() (not isVisible())
+        // because children may not be shown yet during this event.
+        m_tree->setCurrentPath(m_currentPath);
     }
     scheduleBreadcrumbUpdate();
 }
@@ -2073,20 +2237,13 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
         }
     }
 
-    if (m_view != nullptr && watched == m_view->horizontalHeader())
-    {
-        // A new press/release ends any inverted Name drag; the next emit
-        // captures fresh drag-start snapshots.
-        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
-        {
-            m_nameDragActive = false;
-        }
-    }
-    else if (m_view != nullptr && watched == m_view->horizontalHeader()->viewport())
+    if (m_view != nullptr && watched == m_view->horizontalHeader()->viewport())
     {
         // Header mouse events are delivered to its viewport child.
         if (event->type() == QEvent::MouseButtonPress)
         {
+            m_draggedColumn = -1;
+            m_dragNeighbor = -1;
             // Ctrl+click on a header section toggles/adds a secondary sort
             // key (Total Commander style multi-sort). Border grabs still
             // resize columns, so only handle presses away from handles.
@@ -2130,13 +2287,19 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
                                                       static_cast<int>(keys.first().order));
                     }
                     Settings::instance().setValue(QStringLiteral("view/sortKeysV1"), encodeSortKeys(keys));
-                    m_nameDragActive = false;
                     return true;
                 }
             }
         }
         if (event->type() == QEvent::MouseButtonRelease)
         {
+            if (m_draggedColumn >= 0)
+            {
+                const int logical = m_draggedColumn;
+                m_draggedColumn = -1;
+                commitColumnWidth(logical);
+                return false; // Qt still needs to end the resize operation
+            }
             // A plain left click on the Hash header switches the digest
             // algorithm instead of sorting by hash.
             auto* header = m_view->horizontalHeader();
@@ -2154,24 +2317,15 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
                 && (mouse->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier)) == 0)
             {
                 cycleHashAlgorithm();
-                m_nameDragActive = false;
                 return true; // consumed: no sort by the hash column
             }
-        }
-        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
-        {
-            m_nameDragActive = false;
         }
     }
     else if (m_view != nullptr && watched == m_view->viewport() && event->type() == QEvent::Resize)
     {
         // The viewport resizes when scrollbars appear/disappear even though
         // the panel itself does not; refitting keeps columns flush right.
-        // Never refit mid-drag: it would fight the drag-start snapshot math.
-        if (!m_nameDragActive)
-        {
-            fitNameColumn();
-        }
+        fitNameColumn();
     }
     else if (event->type() == QEvent::Wheel && (m_listView != nullptr || m_treeListView != nullptr))
     {
@@ -2211,6 +2365,12 @@ void PanelWidget::applyColumnProfile(const QString& profileName, bool applyWidth
     }
     auto* header = m_view->horizontalHeader();
     const ScopedFitGuard guard(m_applyingColumnFit);
+    if (applyWidths)
+    {
+        m_userResizedColumns = found->widths.size() == FileTableModel::ColumnCount;
+        m_manualNameWidth = m_userResizedColumns && found->manualName
+                            && found->widths.at(FileTableModel::NameColumn) >= minimumColumnWidth;
+    }
     for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
     {
         const bool hide = logical != FileTableModel::NameColumn && found->hidden.contains(logical);
@@ -2220,13 +2380,17 @@ void PanelWidget::applyColumnProfile(const QString& profileName, bool applyWidth
             const int saved = found->widths.at(logical);
             header->resizeSection(
                 logical,
-                std::clamp(saved <= minimumColumnWidth ? defaultColumnWidthFor(logical) : saved,
+                std::clamp(saved < minimumColumnWidth ? defaultColumnWidthFor(logical) : saved,
                            minimumColumnWidth, 4000));
         }
     }
     m_activeColumnProfile = found->name;
     Settings::instance().setValue(QStringLiteral("view/activeColumnProfile"), found->name);
     fitNameColumn();
+    if (applyWidths)
+    {
+        saveViewState();
+    }
 }
 
 void PanelWidget::toggleColumnVisibility(int logical)
@@ -2239,9 +2403,9 @@ void PanelWidget::toggleColumnVisibility(int logical)
     }
     const bool showing = header->isSectionHidden(logical);
     header->setSectionHidden(logical, !showing);
-    if (showing && header->sectionSize(logical) <= minimumColumnWidth)
+    if (showing && header->sectionSize(logical) < minimumColumnWidth)
     {
-        // The column was hidden with a 10px width: give it a usable size.
+        // No valid width was stored for this section.
         header->resizeSection(logical, defaultColumnWidthFor(logical));
     }
     fitNameColumn();
@@ -2258,6 +2422,9 @@ void PanelWidget::cycleHashAlgorithm()
     const QStringList algorithms = EntryInfoService::supportedHashAlgorithms();
     const int current = algorithms.indexOf(m_entryInfos->hashAlgorithm());
     const QString next = algorithms.at((std::max(0, current) + 1) % algorithms.size());
+    // The old algorithm's in-flight digest is dropped without a hashReady
+    // signal, so a pending copy would otherwise wait forever.
+    m_pendingHashPath.clear();
     m_entryInfos->setHashAlgorithm(next);
     Settings::instance().setValue(QStringLiteral("view/hashAlgorithm"), next);
     m_model->refreshHashes();
@@ -2298,6 +2465,7 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
         }
         ColumnProfile profile;
         profile.name = name;
+        profile.manualName = m_manualNameWidth;
         for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
         {
             if (logical != FileTableModel::NameColumn && header->isSectionHidden(logical))
@@ -2310,8 +2478,18 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
         bool replaced = false;
         for (ColumnProfile& existing : all)
         {
-            if (!existing.builtin && existing.name.compare(name, Qt::CaseInsensitive) == 0)
+            if (existing.name.compare(name, Qt::CaseInsensitive) == 0)
             {
+                for (const int logical : profile.hidden)
+                {
+                    profile.widths[logical] = existing.widths.value(logical);
+                }
+                if (existing.builtin)
+                {
+                    profile.builtin = true;
+                    profile.name = existing.name;
+                    profile.hidden = existing.hidden;
+                }
                 existing = profile;
                 replaced = true;
                 break;
@@ -2321,9 +2499,10 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
         {
             all.append(profile);
         }
-        saveUserColumnProfiles(all);
-        m_activeColumnProfile = name;
-        Settings::instance().setValue(QStringLiteral("view/activeColumnProfile"), name);
+        saveColumnProfiles(all);
+        m_activeColumnProfile = profile.name;
+        m_userResizedColumns = true;
+        saveViewState();
     });
     auto* deleteMenu = profilesMenu->addMenu(tr("Delete profile"));
     for (const ColumnProfile& profile : profiles)
@@ -2338,10 +2517,10 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
                     all.removeIf([&name](const ColumnProfile& entry) {
                         return !entry.builtin && entry.name.compare(name, Qt::CaseInsensitive) == 0;
                     });
-                    saveUserColumnProfiles(all);
+                    saveColumnProfiles(all);
                     if (m_activeColumnProfile.compare(name, Qt::CaseInsensitive) == 0)
                     {
-                        applyColumnProfile(QStringLiteral("Default"));
+                        applyColumnProfile(QStringLiteral("Default"), true);
                     }
                 });
     }
@@ -2394,7 +2573,10 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 void PanelWidget::saveViewState() const
 {
     Settings& settings = Settings::instance();
+    settings.setValue(QStringLiteral("view/activeColumnProfile"), m_activeColumnProfile);
     settings.setValue(QStringLiteral("view/columnsV5"), m_view->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("view/manualColumnWidths"), m_userResizedColumns);
+    settings.setValue(QStringLiteral("view/manualNameWidth"), m_manualNameWidth);
     // Explicit per-column widths (logical order). The header state above also
     // carries sizes, but its legacy values may be squeezed by a narrow pane;
     // the loader clamps these and prefers this key when present.
@@ -2614,6 +2796,7 @@ void PanelWidget::rollbackFailedNavigation()
     m_navInFlight = false;
     m_pendingToggleAfterLoad = false; // navigation failed: drop deferred Space
     m_pendingSelectPath.clear();
+    m_pendingSelectCreated = false;
     m_history = m_navPreviousHistory;
     m_historyPos = m_navPreviousHistoryPos;
     // Undo a Flat exit that navigate() already applied optimistically.
@@ -3233,6 +3416,7 @@ void PanelWidget::applyListMetrics(int mode)
     // sizeHint instead of the grid size, which truncates Tiles text; the
     // custom-painted modes need true grid cells.
     m_listView->setUniformItemSizes(mode == IconsMode || mode == ThumbnailsMode);
+    const int lineHeight = m_listView->fontMetrics().height();
     switch (mode)
     {
     case ListMode:
@@ -3246,29 +3430,29 @@ void PanelWidget::applyListMetrics(int mode)
     case IconsMode:
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(px, px));
-        m_listView->setGridSize(QSize(px + 72, px + 38));
+        m_listView->setGridSize(QSize(px + 72, px + std::max(38, lineHeight + 12)));
         break;
     case ThumbnailsMode:
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(px, px));
-        m_listView->setGridSize(QSize(px + 36, px + 48));
+        m_listView->setGridSize(QSize(px + 36, px + std::max(48, lineHeight + 12)));
         break;
     case TilesMode:
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(px, px));
-        m_listView->setGridSize(QSize(std::max(240, px + 130), px + 60));
+        m_listView->setGridSize(QSize(std::max(240, px + 130), std::max(px + 60, lineHeight * 3 + 12)));
         break;
     case GalleryMode:
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(px, px));
-        m_listView->setGridSize(QSize(px + 28, px + 48));
+        m_listView->setGridSize(QSize(px + 28, px + std::max(48, lineHeight + 12)));
         break;
     case CompactMode:
     {
         const int compactPx = std::min(px, 32);
         m_listView->setViewMode(QListView::IconMode);
         m_listView->setIconSize(QSize(compactPx, compactPx));
-        m_listView->setGridSize(QSize(200, compactPx + 10));
+        m_listView->setGridSize(QSize(200, std::max(compactPx, lineHeight) + 10));
         break;
     }
     default:
@@ -3280,6 +3464,7 @@ void PanelWidget::setIconPixelSize(int pixels)
 {
     m_iconPixelSize = std::clamp(pixels, 16, 256);
     m_iconSizeUserSet = true;
+    applyDetailsMetrics(m_view, m_iconPixelSize, m_fontZoom);
     Settings::instance().setValue(QStringLiteral("view/iconSizePx"), m_iconPixelSize);
     if (m_viewStack->currentWidget() == m_listView)
     {
@@ -3291,6 +3476,7 @@ void PanelWidget::resetIconPixelSize()
 {
     m_iconPixelSize = 48;
     m_iconSizeUserSet = false;
+    applyDetailsMetrics(m_view, 0, m_fontZoom);
     if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_listView)
     {
         applyListMetrics(m_currentViewMode);
@@ -3307,39 +3493,61 @@ int PanelWidget::currentViewMode() const
     return m_currentViewMode;
 }
 
+void PanelWidget::refreshAppearance()
+{
+    applyFontZoom();
+    if (m_panelActiveKnown)
+    {
+        m_panelActiveKnown = false;
+        setPanelActive(m_panelActive);
+    }
+    scheduleBreadcrumbUpdate();
+}
+
 void PanelWidget::applyFontZoom()
 {
-    // Base font is always the application font (never the already-zoomed
-    // widget font), so repeated zoom changes cannot compound.
-    QFont scaled = QGuiApplication::font();
-    scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
+    // Start from the unscaled region font for every preview.
+    const auto applyRegion = [this](QAbstractItemView* widget, const QString& region) {
+        widget->setProperty("fcManualFont", true);
+        widget->setProperty("fcAppearanceRegion", region);
+        widget->viewport()->setProperty("fcManualFont", true);
+        QFont scaled = fcappearance::effectiveFont(fcappearance::elementRegion(widget, region));
+        if (scaled.pixelSize() > 0)
+        {
+            scaled.setPixelSize(std::max(1, qRound(scaled.pixelSize() * m_fontZoom / 100.0)));
+        }
+        else if (scaled.pointSizeF() > 0)
+        {
+            scaled.setPointSizeF(std::max(6.0, scaled.pointSizeF() * m_fontZoom / 100.0));
+        }
+        widget->setFont(scaled);
+        widget->viewport()->setFont(scaled);
+        widget->viewport()->update();
+    };
 
     const int sidebarIconPx = std::clamp(qRound(16 * m_fontZoom / 100.0), 16, 64);
     if (m_view != nullptr)
     {
-        m_view->setFont(scaled);
+        applyRegion(m_view, QStringLiteral("panels"));
+        applyDetailsMetrics(m_view, m_iconSizeUserSet ? m_iconPixelSize : 0, m_fontZoom);
         if (auto* header = m_view->horizontalHeader())
         {
-            header->setFont(scaled);
-        }
-        m_view->verticalHeader()->setDefaultSectionSize(m_view->fontMetrics().height() + 4);
-        if (auto* header = m_view->horizontalHeader())
-        {
-            header->setFixedHeight(m_view->fontMetrics().height() + 6);
+            applyRegion(header, QStringLiteral("header"));
+            header->setFixedHeight(header->fontMetrics().height() + 6);
         }
     }
     if (m_listView != nullptr)
     {
-        m_listView->setFont(scaled);
+        applyRegion(m_listView, QStringLiteral("panels"));
     }
     if (m_treeListView != nullptr)
     {
-        m_treeListView->setFont(scaled);
+        applyRegion(m_treeListView, QStringLiteral("tree"));
         m_treeListView->setIconSize(QSize(sidebarIconPx, sidebarIconPx));
     }
     if (m_tree != nullptr)
     {
-        m_tree->setFont(scaled);
+        applyRegion(m_tree, QStringLiteral("tree"));
         m_tree->setIconSize(QSize(sidebarIconPx, sidebarIconPx));
     }
     if (m_viewModeCombo != nullptr && m_filterButton != nullptr)
@@ -3352,6 +3560,9 @@ void PanelWidget::applyFontZoom()
     {
         applyListMetrics(m_currentViewMode); // List-mode icon size follows zoom
     }
+    m_autoFitViewportWidth = -1;
+    autoFitColumnsOnFirstLoad(true);
+    fitNameColumn();
 }
 
 void PanelWidget::setFontZoomPercent(int percent)
@@ -3445,12 +3656,14 @@ void PanelWidget::setViewMode(int mode)
         // directory (selecting the file there). Cursor on ".." (or
         // still at the top on entry) keeps the flat root directory.
         QString flatCursorPath;
-        if (!m_flatAtTop && m_view != nullptr && m_view->currentIndex().isValid()
+        if (m_loadedFlat && !m_flatCursorToTopPending && !m_flatAtTop && m_view != nullptr
+            && m_view->currentIndex().isValid()
             && !m_model->isUpRow(m_view->currentIndex().row()))
         {
             flatCursorPath = currentItemPath();
         }
         m_flatActive = false;
+        m_flatCursorToTopPending = false;
         m_flatAtTop = false;
         m_flatRoot.clear();
         if (!flatCursorPath.isEmpty())
@@ -3463,6 +3676,7 @@ void PanelWidget::setViewMode(int mode)
             else
             {
                 m_pendingSelectPath = flatCursorPath;
+                m_pendingSelectCreated = false;
                 navigateTo(info.absolutePath());
             }
         }
@@ -3621,6 +3835,7 @@ void PanelWidget::placeCursorOnFirstEntry(bool clearSelection)
 void PanelWidget::queueSelectPath(const QString& path)
 {
     m_pendingSelectPath = QDir::cleanPath(path);
+    m_pendingSelectCreated = true;
 }
 
 void PanelWidget::selectPathsExact(const QStringList& paths)
@@ -3738,7 +3953,9 @@ void PanelWidget::applyAppearedPaths()
 {
     if (m_model != nullptr)
     {
-        m_model->setAppearedPaths(m_appearedPaths);
+        // m_appearedPaths is kept normalized (cleaned lowercased absolute
+        // paths), so the model skips its re-normalization pass.
+        m_model->setAppearedPathsNormalized(m_appearedPaths);
     }
     if (m_tree != nullptr)
     {
@@ -3916,26 +4133,12 @@ void PanelWidget::updateStatusSelection()
     // Totals over the whole listing (files only contribute bytes, like
     // TC; selected folder bytes above may include recursive cached sizes,
     // so the selected KB can exceed the total when a big subdir is marked).
-    quint64 totalAllBytes = 0;
-    int totalFiles = 0;
-    int totalDirs = 0;
-    for (int row = 0; row < m_model->rowCount(); ++row)
-    {
-        const Entry* entry = m_model->entryAt(m_model->index(row, FileTableModel::NameColumn));
-        if (entry == nullptr)
-        {
-            continue;
-        }
-        if (entry->isDirectory())
-        {
-            ++totalDirs;
-        }
-        else
-        {
-            ++totalFiles;
-            totalAllBytes += entry->size;
-        }
-    }
+    // The model maintains them while building display rows, so this is O(1)
+    // instead of a full row scan on every load/selection change.
+    const FileTableModel::ListingTotals totals = m_model->listingTotals();
+    const quint64 totalAllBytes = totals.fileBytes;
+    const int totalFiles = totals.fileCount;
+    const int totalDirs = totals.dirCount;
 
     const QString flatPrefix =
         m_flatActive ? tr("Flat ▸ %1 — ").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{};
@@ -4101,24 +4304,73 @@ void PanelWidget::updateVolumeLabel()
     {
         return;
     }
-    QString text;
+    QString root;
     if (!m_currentPath.isEmpty() && !isArchivePath() && !win::isVfsPath(m_currentPath)
         && !isVirtualFolderPath())
     {
-        const QString root = rootPathOf(m_currentPath);
-        const QStorageInfo storage(root);
-        if (storage.isValid() && storage.isReady() && storage.bytesAvailable() >= 0
-            && storage.bytesTotal() >= 0 && !root.isEmpty())
-        {
-            const QString driveText = root.size() >= 2 && root.at(1) == u':'
-                ? root.left(2).toLower()
-                : QDir::toNativeSeparators(root);
-            text = tr("%1  %2 free")
-                       .arg(driveText, QLocale().formattedDataSize(storage.bytesAvailable()));
-        }
+        root = rootPathOf(m_currentPath);
     }
-    m_volumeLabel->setText(text);
-    m_volumeLabel->setVisible(!text.isEmpty());
+    if (root.isEmpty())
+    {
+        m_volumeLabel->clear();
+        m_volumeLabel->setVisible(false);
+        return;
+    }
+    // QStorageInfo can block for seconds on a disconnected share: serve from
+    // the per-volume cache and refresh in the background otherwise. The TTL
+    // runs on QElapsedTimer's monotonic clock, so a wall-clock change (user
+    // or NTP moving the date backwards) cannot keep the entry "fresh".
+    constexpr qint64 cacheTtlMs = 3000;
+    if (m_volumeCacheValid && root == m_volumeCacheRoot && m_volumeCacheTimer.isValid()
+        && m_volumeCacheTimer.elapsed() < cacheTtlMs)
+    {
+        m_volumeLabel->setText(m_volumeCacheText);
+        m_volumeLabel->setVisible(!m_volumeCacheText.isEmpty());
+        return;
+    }
+    if (!m_volumeCacheValid || root != m_volumeCacheRoot)
+    {
+        // Never show another volume's free space while the query runs.
+        m_volumeLabel->clear();
+        m_volumeLabel->setVisible(false);
+    }
+    if (root == m_volumeRequestRoot)
+    {
+        return; // a refresh for this volume is already in flight
+    }
+    m_volumeRequestRoot = root;
+    const quint64 requestId = ++m_volumeRequestId;
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, root, requestId] {
+        watcher->deleteLater();
+        if (requestId == m_volumeRequestId)
+        {
+            m_volumeRequestRoot.clear();
+        }
+        if (requestId != m_volumeRequestId || root != rootPathOf(m_currentPath))
+        {
+            return; // superseded by a newer volume request
+        }
+        const QString text = watcher->result();
+        m_volumeCacheRoot = root;
+        m_volumeCacheText = text;
+        m_volumeCacheTimer.restart();
+        m_volumeCacheValid = true;
+        m_volumeLabel->setText(text);
+        m_volumeLabel->setVisible(!text.isEmpty());
+    });
+    watcher->setFuture(QtConcurrent::run([root] {
+        const QStorageInfo storage(root);
+        if (!storage.isValid() || !storage.isReady() || storage.bytesAvailable() < 0
+            || storage.bytesTotal() < 0)
+        {
+            return QString{};
+        }
+        const QString driveText =
+            root.size() >= 2 && root.at(1) == u':' ? root.left(2).toLower() : QDir::toNativeSeparators(root);
+        return QCoreApplication::translate("PanelWidget", "%1  %2 free")
+            .arg(driveText, QLocale().formattedDataSize(storage.bytesAvailable()));
+    }));
 }
 
 void PanelWidget::showBookmarksMenu()
@@ -4243,11 +4495,12 @@ void PanelWidget::loadDirectory(const QString& path)
         m_virtualSearchCancel->store(true, std::memory_order_relaxed);
         m_virtualSearchCancel.reset();
     }
+    const bool busy = m_watcher != nullptr || m_loadDebounceTimer->isActive();
     if (m_watcher != nullptr)
     {
-        // Prevent a still-queued stale load from occupying a pool thread;
-        // a running one is discarded by the generation check on finish
-        // (cooperatively cancelled above where the read API supports it).
+        // Superseded read: cancelling the future frees a still-queued task and
+        // the token above stops a running one (where the read API supports
+        // it); the generation check discards whatever it returns.
         if (auto* futureWatcher = qobject_cast<QFutureWatcherBase*>(m_watcher); futureWatcher != nullptr)
         {
             futureWatcher->cancel();
@@ -4255,24 +4508,31 @@ void PanelWidget::loadDirectory(const QString& path)
         m_watcher->deleteLater();
         m_watcher = nullptr;
     }
+    if (busy)
+    {
+        // Burst of navigation (held arrows, fast clicks): only the newest
+        // path is read once the burst settles. The 60 ms settle means a
+        // single navigation is never delayed - it takes this branch only
+        // when a read is already running.
+        m_pendingLoadPath = path;
+        m_loadDebounceTimer->start();
+        return;
+    }
 
     if (path.startsWith(archiveScheme))
     {
-        m_model->setShowUpEntry(false);
         loadArchiveDirectory(path, generation);
         return;
     }
 
     if (win::isVfsPath(path))
     {
-        m_model->setShowUpEntry(false);
         loadVfsDirectory(path, generation);
         return;
     }
 
     if (fc::isVirtualFolderPath(path))
     {
-        m_model->setShowUpEntry(false);
         loadVirtualDirectory(path, generation);
         return;
     }
@@ -4281,7 +4541,13 @@ void PanelWidget::loadDirectory(const QString& path)
     auto* watcher = new QFutureWatcher<DirectoryResult>(this);
     m_watcher = watcher;
 
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path] {
+    const bool flat = m_flatActive && path.compare(m_flatRoot, Qt::CaseInsensitive) == 0;
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, flat] {
+        if (m_watcher == watcher)
+        {
+            m_watcher = nullptr;
+        }
+        watcher->deleteLater();
         if (generation != m_loadGeneration)
         {
             return;
@@ -4298,26 +4564,31 @@ void PanelWidget::loadDirectory(const QString& path)
                 QSet<QString> appearedNow;
                 const auto appearedKey = [](const QString& p) { return QDir::cleanPath(p).toLower(); };
                 if (m_model != nullptr && m_model->snapshot() != nullptr && !m_loadedPath.isEmpty()
-                    && path == m_loadedPath && !isArchivePath() && !win::isVfsPath(path)
+                    && path == m_loadedPath && flat == m_loadedFlat && !isArchivePath() && !win::isVfsPath(path)
                     && !isVirtualFolderPath())
                 {
+                    // Name diff without per-entry QString/QSet nodes: two
+                    // sorted vectors of views into the snapshots' arenas.
                     const DirectorySnapshotPtr oldSnapshot = m_model->snapshot();
-                    QSet<QString> oldNames;
-                    for (const Entry& oldEntry : oldSnapshot->entries())
-                    {
-                        oldNames.insert(oldSnapshot->name(oldEntry).toString());
-                    }
                     const DirectorySnapshotPtr newSnapshot = *result;
-                    for (const Entry& newEntry : newSnapshot->entries())
+                    std::vector<QStringView> oldNames;
+                    oldNames.reserve(oldSnapshot->size());
+                    for (std::size_t i = 0; i < oldSnapshot->size(); ++i)
                     {
-                        const QString name = newSnapshot->name(newEntry).toString();
-                        if (!name.isEmpty() && !oldNames.contains(name))
+                        oldNames.push_back(oldSnapshot->nameAt(i));
+                    }
+                    std::sort(oldNames.begin(), oldNames.end());
+                    for (std::size_t i = 0; i < newSnapshot->size(); ++i)
+                    {
+                        const QStringView name = newSnapshot->nameAt(i);
+                        if (!name.isEmpty()
+                            && !std::binary_search(oldNames.begin(), oldNames.end(), name))
                         {
-                            appearedNow.insert(appearedKey(joinPath(path, name)));
+                            appearedNow.insert(appearedKey(joinPath(path, name.toString())));
                         }
                     }
                 }
-                if (!m_pendingSelectPath.isEmpty())
+                if (m_pendingSelectCreated && !m_pendingSelectPath.isEmpty())
                 {
                     appearedNow.insert(appearedKey(m_pendingSelectPath));
                 }
@@ -4340,6 +4611,7 @@ void PanelWidget::loadDirectory(const QString& path)
                 }
             }
             m_loadedPath = path;
+            m_loadedFlat = flat;
             m_navInFlight = false;
             // Capture the outgoing selection by path so a reload of
             // the same folder (watcher refresh after creating a file,
@@ -4363,10 +4635,9 @@ void PanelWidget::loadDirectory(const QString& path)
                 previouslyCursorPath = currentItemPath();
             }
             // ".." row: always in Flat view (it marks the flat root),
-            // otherwise everywhere except at a drive root.
-            m_model->setShowUpEntry(m_flatActive || !isRootPath(m_currentPath));
-            m_model->setDirectory(m_currentPath);
-            m_model->setSnapshot(*result);
+            // otherwise everywhere except at a drive root. The listing is
+            // applied atomically: one model reset for all three states.
+            m_model->setListing(path, *result, flat || !isRootPath(path));
             m_firstSnapshotLoaded = true;
             m_autoFitViewportWidth = -1; // new content: refit allowed on resize
             // Defer so startup layout (restored window geometry,
@@ -4377,7 +4648,12 @@ void PanelWidget::loadDirectory(const QString& path)
             updateVolumeLabel(); // free space may have changed on this drive
             emit pathChanged(m_currentPath, m_model->rowCount());
 
-            m_tree->setCurrentPath(m_currentPath);
+            if (m_tree != nullptr && m_tree->isVisible())
+            {
+                // Hidden tree: skip the disk read of the ancestor levels; the
+                // tree syncs when it becomes visible (setTreeVisible()).
+                m_tree->setCurrentPath(m_currentPath);
+            }
 
             if (m_flatCursorToTopPending)
             {
@@ -4389,6 +4665,7 @@ void PanelWidget::loadDirectory(const QString& path)
             {
                 const QString target = m_pendingSelectPath;
                 m_pendingSelectPath.clear();
+                m_pendingSelectCreated = false;
                 selectPathRow(target);
             }
             else if (!previouslySelected.isEmpty())
@@ -4440,13 +4717,16 @@ void PanelWidget::loadDirectory(const QString& path)
         }
     });
 
-    if (m_flatActive && path.compare(m_flatRoot, Qt::CaseInsensitive) == 0)
+    if (flat)
     {
         watcher->setFuture(QtConcurrent::run([path, loadToken] { return win::readDirectoryRecursive(path, loadToken); }));
     }
     else
     {
-        watcher->setFuture(QtConcurrent::run(&win::readDirectory, path));
+        // The token lets a superseded navigation abandon the FindNextFile
+        // loop instead of finishing the whole listing first.
+        watcher->setFuture(
+            QtConcurrent::run([path, loadToken] { return win::readDirectoryWithCancel(path, loadToken); }));
     }
 }
 
@@ -4468,6 +4748,11 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
     auto* watcher = new QFutureWatcher<ArchiveResult>(this);
     m_watcher = watcher;
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, location, password] {
+        if (m_watcher == watcher)
+        {
+            m_watcher = nullptr;
+        }
+        watcher->deleteLater();
         if (generation != m_loadGeneration)
         {
             return;
@@ -4525,8 +4810,9 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
             entries.push_back(entry);
         }
 
-        m_model->setDirectory(path);
-        m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+        m_model->setListing(path,
+                            std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)),
+                            false);
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
@@ -4585,6 +4871,11 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
     m_watcher = watcher;
     connect(watcher, &QFutureWatcherBase::finished, this,
             [this, watcher, generation, path, authority] {
+                if (m_watcher == watcher)
+                {
+                    m_watcher = nullptr;
+                }
+                watcher->deleteLater();
                 if (generation != m_loadGeneration)
                 {
                     return;
@@ -4618,9 +4909,8 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                     entries.push_back(entry);
                 }
 
-                m_model->setDirectory(path);
-                m_model->setSnapshot(
-                    std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+                m_model->setListing(
+                    path, std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)), false);
                 m_firstSnapshotLoaded = true;
                 m_autoFitViewportWidth = -1;
                 scheduleAutoFitColumns(!m_autoFitApplied);
@@ -4699,6 +4989,11 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
     auto* watcher = new QFutureWatcher<VirtualListing>(this);
     m_watcher = watcher;
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, kind] {
+        if (m_watcher == watcher)
+        {
+            m_watcher = nullptr;
+        }
+        watcher->deleteLater();
         if (generation != m_loadGeneration)
         {
             return;
@@ -4722,8 +5017,9 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
 
         m_loadedPath = path;
         m_navInFlight = false;
-        m_model->setDirectory(path);
-        m_model->setSnapshot(std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)));
+        m_model->setListing(path,
+                            std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)),
+                            false);
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
@@ -4909,6 +5205,15 @@ void PanelWidget::activateIndex(const QModelIndex& index)
     {
         return;
     }
+    // Hash cell double-click/Enter on a local file copies the digest instead
+    // of opening the file. Folders, archives, VFS and virtual folders keep
+    // their usual activation below.
+    if (index.column() == FileTableModel::HashColumn && !entry->isDirectory() && !isArchivePath()
+        && !win::isVfsPath(m_currentPath) && !isVirtualFolderPath())
+    {
+        copyHashForIndex(index);
+        return;
+    }
     const QString name = m_model->nameView(index).toString();
     // Virtual-folder entries carry their full local path as the entry name.
     const QString path = isVirtualFolderPath() ? name : joinPath(m_currentPath, name);
@@ -4933,6 +5238,52 @@ void PanelWidget::activateIndex(const QModelIndex& index)
         return;
     }
     QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(QDir::cleanPath(path))));
+}
+
+bool PanelWidget::copyHashForIndex(const QModelIndex& index)
+{
+    if (m_model == nullptr || m_entryInfos == nullptr || !index.isValid())
+    {
+        return false;
+    }
+    // Same key the model uses for its Hash column lookups.
+    const QString path = joinPath(m_model->directory(), m_model->nameView(index).toString());
+    const auto cached = m_entryInfos->cachedHash(path);
+    if (cached && !cached->isEmpty())
+    {
+        QGuiApplication::clipboard()->setText(*cached);
+        m_statusLabel->setText(tr("Hash copied"));
+        return true;
+    }
+    if (cached || !QFileInfo(path).isFile())
+    {
+        // A cached failure (empty digest) or a non-regular file: there is
+        // nothing to compute, so a pending wait would never finish.
+        m_statusLabel->setText(tr("Hash unavailable"));
+        return true;
+    }
+    m_pendingHashPath = path;
+    m_entryInfos->requestHash(path);
+    m_statusLabel->setText(tr("Computing hash…"));
+    return true;
+}
+
+void PanelWidget::onHashReady(const QString& path)
+{
+    if (m_pendingHashPath.isEmpty() || path != m_pendingHashPath)
+    {
+        return;
+    }
+    m_pendingHashPath.clear();
+    const auto hash = m_entryInfos->cachedHash(path);
+    if (!hash || hash->isEmpty())
+    {
+        // Hashing failed: leave the clipboard untouched.
+        m_statusLabel->setText(tr("Hash unavailable"));
+        return;
+    }
+    QGuiApplication::clipboard()->setText(*hash);
+    m_statusLabel->setText(tr("Hash copied"));
 }
 
 } // namespace fc

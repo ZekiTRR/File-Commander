@@ -1,5 +1,6 @@
 #include "fcui/FileItemDelegate.h"
 
+#include "AppearanceRuntime.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
@@ -84,22 +85,12 @@ void drawCloudBadge(QPainter* painter, const QRect& iconRect, std::uint32_t attr
     painter->restore();
 }
 
-QColor foregroundColor(const QStyleOptionViewItem& opt, const QModelIndex& index, bool selected)
+// The foreground brush is already folded into opt.palette by
+// initStyleOption() (Qt::ForegroundRole), so this never re-requests the role
+// from the model - the delegate used to ask for it twice per cell.
+QColor foregroundColor(const QStyleOptionViewItem& opt, bool selected)
 {
-    if (selected)
-    {
-        return opt.palette.color(QPalette::HighlightedText);
-    }
-    const QVariant foreground = index.data(Qt::ForegroundRole);
-    if (foreground.isValid() && foreground.canConvert<QBrush>())
-    {
-        const QBrush brush = foreground.value<QBrush>();
-        if (brush.style() != Qt::NoBrush)
-        {
-            return brush.color();
-        }
-    }
-    return opt.palette.color(QPalette::Text);
+    return selected ? opt.palette.color(QPalette::HighlightedText) : opt.palette.color(QPalette::Text);
 }
 
 } // namespace
@@ -141,24 +132,41 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const QWidget* widget = opt.widget;
     QStyle* style = widget != nullptr ? widget->style() : QApplication::style();
 
-    // Inactive panel: selected rows keep their marks but painted muted
+    // Inactive panel: mute only the default selection colors
     // (mostly base color blended toward highlight, plain text color), so
     // the eye lands on the active panel first. The panel sets the
     // "fcPanelActive" property on its views (PanelWidget::setPanelActive);
     // an absent property means active (dialogs and other hosts).
     const QVariant activeProperty = widget != nullptr ? widget->property("fcPanelActive") : QVariant();
     const bool panelActive = !activeProperty.isValid() || activeProperty.toBool();
-    if (!panelActive && (opt.state & QStyle::State_Selected) != 0)
+    const bool selected = (opt.state & QStyle::State_Selected) != 0;
+    if (selected)
     {
-        const QColor highlight = opt.palette.color(QPalette::Highlight);
-        const QColor base = opt.palette.color(QPalette::Base);
-        const auto blend = [](int hi, int ba) { return (hi * 35 + ba * 65) / 100; };
-        QPalette muted = opt.palette;
-        muted.setColor(QPalette::Highlight,
-                       QColor(blend(highlight.red(), base.red()), blend(highlight.green(), base.green()),
-                              blend(highlight.blue(), base.blue())));
-        muted.setColor(QPalette::HighlightedText, opt.palette.color(QPalette::Text));
-        opt.palette = muted;
+        const QColor background =
+            fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("MarkedBackground"), {});
+        const QColor foreground =
+            fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("MarkedFile"), {});
+        if (background.isValid())
+        {
+            opt.palette.setColor(QPalette::Highlight, background);
+        }
+        else if (!panelActive)
+        {
+            const QColor highlight = opt.palette.color(QPalette::Highlight);
+            const QColor base = opt.palette.color(QPalette::Base);
+            const auto blend = [](int hi, int ba) { return (hi * 35 + ba * 65) / 100; };
+            opt.palette.setColor(QPalette::Highlight,
+                                 QColor(blend(highlight.red(), base.red()), blend(highlight.green(), base.green()),
+                                        blend(highlight.blue(), base.blue())));
+        }
+        if (foreground.isValid())
+        {
+            opt.palette.setColor(QPalette::HighlightedText, foreground);
+        }
+        else if (!panelActive)
+        {
+            opt.palette.setColor(QPalette::HighlightedText, opt.palette.color(QPalette::Text));
+        }
     }
 
     // Let the style paint background, selection and focus; the icon and text
@@ -227,8 +235,7 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                                 dpr);
     };
 
-    const bool selected = (opt.state & QStyle::State_Selected) != 0;
-    const QColor textColor = foregroundColor(opt, index, selected);
+    const QColor textColor = foregroundColor(opt, selected);
 
     // Cursor bar on the active panel: the current row stays visible even
     // when unmarked (after a folder opens, the cursor sits on the first
@@ -293,7 +300,9 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                               metrics.elidedText(nameText, Qt::ElideRight, textRect.width()));
             y += lineHeight;
             painter->setFont(smallFont);
-            painter->setPen(opt.palette.color(QPalette::PlaceholderText));
+            const QColor secondary = opt.palette.color(QPalette::PlaceholderText);
+            painter->setPen(selected ? secondary : fcappearance::customColor(
+                QStringLiteral("panels"), QStringLiteral("SecondaryText"), secondary));
             const QString details =
                 siblingText(FileTableModel::SizeColumn) + QStringLiteral("  ·  ")
                 + siblingText(FileTableModel::TypeColumn);

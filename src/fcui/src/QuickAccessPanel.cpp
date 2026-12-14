@@ -41,6 +41,7 @@
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QStyle>
+#include <QStyledItemDelegate>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -49,7 +50,6 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <functional>
 
 namespace fc {
 namespace {
@@ -90,10 +90,8 @@ bool placeIconsShown()
 }
 
 // Row height for the current density (places/density); -1 = default.
-int densityRowHeight()
+int densityRowHeight(const QString& density)
 {
-    const QString density =
-        Settings::instance().value(QStringLiteral("places/density"), QStringLiteral("comfortable")).toString();
     if (density == QStringLiteral("compact"))
     {
         return 22;
@@ -104,6 +102,25 @@ int densityRowHeight()
     }
     return -1;
 }
+
+// Both trees, including lazily loaded directories, use the same row geometry.
+class PlacesDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        QSize size = QStyledItemDelegate::sizeHint(option, index);
+        if (rowHeight > 0)
+        {
+            size.setHeight(std::max({rowHeight, option.fontMetrics.height(), option.decorationSize.height()}));
+        }
+        return size;
+    }
+
+    int rowHeight = -1;
+};
 
 struct CustomPlace
 {
@@ -159,10 +176,6 @@ QTreeWidgetItem* addGroup(QTreeWidget* tree, const QString& title, ItemKind kind
     group->setFont(0, font);
     group->setFlags(Qt::ItemIsEnabled);
     group->setExpanded(true);
-    if (const int rowHeight = densityRowHeight(); rowHeight > 0)
-    {
-        group->setSizeHint(0, QSize(0, rowHeight));
-    }
     return group;
 }
 
@@ -174,10 +187,6 @@ QTreeWidgetItem* addPathItem(QTreeWidgetItem* group, const QString& path, const 
     if (placeIconsShown())
     {
         item->setIcon(0, icon);
-    }
-    if (const int rowHeight = densityRowHeight(); rowHeight > 0)
-    {
-        item->setSizeHint(0, QSize(0, rowHeight));
     }
     item->setData(0, pathRole, path);
     item->setData(0, kindRole, static_cast<int>(kind));
@@ -347,6 +356,8 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
     m_placesPageLayout->addWidget(m_tree);
 
     m_dirTree = new DirectoryTree(this);
+    m_tree->setItemDelegate(new PlacesDelegate(m_tree));
+    m_dirTree->setItemDelegate(new PlacesDelegate(m_dirTree));
     connect(m_dirTree, &DirectoryTree::pathActivated, this,
             [this](const QString& path) { emit pathRequested(path); });
     auto* treePage = new QWidget(this);
@@ -400,10 +411,14 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
         {
             applyDensity();
         }
-        else if (key == QStringLiteral("view/placesFontZoom"))
+        else if (key == QStringLiteral("view/placesFontZoom") || key == QStringLiteral("view/fontZoom"))
         {
-            const QVariant stored = Settings::instance().value(key);
-            setZoomPercent(stored.isValid() ? stored.toInt() : 100);
+            const auto& settings = Settings::instance();
+            const QVariant stored = settings.value(QStringLiteral("view/placesFontZoom"));
+            if (!stored.isValid() || key == QStringLiteral("view/placesFontZoom"))
+            {
+                setZoomPercent(stored.isValid() ? stored.toInt() : settings.value(QStringLiteral("view/fontZoom"), 100).toInt());
+            }
         }
         else if (key == QLatin1String(settingsKey::navigationBookmarks)
                  || key == QLatin1String(pinnedFilesKey)
@@ -437,14 +452,17 @@ void QuickAccessPanel::setZoomPercent(int percent)
     m_zoomPercent = std::clamp(percent, 50, 250);
 
     // Same compact base font as construction (app font minus 1pt), scaled.
-    QFont base = QGuiApplication::font();
-    if (base.pointSizeF() > 1.0)
+    QFont scaled = QGuiApplication::font();
+    if (scaled.pixelSize() > 0)
     {
-        base.setPointSizeF(base.pointSizeF() - 1.0);
+        scaled.setPixelSize(std::max(6, qRound((scaled.pixelSize() - 1) * m_zoomPercent / 100.0)));
     }
-    QFont scaled = base;
-    scaled.setPointSizeF(std::max(6.0, base.pointSizeF() * m_zoomPercent / 100.0));
+    else
+    {
+        scaled.setPointSizeF(std::max(6.0, (scaled.pointSizeF() - 1.0) * m_zoomPercent / 100.0));
+    }
     m_tree->setFont(scaled);
+    m_dirTree->setFont(scaled);
     if (m_titleLabel != nullptr)
     {
         QFont titleFont = scaled;
@@ -453,6 +471,7 @@ void QuickAccessPanel::setZoomPercent(int percent)
     }
     const int px = iconPixelSize();
     m_tree->setIconSize(QSize(px, px));
+    m_dirTree->setIconSize(QSize(px, px));
     refreshIcons();
 }
 
@@ -511,23 +530,14 @@ void QuickAccessPanel::applyDensity()
     {
         indentation = density == QStringLiteral("compact") ? 10 : density == QStringLiteral("minimal") ? 6 : 12;
     }
-    m_tree->setIndentation(indentation);
-    m_tree->setUniformRowHeights(density == QStringLiteral("comfortable"));
-    // Row size hints are baked per item at populate time; refresh them
-    // in place so a density change applies without a full rebuild.
-    const int rowHeight = densityRowHeight();
-    const QSize hint = rowHeight > 0 ? QSize(0, rowHeight) : QSize();
-    const std::function<void(QTreeWidgetItem*)> applyHint = [&applyHint, &hint](QTreeWidgetItem* item) {
-        item->setSizeHint(0, hint);
-        for (int i = 0; i < item->childCount(); ++i)
-        {
-            applyHint(item->child(i));
-        }
-    };
-    for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
+    const auto apply = [indentation, height = densityRowHeight(density)](QTreeView* tree)
     {
-        applyHint(m_tree->topLevelItem(i));
-    }
+        tree->setIndentation(indentation);
+        static_cast<PlacesDelegate*>(tree->itemDelegate())->rowHeight = height;
+        tree->doItemsLayout();
+    };
+    apply(m_tree);
+    apply(m_dirTree);
 }
 
 void QuickAccessPanel::setActiveDirectory(const QString& path)

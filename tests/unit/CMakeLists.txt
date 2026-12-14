@@ -40,5 +40,10 @@ fc_add_qt_test(tst_panelwidget fcui)
 fc_add_qt_test(tst_multirename fcui)
 fc_add_qt_test(tst_tcusercmdimport fcui)
 fc_add_qt_test(tst_tccolorscheme fcui)
+fc_add_qt_test(tst_thememanager fcui)
+target_include_directories(tst_thememanager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src/fcui/src")
+# Portable settings live beside the executable, independently of the working directory.
+set_target_properties(tst_thememanager PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/theme-test-profile")
 fc_add_qt_test(tst_tcsettingsimport fcui)
 fc_add_qt_test(tst_fcsearch fcsearch)

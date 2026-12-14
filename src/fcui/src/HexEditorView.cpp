@@ -2,14 +2,17 @@
 
 #include "fccore/PathUtils.h"
 
+#include <QEvent>
 #include <QFile>
 #include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fc {
 namespace {
@@ -31,22 +34,14 @@ HexEditorView::HexEditorView(QWidget* parent)
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     font.setPointSize(10);
     setFont(font);
-    viewport()->setFont(font);
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setCursor(Qt::IBeamCursor);
     viewport()->setMouseTracking(true);
     setMouseTracking(true);
 
-    const QFontMetrics metrics(font);
-    m_rowHeight = metrics.height() + 2;
-    m_hexCharWidth = metrics.horizontalAdvance(u'0');
-    m_addressWidth = metrics.horizontalAdvance(QStringLiteral("00000000:")) + 12;
-
     verticalScrollBar()->setSingleStep(1);
-    horizontalScrollBar()->setSingleStep(1);
-    // Vertical scrolling is by rows; horizontal scrolling is never needed.
-    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     connect(verticalScrollBar(), &QScrollBar::valueChanged, viewport(), qOverload<>(&QWidget::update));
+    updateFontMetrics();
     updateScrollBars();
 }
 
@@ -141,6 +136,7 @@ void HexEditorView::resetBuffer(const QByteArray& bytes, const QString& path)
     m_overwriteRemoved.clear();
     clearSelection();
     verticalScrollBar()->setValue(0);
+    horizontalScrollBar()->setValue(0);
     updateScrollBars();
     m_dirty = false;
     if (wasModified)
@@ -353,13 +349,50 @@ void HexEditorView::gotoOffset(qint64 offset)
     ensureCursorVisible();
 }
 
+void HexEditorView::updateFontMetrics()
+{
+    const QFontMetricsF metrics(font(), viewport());
+    m_rowHeight = static_cast<int>(std::ceil(metrics.height())) + 2;
+    // Printable ASCII includes all hex digits and the pending-nibble marker.
+    // Allow for ink extending past either side of a centered glyph's advance.
+    qreal cellWidth = 1;
+    for (char16_t code = u' '; code <= u'~'; ++code)
+    {
+        const QChar glyph(code);
+        const qreal advance = metrics.horizontalAdvance(glyph);
+        const QRectF ink = metrics.boundingRect(glyph);
+        const qreal overhang = std::max({qreal(0), -ink.left(), ink.right() - advance});
+        cellWidth = std::max(cellWidth, advance + 2 * overhang);
+    }
+    m_hexCharWidth = static_cast<int>(std::ceil(cellWidth));
+    m_addressWidth = 9 * m_hexCharWidth + 12; // Eight hex digits and a colon.
+    horizontalScrollBar()->setSingleStep(m_hexCharWidth);
+}
+
+void HexEditorView::changeEvent(QEvent* event)
+{
+    QAbstractScrollArea::changeEvent(event);
+    // The constructor's setFont() can deliver FontChange before initial layout.
+    if (event->type() != QEvent::FontChange || m_rowHeight == 0)
+    {
+        return;
+    }
+
+    const double firstColumn = static_cast<double>(horizontalScrollBar()->value()) / m_hexCharWidth;
+    updateFontMetrics();
+    updateScrollBars(); // Vertical values are already in rows.
+    horizontalScrollBar()->setValue(qRound(firstColumn * m_hexCharWidth));
+    viewport()->update();
+}
+
 void HexEditorView::updateScrollBars()
 {
     const qsizetype rows = (m_data.size() + m_bytesPerRow - 1) / m_bytesPerRow;
     const int pageRows = m_rowHeight > 0 ? std::max(1, viewport()->height() / m_rowHeight) : 1;
     verticalScrollBar()->setRange(0, std::max(0, static_cast<int>(rows) - pageRows));
     verticalScrollBar()->setPageStep(pageRows);
-    horizontalScrollBar()->setRange(0, 0);
+    const int contentWidth = asciiX() + m_bytesPerRow * m_hexCharWidth;
+    horizontalScrollBar()->setRange(0, std::max(0, contentWidth - viewport()->width()));
     horizontalScrollBar()->setPageStep(viewport()->width());
 }
 
@@ -379,6 +412,18 @@ void HexEditorView::ensureCursorVisible()
     else if (row >= bar->value() + pageRows)
     {
         bar->setValue(row - pageRows + 1);
+    }
+
+    QScrollBar* horizontal = horizontalScrollBar();
+    const int x = hexColumnX(static_cast<int>(m_cursor % m_bytesPerRow));
+    const int right = x + 2 * m_hexCharWidth;
+    if (x < horizontal->value())
+    {
+        horizontal->setValue(x);
+    }
+    else if (right > horizontal->value() + viewport()->width())
+    {
+        horizontal->setValue(right - viewport()->width());
     }
 }
 
@@ -955,24 +1000,25 @@ qsizetype HexEditorView::offsetAtPoint(const QPoint& pos, int* nibble) const
     int nib = 0;
     if (m_hexCharWidth > 0)
     {
-        if (pos.x() >= asciiX())
+        const int x = pos.x() + horizontalScrollBar()->value();
+        if (x >= asciiX())
         {
-            column = (pos.x() - asciiX()) / m_hexCharWidth;
+            column = (x - asciiX()) / m_hexCharWidth;
         }
-        else if (pos.x() >= m_addressWidth)
+        else if (x >= m_addressWidth)
         {
             column = m_bytesPerRow - 1; // clicks in the gap clamp to the last byte
             for (int col = 0; col < m_bytesPerRow; ++col)
             {
                 const int cellX = hexColumnX(col);
-                if (pos.x() >= cellX && pos.x() < cellX + 3 * m_hexCharWidth)
+                if (x >= cellX && x < cellX + 3 * m_hexCharWidth)
                 {
                     // Cell spans both nibbles plus the trailing space.
                     column = col;
-                    nib = pos.x() >= cellX + m_hexCharWidth ? 1 : 0;
+                    nib = x >= cellX + m_hexCharWidth ? 1 : 0;
                     break;
                 }
-                if (pos.x() < cellX)
+                if (x < cellX)
                 {
                     column = col;
                     break;
@@ -998,6 +1044,7 @@ void HexEditorView::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter painter(viewport());
     painter.fillRect(viewport()->rect(), palette().base());
+    painter.translate(-horizontalScrollBar()->value(), 0);
     painter.setFont(font());
     if (m_rowHeight <= 0 || m_bytesPerRow <= 0)
     {
@@ -1086,16 +1133,19 @@ void HexEditorView::paintEvent(QPaintEvent* /*event*/)
                                                        : QChar(u'.');
             }
             painter.setPen(selected ? highlightedText : (tinted ? modifiedColor : textColor));
-            painter.drawText(hexRect, Qt::AlignLeft | Qt::AlignVCenter, QString(hexChars, 2));
+            // Use the same rounded cell boundaries as the cursor and hit testing.
+            for (int nibble = 0; nibble < 2; ++nibble)
+            {
+                const QRect cell(hexRect.x() + nibble * charWidth, y, charWidth, m_rowHeight);
+                painter.drawText(cell, Qt::AlignCenter, QString(hexChars[nibble]));
+            }
 
             // ASCII sidebar.
             if (exists || showPending)
             {
                 painter.setPen(selected ? highlightedText
                                         : (tinted ? modifiedColor : placeholderColor));
-                painter.drawText(asciiRect,
-                                 Qt::AlignLeft | Qt::AlignVCenter,
-                                 QString(&asciiChar, 1));
+                painter.drawText(asciiRect, Qt::AlignCenter, QString(&asciiChar, 1));
             }
 
             // Cursor: filled block over the current nibble when focused,
@@ -1123,9 +1173,7 @@ void HexEditorView::paintEvent(QPaintEvent* /*event*/)
                 {
                     painter.fillRect(nibbleRect, highlight);
                     painter.setPen(highlightedText);
-                    painter.drawText(nibbleRect,
-                                     Qt::AlignLeft | Qt::AlignVCenter,
-                                     QString(&cursorChar, 1));
+                    painter.drawText(nibbleRect, Qt::AlignCenter, QString(&cursorChar, 1));
                 }
                 else
                 {

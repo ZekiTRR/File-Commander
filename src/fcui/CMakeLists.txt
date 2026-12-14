@@ -132,6 +132,7 @@ add_library(fcui STATIC
     src/ProfileDialog.cpp
     src/QuickAccessPanel.cpp
     src/SettingsDialog.cpp
+    src/AppearanceRuntime.cpp
     src/ThemeManager.cpp
     src/TerminalWidget.cpp
     src/NetworkConnectDialog.cpp

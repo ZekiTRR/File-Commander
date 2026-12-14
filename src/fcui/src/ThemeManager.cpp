@@ -1,5 +1,6 @@
 #include "fcui/ThemeManager.h"
 
+#include "AppearanceRuntime.h"
 #include "fccore/Settings.h"
 
 #include <QApplication>
@@ -12,6 +13,8 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 
+#include <cmath>
+
 namespace fc {
 namespace {
 
@@ -20,12 +23,13 @@ namespace {
 constexpr char customPaletteKey[] = "appearance/customPaletteV1";
 
 QString g_nativeStyle;
-Theme g_currentTheme = Theme::System;
+QFont g_nativeFont;
 bool g_initialized = false;
 
 QPalette darkPalette()
 {
-    QPalette palette;
+    // A default-constructed QPalette inherits the previous application overrides.
+    QPalette palette = QApplication::style()->standardPalette();
     palette.setColor(QPalette::Window, QColor(53, 53, 53));
     palette.setColor(QPalette::WindowText, QColor(220, 220, 220));
     palette.setColor(QPalette::Base, QColor(35, 35, 35));
@@ -46,6 +50,41 @@ QPalette darkPalette()
     palette.setColor(QPalette::Disabled, QPalette::Highlight, QColor(70, 70, 70));
     palette.setColor(QPalette::Disabled, QPalette::HighlightedText, QColor(160, 160, 160));
     return palette;
+}
+
+double relativeLuminance(const QColor& color)
+{
+    const auto linear = [](double channel) {
+        return channel <= 0.04045 ? channel / 12.92 : std::pow((channel + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+}
+
+QColor contrastingText(double luminance)
+{
+    const double blackContrast = (luminance + 0.05) / 0.05;
+    const double whiteContrast = 1.05 / (luminance + 0.05);
+    return blackContrast >= whiteContrast ? Qt::black : Qt::white;
+}
+
+void applyPalette(QPalette palette)
+{
+    QColor accent(Settings::instance().value(QStringLiteral("appearance/accentColor")).toString());
+    if (accent.isValid())
+    {
+        accent.setAlpha(255);
+        const double accentLuminance = relativeLuminance(accent);
+        palette.setColor(QPalette::Highlight, accent);
+        palette.setColor(QPalette::Accent, accent);
+        palette.setColor(QPalette::HighlightedText, contrastingText(accentLuminance));
+        for (const auto group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled})
+        {
+            const double base = relativeLuminance(palette.color(group, QPalette::Base));
+            const double contrast = (qMax(base, accentLuminance) + 0.05) / (qMin(base, accentLuminance) + 0.05);
+            palette.setColor(group, QPalette::Link, contrast >= 4.5 ? accent : contrastingText(base));
+        }
+    }
+    QApplication::setPalette(palette);
 }
 
 bool isDark(Theme theme)
@@ -80,17 +119,18 @@ void ThemeManager::initialize()
     }
     g_initialized = true;
     g_nativeStyle = QApplication::style()->objectName();
+    g_nativeFont = QApplication::font();
 
-    // Follow the OS while the user keeps the System theme.
+    // Qt updates its platform palette after emitting colorSchemeChanged.
     QObject::connect(QGuiApplication::styleHints(),
                      &QStyleHints::colorSchemeChanged,
                      qApp,
-                     [] { apply(g_currentTheme); });
+                     &ThemeManager::applyFromSettings,
+                     Qt::QueuedConnection);
 }
 
 void ThemeManager::apply(Theme theme)
 {
-    g_currentTheme = theme;
     if (theme == Theme::Custom)
     {
         // The palette comes from applyCustom(); a bare theme switch keeps it.
@@ -99,7 +139,7 @@ void ThemeManager::apply(Theme theme)
     if (isDark(theme))
     {
         applyFusionStyle();
-        QApplication::setPalette(darkPalette());
+        applyPalette(darkPalette());
     }
     else
     {
@@ -107,13 +147,12 @@ void ThemeManager::apply(Theme theme)
         {
             QApplication::setStyle(QStyleFactory::create(g_nativeStyle));
         }
-        QApplication::setPalette(QApplication::style()->standardPalette());
+        applyPalette(QApplication::style()->standardPalette());
     }
 }
 
 void ThemeManager::applyCustom(const QJsonObject& palette)
 {
-    g_currentTheme = Theme::Custom;
     applyFusionStyle();
 
     // Start from the dark palette so missing keys stay readable.
@@ -154,20 +193,27 @@ void ThemeManager::applyCustom(const QJsonObject& palette)
     setDisabledRole(QPalette::Highlight, "disabledHighlight");
     setDisabledRole(QPalette::HighlightedText, "disabledHighlightedText");
 
-    QApplication::setPalette(result);
+    applyPalette(result);
 }
 
 void ThemeManager::applyFont(const QString& family, int pointSize)
 {
-    if (family.isEmpty() || pointSize <= 0)
+    initialize();
+    QFont font = g_nativeFont;
+    if (!family.isEmpty())
     {
-        return;
+        font.setFamily(family);
     }
-    QApplication::setFont(QFont(family, pointSize));
+    if (pointSize > 0)
+    {
+        font.setPointSize(pointSize);
+    }
+    QApplication::setFont(font);
 }
 
 void ThemeManager::applyFromSettings()
 {
+    initialize();
     const Settings& settings = Settings::instance();
     // The built-in gray (dark) theme is the default for a fresh profile.
     const Theme theme =
@@ -183,6 +229,7 @@ void ThemeManager::applyFromSettings()
     }
     applyFont(settings.value(QLatin1String(settingsKey::appearanceFontFamily)).toString(),
               settings.value(QLatin1String(settingsKey::appearanceFontSize), 0).toInt());
+    fcappearance::applyOverrides();
 }
 
 Theme ThemeManager::fromString(const QString& text)

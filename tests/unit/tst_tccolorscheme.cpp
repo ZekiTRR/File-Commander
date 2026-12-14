@@ -1,12 +1,14 @@
 #include "fcui/TcColorScheme.h"
 
 #include <QColor>
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QResource>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -199,13 +201,24 @@ void TcColorSchemeTest::rejectsMissingFile()
 void TcColorSchemeTest::builtinSchemesLoad()
 {
     const QStringList names = fc::TcColorScheme::builtinSchemeNames();
-    QVERIFY(!names.isEmpty());
+    const QDir resources(QStringLiteral(":/tc_themes"));
+    const auto files = resources.entryList({QStringLiteral("*.json")}, QDir::Files);
+    QVERIFY(names.size() >= 31);
+    QCOMPARE(names.size(), files.size());
+    QSet<QString> seen;
     for (const QString& name : names)
     {
+        const QString normalized = name.trimmed().toCaseFolded();
+        QVERIFY(!normalized.isEmpty());
+        QVERIFY2(!seen.contains(normalized), qPrintable(name));
+        seen.insert(normalized);
         const QJsonObject scheme = fc::TcColorScheme::builtinScheme(name);
-        QVERIFY2(!scheme.isEmpty(), qPrintable(name));
-        QVERIFY2(isHexColor(scheme.value(QStringLiteral("base")).toString()), qPrintable(name));
-        QVERIFY2(QColor(scheme.value(QStringLiteral("base")).toString()).isValid(), qPrintable(name));
+        QCOMPARE(scheme.value(QStringLiteral("name")).toString().trimmed(), name);
+        for (const QString& key : g_paletteKeys)
+        {
+            const QString color = scheme.value(key).toString();
+            QVERIFY2(isHexColor(color) && QColor(color).isValid(), qPrintable(name + QStringLiteral(": ") + key));
+        }
     }
 }
 

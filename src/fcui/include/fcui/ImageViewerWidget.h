@@ -138,6 +138,7 @@ private:
     bool m_flipH = false;
     bool m_flipV = false;
     QPointF m_pan; // offset of image center from viewport center
+    QPointF m_panBeforeShrink; // preserved while Fit temporarily hides overflow
     bool m_dragging = false;
     QPoint m_lastDragPos;
     // Total Commander [Lister] ports, kept live from fc::Settings:

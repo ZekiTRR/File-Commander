@@ -376,7 +376,6 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     // margin is remembered so marginsPx=0 can restore it live.
     m_defaultTextMargin = m_text->document()->documentMargin();
     applyTextWordWrap(Settings::instance().value(QStringLiteral("viewer/wordWrap"), false).toBool());
-    applyTextMargins(Settings::instance().value(QStringLiteral("viewer/marginsPx"), 0).toInt());
     connect(m_text, &QPlainTextEdit::textChanged, this, [this] { refreshSaveState(); });
     auto* textSaveShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), m_text);
     connect(textSaveShortcut, &QShortcut::activated, this, [this] { saveWithConfirmation(); });
@@ -423,6 +422,7 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_infoEditor->setFont(textFont);
     m_infoEditor->setPlainText(tr("Loading..."));
     m_peTabs->addTab(m_infoEditor, tr("Info"));
+    applyTextMargins(Settings::instance().value(QStringLiteral("viewer/marginsPx"), 0).toInt());
 
     m_hexEditor = new HexEditorView(this);
     connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool) { refreshSaveState(); });
@@ -1361,7 +1361,13 @@ void ViewerWindow::applyTextMargins(int pixels)
     }
     // Document margin is the content margin inside the viewport; the
     // widget's built-in default is kept when the setting is unset or 0.
-    m_text->document()->setDocumentMargin(pixels > 0 ? static_cast<qreal>(pixels) : m_defaultTextMargin);
+    const qreal margin = pixels > 0 ? static_cast<qreal>(pixels) : m_defaultTextMargin;
+    m_text->document()->setDocumentMargin(margin);
+    for (auto* editor : m_peSectionEditors)
+    {
+        editor->document()->setDocumentMargin(margin);
+    }
+    m_infoEditor->document()->setDocumentMargin(margin);
 }
 
 std::optional<QString> ViewerWindow::saveTextBuffer()

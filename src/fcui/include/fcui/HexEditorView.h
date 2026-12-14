@@ -51,6 +51,7 @@ signals:
     void saveRequested();
 
 protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
@@ -66,6 +67,7 @@ private:
         QByteArray inserted;
     };
 
+    void updateFontMetrics();
     void updateScrollBars();
     void ensureCursorVisible();
     void applyEdit(const Edit& edit, bool record);

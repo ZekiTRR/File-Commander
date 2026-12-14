@@ -19,6 +19,7 @@
 #include "fcui/PanelWidget.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/MainWindow.h"
+#include "fcui/SettingsDialog.h"
 #include "fcui/TerminalWidget.h"
 #include "fcui/FileTags.h"
 #include "fcui/GitStatusService.h"
@@ -37,6 +38,9 @@
 #include <QApplication>
 #include <QBoxLayout>
 #include <QClipboard>
+#include <QSpinBox>
+#include <QPointer>
+#include <QCryptographicHash>
 #include <QMainWindow>
 #include <QToolBar>
 #include <QComboBox>
@@ -48,6 +52,7 @@
 #include <QLineEdit>
 #include <QListView>
 #include <QMessageBox>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTableView>
@@ -68,6 +73,7 @@
 #include <QPlainTextEdit>
 #include <QScopeGuard>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QPushButton>
@@ -91,19 +97,79 @@ void sendMouseEvent(QWidget* target, QEvent::Type type, const QPoint& position, 
     QApplication::sendEvent(target, &event);
 }
 
-// One complete drag of the Name column's right border by deltaX pixels
-// (negative shrinks Name). The border is re-grabbed on every call because
-// each drag moves it.
-void dragNameBorder(QHeaderView* header, int deltaX)
+// Re-grab the right border on every call because each drag moves it.
+void dragColumnBorder(QHeaderView* header, int logical, int deltaX)
 {
     const int y = header->height() / 2;
-    const int borderX = header->sectionViewportPosition(0) + header->sectionSize(0) - 2;
+    const int borderX = header->sectionViewportPosition(logical) + header->sectionSize(logical) - 2;
     sendMouseEvent(header->viewport(), QEvent::MouseButtonPress, QPoint(borderX, y), Qt::LeftButton,
                    Qt::LeftButton);
     sendMouseEvent(header->viewport(), QEvent::MouseMove, QPoint(borderX + deltaX, y), Qt::NoButton,
                    Qt::LeftButton);
     sendMouseEvent(header->viewport(), QEvent::MouseButtonRelease, QPoint(borderX + deltaX, y),
                    Qt::LeftButton, Qt::NoButton);
+}
+
+void dragNameBorder(QHeaderView* header, int deltaX)
+{
+    dragColumnBorder(header, fc::FileTableModel::NameColumn, deltaX);
+}
+
+bool chooseColumnProfile(QHeaderView* header, const QString& name)
+{
+    bool triggered = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, header, [&] {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu)
+            return;
+        for (auto* action : menu->findChildren<QAction*>())
+        {
+            if (action->isCheckable() && action->text() == name)
+            {
+                action->trigger();
+                triggered = true;
+                break;
+            }
+        }
+        menu->close();
+    });
+    timer.start(0);
+    header->customContextMenuRequested(QPoint(5, 5));
+    return triggered;
+}
+
+// Settings is an exe-local singleton. Run just this slot beside a disposable
+// profile, even when the parent process has already initialized Settings.
+template<typename Test>
+void withTemporaryPanelProfile(Test test)
+{
+    const QString bin = QCoreApplication::applicationDirPath();
+    if (qEnvironmentVariableIsSet("FC_PANEL_TEST_DIR"))
+    {
+        QCOMPARE(bin, qEnvironmentVariable("FC_PANEL_TEST_DIR"));
+        fc::Settings::instance().initialize();
+        test();
+        return;
+    }
+
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    const QString exe = profile.filePath(QStringLiteral("panel-test.exe"));
+    QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), exe));
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("FC_PANEL_TEST_DIR"), profile.path());
+    env.insert(QStringLiteral("PATH"), QDir::toNativeSeparators(bin) + QDir::listSeparator()
+                                          + env.value(QStringLiteral("PATH")));
+    env.insert(QStringLiteral("QT_PLUGIN_PATH"), QCoreApplication::libraryPaths().join(QDir::listSeparator()));
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(exe, {QString::fromLatin1(QTest::currentTestFunction())});
+    QVERIFY2(child.waitForFinished(30000), qPrintable(child.errorString()));
+    const QByteArray output = child.readAll();
+    QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0, output.constData());
 }
 
 } // namespace
@@ -113,8 +179,14 @@ class PanelWidgetTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void manualWidthSurvivesRefreshAndRestoreThenDoubleClickFits();
+    void columnProfilesRestorePixelWidthsAcrossPanelSizes();
+    void refreshAppearanceRecomputesMetricsWithoutChangingZoom();
+    void flatTransitionsDoNotMarkExistingItemsAsNew();
+    void settingsDialogIsNonModalAndEscapeRevertsPreview();
     void nameColumnDragResizesNormally();
     void nameColumnDragKeepsPaneFilled();
+    void nameColumnDragWhenLastCompensatesLeft();
     void nameColumnCanBeMadeVeryNarrow();
     void startupAutoFitsColumnsToContent();
     void startupAutoFitShrinksNameBeforeOthers();
@@ -129,6 +201,7 @@ private slots:
     void sideButtonsNavigateHistory();
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
+    void hexEditorFontChangeUpdatesPageStepAndPreservesSelection();
     void tabPinAndLock();
     void tabSessionStatesRoundtrip();
     void tabDetachRemovesTab();
@@ -140,6 +213,7 @@ private slots:
     void upRowHasTcIcon();
     void directoryTreeKeepsRootsAndHighlightsNew();
     void quickAccessModeSwitchDoesNotRebuild();
+    void quickAccessOpenPanelTracksPlacesFontZoom();
     void gitStatusColumnReflectsRepo();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
@@ -153,6 +227,7 @@ private slots:
     void spaceMarksFirstFileImmediately();
     void diskAnalyzerShowsLegendAndTables();
     void imageViewerWidgetZoomAndTransform();
+    void imageViewerRestoresPanAfterShrinkToFitIsCancelled();
     void imageDecodeServiceLoadsAndCaches();
     void viewerNavigatesFolderImages();
     void folderSizeServiceToggle();
@@ -166,7 +241,9 @@ private slots:
     void tabBarTopEdgeErasedOutsideTabs();
     void inactivePaneTabsAreGray();
     void columnVisibilityToggle();
+    void hashColumnActivationCopiesHash();
     void newTabButtonExternalAlignsWithStripColumn();
+    void newTabButtonFollowsPaneVisibility();
     void middleBarAlignsUnderNewTabButton();
     void contextMenuCustomItemsMatchAndExpand();
     void actionIconOverridesRoundtrip();
@@ -188,7 +265,313 @@ private slots:
     void commandLineBarActiveContext();
 };
 
-void PanelWidgetTest::nameColumnDragResizesNormally()
+void PanelWidgetTest::manualWidthSurvivesRefreshAndRestoreThenDoubleClickFits()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QFile(dir.filePath(QStringLiteral("a.txt"))).open(QIODevice::WriteOnly));
+        fc::IconService icons;
+        int manualWidth = 0;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            fc::PanelWidget panel(&icons);
+            panel.resize(1100, 500);
+            panel.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&panel));
+            panel.navigateTo(dir.path());
+            QTRY_COMPARE(panel.model()->rowCount(), 2 + pass);
+            auto* table = panel.findChild<QTableView*>();
+            QVERIFY(table);
+            auto* header = table->horizontalHeader();
+            constexpr int name = fc::FileTableModel::NameColumn;
+            if (pass == 0)
+            {
+                const int initial = header->sectionSize(name);
+                QVERIFY(initial > 200);
+                dragNameBorder(header, -80);
+                manualWidth = header->sectionSize(name);
+                QVERIFY(manualWidth < initial);
+                QVERIFY(QFile(dir.filePath(QStringLiteral("b.txt"))).open(QIODevice::WriteOnly));
+                panel.refresh();
+                QTRY_COMPARE(panel.model()->rowCount(), 3);
+                QCOMPARE(header->sectionSize(name), manualWidth);
+                panel.saveViewState();
+                continue;
+            }
+            QTRY_COMPARE(header->sectionSize(name), manualWidth);
+            const int x = header->sectionViewportPosition(name) + manualWidth - 2;
+            QTest::mouseDClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                               QPoint(x, header->height() / 2));
+            QTRY_VERIFY(header->sectionSize(name) < manualWidth);
+            QVERIFY(header->sectionSize(name) >= table->fontMetrics().horizontalAdvance(QStringLiteral("a.txt")));
+        }
+    });
+}
+
+void PanelWidgetTest::columnProfilesRestorePixelWidthsAcrossPanelSizes()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString file = dir.filePath(QStringLiteral("profile.txt"));
+        QVERIFY(QFile(file).open(QIODevice::WriteOnly));
+        fc::IconService icons;
+        constexpr int name = fc::FileTableModel::NameColumn;
+        constexpr int size = fc::FileTableModel::SizeColumn;
+        constexpr int type = fc::FileTableModel::TypeColumn;
+        int defaultWidth = 0;
+        int explorerWidth = 0;
+        int firstViewportWidth = 0;
+        for (int width : {1100, 800})
+        {
+            fc::PanelWidget panel(&icons);
+            panel.resize(width, 500);
+            panel.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&panel));
+            panel.navigateTo(dir.path());
+            QTRY_VERIFY(panel.model()->rowForPath(file) >= 0);
+            auto* table = panel.findChild<QTableView*>();
+            QVERIFY(table);
+            auto* header = table->horizontalHeader();
+            QVERIFY(header->isSectionHidden(type));
+            if (width == 1100)
+            {
+                firstViewportWidth = table->viewport()->width();
+                const int initial = header->sectionSize(name);
+                QVERIFY(initial > 200);
+                dragNameBorder(header, -90);
+                defaultWidth = header->sectionSize(name);
+                QVERIFY(defaultWidth < initial);
+                QVERIFY(header->sectionSize(size) > 10);
+                dragColumnBorder(header, size, -header->sectionSize(size));
+            }
+            else
+            {
+                QVERIFY(table->viewport()->width() < firstViewportWidth);
+            }
+            QCOMPARE(header->sectionSize(name), defaultWidth);
+            QCOMPARE(header->sectionSize(size), 10);
+
+            QVERIFY(chooseColumnProfile(header, QStringLiteral("Explorer")));
+            QVERIFY(!header->isSectionHidden(type));
+            if (width == 1100)
+            {
+                const int initial = header->sectionSize(name);
+                const int target = initial == 180 || defaultWidth == 180
+                    ? (initial == 240 || defaultWidth == 240 ? 300 : 240)
+                    : 180;
+                dragNameBorder(header, target - initial);
+                explorerWidth = header->sectionSize(name);
+                QCOMPARE(explorerWidth, target);
+            }
+            QCOMPARE(header->sectionSize(name), explorerWidth);
+            QVERIFY(chooseColumnProfile(header, QStringLiteral("Default")));
+            QVERIFY(header->isSectionHidden(type));
+            QCOMPARE(header->sectionSize(name), defaultWidth);
+            QCOMPARE(header->sectionSize(size), 10);
+            panel.saveViewState();
+        }
+    });
+}
+
+void PanelWidgetTest::refreshAppearanceRecomputesMetricsWithoutChangingZoom()
+{
+    withTemporaryPanelProfile([] {
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.setFontZoomPercent(150);
+        auto* table = panel.findChild<QTableView*>();
+        QVERIFY(table);
+        const QFont font = table->font();
+        const int rowHeight = table->verticalHeader()->defaultSectionSize();
+        const int headerHeight = table->horizontalHeader()->height();
+        table->verticalHeader()->setDefaultSectionSize(rowHeight + 20);
+        table->horizontalHeader()->setFixedHeight(headerHeight + 20);
+        panel.refreshAppearance();
+        panel.refreshAppearance();
+        QCOMPARE(panel.fontZoomPercent(), 150);
+        QCOMPARE(table->font(), font);
+        QCOMPARE(table->verticalHeader()->defaultSectionSize(), rowHeight);
+        QCOMPARE(table->horizontalHeader()->height(), headerHeight);
+    });
+}
+
+void PanelWidgetTest::flatTransitionsDoNotMarkExistingItemsAsNew()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString sub = dir.filePath(QStringLiteral("sub"));
+        const QString inner = dir.filePath(QStringLiteral("sub/inner.txt"));
+        const QString created = dir.filePath(QStringLiteral("sub/created.txt"));
+        QVERIFY(QDir().mkpath(sub));
+        // The cursor target must not be the default first file on exit.
+        QVERIFY(QFile(dir.filePath(QStringLiteral("sub/alpha.txt"))).open(QIODevice::WriteOnly));
+        QVERIFY(QFile(inner).open(QIODevice::WriteOnly));
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(900, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        auto* table = panel.findChild<QTableView*>();
+        QVERIFY(table);
+        auto* model = panel.model();
+        const auto indexFor = [model](const QString& path) {
+            return model->index(model->rowForPath(path), fc::FileTableModel::NameColumn);
+        };
+        const auto isRed = [&indexFor](const QString& path) {
+            return indexFor(path).data(Qt::ForegroundRole).value<QBrush>().color() == QColor(255, 0, 0);
+        };
+        panel.navigateTo(dir.path());
+        QTRY_VERIFY(indexFor(sub).isValid());
+        panel.toggleFlatView();
+        QTRY_VERIFY(indexFor(inner).isValid());
+        QVERIFY(indexFor(sub).isValid());
+        QVERIFY(!isRed(sub));
+        QVERIFY(!isRed(inner));
+        table->setCurrentIndex(indexFor(inner));
+        panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+        QTRY_COMPARE(model->rowCount(), 3);
+        QCOMPARE(QDir::cleanPath(panel.currentPath()), sub);
+        QTRY_COMPARE(QDir::cleanPath(panel.currentItemPath()), inner);
+        QVERIFY(indexFor(inner).isValid());
+        QVERIFY(!isRed(inner));
+        QVERIFY(QFile(created).open(QIODevice::WriteOnly));
+        panel.refresh();
+        QTRY_VERIFY(indexFor(created).isValid());
+        QTRY_VERIFY(isRed(created));
+        QVERIFY(!isRed(inner));
+    });
+}
+
+void PanelWidgetTest::settingsDialogIsNonModalAndEscapeRevertsPreview()
+{
+    withTemporaryPanelProfile([] {
+        auto& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("view/iconSizePx");
+        const QString syncKey = QStringLiteral("view/synchronizeZoom");
+        const QVariantMap original{{key, settings.value(key)}, {syncKey, settings.value(syncKey)}};
+        const auto restore = qScopeGuard([&] {
+            for (auto it = original.cbegin(); it != original.cend(); ++it)
+            {
+                if (it.value().isValid())
+                    settings.setValue(it.key(), it.value());
+                else
+                    settings.remove(it.key());
+            }
+        });
+        settings.setValue(syncKey, false);
+        fc::MainWindow window;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        fc::MainWindow secondWindow(false, &window);
+        secondWindow.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&secondWindow));
+        const QList<int> originalSizes{32, 64, 40, 72};
+        QList<QPointer<QListView>> views;
+        for (auto* owner : {&window, &secondWindow})
+        {
+            const auto start = views.size();
+            for (auto* pane : owner->findChildren<fc::PanelTabs*>())
+            {
+                if (pane->window() != owner || !pane->isVisible())
+                    continue;
+                auto* panel = pane->currentPanel();
+                QVERIFY(panel);
+                QVERIFY(views.size() < originalSizes.size());
+                panel->restoreViewMode(fc::PanelWidget::IconsMode);
+                panel->setIconPixelSize(originalSizes.at(views.size()));
+                for (auto* view : panel->findChildren<QListView*>())
+                {
+                    if (view->model() == panel->model() && view->isVisible())
+                    {
+                        views.append(QPointer<QListView>(view));
+                        break;
+                    }
+                }
+            }
+            QCOMPARE(views.size() - start, 2);
+        }
+        const auto sizesMatch = [&views](const QList<int>& sizes) {
+            for (qsizetype i = 0; i < views.size(); ++i)
+            {
+                if (!views[i] || !views[i]->isVisible() || views[i]->iconSize() != QSize(sizes[i], sizes[i]))
+                    return false;
+            }
+            return true;
+        };
+        QVERIFY(sizesMatch(originalSizes));
+        const QVariant beforePreview = settings.value(key);
+        const auto settingsAction = [](fc::MainWindow& owner) -> QAction* {
+            for (auto* candidate : owner.findChildren<QAction*>(QString(), Qt::FindDirectChildrenOnly))
+            {
+                if (candidate->shortcut() == QKeySequence(QStringLiteral("Ctrl+,")))
+                    return candidate;
+            }
+            return nullptr;
+        };
+        auto* action = settingsAction(window);
+        auto* secondAction = settingsAction(secondWindow);
+        QVERIFY(action);
+        QVERIFY(secondAction && secondAction != action);
+
+        // Unwind a nested exec() if either trigger regresses to a modal dialog.
+        QTimer watchdog;
+        connect(&watchdog, &QTimer::timeout, &window, [] {
+            if (auto* modal = qobject_cast<fc::SettingsDialog*>(QApplication::activeModalWidget()))
+                modal->reject();
+        });
+        watchdog.start(1000);
+        action->trigger();
+        QPointer<fc::SettingsDialog> dialog = window.findChild<fc::SettingsDialog*>();
+        QVERIFY(dialog && dialog->isVisible());
+        QCOMPARE(dialog->windowModality(), Qt::NonModal);
+        QVERIFY(!dialog->isModal());
+        action->trigger();
+        QVERIFY(dialog && dialog->isVisible());
+        dialog->hide();
+        secondAction->trigger();
+        watchdog.stop();
+        QVERIFY(dialog && dialog->isVisible());
+        QVERIFY(!dialog->isModal());
+        int dialogCount = 0;
+        for (auto* widget : QApplication::topLevelWidgets())
+        {
+            if (auto* found = qobject_cast<fc::SettingsDialog*>(widget))
+            {
+                QCOMPARE(found, dialog.data());
+                ++dialogCount;
+            }
+        }
+        QCOMPARE(dialogCount, 1);
+
+        QSpinBox* iconSize = nullptr;
+        for (auto* spin : dialog->findChildren<QSpinBox*>())
+        {
+            if (spin->minimum() == 16 && spin->maximum() == 256)
+            {
+                QVERIFY(!iconSize);
+                iconSize = spin;
+            }
+        }
+        QVERIFY(iconSize);
+        QVERIFY(sizesMatch(originalSizes));
+        iconSize->setValue(96);
+        QTRY_COMPARE(settings.value(key).toInt(), 96);
+        const QList<int> previewSizes{96, 96, 96, 96};
+        QTRY_VERIFY(sizesMatch(previewSizes));
+        QVERIFY(dialog);
+        QTest::keyClick(dialog.data(), Qt::Key_Escape);
+        QTRY_VERIFY(dialog.isNull());
+        QTRY_VERIFY(sizesMatch(originalSizes));
+        QCOMPARE(settings.value(key), beforePreview);
+        QVERIFY(!settings.value(syncKey).toBool());
+    });
+}
+
+static void checkNameColumnDragResizesNormally()
 {
     fc::IconService icons;
     fc::PanelWidget panel(&icons);
@@ -245,7 +628,12 @@ void PanelWidgetTest::nameColumnDragResizesNormally()
              qPrintable(QStringLiteral("expected Name to shrink, %1 -> %2").arg(grownName).arg(shrunkName)));
 }
 
-void PanelWidgetTest::nameColumnDragKeepsPaneFilled()
+void PanelWidgetTest::nameColumnDragResizesNormally()
+{
+    withTemporaryPanelProfile(checkNameColumnDragResizesNormally);
+}
+
+static void checkNameColumnDragKeepsPaneFilled()
 {
     fc::IconService icons;
     fc::PanelWidget panel(&icons);
@@ -286,7 +674,57 @@ void PanelWidgetTest::nameColumnDragKeepsPaneFilled()
     QCOMPARE(visibleTotal(), initialTotal);
 }
 
-void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
+void PanelWidgetTest::nameColumnDragKeepsPaneFilled()
+{
+    withTemporaryPanelProfile(checkNameColumnDragKeepsPaneFilled);
+}
+
+void PanelWidgetTest::nameColumnDragWhenLastCompensatesLeft()
+{
+    withTemporaryPanelProfile([] {
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(900, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        auto* table = panel.findChild<QTableView*>();
+        QVERIFY(table);
+        auto* header = table->horizontalHeader();
+        constexpr int name = fc::FileTableModel::NameColumn;
+        header->moveSection(header->visualIndex(name), header->count() - 1);
+        QCOMPARE(header->visualIndex(name), header->count() - 1);
+        const int left = header->logicalIndexAt(header->sectionViewportPosition(name) - 1);
+        QVERIFY(left >= 0 && left != name);
+        const int initialName = header->sectionSize(name);
+        const int initialLeft = header->sectionSize(left);
+        QVERIFY(initialName > 100);
+        QVERIFY(initialLeft >= 10);
+        const int pairWidth = initialName + initialLeft;
+        const int viewportWidth = table->viewport()->width();
+        QCOMPARE(header->length(), viewportWidth);
+
+        const auto checkWidths = [&](int expectedName) {
+            QCOMPARE(header->sectionSize(name), expectedName);
+            QCOMPARE(header->sectionSize(left), pairWidth - expectedName);
+            QCOMPARE(header->length(), viewportWidth);
+            QCOMPARE(header->sectionViewportPosition(name) + expectedName, viewportWidth);
+            QTRY_COMPARE(table->horizontalScrollBar()->maximum(), 0);
+            QVERIFY(!table->horizontalScrollBar()->isVisible());
+        };
+        dragNameBorder(header, -60);
+        checkWidths(initialName - 60);
+        dragNameBorder(header, 40);
+        checkWidths(initialName - 20);
+
+        // Drag beyond each limit. The opposite section must absorb only the available width.
+        dragNameBorder(header, -initialName);
+        checkWidths(10);
+        dragNameBorder(header, pairWidth);
+        checkWidths(pairWidth - 10);
+    });
+}
+
+static void checkNameColumnCanBeMadeVeryNarrow()
 {
     fc::IconService icons;
     fc::PanelWidget panel(&icons);
@@ -315,7 +753,12 @@ void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
              qPrintable(QStringLiteral("expected Name below the old limits, got %1").arg(previous)));
 }
 
-void PanelWidgetTest::startupAutoFitsColumnsToContent()
+void PanelWidgetTest::nameColumnCanBeMadeVeryNarrow()
+{
+    withTemporaryPanelProfile(checkNameColumnCanBeMadeVeryNarrow);
+}
+
+static void checkStartupAutoFitsColumnsToContent()
 {
     fc::IconService icons;
 
@@ -397,7 +840,12 @@ void PanelWidgetTest::startupAutoFitsColumnsToContent()
             >= contentMaxAdvance(fc::FileTableModel::NameColumn) + 20);
 }
 
-void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
+void PanelWidgetTest::startupAutoFitsColumnsToContent()
+{
+    withTemporaryPanelProfile(checkStartupAutoFitsColumnsToContent);
+}
+
+static void checkStartupAutoFitShrinksNameBeforeOthers()
 {
     fc::IconService icons;
 
@@ -453,6 +901,11 @@ void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
                             .arg(header->sectionSize(fc::FileTableModel::NameColumn))
                             .arg(contentMaxAdvance(fc::FileTableModel::NameColumn))));
     root.removeRecursively();
+}
+
+void PanelWidgetTest::startupAutoFitShrinksNameBeforeOthers()
+{
+    withTemporaryPanelProfile(checkStartupAutoFitShrinksNameBeforeOthers);
 }
 
 void PanelWidgetTest::selectedSizeShownInStatus()
@@ -695,7 +1148,7 @@ void PanelWidgetTest::fontZoomScalesPanelFont()
     QVERIFY(table->font().pointSizeF() < baseSize * 1.1);
 }
 
-void PanelWidgetTest::panelSizesStableOnNavigate()
+static void checkPanelSizesStableOnNavigate()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
@@ -757,6 +1210,11 @@ void PanelWidgetTest::panelSizesStableOnNavigate()
     QTest::qWait(600);
     QCOMPARE(splitter.sizes(), before);
     QVERIFY(left->isArchivePath());
+}
+
+void PanelWidgetTest::panelSizesStableOnNavigate()
+{
+    withTemporaryPanelProfile(checkPanelSizesStableOnNavigate);
 }
 
 void PanelWidgetTest::sideButtonsNavigateHistory()
@@ -835,6 +1293,37 @@ void PanelWidgetTest::failedNavigationRollsBack()
     // A subsequent good navigation still works.
     panel.navigateTo(dirB);
     QVERIFY(QTest::qWaitFor([&panel, &dirB] { return panel.currentPath() == QDir::cleanPath(dirB); }, 5000));
+}
+
+void PanelWidgetTest::hexEditorFontChangeUpdatesPageStepAndPreservesSelection()
+{
+    withTemporaryPanelProfile([] {
+        fc::HexEditorView editor;
+        editor.resize(640, 420);
+        editor.setReadOnly(false);
+        const QByteArray prefix(2048, 'a');
+        const QByteArray needle("selected");
+        const QByteArray suffix(4096, 'b');
+        editor.setData(prefix + needle + suffix);
+        editor.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&editor));
+        editor.findNext(needle);
+        auto* scroll = editor.verticalScrollBar();
+        QVERIFY(scroll->maximum() > 0);
+        const int originalPage = scroll->pageStep();
+        QVERIFY(originalPage > 1);
+        const QFont original = editor.font();
+        QFont larger = original;
+        larger.setPixelSize(editor.fontMetrics().height() * 2);
+        editor.setFont(larger);
+        QTRY_VERIFY(scroll->pageStep() > 0 && scroll->pageStep() < originalPage);
+        editor.setFont(original);
+        QTRY_COMPARE(scroll->pageStep(), originalPage);
+
+        // Delete must consume the entire match, even after both font changes.
+        QTest::keyClick(&editor, Qt::Key_Delete);
+        QCOMPARE(editor.data(), prefix + suffix);
+    });
 }
 
 void PanelWidgetTest::hexEditorRejectsOversizedFile()
@@ -1362,6 +1851,32 @@ void PanelWidgetTest::directoryTreeKeepsRootsAndHighlightsNew()
     fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
     const QVariant foregroundAfterOff = model.data(indexA, Qt::ForegroundRole);
     QVERIFY(!foregroundAfterOff.isValid() || foregroundAfterOff.value<QBrush>().style() == Qt::NoBrush);
+}
+
+void PanelWidgetTest::quickAccessOpenPanelTracksPlacesFontZoom()
+{
+    withTemporaryPanelProfile([] {
+        auto& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("view/placesFontZoom");
+        settings.setValue(QStringLiteral("places/mode"), QStringLiteral("places"));
+        settings.setValue(key, 100);
+        fc::IconService icons;
+        fc::QuickAccessPanel panel(&icons);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QPointer<QTreeWidget> tree = panel.findChild<QTreeWidget*>(QStringLiteral("quickAccessTree"));
+        QVERIFY(tree && tree->isVisible());
+        QCOMPARE(panel.zoomPercent(), 100);
+        const int height = tree->fontMetrics().height();
+        const QSize iconSize = tree->iconSize();
+
+        settings.setValue(key, 175);
+        QTRY_COMPARE(panel.zoomPercent(), 175);
+        QTRY_VERIFY(tree && tree->fontMetrics().height() > height && tree->iconSize().width() > iconSize.width());
+        settings.setValue(key, 100);
+        QTRY_COMPARE(panel.zoomPercent(), 100);
+        QTRY_VERIFY(tree && tree->fontMetrics().height() == height && tree->iconSize() == iconSize);
+    });
 }
 
 void PanelWidgetTest::quickAccessModeSwitchDoesNotRebuild()
@@ -2105,6 +2620,56 @@ void PanelWidgetTest::diskAnalyzerShowsLegendAndTables()
     QTRY_COMPARE_WITH_TIMEOUT(dirsView->model()->rowCount(), 1, 5000);
 }
 
+void PanelWidgetTest::imageViewerRestoresPanAfterShrinkToFitIsCancelled()
+{
+    withTemporaryPanelProfile([] {
+        auto& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("viewer/shrinkToFit");
+        settings.setValue(key, false);
+        fc::ImageViewerWidget widget;
+        widget.resize(200, 200);
+        QImage image(800, 600, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        widget.setImage(image);
+        widget.zoomFit();
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget));
+        QCOMPARE(widget.zoomFactor(), 1.0);
+
+        QSignalSpy picked(&widget, &fc::ImageViewerWidget::pixelPicked);
+        QVERIFY(picked.isValid());
+        const QPoint center = widget.rect().center();
+        const auto pickCenter = [&] {
+            QTest::mouseClick(&widget, Qt::LeftButton, Qt::AltModifier, center);
+        };
+        pickCenter();
+        QCOMPARE(picked.size(), 1);
+        const QPointF initial = picked.takeFirst().at(1).toPointF();
+        const QPoint delta(48, 32);
+        sendMouseEvent(&widget, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+        sendMouseEvent(&widget, QEvent::MouseMove, center + delta, Qt::NoButton, Qt::LeftButton);
+        sendMouseEvent(&widget, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
+        pickCenter();
+        QCOMPARE(picked.size(), 1);
+        const QPointF panned = picked.takeFirst().at(1).toPointF();
+        QVERIFY(qAbs(initial.x() - panned.x() - delta.x()) <= 1.0);
+        QVERIFY(qAbs(initial.y() - panned.y() - delta.y()) <= 1.0);
+
+        settings.setValue(key, true);
+        widget.zoomFit();
+        QVERIFY(widget.zoomFactor() < 1.0);
+        pickCenter();
+        QCOMPARE(picked.size(), 1);
+        QVERIFY(picked.takeFirst().at(1).toPointF() != panned);
+
+        settings.setValue(key, false);
+        QCOMPARE(widget.zoomFactor(), 1.0);
+        pickCenter();
+        QCOMPARE(picked.size(), 1);
+        QCOMPARE(picked.takeFirst().at(1).toPointF(), panned);
+    });
+}
+
 void PanelWidgetTest::imageViewerWidgetZoomAndTransform()
 {
     fc::ImageViewerWidget widget;
@@ -2680,7 +3245,7 @@ void PanelWidgetTest::inactivePaneTabsAreGray()
     QCOMPARE(tabWidget->styleSheet(), activeStyle);
 }
 
-void PanelWidgetTest::columnVisibilityToggle()
+static void checkColumnVisibilityToggle()
 {
     fc::IconService icons;
     QTemporaryDir tempDir;
@@ -2708,6 +3273,11 @@ void PanelWidgetTest::columnVisibilityToggle()
 
     panel.toggleColumnVisibility(fc::FileTableModel::OwnerColumn);
     QVERIFY(header->isSectionHidden(fc::FileTableModel::OwnerColumn));
+}
+
+void PanelWidgetTest::columnVisibilityToggle()
+{
+    withTemporaryPanelProfile(checkColumnVisibilityToggle);
 }
 
 void PanelWidgetTest::newTabButtonExternalAlignsWithStripColumn()
@@ -2808,6 +3378,50 @@ void PanelWidgetTest::newTabButtonExternalAlignsWithStripColumn()
     QCOMPARE(button->parentWidget(), tabs);
     QCOMPARE(stripLayout->contentsMargins().top(), 0);
     QCOMPARE(tabWidget->width(), tabs->width());
+}
+
+void PanelWidgetTest::newTabButtonFollowsPaneVisibility()
+{
+    // The external "+" is a child of the middle-strip container, not of the
+    // pane: hiding the pane (Quick View) or the tab header must hide it too.
+    fc::IconService icons;
+    QWidget container;
+    auto* layout = new QHBoxLayout(&container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    auto* tabs = new fc::PanelTabs(&icons, &container);
+    layout->addWidget(tabs, 1);
+    tabs->addTab(QDir::tempPath());
+    tabs->setNewTabButtonExternal(&container, 0, nullptr);
+    container.resize(480, 240);
+    container.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&container));
+
+    QToolButton* button = nullptr;
+    for (QToolButton* candidate : container.findChildren<QToolButton*>())
+    {
+        if (candidate->accessibleName() == QStringLiteral("New Tab"))
+        {
+            button = candidate;
+            break;
+        }
+    }
+    QVERIFY(button != nullptr);
+    QTRY_VERIFY(button->isVisible());
+
+    // Hidden pane (Quick View replaces it with the viewer).
+    tabs->hide();
+    QTRY_VERIFY(!button->isVisible());
+
+    // Restored pane: the deferred Show repositioning brings it back.
+    tabs->show();
+    QTRY_VERIFY(button->isVisible());
+
+    // "Show tab header" off/on: no tab row, no "+".
+    tabs->setTabHeaderVisible(false);
+    QTRY_VERIFY(!button->isVisible());
+    tabs->setTabHeaderVisible(true);
+    QTRY_VERIFY(button->isVisible());
 }
 
 void PanelWidgetTest::contextMenuCustomItemsMatchAndExpand()
@@ -3944,6 +4558,100 @@ void PanelWidgetTest::quickViewReplacesOppositePane()
     toggle->trigger();
     QTRY_VERIFY(window.findChildren<fc::ViewerWindow*>().isEmpty());
     QCOMPARE(visiblePaneCount(), 2);
+}
+
+static void checkHashColumnActivationCopiesHash()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QByteArray content("hash me please");
+    const QString fileName = QStringLiteral("hash-target.txt");
+    {
+        QFile file(QDir(tempDir.path()).filePath(fileName));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write(content) == content.size());
+    }
+    QVERIFY(QDir(tempDir.path()).mkpath(QStringLiteral("subdir")));
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    QHeaderView* header = table->horizontalHeader();
+    // Keep the Hash column hidden: the model then never prefetches the digest
+    // while painting, so the activation below exercises request-then-copy.
+    if (!header->isSectionHidden(fc::FileTableModel::HashColumn))
+    {
+        panel.toggleColumnVisibility(fc::FileTableModel::HashColumn);
+    }
+    QVERIFY(header->isSectionHidden(fc::FileTableModel::HashColumn));
+    // Persisted sort/grouping settings must not make the model hash every row.
+    table->sortByColumn(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+
+    panel.navigateTo(tempDir.path());
+    const auto rowOf = [&panel](const QString& name) {
+        for (int row = 0; row < panel.model()->rowCount(); ++row)
+        {
+            if (panel.model()->nameView(panel.model()->index(row, fc::FileTableModel::NameColumn)).toString()
+                == name)
+            {
+                return row;
+            }
+        }
+        return -1;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(rowOf(fileName) >= 0, 5000);
+
+    // Expected digest for every supported algorithm (the choice is persisted
+    // in settings, so any of them may be active).
+    QStringList digests;
+    for (const QCryptographicHash::Algorithm algorithm : {QCryptographicHash::Sha256,
+                                                          QCryptographicHash::Sha1,
+                                                          QCryptographicHash::Sha512,
+                                                          QCryptographicHash::Md5})
+    {
+        digests.append(QString::fromLatin1(QCryptographicHash::hash(content, algorithm).toHex()));
+    }
+    const auto hasStatus = [&panel](const QString& text) {
+        for (const QLabel* label : panel.findChildren<QLabel*>())
+        {
+            if (label->text() == text)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    QGuiApplication::clipboard()->clear();
+    const QModelIndex hashIndex = panel.model()->index(rowOf(fileName), fc::FileTableModel::HashColumn);
+    // Same signal the view emits on a double click or Enter.
+    QVERIFY(QMetaObject::invokeMethod(table, "activated", Q_ARG(QModelIndex, hashIndex)));
+    QCOMPARE(panel.currentPath(), QDir::cleanPath(tempDir.path())); // no navigation/open happened
+    QTRY_VERIFY_WITH_TIMEOUT(digests.contains(QGuiApplication::clipboard()->text()), 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(hasStatus(QStringLiteral("Hash copied")), 5000);
+
+    // The digest is cached now: a second activation copies synchronously.
+    QGuiApplication::clipboard()->clear();
+    QVERIFY(QMetaObject::invokeMethod(table, "activated", Q_ARG(QModelIndex, hashIndex)));
+    QVERIFY(digests.contains(QGuiApplication::clipboard()->text()));
+
+    // Folders keep the old activation behavior (navigate) on the Hash cell.
+    const int dirRow = rowOf(QStringLiteral("subdir"));
+    QVERIFY(dirRow >= 0);
+    QVERIFY(QMetaObject::invokeMethod(
+        table, "activated", Q_ARG(QModelIndex, panel.model()->index(dirRow, fc::FileTableModel::HashColumn))));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.currentPath(), QDir::cleanPath(tempDir.path() + QStringLiteral("/subdir")),
+                             5000);
+}
+
+void PanelWidgetTest::hashColumnActivationCopiesHash()
+{
+    withTemporaryPanelProfile(checkHashColumnActivationCopiesHash);
 }
 
 QTEST_MAIN(PanelWidgetTest)
