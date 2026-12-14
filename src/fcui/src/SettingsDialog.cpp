@@ -444,8 +444,6 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     m_previewCommandEdit = new QLineEdit(this);
     m_previewCommandEdit->setPlaceholderText(tr("e.g. C:\\Program Files\\QuickLook\\QuickLook.exe"));
-    // Long command templates need room: about five times the default field.
-    m_previewCommandEdit->setMinimumWidth(720);
     m_viewerCacheSpin = new QSpinBox(this);
     m_viewerCacheSpin->setRange(16, 2048);
     m_viewerCacheSpin->setSuffix(tr(" MiB"));
@@ -466,8 +464,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* browsePreviewButton = new QPushButton(tr("Browse..."), this);
     auto* detectPreviewButton = new QPushButton(tr("Detect"), this);
     auto* previewRow = new QHBoxLayout();
-    previewRow->addWidget(m_previewCommandEdit, 1);
-    previewRow->addSpacing(8); // keep the field detached from the buttons
+    // The field takes about five times the width of a button and can still
+    // shrink when the dialog is narrowed (no hard minimum width).
+    previewRow->addWidget(m_previewCommandEdit, 5);
+    previewRow->addSpacing(12); // keep the field detached from the buttons
     previewRow->addWidget(browsePreviewButton);
     previewRow->addWidget(detectPreviewButton);
 
@@ -475,8 +475,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_editorCommandEdit->setPlaceholderText(tr("e.g. notepad++.exe %f  (empty = built-in viewer)"));
     auto* browseEditorButton = new QPushButton(tr("Browse..."), this);
     auto* editorRow = new QHBoxLayout();
-    editorRow->addWidget(m_editorCommandEdit, 1);
-    editorRow->addSpacing(8);
+    editorRow->addWidget(m_editorCommandEdit, 5);
+    editorRow->addSpacing(12);
     editorRow->addWidget(browseEditorButton);
 
     m_maxParallelSpin = new QSpinBox(this);

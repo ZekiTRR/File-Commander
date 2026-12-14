@@ -2925,8 +2925,7 @@ void MainWindow::setFontZoomAll(int percent)
             if (m_toolbarHost != nullptr)
             {
                 const QList<ToolbarDef> defs = ToolbarDefinitions::load();
-                m_toolbarHost->rebuild(this, defs,
-                                       m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+                m_toolbarHost->rebuild(this, defs);
                 refreshMiddleBar(defs);
             }
         });
@@ -2968,13 +2967,11 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
         }
         if (m_toolbarHost != nullptr)
         {
-            const QPointer<PanelWidget> targetGuard(target);
-            QTimer::singleShot(0, this, [this, targetGuard] {
+            QTimer::singleShot(0, this, [this] {
                 if (m_toolbarHost != nullptr)
                 {
-                    const int px = targetGuard ? std::clamp(targetGuard->iconPixelSize(), 16, 48) : 24;
                     const QList<ToolbarDef> defs = ToolbarDefinitions::load();
-                    m_toolbarHost->rebuild(this, defs, px);
+                    m_toolbarHost->rebuild(this, defs);
                     refreshMiddleBar(defs);
                 }
             });
@@ -4770,8 +4767,7 @@ void MainWindow::customizeToolbars()
         if (m_toolbarHost != nullptr)
         {
             const QList<ToolbarDef> defs = ToolbarDefinitions::load();
-            m_toolbarHost->rebuild(this, defs,
-                                   m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+            m_toolbarHost->rebuild(this, defs);
             refreshMiddleBar(defs);
         }
     });
@@ -4780,9 +4776,7 @@ void MainWindow::customizeToolbars()
                 QTimer::singleShot(0, this, [this, defs] {
                     if (m_toolbarHost != nullptr)
                     {
-                        m_toolbarHost->rebuild(this, defs,
-                                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
-                                                             : 24);
+                        m_toolbarHost->rebuild(this, defs);
                         refreshMiddleBar(defs);
                         fixMiddleSplitter();
                     }
@@ -4792,8 +4786,7 @@ void MainWindow::customizeToolbars()
     {
         // Cancelled: revert the live preview from the saved file.
         const QList<ToolbarDef> defs = ToolbarDefinitions::load();
-        m_toolbarHost->rebuild(this, defs,
-                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        m_toolbarHost->rebuild(this, defs);
         refreshMiddleBar(defs);
         fixMiddleSplitter();
     }
@@ -5944,9 +5937,7 @@ void MainWindow::createViewMenu()
                         ToolbarDefinitions::save(current);
                         if (m_toolbarHost != nullptr)
                         {
-                            m_toolbarHost->rebuild(this, current,
-                                                   m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
-                                                                 : 24);
+                            m_toolbarHost->rebuild(this, current);
                             refreshMiddleBar(current);
                         }
                     }
@@ -6387,8 +6378,7 @@ void MainWindow::rebuildToolbar()
         ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
     }
     const QList<ToolbarDef> defs = migrateLegacyMiddleBar(ToolbarDefinitions::load());
-    m_toolbarHost->rebuild(this, defs,
-                           m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+    m_toolbarHost->rebuild(this, defs);
     refreshMiddleBar(defs);
     fixMiddleSplitter();
 }
@@ -7376,8 +7366,7 @@ void MainWindow::createActions()
     m_toolbarHost->setMiddleBarHost(m_middleHost, m_middleLayout);
     m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
                                           && m_outerSplitter->orientation() == Qt::Vertical);
-    m_toolbarHost->rebuild(this, ToolbarDefinitions::load(),
-                           m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+    m_toolbarHost->rebuild(this, ToolbarDefinitions::load());
 
     rebuildToolbar();
 }
@@ -8106,8 +8095,7 @@ void MainWindow::setMiddleBarVisible(bool visible)
     {
         m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
                                               && m_outerSplitter->orientation() == Qt::Vertical);
-        m_toolbarHost->rebuild(this, defs,
-                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        m_toolbarHost->rebuild(this, defs);
     }
     refreshMiddleBar(defs);
 }
@@ -8265,9 +8253,7 @@ void MainWindow::openSettings()
                 QTimer::singleShot(0, this, [this, defs] {
                     if (m_toolbarHost != nullptr)
                     {
-                        m_toolbarHost->rebuild(this, defs,
-                                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48)
-                                                             : 24);
+                        m_toolbarHost->rebuild(this, defs);
                         refreshMiddleBar(defs);
                         fixMiddleSplitter();
                     }
