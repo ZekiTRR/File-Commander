@@ -54,10 +54,6 @@ bool isDark(Theme theme)
     {
         return true;
     }
-    if (theme == Theme::Light)
-    {
-        return false;
-    }
     return QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
 }
 
@@ -173,8 +169,9 @@ void ThemeManager::applyFont(const QString& family, int pointSize)
 void ThemeManager::applyFromSettings()
 {
     const Settings& settings = Settings::instance();
+    // The built-in gray (dark) theme is the default for a fresh profile.
     const Theme theme =
-        fromString(settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("system")).toString());
+        fromString(settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("dark")).toString());
     if (theme == Theme::Custom)
     {
         const QString stored = settings.value(QLatin1String(customPaletteKey)).toString();
@@ -190,9 +187,10 @@ void ThemeManager::applyFromSettings()
 
 Theme ThemeManager::fromString(const QString& text)
 {
+    // "light" is no longer offered; old profiles fall back to the gray theme.
     if (text == QStringLiteral("light"))
     {
-        return Theme::Light;
+        return Theme::Dark;
     }
     if (text == QStringLiteral("dark"))
     {
@@ -209,8 +207,6 @@ QString ThemeManager::toString(Theme theme)
 {
     switch (theme)
     {
-    case Theme::Light:
-        return QStringLiteral("light");
     case Theme::Dark:
         return QStringLiteral("dark");
     case Theme::Custom:

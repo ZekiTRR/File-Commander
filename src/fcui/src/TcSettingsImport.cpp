@@ -156,7 +156,8 @@ ConversionResult convertFlag(const QString& rawValue, const QString&)
 }
 
 // TC DarkMode: 0 = light, 1 = dark, 2 = follow Windows. FC stores the theme
-// as the string "light"/"dark"/"system".
+// as "dark"/"system"/"custom"; the light theme was removed, so TC's light
+// mode maps to the gray theme.
 ConversionResult convertTheme(const QString& rawValue, const QString&)
 {
     const std::optional<int> mode = parseInteger(rawValue);
@@ -165,9 +166,7 @@ ConversionResult convertTheme(const QString& rawValue, const QString&)
     }
     QString theme;
     switch (*mode) {
-    case 0:
-        theme = QStringLiteral("light");
-        break;
+    case 0: // no light theme any more: the gray one is the closest
     case 1:
         theme = QStringLiteral("dark");
         break;

@@ -7,10 +7,9 @@ namespace fc {
 
 enum class Theme
 {
-    System,
-    Light,
-    Dark,
-    Custom,
+    System, // follow the Windows color scheme
+    Dark,   // built-in gray theme (the default)
+    Custom, // palette imported from a Total Commander color scheme
 };
 
 // Applies the light/dark/custom palette and the application font from settings.

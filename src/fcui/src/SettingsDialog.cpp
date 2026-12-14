@@ -249,9 +249,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     setMaximumSize(QSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX));
 
     m_themeCombo = new QComboBox(this);
+    m_themeCombo->addItem(tr("Gray (default)"), QStringLiteral("dark"));
     m_themeCombo->addItem(tr("System"), QStringLiteral("system"));
-    m_themeCombo->addItem(tr("Light"), QStringLiteral("light"));
-    m_themeCombo->addItem(tr("Dark"), QStringLiteral("dark"));
     m_themeCombo->addItem(tr("Custom (TC color scheme)"), QStringLiteral("custom"));
 
     m_fontCombo = new QFontComboBox(this);
@@ -2424,8 +2423,10 @@ void SettingsDialog::load()
         const QString key = QStringLiteral("places/sections/%1").arg(id);
         m_previewSnapshot.insert(key, settings.value(key));
     }
+    // Gray (dark) is the default for a fresh profile; "light" from older
+    // profiles is no longer offered and maps to gray via ThemeManager.
     const QString theme =
-        settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("system")).toString();
+        settings.value(QLatin1String(settingsKey::appearanceTheme), QStringLiteral("dark")).toString();
     m_themeCombo->setCurrentIndex(std::max(0, m_themeCombo->findData(theme)));
     {
         const QString paletteJson = settings.value(QStringLiteral("appearance/customPaletteV1")).toString();
