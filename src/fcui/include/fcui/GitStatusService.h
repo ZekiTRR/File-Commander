@@ -12,11 +12,14 @@
 
 namespace fc {
 
-// Lazily scans a directory's Git repository (git status --porcelain) on a
-// worker and caches per-path status codes for the model:
-// "M" modified, "A" added, "D" deleted, "R" renamed, "??" untracked,
-// "*" for a directory containing changed descendants, "" for clean files
-// (and for directories that are not part of any repository once scanned).
+// Lazily scans a directory's Git repository (git status --porcelain with
+// ignored entries) on a worker and caches per-path status codes for the
+// model:
+// "M" modified, "A" added, "D" deleted, "R" renamed, "C" copied,
+// "U" unmerged, "??" untracked, "!" ignored, "=" tracked and unmodified,
+// "*" for a directory containing changed/untracked/ignored descendants,
+// and "" outside a repository (or for a known non-repository directory
+// once scanned).
 // cachedStatus returns nullopt while a scan for the directory has not
 // finished yet; callers should then request() and repaint on statusReady.
 //
@@ -51,7 +54,15 @@ public:
 
     // Status of `path` according to the completed scan of `directory`
     // (the panel directory), or nullopt when no scan has finished yet.
+    // Inside a repository the result is always one of the codes described
+    // above ("=" when the path has no status entry of its own).
     [[nodiscard]] std::optional<QString> cachedStatus(const QString& directory, const QString& path) const;
+    // Short human-readable description of a cachedStatus() code, for
+    // tooltips: M Modified, A Added, D Deleted, R Renamed, C Copied,
+    // U Unmerged/conflict, "??" Untracked, "!" Ignored, "=" Unmodified
+    // (tracked), "*" Contains changes. An empty code means "Not in a Git
+    // repository".
+    [[nodiscard]] static QString statusDescription(const QString& code);
     void request(const QString& directory);
     // Drops the completed scan for a directory (next request rescans).
     void invalidate(const QString& directory);
@@ -119,7 +130,7 @@ private:
     struct Scan
     {
         QString rootPath; // empty when directory is not in a repository
-        QHash<QString, QString> byRelPath;
+        QHash<QString, QString> byRelPath; // repo-relative path -> status code (see class comment)
         QString currentBranch; // "HEAD" when detached; empty when unknown
     };
 

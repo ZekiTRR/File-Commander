@@ -2,6 +2,7 @@
 
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/FileMetadata.h"
+#include "fcwin/Hash.h"
 
 #include <QFileInfo>
 #include <QMetaObject>
@@ -77,15 +78,16 @@ private:
 class EntryHashRunnable final : public QRunnable
 {
 public:
-    EntryHashRunnable(QPointer<EntryInfoService> service, QString path)
+    EntryHashRunnable(QPointer<EntryInfoService> service, QString path, QString algorithm)
         : m_service(std::move(service))
         , m_path(std::move(path))
+        , m_algorithm(std::move(algorithm))
     {
     }
 
     void run() override
     {
-        const QString hash = win::fileSha256(m_path).value_or(QString{});
+        const QString hash = win::hashFile(m_path, m_algorithm).value_or(QString{});
         const QPointer<EntryInfoService> service = m_service;
         if (service == nullptr)
         {
@@ -93,10 +95,10 @@ public:
         }
         QMetaObject::invokeMethod(
             service,
-            [service, path = m_path, hash] {
+            [service, path = m_path, hash, algorithm = m_algorithm] {
                 if (service != nullptr)
                 {
-                    service->onHashReady(path, hash);
+                    service->onHashReady(path, hash, algorithm);
                 }
             },
             Qt::QueuedConnection);
@@ -105,6 +107,7 @@ public:
 private:
     QPointer<EntryInfoService> m_service;
     QString m_path;
+    QString m_algorithm;
 };
 
 } // namespace
@@ -144,6 +147,41 @@ void EntryInfoService::request(const QString& path)
     m_pool.start(new EntryInfoRunnable(this, path));
 }
 
+QStringList EntryInfoService::supportedHashAlgorithms()
+{
+    return {
+        QStringLiteral("SHA256"),
+        QStringLiteral("SHA1"),
+        QStringLiteral("SHA512"),
+        QStringLiteral("MD5"),
+    };
+}
+
+void EntryInfoService::setHashAlgorithm(const QString& algorithm)
+{
+    QString normalized = QStringLiteral("SHA256");
+    for (const QString& candidate : supportedHashAlgorithms())
+    {
+        if (candidate.compare(algorithm, Qt::CaseInsensitive) == 0)
+        {
+            normalized = candidate;
+            break;
+        }
+    }
+    if (normalized == m_hashAlgorithm)
+    {
+        return;
+    }
+    m_hashAlgorithm = normalized;
+    // Cached digests belong to the previous algorithm; force recomputation.
+    m_hashCache.clear();
+}
+
+QString EntryInfoService::hashAlgorithm() const
+{
+    return m_hashAlgorithm;
+}
+
 std::optional<QString> EntryInfoService::cachedHash(const QString& path) const
 {
     const auto it = m_hashCache.constFind(path);
@@ -162,7 +200,7 @@ void EntryInfoService::requestHash(const QString& path)
         return;
     }
     m_hashInFlight.insert(path);
-    m_hashPool.start(new EntryHashRunnable(this, path));
+    m_hashPool.start(new EntryHashRunnable(this, path, m_hashAlgorithm));
 }
 
 void EntryInfoService::onInfoReady(const QString& path, const EntryInfo& info)
@@ -172,10 +210,16 @@ void EntryInfoService::onInfoReady(const QString& path, const EntryInfo& info)
     emit infoReady(path);
 }
 
-void EntryInfoService::onHashReady(const QString& path, const QString& hash)
+void EntryInfoService::onHashReady(const QString& path, const QString& hash, const QString& algorithm)
 {
     m_hashInFlight.remove(path);
-    // An empty hash means fileSha256 failed; caching it avoids re-hashing on
+    if (algorithm != m_hashAlgorithm)
+    {
+        // The algorithm changed while this hash was running; the digest is
+        // stale and must not be cached under the new algorithm.
+        return;
+    }
+    // An empty hash means hashing failed; caching it avoids re-hashing on
     // every repaint.
     m_hashCache.insert(path, hash);
     emit hashReady(path);

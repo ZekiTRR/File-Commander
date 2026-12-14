@@ -566,6 +566,16 @@ void FileTableModel::setDirBrackets(bool brackets)
     }
 }
 
+void FileTableModel::refreshHashes()
+{
+    emit headerDataChanged(Qt::Horizontal, HashColumn, HashColumn);
+    if (m_displayRows.isEmpty())
+    {
+        return;
+    }
+    emit dataChanged(index(0, HashColumn), index(static_cast<int>(m_displayRows.size()) - 1, HashColumn));
+}
+
 void FileTableModel::setFilter(const QString& filter)
 {
     if (m_filter == filter)
@@ -1400,6 +1410,28 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
         }
         return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+    case Qt::ToolTipRole:
+        if (index.column() == HashColumn && m_entryInfos != nullptr)
+        {
+            const auto hash = m_entryInfos->cachedHash(joinPath(m_directory, name.toString()));
+            if (hash.has_value() && !hash->isEmpty())
+            {
+                const QString algorithm = m_entryInfos->hashAlgorithm();
+                const QString display =
+                    algorithm.startsWith(QStringLiteral("SHA")) && algorithm.size() > 3
+                        ? QStringLiteral("SHA-%1").arg(algorithm.mid(3))
+                        : algorithm;
+                return tr("%1: %2").arg(display, *hash);
+            }
+            return {};
+        }
+        if (index.column() == GitColumn && m_gitStatuses != nullptr)
+        {
+            const auto status =
+                m_gitStatuses->cachedStatus(m_directory, joinPath(m_directory, name.toString()));
+            return status.has_value() ? QVariant(GitStatusService::statusDescription(*status)) : QVariant{};
+        }
+        return {};
     case AttributesRole:
         return entry.attributes;
     default:
@@ -1418,6 +1450,18 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         // Headers align like their data: Size/Count are right-aligned, the rest left.
         const bool rightAligned = section == SizeColumn || section == CountColumn;
         return static_cast<int>((rightAligned ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+    }
+    if (role == Qt::ToolTipRole)
+    {
+        if (section == HashColumn)
+        {
+            return tr("Click the header to switch the hash algorithm");
+        }
+        if (section == GitColumn)
+        {
+            return tr("Git status of the entry (M modified, ?? untracked, ! ignored, = unmodified)");
+        }
+        return QAbstractTableModel::headerData(section, orientation, role);
     }
     if (role != Qt::DisplayRole)
     {
@@ -1442,7 +1486,17 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     case ManufacturerColumn:
         return tr("Manufacturer");
     case HashColumn:
-        return tr("Hash (SHA-256)");
+    {
+        if (m_entryInfos == nullptr)
+        {
+            return tr("Hash");
+        }
+        const QString algorithm = m_entryInfos->hashAlgorithm();
+        const QString display = algorithm.startsWith(QStringLiteral("SHA")) && algorithm.size() > 3
+                                    ? QStringLiteral("SHA-%1").arg(algorithm.mid(3))
+                                    : algorithm;
+        return tr("Hash (%1)").arg(display);
+    }
     case CountColumn:
         return tr("Items");
     case GitColumn:

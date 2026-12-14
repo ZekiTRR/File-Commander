@@ -1465,8 +1465,9 @@ void PanelWidgetTest::gitStatusColumnReflectsRepo()
              QStringLiteral("M"));
     QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/untracked.txt")).value_or(QStringLiteral("<none>")),
              QStringLiteral("??"));
+    // Tracked and unmodified entries report "=" (the column shows it).
     QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/clean.txt")).value_or(QStringLiteral("<none>")),
-             QStringLiteral(""));
+             QStringLiteral("="));
     QCOMPARE(service.cachedStatus(repo, repo + QStringLiteral("/sub")).value_or(QStringLiteral("<none>")),
              QStringLiteral("*"));
 

@@ -141,6 +141,9 @@ public slots:
     void toggleFlatView();
     // Toggles one column's visibility (header menu), persists view state.
     void toggleColumnVisibility(int logical);
+    // Switches the Hash column to the next digest algorithm (SHA-256 ->
+    // SHA-1 -> SHA-512 -> MD5) and persists the choice.
+    void cycleHashAlgorithm();
     // Toggles this panel's side directory tree (TC separate-tree button).
     void toggleDirectoryTree();
     [[nodiscard]] QComboBox* driveComboWidget() const { return m_driveCombo; }

@@ -596,6 +596,39 @@ protected:
 // pair-trade math agree instead of fighting over a larger floor.
 constexpr int minimumColumnWidth = 10;
 
+// Width used when a column is enabled without a meaningful saved width
+// (profiles and the stored width list often carry 0 for hidden columns).
+int defaultColumnWidthFor(int logical)
+{
+    switch (logical)
+    {
+    case FileTableModel::NameColumn:
+        return 260;
+    case FileTableModel::SizeColumn:
+        return 110;
+    case FileTableModel::TypeColumn:
+        return 140;
+    case FileTableModel::ModifiedColumn:
+        return 150;
+    case FileTableModel::AttributesColumn:
+        return 110;
+    case FileTableModel::OwnerColumn:
+        return 120;
+    case FileTableModel::VersionColumn:
+        return 110;
+    case FileTableModel::ManufacturerColumn:
+        return 140;
+    case FileTableModel::HashColumn:
+        return 150;
+    case FileTableModel::CountColumn:
+        return 90;
+    case FileTableModel::GitColumn:
+        return 60;
+    default:
+        return 100;
+    }
+}
+
 // TC-style thousands grouping with non-breaking spaces (TCClone util.cpp),
 // used by the volume label and the TC-format status line (whole KB).
 QString formatThousandsNBSP(std::uint64_t value)
@@ -937,6 +970,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
 
     });
     m_entryInfos = new EntryInfoService(this);
+    m_entryInfos->setHashAlgorithm(
+        Settings::instance().value(QStringLiteral("view/hashAlgorithm"), QStringLiteral("SHA256")).toString());
     m_model->setEntryInfoService(m_entryInfos);
     m_gitStatuses = new GitStatusService(this);
     m_model->setGitStatusService(m_gitStatuses);
@@ -969,26 +1004,9 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     // columns exceeded a narrow pane and made border-dragging feel broken;
     // fitNameColumn() now grows/shrinks it to fill the leftover space.
     m_view->horizontalHeader()->setMinimumSectionSize(minimumColumnWidth);
-    m_view->setColumnWidth(FileTableModel::NameColumn, 260);
-    const struct
+    for (int logical = 0; logical < FileTableModel::ColumnCount; ++logical)
     {
-        int column;
-        int width;
-    } fixedColumns[] = {
-        {FileTableModel::SizeColumn, 110},
-        {FileTableModel::TypeColumn, 140},
-        {FileTableModel::ModifiedColumn, 150},
-        {FileTableModel::AttributesColumn, 110},
-        {FileTableModel::OwnerColumn, 120},
-        {FileTableModel::VersionColumn, 110},
-        {FileTableModel::ManufacturerColumn, 140},
-        {FileTableModel::HashColumn, 110},
-        {FileTableModel::CountColumn, 90},
-        {FileTableModel::GitColumn, 60},
-    };
-    for (const auto& entry : fixedColumns)
-    {
-        m_view->setColumnWidth(entry.column, entry.width);
+        m_view->setColumnWidth(logical, defaultColumnWidthFor(logical));
     }
 
     const Settings& settings = Settings::instance();
@@ -1012,8 +1030,11 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {
             header->setSectionResizeMode(logical, QHeaderView::Interactive);
         }
-        const auto clampWidth = [](int /*logical*/, int width) {
-            return std::clamp(width, minimumColumnWidth, 4000);
+        const auto clampWidth = [](int logical, int width) {
+            // A saved 0 (the column used to be hidden) must not leave an
+            // enabled column at the 10px floor: fall back to its default.
+            const int effective = width <= minimumColumnWidth ? defaultColumnWidthFor(logical) : width;
+            return std::clamp(effective, minimumColumnWidth, 4000);
         };
         const QStringList savedWidths = migratedColumnWidths(
             settings.value(QStringLiteral("view/columnWidths")).toString().split(u',', Qt::SkipEmptyParts));
@@ -2114,6 +2135,29 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
                 }
             }
         }
+        if (event->type() == QEvent::MouseButtonRelease)
+        {
+            // A plain left click on the Hash header switches the digest
+            // algorithm instead of sorting by hash.
+            auto* header = m_view->horizontalHeader();
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            const int x = mouse->position().toPoint().x();
+            const int grip = header->style()->pixelMetric(QStyle::PM_HeaderGripMargin, nullptr, header);
+            const int clickedLogical = header->logicalIndexAt(x);
+            const bool nearBorder =
+                clickedLogical >= 0
+                && (x < header->sectionViewportPosition(clickedLogical) + grip
+                    || x > header->sectionViewportPosition(clickedLogical)
+                               + header->sectionSize(clickedLogical) - grip);
+            if (mouse->button() == Qt::LeftButton && clickedLogical == FileTableModel::HashColumn
+                && !nearBorder
+                && (mouse->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier)) == 0)
+            {
+                cycleHashAlgorithm();
+                m_nameDragActive = false;
+                return true; // consumed: no sort by the hash column
+            }
+        }
         if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)
         {
             m_nameDragActive = false;
@@ -2173,8 +2217,11 @@ void PanelWidget::applyColumnProfile(const QString& profileName, bool applyWidth
         header->setSectionHidden(logical, hide);
         if (applyWidths && found->widths.size() == FileTableModel::ColumnCount)
         {
-            header->resizeSection(logical,
-                                  std::clamp(found->widths.at(logical), minimumColumnWidth, 4000));
+            const int saved = found->widths.at(logical);
+            header->resizeSection(
+                logical,
+                std::clamp(saved <= minimumColumnWidth ? defaultColumnWidthFor(logical) : saved,
+                           minimumColumnWidth, 4000));
         }
     }
     m_activeColumnProfile = found->name;
@@ -2190,10 +2237,36 @@ void PanelWidget::toggleColumnVisibility(int logical)
     {
         return;
     }
-    header->setSectionHidden(logical, !header->isSectionHidden(logical));
+    const bool showing = header->isSectionHidden(logical);
+    header->setSectionHidden(logical, !showing);
+    if (showing && header->sectionSize(logical) <= minimumColumnWidth)
+    {
+        // The column was hidden with a 10px width: give it a usable size.
+        header->resizeSection(logical, defaultColumnWidthFor(logical));
+    }
     fitNameColumn();
     saveViewState(); // persist immediately (manual toggles survive restart)
     scheduleBreadcrumbUpdate();
+}
+
+void PanelWidget::cycleHashAlgorithm()
+{
+    if (m_entryInfos == nullptr || m_model == nullptr)
+    {
+        return;
+    }
+    const QStringList algorithms = EntryInfoService::supportedHashAlgorithms();
+    const int current = algorithms.indexOf(m_entryInfos->hashAlgorithm());
+    const QString next = algorithms.at((std::max(0, current) + 1) % algorithms.size());
+    m_entryInfos->setHashAlgorithm(next);
+    Settings::instance().setValue(QStringLiteral("view/hashAlgorithm"), next);
+    m_model->refreshHashes();
+    // The header caption grows with the algorithm name; keep it readable.
+    if (auto* header = m_view->horizontalHeader(); header != nullptr
+        && header->sectionSize(FileTableModel::HashColumn) < defaultColumnWidthFor(FileTableModel::HashColumn))
+    {
+        header->resizeSection(FileTableModel::HashColumn, defaultColumnWidthFor(FileTableModel::HashColumn));
+    }
 }
 
 void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)

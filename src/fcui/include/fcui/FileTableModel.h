@@ -144,6 +144,9 @@ public:
     [[nodiscard]] bool showCentury() const { return m_showCentury; }
     void setDirBrackets(bool brackets);
     [[nodiscard]] bool dirBrackets() const { return m_dirBrackets; }
+    // Repaints the Hash column and lets the cells re-request their digest:
+    // called after the hash algorithm changed.
+    void refreshHashes();
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);

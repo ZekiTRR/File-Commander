@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QThreadPool>
 
 #include <cstdint>
@@ -22,7 +23,7 @@ struct EntryInfo
     bool hasChildCount = false;
 };
 
-// Computes owner/version/manufacturer/child-count and SHA-256 hashes on small
+// Computes owner/version/manufacturer/child-count and file hashes on small
 // worker pools and caches the results. Requests are deduplicated; the UI
 // never waits for a result.
 class EntryInfoService final : public QObject
@@ -40,13 +41,23 @@ public:
     [[nodiscard]] std::optional<EntryInfo> cachedInfo(const QString& path) const;
     void request(const QString& path);
 
-    // SHA-256 (potentially slow, separate single-thread pool)
+    // File hashing (potentially slow, separate single-thread pool). The
+    // algorithm names are the ones accepted by win::hashFile(); the first
+    // entry is the default.
+    [[nodiscard]] static QStringList supportedHashAlgorithms();
+
+    // Selects the hash algorithm by name (case-insensitive); an unsupported
+    // name falls back to "SHA256". Changing the algorithm clears the cached
+    // digests so they are recomputed with the new one. Default: "SHA256".
+    void setHashAlgorithm(const QString& algorithm);
+    [[nodiscard]] QString hashAlgorithm() const;
+
     [[nodiscard]] std::optional<QString> cachedHash(const QString& path) const;
     void requestHash(const QString& path);
 
     // Internal callbacks from workers; run on the GUI thread.
     void onInfoReady(const QString& path, const EntryInfo& info);
-    void onHashReady(const QString& path, const QString& hash);
+    void onHashReady(const QString& path, const QString& hash, const QString& algorithm);
 
 signals:
     void infoReady(const QString& path);
@@ -59,6 +70,7 @@ private:
     QHash<QString, QString> m_hashCache;
     QSet<QString> m_inFlight;
     QSet<QString> m_hashInFlight;
+    QString m_hashAlgorithm = QStringLiteral("SHA256");
 };
 
 } // namespace fc

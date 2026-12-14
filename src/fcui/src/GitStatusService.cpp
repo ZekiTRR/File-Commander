@@ -110,6 +110,10 @@ QString displayCode(const QString& xy)
     {
         return xy;
     }
+    if (xy == QStringLiteral("!!"))
+    {
+        return QStringLiteral("!");
+    }
     // Prefer the worktree (second) column, fall back to the index column.
     const QChar worktree = xy.size() > 1 ? xy.at(1) : QChar(u' ');
     if (worktree != u' ' && worktree != u'?')
@@ -152,7 +156,7 @@ ScanOutcome computeGitStatus(const QString& directory)
     if (!runGit(gitExecutable,
                directory,
                {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
-                QStringLiteral("--untracked-files=all")},
+                QStringLiteral("--untracked-files=all"), QStringLiteral("--ignored=matching")},
                statusOutput))
     {
         outcome.rootPath.clear();
@@ -472,32 +476,106 @@ std::optional<QString> GitStatusService::cachedStatus(const QString& directory, 
     {
         return std::nullopt;
     }
-    if (it.value().rootPath.isEmpty())
+    const Scan& scan = it.value();
+    if (scan.rootPath.isEmpty())
     {
         return QString{}; // known non-repository directory
     }
     const QString absolute = QFileInfo(path).absoluteFilePath();
-    const QString rel = QDir::cleanPath(QDir::fromNativeSeparators(QDir(it.value().rootPath).relativeFilePath(absolute)));
-    if (rel.startsWith(QStringLiteral("../")) || rel == QStringLiteral(".."))
+    const QString rel = QDir::cleanPath(QDir::fromNativeSeparators(QDir(scan.rootPath).relativeFilePath(absolute)));
+    if (rel == QStringLiteral("..") || rel.startsWith(QStringLiteral("../")) || QDir::isAbsolutePath(rel))
     {
-        return QString{};
+        return QString{}; // outside the repository
     }
-    if (const auto found = it.value().byRelPath.constFind(rel); found != it.value().byRelPath.constEnd())
+    if (const auto found = scan.byRelPath.constFind(rel); found != scan.byRelPath.constEnd())
     {
         return *found;
     }
-    if (QFileInfo(path).isDir())
+    // git reports an ignored directory itself (matching mode), so every
+    // path below a known ignored directory is ignored as well.
+    QString ancestor = rel;
+    for (qsizetype slash = ancestor.lastIndexOf(u'/'); slash > 0; slash = ancestor.lastIndexOf(u'/'))
     {
-        const QString prefix = rel + u'/';
-        for (const QString& known : it.value().byRelPath.keys())
+        ancestor.truncate(slash);
+        const auto found = scan.byRelPath.constFind(ancestor);
+        if (found != scan.byRelPath.constEnd() && *found == QStringLiteral("!"))
         {
-            if (known.startsWith(prefix))
+            return QStringLiteral("!");
+        }
+    }
+    if (rel == QStringLiteral(".") || QFileInfo(path).isDir())
+    {
+        // The repository root matches every entry; other directories only
+        // their "dir/" descendants. Ignored-only contents report "!".
+        const QString prefix = rel == QStringLiteral(".") ? QString{} : rel + u'/';
+        bool hasIgnored = false;
+        for (auto known = scan.byRelPath.constBegin(); known != scan.byRelPath.constEnd(); ++known)
+        {
+            if (!known.key().startsWith(prefix))
+            {
+                continue;
+            }
+            if (known.value() != QStringLiteral("!"))
             {
                 return QStringLiteral("*");
             }
+            hasIgnored = true;
+        }
+        if (hasIgnored)
+        {
+            return QStringLiteral("!");
         }
     }
-    return QString{};
+    return QStringLiteral("="); // inside the repository: tracked and unmodified
+}
+
+QString GitStatusService::statusDescription(const QString& code)
+{
+    if (code.isEmpty())
+    {
+        return QStringLiteral("Not in a Git repository");
+    }
+    if (code == QStringLiteral("M"))
+    {
+        return QStringLiteral("Modified");
+    }
+    if (code == QStringLiteral("A"))
+    {
+        return QStringLiteral("Added");
+    }
+    if (code == QStringLiteral("D"))
+    {
+        return QStringLiteral("Deleted");
+    }
+    if (code == QStringLiteral("R"))
+    {
+        return QStringLiteral("Renamed");
+    }
+    if (code == QStringLiteral("C"))
+    {
+        return QStringLiteral("Copied");
+    }
+    if (code == QStringLiteral("U"))
+    {
+        return QStringLiteral("Unmerged/conflict");
+    }
+    if (code == QStringLiteral("??"))
+    {
+        return QStringLiteral("Untracked");
+    }
+    if (code == QStringLiteral("!"))
+    {
+        return QStringLiteral("Ignored");
+    }
+    if (code == QStringLiteral("="))
+    {
+        return QStringLiteral("Unmodified (tracked)");
+    }
+    if (code == QStringLiteral("*"))
+    {
+        return QStringLiteral("Contains changes");
+    }
+    return code; // unknown/type-change codes stay readable as-is
 }
 
 void GitStatusService::request(const QString& directory)
