@@ -44,6 +44,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QScrollArea>
 #include <QPushButton>
 #include <QSet>
 #include <QSpinBox>
@@ -241,9 +242,10 @@ bool sameFilePath(const QString& lhs, const QString& rhs)
 SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 {
     setWindowTitle(tr("Settings"));
-    // Freely resizable to any size (within a sane minimum); the chosen
-    // geometry is restored on the next open (see done()).
-    setMinimumSize(560, 420);
+    // Freely resizable: the pages live in scroll areas, so even a very
+    // narrow dialog stays usable instead of clipping its content. The
+    // chosen geometry is restored on the next open (see done()).
+    setMinimumSize(320, 240);
     setMaximumSize(QSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX));
 
     m_themeCombo = new QComboBox(this);
@@ -444,6 +446,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     m_previewCommandEdit = new QLineEdit(this);
     m_previewCommandEdit->setPlaceholderText(tr("e.g. C:\\Program Files\\QuickLook\\QuickLook.exe"));
+    // Roughly five times the default field: long command templates and
+    // paths stay readable. Narrow dialogs scroll the page instead of
+    // squeezing the buttons onto the field.
+    m_previewCommandEdit->setMinimumWidth(600);
     m_viewerCacheSpin = new QSpinBox(this);
     m_viewerCacheSpin->setRange(16, 2048);
     m_viewerCacheSpin->setSuffix(tr(" MiB"));
@@ -1749,7 +1755,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             }
         }
         item->setData(0, Qt::UserRole + 1, texts.join(u' '));
-        m_pagesStack->addWidget(def.page);
+        // Scroll area per page: keeps the dialog freely resizable (the page
+        // scrolls instead of forcing a large minimum width).
+        auto* pageScroll = new QScrollArea(this);
+        pageScroll->setWidgetResizable(true);
+        pageScroll->setFrameShape(QFrame::NoFrame);
+        pageScroll->setWidget(def.page);
+        m_pagesStack->addWidget(pageScroll);
     }
     m_pagesTree->expandAll();
 
@@ -1825,8 +1837,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     pagesNavLayout->addWidget(m_pagesTree, 1);
     // Keep the navigation usable at any interface zoom: the splitter must
     // not squeeze it down to a few truncated characters.
-    pagesNav->setMinimumWidth(200);
-    m_pagesTree->setMinimumWidth(180);
+    pagesNav->setMinimumWidth(160);
+    m_pagesTree->setMinimumWidth(140);
     m_pagesTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     auto* pagesSplitter = new QSplitter(Qt::Horizontal, this);
     pagesSplitter->setChildrenCollapsible(false);
