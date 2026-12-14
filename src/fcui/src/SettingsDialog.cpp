@@ -642,15 +642,25 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             const QString id = rowIndex < static_cast<int>(m_shortcutRows.size())
                                    ? m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).id
                                    : QString();
-            const QString sequence = rowIndex < static_cast<int>(m_shortcutRows.size())
-                                            && m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).edit != nullptr
-                                         ? m_shortcutRows.at(static_cast<std::size_t>(rowIndex))
-                                               .edit->keySequence()
-                                               .toString(QKeySequence::NativeText)
-                                         : QString();
-            const bool matches = text.isEmpty() || label.contains(text, Qt::CaseInsensitive)
-                || id.contains(text, Qt::CaseInsensitive)
-                || sequence.contains(text, Qt::CaseInsensitive);
+            const QKeySequence sequence =
+                rowIndex < static_cast<int>(m_shortcutRows.size())
+                        && m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).edit != nullptr
+                    ? m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).edit->keySequence()
+                    : QKeySequence();
+            const QString nativeText = sequence.toString(QKeySequence::NativeText);
+            const QString portableText = sequence.toString(QKeySequence::PortableText);
+            // One field searches names, ids and key combinations. The
+            // compact form also matches "shiftdel" against "Shift+Del".
+            const QString needle = text.trimmed();
+            QString compactNeedle = needle.toLower();
+            compactNeedle.remove(u' ');
+            QString compactSequences = (nativeText + u' ' + portableText).toLower();
+            compactSequences.remove(u' ');
+            const bool matches = needle.isEmpty() || label.contains(needle, Qt::CaseInsensitive)
+                || id.contains(needle, Qt::CaseInsensitive)
+                || nativeText.contains(needle, Qt::CaseInsensitive)
+                || portableText.contains(needle, Qt::CaseInsensitive)
+                || (!compactNeedle.isEmpty() && compactSequences.contains(compactNeedle));
             m_shortcutTable->setRowHidden(rowIndex, !matches);
         }
     });
@@ -990,14 +1000,33 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     tcBarButtonsRow->addWidget(resetToolbarsButton);
     tcBarButtonsRow->addStretch(1);
     toolbarsLayout->addLayout(tcBarButtonsRow);
+    // The drive bar is a separate, dynamically built bar (one button per
+    // mounted drive) rather than an entry of the editable toolbar list, so
+    // it gets its own explicit controls here.
     m_driveBarCombo = new QComboBox(this);
     m_driveBarCombo->addItem(tr("Off"), QStringLiteral("off"));
     m_driveBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
-    auto* driveBarRow = new QHBoxLayout();
-    driveBarRow->addWidget(new QLabel(tr("Drive bar:"), this));
-    driveBarRow->addWidget(m_driveBarCombo);
-    driveBarRow->addStretch(1);
-    toolbarsLayout->addLayout(driveBarRow);
+    m_driveBarCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
+    m_driveBarIconSizeCombo = new QComboBox(this);
+    m_driveBarIconSizeCombo->addItem(tr("Auto"), 0);
+    for (const int size : {16, 20, 24, 28, 32, 40, 48})
+    {
+        m_driveBarIconSizeCombo->addItem(QString::number(size), size);
+    }
+    m_driveBarTextModeCombo = new QComboBox(this);
+    m_driveBarTextModeCombo->addItem(tr("Icon only"), 0);
+    m_driveBarTextModeCombo->addItem(tr("Beside icon"), 1);
+    m_driveBarTextModeCombo->addItem(tr("Under icon"), 2);
+    auto* driveBarBox = new QGroupBox(tr("Drive bar"), this);
+    auto* driveBarForm = new QFormLayout(driveBarBox);
+    driveBarForm->addRow(tr("Position:"), m_driveBarCombo);
+    driveBarForm->addRow(tr("Icon size:"), m_driveBarIconSizeCombo);
+    driveBarForm->addRow(tr("Text:"), m_driveBarTextModeCombo);
+    auto* driveBarHint =
+        new QLabel(tr("The drive bar lists the mounted disks; it is separate from the toolbars above."), this);
+    driveBarHint->setWordWrap(true);
+    driveBarForm->addRow(driveBarHint);
+    toolbarsLayout->addWidget(driveBarBox);
     m_hotPathsBarCombo = new QComboBox(this);
     m_hotPathsBarCombo->addItem(tr("Off"), QStringLiteral("off"));
     m_hotPathsBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
@@ -1530,7 +1559,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_toolbarPositionCombo->setAccessibleName(tr("Toolbar position"));
     m_iconPackEdit->setAccessibleName(tr("Icon pack file"));
     m_actionIconList->setAccessibleName(tr("Action icons"));
-    m_driveBarCombo->setAccessibleName(tr("Drive bar"));
+    m_driveBarCombo->setAccessibleName(tr("Drive bar position"));
+    m_driveBarIconSizeCombo->setAccessibleName(tr("Drive bar icon size"));
+    m_driveBarTextModeCombo->setAccessibleName(tr("Drive bar text mode"));
     m_hotPathsBarCombo->setAccessibleName(tr("Hot paths bar"));
     m_contextMenuList->setAccessibleName(tr("Custom context menu items"));
     m_contextMenuPositionCombo->setAccessibleName(tr("Insert custom items at"));
@@ -1807,7 +1838,18 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
                     }
                 }
             });
-    connect(m_pagesSearch, &QLineEdit::textChanged, this, [this](const QString& text) {
+    // Key combinations are editable at run time, so they are collected from
+    // the live widgets while filtering instead of being baked into the page
+    // metadata at construction time.
+    const auto liveKeyText = [](QWidget* page) {
+        QStringList sequences;
+        for (const QKeySequenceEdit* edit : page->findChildren<QKeySequenceEdit*>())
+        {
+            sequences.append(edit->keySequence().toString(QKeySequence::NativeText));
+        }
+        return sequences.join(u' ');
+    };
+    connect(m_pagesSearch, &QLineEdit::textChanged, this, [this, liveKeyText](const QString& text) {
         const QString needle = text.trimmed();
         for (int groupRow = 0; groupRow < m_pagesTree->topLevelItemCount(); ++groupRow)
         {
@@ -1816,8 +1858,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             for (int row = 0; row < groupItem->childCount(); ++row)
             {
                 QTreeWidgetItem* item = groupItem->child(row);
-                const bool matches = needle.isEmpty()
+                bool matches = needle.isEmpty()
                     || item->data(0, Qt::UserRole + 1).toString().contains(needle, Qt::CaseInsensitive);
+                if (!matches && !needle.isEmpty())
+                {
+                    QWidget* page = m_pagesStack->widget(item->data(0, Qt::UserRole).toInt());
+                    matches = page != nullptr && liveKeyText(page).contains(needle, Qt::CaseInsensitive);
+                }
                 item->setHidden(!matches);
                 visibleChildren += matches ? 1 : 0;
             }
@@ -1984,6 +2031,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_copyAclCheck, QStringLiteral("operations/copyAcl"));
     connectCheck(m_useRecycleBinCheck, QStringLiteral("operations/useRecycleBin"));
     connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
+    connectCombo(m_driveBarIconSizeCombo, QStringLiteral("toolbars/driveBarIconSize"));
+    connectCombo(m_driveBarTextModeCombo, QStringLiteral("toolbars/driveBarTextMode"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
     for (const ShortcutRow& row : m_shortcutRows)
@@ -2390,7 +2439,8 @@ void SettingsDialog::load()
         QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
         QStringLiteral("operations/resumeCopies"), QStringLiteral("operations/copyAcl"),
         QStringLiteral("operations/useRecycleBin"),
-        QStringLiteral("toolbars/driveBar"),
+        QStringLiteral("toolbars/driveBar"), QStringLiteral("toolbars/driveBarIconSize"),
+        QStringLiteral("toolbars/driveBarTextMode"),
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
         QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
@@ -2521,6 +2571,10 @@ void SettingsDialog::load()
         std::clamp(settings.value(QStringLiteral("viewer/marginsPx"), 0).toInt(), 0, 200));
     setComboBoxData(m_driveBarCombo,
                     settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
+    setComboBoxData(m_driveBarIconSizeCombo,
+                    settings.value(QStringLiteral("toolbars/driveBarIconSize"), 0).toInt());
+    setComboBoxData(m_driveBarTextModeCombo,
+                    settings.value(QStringLiteral("toolbars/driveBarTextMode"), 1).toInt());
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
     m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
@@ -3434,6 +3488,8 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbars/driveBar"), m_driveBarCombo->currentData().toString());
+    settings.setValue(QStringLiteral("toolbars/driveBarIconSize"), m_driveBarIconSizeCombo->currentData().toInt());
+    settings.setValue(QStringLiteral("toolbars/driveBarTextMode"), m_driveBarTextModeCombo->currentData().toInt());
     settings.setValue(QStringLiteral("toolbars/hotPathsBar"), m_hotPathsBarCombo->currentData().toString());
     settings.setValue(QStringLiteral("toolbars/fKeyBar"), m_fKeyBarCheck->isChecked());
     saveContextMenuCustomItems(m_contextMenuItems);

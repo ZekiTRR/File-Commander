@@ -268,6 +268,8 @@ private:
     QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
     QComboBox* m_driveBarCombo = nullptr;           // NOLINT: Qt-parented widget
+    QComboBox* m_driveBarIconSizeCombo = nullptr;   // NOLINT: Qt-parented widget
+    QComboBox* m_driveBarTextModeCombo = nullptr;   // NOLINT: Qt-parented widget
     QComboBox* m_hotPathsBarCombo = nullptr;        // NOLINT: Qt-parented widget
     QCheckBox* m_fKeyBarCheck = nullptr;            // NOLINT: Qt-parented widget
 

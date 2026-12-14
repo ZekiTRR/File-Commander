@@ -267,11 +267,13 @@ bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
 
 void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
 {
-    if (Settings::instance().value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString()
-        != QStringLiteral("top"))
+    const QString position =
+        Settings::instance().value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString();
+    if (position != QStringLiteral("top") && position != QStringLiteral("bottom"))
     {
         return;
     }
+    const Qt::ToolBarArea area = dockAreaFor(position);
     QString objectName = QStringLiteral("userToolbar_drives");
     const QString uniqueBase = objectName;
     int suffix = 2;
@@ -285,10 +287,15 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
     driveBar->setObjectName(objectName);
     driveBar->setMovable(false);
     driveBar->setFloatable(false);
-    driveBar->setAllowedAreas(Qt::TopToolBarArea);
-    const int pixels = qMax(m_baseIconSize, 16);
+    driveBar->setAllowedAreas(area);
+    const int configuredIconSize =
+        Settings::instance().value(QStringLiteral("toolbars/driveBarIconSize"), 0).toInt();
+    const int pixels =
+        configuredIconSize > 0 ? qBound(16, configuredIconSize, 64) : qMax(m_baseIconSize, 16);
     driveBar->setIconSize(QSize(pixels, pixels));
-    driveBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    const int textMode =
+        qBound(0, Settings::instance().value(QStringLiteral("toolbars/driveBarTextMode"), 1).toInt(), 2);
+    driveBar->setToolButtonStyle(toolButtonStyleFor(textMode));
 
     const QString activeDirectory = placeholderContext().activeDirectory;
     const QString currentRoot = QStorageInfo(activeDirectory).rootPath();
@@ -331,12 +338,12 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
         }
     }
 
-    if (edgesWithBars.contains(static_cast<int>(Qt::TopToolBarArea)))
+    if (edgesWithBars.contains(static_cast<int>(area)))
     {
-        window->addToolBarBreak(Qt::TopToolBarArea);
+        window->addToolBarBreak(area);
     }
-    window->addToolBar(Qt::TopToolBarArea, driveBar);
-    edgesWithBars.insert(static_cast<int>(Qt::TopToolBarArea));
+    window->addToolBar(area, driveBar);
+    edgesWithBars.insert(static_cast<int>(area));
     m_toolbars.append(driveBar);
     driveBar->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(driveBar, &QWidget::customContextMenuRequested, this,

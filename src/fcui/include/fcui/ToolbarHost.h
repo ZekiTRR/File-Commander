@@ -137,6 +137,10 @@ private:
     void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
     bool persistAndRebuild();
     bool eventFilter(QObject* watched, QEvent* event) override;
+    // Generated bars from settings. Drive bar keys: toolbars/driveBar
+    // ("off"/"top"/"bottom"), toolbars/driveBarIconSize (0 = auto,
+    // otherwise clamped to 16..64) and toolbars/driveBarTextMode
+    // (0 icon only, 1 text beside icon, 2 text under icon).
     void addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
     void addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
     void addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
