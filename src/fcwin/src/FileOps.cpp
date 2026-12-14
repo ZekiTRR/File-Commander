@@ -10,6 +10,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
+#include <QUuid>
 
 #include <array>
 #include <chrono>
@@ -556,6 +558,10 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
 {
     const QString sourcePath = toWin32Path(source);
     const QString targetPath = toWin32Path(target);
+    // Copy to a unique sibling and rename on success: cancelling or failing
+    // must never truncate/overwrite an existing target.
+    const QString tempPath =
+        targetPath + QStringLiteral(".fctmp-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
 
     BOOL cancel = FALSE;
     CopyContext context{&progress};
@@ -566,13 +572,22 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
     parameters.pvCallbackContext = &context;
 
     const HRESULT result = CopyFile2(reinterpret_cast<LPCWSTR>(sourcePath.utf16()),
-                                     reinterpret_cast<LPCWSTR>(targetPath.utf16()),
+                                     reinterpret_cast<LPCWSTR>(tempPath.utf16()),
                                      &parameters);
-    if (SUCCEEDED(result))
+    if (FAILED(result))
     {
-        return {};
+        DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
+        return std::unexpected(makeFileOpError(result, source));
     }
-    return std::unexpected(makeFileOpError(result, source));
+    if (MoveFileExW(reinterpret_cast<LPCWSTR>(tempPath.utf16()),
+                    reinterpret_cast<LPCWSTR>(targetPath.utf16()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
+    {
+        const DWORD error = GetLastError();
+        DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
+        return std::unexpected(makeFileOpError(static_cast<long>(error), target));
+    }
+    return {};
 }
 
 namespace {
@@ -674,7 +689,17 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     }
 
     std::uint64_t done = 0;
-    if (options.resume && QFileInfo::exists(partialDisplay) && QFileInfo::exists(journalDisplay))
+    // Resume only from regular files: a pre-planted .fcpartial symlink or
+    // junction would otherwise redirect the writes (and the truncation)
+    // into an unrelated victim file.
+    const auto isReparsePoint = [](const QString& path) {
+        const QString win = toWin32Path(path);
+        const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win.utf16()));
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    };
+    const bool resumeAllowed =
+        options.resume && !isReparsePoint(partialDisplay) && !isReparsePoint(journalDisplay);
+    if (resumeAllowed && QFileInfo::exists(partialDisplay) && QFileInfo::exists(journalDisplay))
     {
         QFile journalFile(journalDisplay);
         if (journalFile.open(QIODevice::ReadOnly))
@@ -709,13 +734,23 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     }
 
     const DWORD creation = done > 0 ? OPEN_EXISTING : CREATE_ALWAYS;
+    // Open the link itself, never its target, and reject reparse points: the
+    // name is predictable, so another process could have planted a symlink.
     FileHandle partialHandle(CreateFileW(reinterpret_cast<LPCWSTR>(partialWin.utf16()),
                                          GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, creation,
-                                         FILE_ATTRIBUTE_NORMAL, nullptr));
+                                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (partialHandle.get() == nullptr || partialHandle.get() == INVALID_HANDLE_VALUE)
     {
         partialHandle.release();
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+    }
+    {
+        BY_HANDLE_FILE_INFORMATION handleInfo{};
+        if (GetFileInformationByHandle(partialHandle.get(), &handleInfo) == 0
+            || (handleInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(ERROR_ACCESS_DENIED), target));
+        }
     }
     if (done > 0)
     {
@@ -744,10 +779,11 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         journal.insert(QStringLiteral("mtime"), QString::number(mtimeTicks));
         journal.insert(QStringLiteral("done"), QString::number(done));
         journal.insert(QStringLiteral("sample"), sampleHashOfFile(partialDisplay, done));
-        QFile journalFile(journalDisplay);
-        if (journalFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        QSaveFile journalFile(journalDisplay);
+        if (journalFile.open(QIODevice::WriteOnly | QIODevice::Text))
         {
             journalFile.write(QJsonDocument(journal).toJson(QJsonDocument::Compact));
+            journalFile.commit();
         }
     };
 
@@ -856,7 +892,12 @@ std::expected<void, FileOpError> moveFile(const QString& source, const QString& 
                               reinterpret_cast<LPCWSTR>(targetPath.utf16()),
                               &moveProgressRoutine,
                               &context,
-                              MOVEFILE_COPY_ALLOWED) == 0)
+                              // The conflict policy has already picked this
+                              // target: Overwrite must actually replace an
+                              // existing file (MoveFileEx fails otherwise),
+                              // while Skip/Newer/Older/AutoRename never pass
+                              // an existing target here.
+                              MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) == 0)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
     }
@@ -1357,6 +1398,8 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
         }
         if (originalFolder.isEmpty() && !nameIsAbsolute && !resolvedByInfoFile)
         {
+            CoTaskMemFree(child);
+            child = nullptr;
             return std::unexpected(FileOpError{
                 ERROR_INVALID_DATA,
                 (!item.parsingName.isEmpty() ? item.parsingName : itemName)

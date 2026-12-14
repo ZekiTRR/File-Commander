@@ -13,6 +13,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QStringView>
 #include <QUuid>
@@ -43,6 +45,11 @@ public:
     QHash<QString, qsizetype> indexByPath;
     std::vector<ArchiveWarning> warnings;
     std::unique_ptr<detail::ArchiveBackend> backend;
+    // Serializes every access to `backend`, the only mutable state after
+    // open(). The metadata vectors above are immutable then, so list/info
+    // stay lock-free (the UI thread reads them). Non-recursive: streamAt is
+    // the innermost chokepoint and calls no public provider method.
+    mutable QMutex backendMutex;
 
     // Streams entries[index] (following hard-link chains, resolving
     // listing-known symlink targets) through the backend chunked reader.
@@ -53,6 +60,7 @@ public:
         if (!sink) {
             return std::unexpected(QStringLiteral("Chunk callback is required"));
         }
+        const QMutexLocker backendLocker(&backendMutex);
         size_t current = index;
         for (int guard = 0; guard < 16 && entries[current].isHardlink; ++guard) {
             const QString target = entries[current].symlinkTarget;
@@ -258,6 +266,69 @@ void removeTreeQuiet(const QString& path)
         }
         QDir(path).removeRecursively();
     }
+}
+
+// True for anything occupying `path`, including a dangling symbolic link
+// (QFileInfo::exists() follows links and reports false for those).
+bool entryOccupiesPath(const QString& path)
+{
+    const QFileInfo info(path);
+    return info.exists() || info.isSymLink();
+}
+
+// First free sibling of `path` in the "name (n).ext" series (n starts at 2).
+QString autoRenamedPath(const QString& path)
+{
+    const QFileInfo info(path);
+    const QString directory = info.absolutePath();
+    const QString suffix = info.suffix();
+    const QString stem = suffix.isEmpty() ? info.fileName() : info.completeBaseName();
+    for (int counter = 2; counter < 10000; ++counter) {
+        QString candidate = directory + u'/' + stem + QStringLiteral(" (%1)").arg(counter);
+        if (!suffix.isEmpty()) {
+            candidate += u'.' + suffix;
+        }
+        if (!entryOccupiesPath(candidate)) {
+            return candidate;
+        }
+    }
+    return path;
+}
+
+// Clears read-only bits on a path (recursively for a real directory) so it
+// can be renamed aside for undo.
+void clearReadonlyTree(const QString& path)
+{
+    const QFileInfo info(path);
+    if (!info.isDir() || info.isSymLink()) {
+        clearReadonlyWin(path);
+        return;
+    }
+    QDirIterator iterator(path, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        clearReadonlyWin(iterator.next());
+    }
+    clearReadonlyWin(path);
+}
+
+// Moves an existing file/link/directory out of the way (undo backup). The
+// backup is a sibling, so the rename never crosses a volume.
+bool moveEntryAside(const QString& path, const QString& backupPath)
+{
+    const QFileInfo info(path);
+    if (info.isDir() && !info.isSymLink()) {
+        clearReadonlyTree(path);
+        return QDir().rename(path, backupPath);
+    }
+    clearReadonlyWin(path);
+    return QFile::rename(path, backupPath);
+}
+
+// Puts a backup made by moveEntryAside() back at its original path.
+bool restoreAside(const QString& backupPath, const QString& path, bool isDirectory)
+{
+    return isDirectory ? QDir().rename(backupPath, path) : QFile::rename(backupPath, path);
 }
 
 // The one and only temporary directory fpfs is allowed to use: "temp"
@@ -477,11 +548,13 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
     {
         opened = detail::openLibarchiveArchive(absolutePath, password);
     }
-    if (!opened && suffix == QStringLiteral("iso")) {
+    if (!opened && suffix == QStringLiteral("iso")
+        && !opened.error().startsWith(QStringLiteral("ISO limit:"))) {
         // UDF-only images carry no ISO9660 tree for the native reader;
         // libarchive probes them (ISO9660/UDF bridge) transparently. Pure
         // UDF images without a bridge are not supported by the vendored
-        // libarchive and fail here with its explicit probe error.
+        // libarchive and fail here with its explicit probe error. A native
+        // limit error is final: retrying through libarchive would bypass it.
         auto retry = detail::openLibarchiveArchive(absolutePath, password);
         if (retry) {
             opened = std::move(retry);
@@ -734,6 +807,115 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
     }
     const QString targetPrefix = target.endsWith(u'/') ? target : target + u'/';
 
+    auto journal = [&options](ExtractJournalEntry::Kind kind, const QString& path, const QString& backupPath = {},
+                              bool isDirectory = false) {
+        if (options.journal) {
+            options.journal(ExtractJournalEntry{kind, path, backupPath, isDirectory});
+        }
+    };
+
+    // Creates every missing ancestor of `destination` below the extraction
+    // root, top-down, journaling each directory it actually creates. The root
+    // itself is never journaled: it either existed or was created above.
+    auto ensureParents = [&](const QString& destination) -> std::expected<void, QString> {
+        QStringList missing;
+        for (QString current = QDir::cleanPath(QFileInfo(destination).absolutePath());
+             current.size() > target.size() && current.startsWith(targetPrefix, Qt::CaseInsensitive);
+             current = QDir::cleanPath(QFileInfo(current).absolutePath())) {
+            if (entryOccupiesPath(current)) {
+                break; // it and everything above it already exist
+            }
+            missing.prepend(current);
+        }
+        for (const QString& directory : missing) {
+            if (QDir().mkdir(directory)) {
+                journal(ExtractJournalEntry::Kind::Created, directory, {}, true);
+            } else if (!QFileInfo(directory).isDir()) {
+                return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(directory));
+            }
+        }
+        return {};
+    };
+
+    struct DestinationPlan
+    {
+        QString path;
+        QString backupPath; // non-empty when a pre-existing entry was moved aside
+        bool backupIsDirectory = false;
+        bool skip = false;
+    };
+
+    // Applies the conflict policy to `destination` and, for Overwrite, moves
+    // the existing entry aside (journaled Replaced) before anything is
+    // written. Directory-vs-directory always merges.
+    auto planDestination = [&](const ArchiveEntry& entry, const QString& destination)
+        -> std::expected<DestinationPlan, QString> {
+        DestinationPlan plan;
+        plan.path = destination;
+        const QFileInfo existing(destination);
+        if (!entryOccupiesPath(destination)) {
+            return plan;
+        }
+        const bool destinationIsDirectory = existing.isDir() && !existing.isSymLink();
+        if (entry.isDirectory && destinationIsDirectory) {
+            return plan; // merge into the existing directory
+        }
+        ExtractConflictPolicy policy = options.conflictPolicy;
+        if (options.resolveConflict) {
+            ExtractConflict conflict;
+            conflict.entryPath = entry.path;
+            conflict.destination = destination;
+            conflict.entryIsDirectory = entry.isDirectory;
+            conflict.destinationIsDirectory = destinationIsDirectory;
+            conflict.entryModifiedTicks = entry.modifiedTicks;
+            conflict.destinationModifiedTicks = filetimeTicksFromQDateTime(existing.lastModified());
+            policy = options.resolveConflict(conflict);
+        }
+        if (entry.isDirectory && policy == ExtractConflictPolicy::AutoRename) {
+            // A directory cannot be renamed per entry without remapping its
+            // whole subtree; replace the conflicting non-directory instead.
+            policy = ExtractConflictPolicy::Overwrite;
+        }
+        switch (policy) {
+        case ExtractConflictPolicy::Skip:
+            ++report.entriesSkipped;
+            plan.skip = true;
+            return plan;
+        case ExtractConflictPolicy::Refuse:
+            return std::unexpected(QStringLiteral("Refusing to overwrite the existing entry %1 (archive entry: %2)")
+                                       .arg(destination, entry.path));
+        case ExtractConflictPolicy::AutoRename:
+            plan.path = autoRenamedPath(destination);
+            return plan;
+        case ExtractConflictPolicy::Overwrite: {
+            const QString backupPath = destination + QStringLiteral(".fcundo-") + uniqueSuffix();
+            if (!moveEntryAside(destination, backupPath)) {
+                return std::unexpected(QStringLiteral("Cannot move the existing entry aside: %1").arg(destination));
+            }
+            plan.backupPath = backupPath;
+            plan.backupIsDirectory = destinationIsDirectory;
+            ++report.entriesReplaced;
+            journal(ExtractJournalEntry::Kind::Replaced, destination, backupPath, destinationIsDirectory);
+            return plan;
+        }
+        }
+        return plan;
+    };
+
+    // Rolls a planned replacement back after a failed write: removes the
+    // partial output and restores the backup. The Restored journal line is
+    // only emitted when the backup really is back in place; otherwise the
+    // Replaced record stays so Ctrl+Z can still restore it.
+    auto rollbackPlan = [&](const DestinationPlan& plan) {
+        if (plan.backupPath.isEmpty()) {
+            return;
+        }
+        removeTreeQuiet(plan.path);
+        if (restoreAside(plan.backupPath, plan.path, plan.backupIsDirectory)) {
+            journal(ExtractJournalEntry::Kind::Restored, plan.path, plan.backupPath, plan.backupIsDirectory);
+        }
+    };
+
     auto destinationFor = [&](const QString& relativePath) -> std::expected<QString, QString> {
         if (!detail::isSafeRelativePath(relativePath)) {
             return std::unexpected(QStringLiteral("Refusing to extract unsafe path: %1").arg(relativePath));
@@ -795,7 +977,8 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
             progress.bytesDone = bytesDone;
             progress.bytesTotal = bytesTotal;
             progress.entriesDone = report.filesExtracted + report.directoriesCreated + report.symlinksCreated +
-                                   report.hardlinksCreated + static_cast<std::uint64_t>(report.skippedPaths.size());
+                                   report.hardlinksCreated + report.entriesSkipped +
+                                   static_cast<std::uint64_t>(report.skippedPaths.size());
             progress.entriesTotal = static_cast<std::uint64_t>(jobs.size());
             progress.finished = finished;
             options.progress(progress);
@@ -828,17 +1011,11 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
     };
 
     // Streams one regular-file (or hard-link content) entry to destination.
+    // The caller has already planned the destination (conflict policy and
+    // parent directories), so nothing pre-existing is removed here.
     // Returns the number of bytes written; removes the partial file on error.
     auto writeEntryToFile = [&](size_t streamIndex, const ArchiveEntry& metaEntry, const QString& destination,
                                 const QString& progressPath) -> std::expected<std::uint64_t, QString> {
-        if (QFileInfo::exists(destination) || QFileInfo(destination).isSymLink()) {
-            const QFileInfo existing(destination);
-            if (existing.isDir() && !existing.isSymLink()) {
-                removeTreeQuiet(destination);
-            } else {
-                clearReadonlyWin(destination);
-            }
-        }
         const QString parent = QFileInfo(destination).absolutePath();
         if (!parent.isEmpty() && !QDir().mkpath(parent)) {
             return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(parent));
@@ -898,15 +1075,35 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         emitProgress(entry.path, false);
 
         if (entry.isDirectory) {
-            if (!QDir().mkpath(*destination)) {
-                report.warnings.push_back(
-                    {entry.path, QStringLiteral("Cannot create directory: %1").arg(*destination)});
+            auto planned = planDestination(entry, *destination);
+            if (!planned) {
+                return std::unexpected(planned.error());
+            }
+            if (planned->skip) {
+                continue;
+            }
+            const bool existedBefore = entryOccupiesPath(planned->path);
+            if (auto parents = ensureParents(planned->path); !parents) {
+                rollbackPlan(*planned);
+                report.warnings.push_back({entry.path, parents.error()});
                 report.skippedPaths.append(entry.path);
                 continue;
             }
-            ++report.directoriesCreated;
+            if (!QDir().mkpath(planned->path)) {
+                rollbackPlan(*planned);
+                report.warnings.push_back(
+                    {entry.path, QStringLiteral("Cannot create directory: %1").arg(planned->path)});
+                report.skippedPaths.append(entry.path);
+                continue;
+            }
+            // Merged/pre-existing directories are neither counted nor
+            // journaled: only paths that did not exist before are Created.
+            if (!existedBefore && planned->backupPath.isEmpty()) {
+                ++report.directoriesCreated;
+                journal(ExtractJournalEntry::Kind::Created, planned->path, {}, true);
+            }
             if (entry.modifiedTicks > 0 || entry.unixMode != 0) {
-                pendingDirectoryTimes.push_back({*destination, entry.modifiedTicks, entry.unixMode});
+                pendingDirectoryTimes.push_back({planned->path, entry.modifiedTicks, entry.unixMode});
             }
             continue;
         }
@@ -951,14 +1148,42 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
                 bytesDone += entry.size;
                 continue;
             }
-            const QString parent = QFileInfo(*destination).absolutePath();
-            if (!parent.isEmpty() && !QDir().mkpath(parent)) {
-                report.warnings.push_back(
-                    {entry.path, QStringLiteral("Cannot create directory: %1").arg(parent)});
-                report.skippedPaths.append(entry.path);
+            // A link target is attacker-controlled archive data. Resolve it
+            // the way Windows will (relative to the link's directory) and
+            // refuse anything that leaves the extraction directory: a link
+            // to the Startup folder followed by writes through it would
+            // otherwise persist code outside the destination.
+            {
+                const QString linkParent = QFileInfo(*destination).absolutePath();
+                const QString resolvedTarget =
+                    QDir::isAbsolutePath(targetText)
+                        ? QDir::cleanPath(targetText)
+                        : QDir::cleanPath(linkParent + u'/' + targetText);
+                if (!fc::isPathInsideOrEqual(resolvedTarget, target)) {
+                    report.warnings.push_back(
+                        {entry.path,
+                         QStringLiteral("Refusing to create symbolic link '%1' outside the target directory (resolves to %2)")
+                             .arg(targetText, resolvedTarget)});
+                    report.skippedPaths.append(entry.path);
+                    bytesDone += entry.size;
+                    continue;
+                }
+            }
+            auto planned = planDestination(entry, *destination);
+            if (!planned) {
+                return std::unexpected(planned.error());
+            }
+            if (planned->skip) {
+                bytesDone += entry.size;
                 continue;
             }
-            removeTreeQuiet(*destination);
+            if (auto parents = ensureParents(planned->path); !parents) {
+                rollbackPlan(*planned);
+                report.warnings.push_back({entry.path, parents.error()});
+                report.skippedPaths.append(entry.path);
+                bytesDone += entry.size;
+                continue;
+            }
             bool targetIsDirectory = targetText.endsWith(u'/') || targetText.endsWith(u'\\');
             if (!targetIsDirectory) {
                 QString resolved = targetText;
@@ -983,21 +1208,25 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
 #ifdef _WIN32
             {
                 const std::wstring targetWide = targetText.toStdWString();
-                const std::wstring destinationWide = toWin32Path(*destination).toStdWString();
+                const std::wstring destinationWide = toWin32Path(planned->path).toStdWString();
                 const DWORD flags = targetIsDirectory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
                 if (CreateSymbolicLinkW(destinationWide.c_str(), targetWide.c_str(), flags) != FALSE) {
                     created = true;
                 } else {
                     linkError = QStringLiteral("Cannot create symbolic link %1 -> %2: %3")
-                                    .arg(*destination, targetText, win32ErrorString(GetLastError()));
+                                    .arg(planned->path, targetText, win32ErrorString(GetLastError()));
                 }
             }
 #endif
             if (!created) {
+                rollbackPlan(*planned);
                 report.warnings.push_back({entry.path, linkError});
                 report.skippedPaths.append(entry.path);
                 bytesDone += entry.size;
                 continue;
+            }
+            if (planned->backupPath.isEmpty()) {
+                journal(ExtractJournalEntry::Kind::Created, planned->path, {}, false);
             }
             ++report.symlinksCreated;
             bytesDone += entry.size;
@@ -1006,18 +1235,27 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
 
         if (entry.isHardlink) {
             const std::optional<QString> targetNormalized = detail::normalizeArchivePath(entry.symlinkTarget);
+            auto planned = planDestination(entry, *destination);
+            if (!planned) {
+                return std::unexpected(planned.error());
+            }
+            if (planned->skip) {
+                bytesDone += entry.size;
+                continue;
+            }
+            if (auto parents = ensureParents(planned->path); !parents) {
+                rollbackPlan(*planned);
+                report.warnings.push_back({entry.path, parents.error()});
+                report.skippedPaths.append(entry.path);
+                continue;
+            }
             bool linked = false;
 #ifdef _WIN32
             if (targetNormalized && job.relativePath == entry.path) {
                 const QString existingPath = QDir::cleanPath(target + u'/' + *targetNormalized);
                 const QFileInfo existingInfo(existingPath);
                 if (existingInfo.isFile() && !existingInfo.isSymLink()) {
-                    const QString parent = QFileInfo(*destination).absolutePath();
-                    if (!parent.isEmpty()) {
-                        QDir().mkpath(parent);
-                    }
-                    removeTreeQuiet(*destination);
-                    const std::wstring destWide = toWin32Path(*destination).toStdWString();
+                    const std::wstring destWide = toWin32Path(planned->path).toStdWString();
                     const std::wstring existingWide = toWin32Path(existingPath).toStdWString();
                     linked = CreateHardLinkW(destWide.c_str(), existingWide.c_str(), nullptr) != FALSE;
                 }
@@ -1032,30 +1270,55 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
                         meta = &m_impl->entries[static_cast<size_t>(targetIt.value())];
                     }
                 }
-                applyEntryAttributes(*destination, *meta, false);
+                applyEntryAttributes(planned->path, *meta, false);
+                if (planned->backupPath.isEmpty()) {
+                    journal(ExtractJournalEntry::Kind::Created, planned->path, {}, false);
+                }
                 bytesDone += entry.size;
                 continue;
             }
             // Fall back to copying the linked entry's content as a regular
             // file (content-correct) when no hard link can be made.
-            auto written = writeEntryToFile(job.index, entry, *destination, entry.path);
+            auto written = writeEntryToFile(job.index, entry, planned->path, entry.path);
             if (!written) {
+                rollbackPlan(*planned);
                 if (cancel.isCancelled()) {
                     return std::unexpected(QStringLiteral("Extraction cancelled"));
                 }
                 return std::unexpected(written.error());
+            }
+            if (planned->backupPath.isEmpty()) {
+                journal(ExtractJournalEntry::Kind::Created, planned->path, {}, false);
             }
             report.bytesWritten += *written;
             ++report.filesExtracted;
             continue;
         }
 
-        auto written = writeEntryToFile(job.index, entry, *destination, entry.path);
+        auto planned = planDestination(entry, *destination);
+        if (!planned) {
+            return std::unexpected(planned.error());
+        }
+        if (planned->skip) {
+            bytesDone += entry.size;
+            continue;
+        }
+        if (auto parents = ensureParents(planned->path); !parents) {
+            rollbackPlan(*planned);
+            report.warnings.push_back({entry.path, parents.error()});
+            report.skippedPaths.append(entry.path);
+            continue;
+        }
+        auto written = writeEntryToFile(job.index, entry, planned->path, entry.path);
         if (!written) {
+            rollbackPlan(*planned);
             if (cancel.isCancelled()) {
                 return std::unexpected(QStringLiteral("Extraction cancelled"));
             }
             return std::unexpected(written.error());
+        }
+        if (planned->backupPath.isEmpty()) {
+            journal(ExtractJournalEntry::Kind::Created, planned->path, {}, false);
         }
         report.bytesWritten += *written;
         ++report.filesExtracted;

@@ -71,6 +71,8 @@ private slots:
     void groupsByExtension();
     void filtersByExtensionAndAttributes();
     void headerClickSortsByColumn();
+    void rowForPathFindsDisplayRow();
+    void sortMapsPersistentIndexWithUpRow();
 };
 
 void FileTableModelTest::filtersByName()
@@ -296,6 +298,16 @@ void FileTableModelTest::folderSizesShownInSizeColumn()
     QCOMPARE(nameAt(model, 1), QStringLiteral("smalldir"));
     QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("1.0 KB"));
 
+    // Exact-bytes mode renders TC-style thousands (NBSP-grouped, no suffix).
+    model.setExactFileSizes(true);
+    QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(),
+             QStringLiteral("3") + QChar(0x00A0) + QStringLiteral("072"));
+    QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(),
+             QStringLiteral("1") + QChar(0x00A0) + QStringLiteral("024"));
+    QCOMPARE(model.index(2, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("10"));
+    model.setExactFileSizes(false);
+    QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("3.0 KB"));
+
     model.sort(fc::FileTableModel::SizeColumn, Qt::AscendingOrder);
     QCOMPARE(nameAt(model, 0), QStringLiteral("smalldir")); // folders first, by computed size
     QCOMPARE(nameAt(model, 1), QStringLiteral("bigdir"));
@@ -347,6 +359,60 @@ void FileTableModelTest::headerClickSortsByColumn()
 
     clickSection(fc::FileTableModel::NameColumn);
     QCOMPARE(header->sortIndicatorSection(), fc::FileTableModel::NameColumn);
+}
+
+void FileTableModelTest::rowForPathFindsDisplayRow()
+{
+    fc::FileTableModel model;
+    model.setDirectory(QStringLiteral("C:/dir"));
+    model.setSnapshot(makeSnapshot(sampleItems()));
+
+    int expectedRow = -1;
+    for (int row = 0; row < model.rowCount(); ++row)
+    {
+        const QString path = fc::joinPath(QStringLiteral("C:/dir"), nameAt(model, row));
+        QCOMPARE(model.rowForPath(path), row);
+        if (nameAt(model, row) == QStringLiteral("alpha.txt"))
+        {
+            expectedRow = row;
+        }
+    }
+    QVERIFY(expectedRow >= 0);
+    // Equivalent spellings hit the same row (native separators, dot segment).
+    QCOMPARE(model.rowForPath(QStringLiteral("C:\\dir\\.\\alpha.txt")), expectedRow);
+    QCOMPARE(model.rowForPath(QStringLiteral("C:/dir/missing.txt")), -1);
+}
+
+void FileTableModelTest::sortMapsPersistentIndexWithUpRow()
+{
+    fc::FileTableModel model;
+    model.setShowUpEntry(true);
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+    QVERIFY(model.rowCount() > 1);
+
+    const int oldRow = model.rowCount() - 1;
+    const QString trackedName = nameAt(model, oldRow);
+    QPersistentModelIndex tracked(model.index(oldRow, 0));
+    QVERIFY(tracked.isValid());
+
+    model.sort(fc::FileTableModel::SizeColumn, Qt::AscendingOrder);
+
+    // The ".." row shifts every entry by one; the persistent index must
+    // follow the entry, not the raw display row.
+    QVERIFY(tracked.isValid());
+    QCOMPARE(nameAt(model, tracked.row()), trackedName);
+
+    int expectedRow = -1;
+    for (int row = 0; row < model.rowCount(); ++row)
+    {
+        if (nameAt(model, row) == trackedName)
+        {
+            expectedRow = row;
+        }
+    }
+    QVERIFY(expectedRow >= 0);
+    QCOMPARE(tracked.row(), expectedRow);
 }
 
 QTEST_MAIN(FileTableModelTest)

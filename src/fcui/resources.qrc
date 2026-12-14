@@ -3,5 +3,6 @@
         <file>resources/sort-ascending.png</file>
         <file>resources/sort-descending.png</file>
         <file>resources/file_commander.png</file>
+        <file>resources/tc_icon_map.json</file>
     </qresource>
 </RCC>

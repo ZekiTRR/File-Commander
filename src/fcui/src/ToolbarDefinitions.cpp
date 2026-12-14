@@ -348,6 +348,16 @@ ToolbarButtonDef makeSeparatorButton()
     return def;
 }
 
+ToolbarButtonDef makeProgramButton(const char* command, const char* label)
+{
+    ToolbarButtonDef def;
+    def.type = ToolbarButtonType::Program;
+    def.command = QString::fromLatin1(command);
+    def.label = QString::fromLatin1(label);
+    def.tooltip = QString::fromLatin1(label);
+    return def;
+}
+
 }  // namespace
 
 QString ToolbarDefinitions::filePath()
@@ -472,15 +482,21 @@ QList<ToolbarDef> ToolbarDefinitions::defaultMainToolbar()
     main.iconSize = 0;
     main.textMode = 0;
     main.visible = true;
-    // Ids are MainWindow's registerToolbarAction() keys, in registration
-    // order (deliberately different from the hotkey ids goBack/goForward).
-    main.buttons = {makeActionButton("back"),       makeActionButton("forward"),   makeActionButton("up"),
-                    makeActionButton("refresh"),    makeSeparatorButton(),         makeActionButton("copy"),
-                    makeActionButton("move"),       makeActionButton("delete"),    makeActionButton("view"),
-                    makeSeparatorButton(),          makeActionButton("settings"),  makeActionButton("duplicate"),
-                    makeSeparatorButton(),          makeActionButton("copyfiles"), makeActionButton("cutfiles"),
-                    makeActionButton("pastefiles"), makeSeparatorButton(),         makeActionButton("attributes"),
-                    makeActionButton("runas"),      makeActionButton("shortcut")};
+    // Adapted from TCClone/data/default.bar (Total Commander's default
+    // button bar): ids are MainWindow's registerToolbarAction() keys
+    // (deliberately different from the hotkey ids goBack/goForward).
+    // Existing toolbars.xml files are authoritative and unaffected;
+    // this default only seeds fresh installs.
+    main.buttons = {makeActionButton("refresh"),        makeSeparatorButton(),     makeActionButton("briefView"),
+                    makeActionButton("detailsView"),    makeActionButton("thumbsView"),
+                    makeActionButton("separateTree"),   makeSeparatorButton(),     makeActionButton("flatView"),
+                    makeSeparatorButton(),              makeActionButton("invertSelection"),
+                    makeSeparatorButton(),              makeActionButton("back"),
+                    makeActionButton("forward"),        makeSeparatorButton(),     makeActionButton("createArchive"),
+                    makeActionButton("unpackArchive"),  makeSeparatorButton(),     makeActionButton("networkConnect"),
+                    makeActionButton("networkConnectNew"), makeSeparatorButton(),  makeActionButton("find"),
+                    makeActionButton("multiRename"),    makeActionButton("sync"),
+                    makeActionButton("copyFullNames"),  makeSeparatorButton(),     makeProgramButton("notepad.exe", "Notepad")};
     return {main};
 }
 

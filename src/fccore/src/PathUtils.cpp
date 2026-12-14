@@ -218,4 +218,80 @@ QString parentDirectory(const QString& path)
     return p.left(slash);
 }
 
+namespace {
+
+// Shared normalisation for containment checks: '/' separators, no \\?\
+// prefix, no trailing separator (except a lone root), and QDir cleanup only
+// for paths that are not scheme URLs.
+QString containmentKey(const QString& path)
+{
+    QString result = QDir::fromNativeSeparators(stripWin32ExtendedPrefix(path));
+    if (!result.contains(QStringLiteral("://")))
+    {
+        result = QDir::cleanPath(result);
+    }
+    while (result.size() > 1 && result.endsWith(u'/'))
+    {
+        result.chop(1);
+    }
+    return result;
+}
+
+} // namespace
+
+bool isPathInsideOrEqual(const QString& path, const QString& directory)
+{
+    if (path.isEmpty() || directory.isEmpty())
+    {
+        return false;
+    }
+    const QString candidate = containmentKey(path);
+    const QString base = containmentKey(directory);
+    if (candidate.compare(base, Qt::CaseInsensitive) == 0)
+    {
+        return true;
+    }
+    // The separator boundary keeps "C:/foo2" from counting as inside "C:/foo".
+    return candidate.size() > base.size() && candidate.startsWith(base, Qt::CaseInsensitive)
+        && candidate.at(base.size()) == u'/';
+}
+
+bool isPathInside(const QString& path, const QString& directory)
+{
+    if (path.isEmpty() || directory.isEmpty())
+    {
+        return false;
+    }
+    const QString candidate = containmentKey(path);
+    const QString base = containmentKey(directory);
+    return candidate.compare(base, Qt::CaseInsensitive) != 0 && candidate.size() > base.size()
+        && candidate.startsWith(base, Qt::CaseInsensitive) && candidate.at(base.size()) == u'/';
+}
+
+QString redactUrlPassword(const QString& path)
+{
+    const qsizetype schemeEnd = path.indexOf(QStringLiteral("://"));
+    if (schemeEnd < 0)
+    {
+        return path;
+    }
+    const qsizetype authorityStart = schemeEnd + 3;
+    qsizetype authorityEnd = path.indexOf(u'/', authorityStart);
+    if (authorityEnd < 0)
+    {
+        authorityEnd = path.size();
+    }
+    const qsizetype at = path.lastIndexOf(u'@', authorityEnd - 1);
+    if (at < authorityStart)
+    {
+        return path; // no userinfo
+    }
+    const qsizetype colon = path.indexOf(u':', authorityStart);
+    if (colon < 0 || colon > at)
+    {
+        return path; // userinfo without a password (or just host:port)
+    }
+    return path.left(colon) + path.mid(at);
+}
+
 } // namespace fc

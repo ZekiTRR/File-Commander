@@ -174,11 +174,30 @@ int main(int argc, char* argv[])
         QObject::connect(singleInstanceServer, &QLocalServer::newConnection, &app,
                          [singleInstanceServer, &window] {
                              QLocalSocket* socket = singleInstanceServer->nextPendingConnection();
-                             QObject::connect(socket, &QLocalSocket::readyRead, &window,
+                             if (socket == nullptr)
+                             {
+                                 return;
+                             }
+                             // The client writes the payload then disconnects;
+                             // TCP-like pipes have no message boundaries, so
+                             // buffer readyRead chunks and parse on disconnect
+                             // instead of treating the first chunk as complete.
+                             QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket] {
+                                 QByteArray payload = socket->property("fcPayload").toByteArray();
+                                 payload += socket->readAll();
+                                 if (payload.size() <= 1024 * 1024) // refuse unbounded input
+                                 {
+                                     socket->setProperty("fcPayload", payload);
+                                 }
+                                 else
+                                 {
+                                     socket->setProperty("fcPayload", QByteArray{});
+                                 }
+                             });
+                             QObject::connect(socket, &QLocalSocket::disconnected, &window,
                                               [socket, &window] {
-                                                  const QStringList lines =
-                                                      QString::fromUtf8(socket->readAll()).split(u'\n');
-                                                  socket->disconnectFromServer();
+                                                  const QStringList lines = QString::fromUtf8(
+                                                      socket->property("fcPayload").toByteArray()).split(u'\n');
                                                   socket->deleteLater();
                                                   const bool inNewWindow =
                                                       !lines.isEmpty() && lines.first() == QStringLiteral("new-window");

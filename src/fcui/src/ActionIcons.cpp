@@ -3,6 +3,7 @@
 #include "fccore/Settings.h"
 #include "fcwin/IconLibrary.h"
 
+#include <QFile>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -136,6 +137,61 @@ void drawMagnifierLens(QPainter& painter)
     painter.setPen(QPen(inkColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawEllipse(QPointF(20, 20), 11, 11);
     painter.restore();
+}
+
+// TC icon pack (scripts/build_tc_icon_pack.py): FC action id -> 0-based
+// WCMICONS index, loaded once from the embedded tc_icon_map.json. Pack
+// bitmaps are palette-independent, so built icons are cached forever.
+const QHash<QString, int>& tcIconMap()
+{
+    static const QHash<QString, int> map = [] {
+        QHash<QString, int> result;
+        QFile file(QStringLiteral(":/resources/tc_icon_map.json"));
+        if (!file.open(QIODevice::ReadOnly))
+        {
+            return result;
+        }
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+        if (document.isObject())
+        {
+            const QJsonObject root = document.object();
+            for (auto it = root.begin(); it != root.end(); ++it)
+            {
+                result.insert(it.key(), it.value().toInt(-1));
+            }
+        }
+        return result;
+    }();
+    return map;
+}
+
+QIcon packIconForAction(const QString& id)
+{
+    static QHash<QString, QIcon> cache;
+    if (const auto cached = cache.constFind(id); cached != cache.cend())
+    {
+        return cached.value();
+    }
+    QIcon icon;
+    const auto it = tcIconMap().constFind(id);
+    if (it != tcIconMap().cend() && it.value() >= 0)
+    {
+        const int index = it.value();
+        for (const int size : {16, 24, 32})
+        {
+            icon.addFile(QStringLiteral(":/tcicons/idx%1_id%2_%3.png")
+                             .arg(index, 3, 10, QChar('0'))
+                             .arg(index + 1, 3, 10, QChar('0'))
+                             .arg(size),
+                         QSize(size, size));
+        }
+        if (icon.isNull())
+        {
+            icon = QIcon();
+        }
+    }
+    cache.insert(id, icon);
+    return icon;
 }
 
 } // namespace
@@ -442,7 +498,7 @@ QIcon iconForActionId(const QString& id)
             drawPlusBadge(p, QPointF(33, 33), 8);
         });
     }
-    if (id == QStringLiteral("rename"))
+    if (id == QStringLiteral("rename") || id == QStringLiteral("edit"))
     {
         // Diagonal pencil (accent body, ink outline, wood tip) writing on
         // a full-width underline.
@@ -663,6 +719,12 @@ QIcon resolvedActionIcon(const QString& id)
         {
             return icon;
         }
+    }
+    // TC icon pack by default (release builds embed it via tcicons.qrc);
+    // unmapped ids keep the drawn glyphs below.
+    if (const QIcon pack = packIconForAction(id); !pack.isNull())
+    {
+        return pack;
     }
     return iconForActionId(id);
 }

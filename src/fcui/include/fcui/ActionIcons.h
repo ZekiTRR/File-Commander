@@ -26,8 +26,9 @@ using IconOverrides = QHash<QString, IconOverride>;
 [[nodiscard]] IconOverrides loadIconOverrides();
 void saveIconOverrides(const IconOverrides& overrides);
 
-// The icon an action should actually show: its Settings override when
-// present, otherwise the built-in icon.
+// The icon an action should actually show, in precedence order: its
+// Settings override, then the TC icon pack (WCMICONS bitmaps embedded
+// via scripts/build_tc_icon_pack.py), then the drawn built-in icon.
 [[nodiscard]] QIcon resolvedActionIcon(const QString& id);
 
 } // namespace fc::actionIcons

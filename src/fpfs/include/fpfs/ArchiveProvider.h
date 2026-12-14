@@ -65,6 +65,47 @@ using ArchiveProgressCallback = std::function<void(const ArchiveProgress&)>;
 // Sink for streamed entry data; returning an error aborts the stream.
 using ArchiveChunkCallback = std::function<std::expected<void, QString>(const QByteArray&)>;
 
+// What extractWithReport() does when the destination of an entry already
+// exists. Overwrite keeps the historical behaviour (replace the entry).
+enum class ExtractConflictPolicy
+{
+    Overwrite,
+    Skip,
+    AutoRename,
+    Refuse
+};
+
+// Description of one extraction conflict, passed to
+// ExtractOptions::resolveConflict when it is set.
+struct ExtractConflict
+{
+    QString entryPath; // archive-relative path of the entry being extracted
+    QString destination; // absolute destination path on disk
+    bool entryIsDirectory = false;
+    bool destinationIsDirectory = false;
+    std::int64_t entryModifiedTicks = 0;       // FILETIME ticks (0 = unknown)
+    std::int64_t destinationModifiedTicks = 0; // FILETIME ticks (0 = unknown)
+};
+
+// One line of the extraction undo journal. Created: the path did not exist
+// before and was written. Replaced: the pre-existing entry at path was moved
+// to backupPath before the new content was written. Restored: a Replaced
+// entry was put back after the write failed, so its backup record is void.
+struct ExtractJournalEntry
+{
+    enum class Kind
+    {
+        Created,
+        Replaced,
+        Restored
+    };
+
+    Kind kind = Kind::Created;
+    QString path;
+    QString backupPath;
+    bool isDirectory = false;
+};
+
 // Options for the streaming extraction path (extractWithReport).
 struct ExtractOptions
 {
@@ -74,6 +115,13 @@ struct ExtractOptions
     bool preserveAttributes = true;  // restore the read-only bit from the entry mode
     bool createSymlinks = true;      // false: symlinks are skipped with a warning, never written as regular files
     std::size_t chunkSizeBytes = 64 * 1024;
+    // Conflict handling for destinations that already exist. The default
+    // preserves the historical behaviour (replace whatever is there).
+    ExtractConflictPolicy conflictPolicy = ExtractConflictPolicy::Overwrite;
+    // Optional per-conflict override; when set it wins over conflictPolicy.
+    std::function<ExtractConflictPolicy(const ExtractConflict&)> resolveConflict;
+    // Optional undo journal sink (called on the extracting thread).
+    std::function<void(const ExtractJournalEntry&)> journal;
 };
 
 // Result of a successful (possibly partial, warning-carrying) extraction.
@@ -81,6 +129,8 @@ struct ExtractReport
 {
     std::vector<ArchiveWarning> warnings; // open-time warnings plus extraction warnings
     QStringList skippedPaths;             // extracted-selection entries not written (unsafe names, failed links)
+    std::uint64_t entriesSkipped = 0;      // entries left untouched by a Skip conflict policy
+    std::uint64_t entriesReplaced = 0;     // pre-existing entries moved aside (Overwrite)
     std::uint64_t filesExtracted = 0;
     std::uint64_t directoriesCreated = 0;
     std::uint64_t symlinksCreated = 0;

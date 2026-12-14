@@ -7,6 +7,7 @@
 #include <QList>
 #include <QObject>
 #include <QPair>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -79,6 +80,25 @@ struct UndoRecycleRecord
     QString parsingName;
 };
 
+// A path that an operation replaced: the previous entry was renamed aside to
+// backupPath so undo can put it back instead of deleting the new content.
+struct UndoBackupRecord
+{
+    QString originalPath; // path written by the operation
+    QString backupPath;   // where the previous entry was moved
+};
+
+enum class UndoBackupResult
+{
+    Restored,
+    BackupMissing,
+    Failed
+};
+
+// Puts the backup back at originalPath (displacing the current entry, which
+// is removed only after the backup was restored successfully).
+[[nodiscard]] UndoBackupResult restoreUndoBackup(const UndoBackupRecord& record, QString* error = nullptr);
+
 struct OperationRequest
 {
     OperationType type = OperationType::Copy;
@@ -136,6 +156,11 @@ public:
     // completedSources(); old snapshots simply have no elements.
     [[nodiscard]] QStringList completedElements() const;
     void setCompletedElements(QStringList elements); // restored by OperationQueue
+    // Resolved destination per (source, target directory), persisted so a
+    // resumed operation continues in the same partial target instead of
+    // auto-renaming the whole tree to "name (2)".
+    [[nodiscard]] QHash<QString, QString> resolvedTargets() const;
+    void setResolvedTargets(QHash<QString, QString> targets);
     // Snapshot of operations/speedLimitBytesPerSec (alias
     // operations/speedLimitBytesPerSecond); 0 = unlimited.
     [[nodiscard]] std::uint64_t speedLimitBytesPerSecond() const noexcept;
@@ -146,6 +171,7 @@ public:
     [[nodiscard]] double bytesPerSecond() const;
     [[nodiscard]] int effectiveMaxRetries() const noexcept;
     [[nodiscard]] int retryDelayMs() const noexcept;
+    [[nodiscard]] int priority() const noexcept; // atomic: UI may change it while queued/running
     // Updates the scheduling priority. Intended for the UI thread; workers never
     // read the priority, only the queue does when picking the next operation.
     void setPriority(int priority);
@@ -159,6 +185,7 @@ public:
     [[nodiscard]] QStringList undoCreatedDirectories() const;
     [[nodiscard]] QList<UndoRecycleRecord> undoRecycleRecords() const;
     [[nodiscard]] QList<UndoAttributeRecord> undoAttributeRecords() const;
+    [[nodiscard]] QList<UndoBackupRecord> undoBackupRecords() const;
     [[nodiscard]] bool undoConsumed() const noexcept;
     void markUndoConsumed();
 
@@ -168,14 +195,29 @@ public:
                             const QList<QPair<QString, QString>>& movedPairs,
                             const QStringList& createdDirectories,
                             const QList<UndoRecycleRecord>& recycleRecords,
-                            const QList<UndoAttributeRecord>& attributeRecords);
+                            const QList<UndoAttributeRecord>& attributeRecords,
+                            const QList<UndoBackupRecord>& backupRecords = {});
     void restoreErrors(const QList<OperationErrorInfo>& errors);
+
+    // True once the worker function returned (after the final finished
+    // signal). The queue must not delete an operation before that.
+    [[nodiscard]] bool hasRunReturned() const noexcept;
+    void markRunReturned() noexcept;
+
+    // Marks an operation that carries an undo journal collected elsewhere
+    // (e.g. the UI's direct archive extraction) as finished successfully
+    // without ever running it. No finished() signal is emitted.
+    void markAdoptedAsFinished();
 
     void requestCancel();
     void setPaused(bool paused);
 
     // Runs on a worker thread.
     void run();
+
+    // Last-resort handler used by OperationQueue when run() throws: records
+    // the error and finishes the operation so the queue cannot wedge.
+    void failAfterException(const QString& message);
 
 signals:
     void progressChanged();
@@ -241,6 +283,8 @@ private:
     void recordCreatedDirectory(const QString& path);
     void recordUndoRecycleRecord(const UndoRecycleRecord& record);
     void recordUndoAttributeRecord(const UndoAttributeRecord& record);
+    void recordUndoBackupRecord(const UndoBackupRecord& record);
+    void removeUndoBackupRecord(const QString& originalPath);
     void recordCompletedSource(const QString& source);
     [[nodiscard]] bool isCompletedSource(const QString& source) const;
     void recordCompletedElement(const QString& source);
@@ -275,10 +319,15 @@ private:
     std::atomic<std::uint64_t> m_currentFileTotal{0};
     std::atomic<int> m_currentFileIndex{0};
     std::atomic<qint64> m_sequenceNumber{0};
+    std::atomic<int> m_priority{0};
     std::atomic<bool> m_cancel{false};
+    std::atomic<bool> m_runReturned{false};
     CancelSource m_cancelSource;
     std::atomic<bool> m_pause{false};
     std::atomic<bool> m_undoConsumedValue{false};
+    // A Move copied its sources but could not delete them: undoing by
+    // recycling the copy would lose the already-deleted source files.
+    std::atomic<bool> m_undoUnsafe{false};
     mutable std::mutex m_textMutex;
     QString m_currentFile;
     QStringList m_errors;
@@ -291,13 +340,23 @@ private:
     QStringList m_undoCreatedDirectories;
     QList<UndoRecycleRecord> m_undoRecycleRecords;
     QList<UndoAttributeRecord> m_undoAttributeRecords;
-    mutable std::mutex m_completedMutex; // guards both lists below
+    QList<UndoBackupRecord> m_undoBackupRecords;
+    mutable std::mutex m_completedMutex; // guards the lists and their lookup sets
     QStringList m_completedSources;
+    QSet<QString> m_completedSourceSet;
     QStringList m_completedElements;
+    QSet<QString> m_completedElementSet;
+    mutable std::mutex m_resolvedTargetsMutex;
+    QHash<QString, QString> m_resolvedTargets; // "source\ntargetDirectory" -> target
+    // Conflict-policy skips in the current run (worker thread only). A Move
+    // must never delete its source when anything below it was skipped: the
+    // skipped item would then exist nowhere.
+    qsizetype m_skippedElements = 0;
     mutable std::mutex m_timeMutex;
     std::chrono::steady_clock::time_point m_startTime{};
     std::chrono::steady_clock::time_point m_finishTime{};
     std::chrono::steady_clock::time_point m_pauseStarted{};
+    std::chrono::steady_clock::time_point m_lastProgressEmit{}; // worker thread only
     bool m_started = false;
     bool m_finished = false;
     bool m_pauseIntervalActive = false;

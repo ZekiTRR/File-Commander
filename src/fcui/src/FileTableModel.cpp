@@ -4,6 +4,7 @@
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
 #include "fccore/TimeUtils.h"
+#include "fcui/ActionIcons.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/EntryInfoService.h"
 #include "fcui/FileTags.h"
@@ -23,6 +24,8 @@
 #include <execution>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <vector>
 
 namespace fc {
 namespace {
@@ -42,8 +45,30 @@ constexpr std::uint32_t attributeEncrypted = 0x00004000;
 
 constexpr std::size_t parallelSortThreshold = 10000;
 
-QString formatSize(std::uint64_t bytes)
+// TC-style thousands grouping with non-breaking spaces (TCClone util.cpp).
+QString formatThousands(std::uint64_t value)
 {
+    QString digits = QString::number(value);
+    QString out;
+    int count = 0;
+    for (int i = digits.size() - 1; i >= 0; --i)
+    {
+        if (count > 0 && count % 3 == 0)
+        {
+            out.prepend(QChar(0x00A0));
+        }
+        out.prepend(digits.at(i));
+        ++count;
+    }
+    return out;
+}
+
+QString formatSize(std::uint64_t bytes, bool exact = false)
+{
+    if (exact)
+    {
+        return formatThousands(bytes);
+    }
     constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
     if (bytes < 1024)
     {
@@ -75,23 +100,13 @@ QString typeText(const Entry& entry, QStringView name)
 
 QString attributesText(std::uint32_t attributes)
 {
+    // TC Attr column: four positions readonly/hidden/system/archive,
+    // '-' when absent (TCClone panel.cpp AttrString).
     QString text;
-    const auto appendFlag = [&text](char16_t flag, std::uint32_t mask, std::uint32_t value) {
-        if ((value & mask) != 0)
-        {
-            text.append(QChar(flag));
-        }
-    };
-    appendFlag(u'D', attributeDirectory, attributes);
-    appendFlag(u'R', attributeReadOnly, attributes);
-    appendFlag(u'H', attributeHidden, attributes);
-    appendFlag(u'S', attributeSystem, attributes);
-    appendFlag(u'A', attributeArchive, attributes);
-    appendFlag(u'T', attributeTemporary, attributes);
-    appendFlag(u'P', attributeReparsePoint, attributes);
-    appendFlag(u'C', attributeCompressed, attributes);
-    appendFlag(u'O', attributeOffline, attributes);
-    appendFlag(u'E', attributeEncrypted, attributes);
+    text.append((attributes & attributeReadOnly) != 0 ? u'r' : u'-');
+    text.append((attributes & attributeHidden) != 0 ? u'h' : u'-');
+    text.append((attributes & attributeSystem) != 0 ? u's' : u'-');
+    text.append((attributes & attributeArchive) != 0 ? u'a' : u'-');
     return text;
 }
 
@@ -104,6 +119,15 @@ const QIcon& folderIcon()
 const QIcon& fileIcon()
 {
     static const QIcon icon = QApplication::style()->standardIcon(QStyle::SP_FileIcon);
+    return icon;
+}
+
+// Total Commander's parent-directory glyph (WCMICONS idx015) for the
+// synthetic ".." row; the delegate paints it (this role is for hosts
+// that do use the model icon, and for tests).
+const QIcon& upRowIcon()
+{
+    static const QIcon icon = actionIcons::resolvedActionIcon(QStringLiteral("up"));
     return icon;
 }
 
@@ -454,6 +478,67 @@ void FileTableModel::setHighlightNewItems(bool enabled, int maxAgeHours)
     }
 }
 
+void FileTableModel::setAppearedPaths(const QSet<QString>& paths)
+{
+    QSet<QString> normalized;
+    normalized.reserve(paths.size());
+    for (const QString& path : paths)
+    {
+        normalized.insert(QDir::cleanPath(path).toLower());
+    }
+    if (normalized == m_appearedPaths)
+    {
+        return;
+    }
+    m_appearedPaths = std::move(normalized);
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
+    }
+}
+
+bool FileTableModel::hasNewDescendant(const QString& dirPathLower) const
+{
+    const QString prefix = dirPathLower + u'/';
+    for (const QString& path : m_appearedPaths)
+    {
+        if (path.startsWith(prefix))
+        {
+            return true;
+        }
+    }
+    if (m_highlightNewItems && m_snapshot != nullptr)
+    {
+        for (const Entry& entry : m_snapshot->entries())
+        {
+            if (entry.times.creation > 0 && entry.times.creation >= m_newItemThresholdTicks)
+            {
+                const QString childPath =
+                    QDir::cleanPath(joinPath(m_directory, m_snapshot->name(entry).toString())).toLower();
+                if (childPath.startsWith(prefix))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void FileTableModel::setExactFileSizes(bool exact)
+{
+    if (exact == m_exactFileSizes)
+    {
+        return;
+    }
+    m_exactFileSizes = exact;
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, SizeColumn),
+                         index(static_cast<int>(m_displayRows.size()) - 1, SizeColumn));
+    }
+}
+
 void FileTableModel::setFilter(const QString& filter)
 {
     if (m_filter == filter)
@@ -565,29 +650,256 @@ std::string_view FileTableModel::nameKey(std::uint32_t entryIndex) const noexcep
 
 void FileTableModel::sortOrder()
 {
-    if (m_order.size() < 2)
+    if (m_snapshot == nullptr || m_order.size() < 2)
     {
         return;
     }
 
-    const auto compare = [this](std::uint32_t lhs, std::uint32_t rhs) {
+    const std::size_t entryCount = m_snapshot->size();
+    const bool grouped = m_groupMode != GroupMode::None;
+    const auto needsColumn = [this](int column) {
+        for (const SortKey& key : m_sortKeys)
+        {
+            if (key.column == column)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto pathOf = [this](const Entry& entry) {
+        return joinPath(m_directory, m_snapshot->name(entry).toString());
+    };
+
+    // Precompute everything the comparator would otherwise rebuild on every
+    // one of the O(n log n) comparisons: group identities, joined paths and
+    // text sort keys. Only columns that are actually sorted are built.
+    std::vector<std::uint32_t> groupIndex(entryCount, 0);
+    std::vector<int> groupBucket(entryCount, 0);
+    QList<std::string> groupTitleKeys;
+    if (grouped)
+    {
+        if (m_groupMode == GroupMode::Size)
+        {
+            for (const std::uint32_t entryIndex : m_order)
+            {
+                groupBucket[entryIndex] = groupBucketFor(entryIndex);
+            }
+        }
+        else
+        {
+            QHash<QString, std::uint32_t> titleIndex;
+            for (const std::uint32_t entryIndex : m_order)
+            {
+                const QString title = groupTitleFor(entryIndex);
+                auto it = titleIndex.constFind(title);
+                std::uint32_t index = 0;
+                if (it == titleIndex.cend())
+                {
+                    index = static_cast<std::uint32_t>(groupTitleKeys.size());
+                    std::string key;
+                    appendNaturalKey(title, key);
+                    groupTitleKeys.append(std::move(key));
+                    titleIndex.insert(title, index);
+                }
+                else
+                {
+                    index = *it;
+                }
+                groupIndex[entryIndex] = index;
+            }
+        }
+    }
+
+    std::vector<std::uint64_t> sizeKeys;
+    if (needsColumn(SizeColumn))
+    {
+        sizeKeys.assign(entryCount, 0);
+        for (const std::uint32_t entryIndex : m_order)
+        {
+            const Entry& entry = m_snapshot->entries()[entryIndex];
+            sizeKeys[entryIndex] = !entry.isDirectory()
+                                       ? entry.size
+                                       : (m_directorySizes != nullptr
+                                              ? m_directorySizes->cachedSize(pathOf(entry)).value_or(0)
+                                              : 0);
+        }
+    }
+    std::vector<std::uint64_t> countKeys;
+    if (needsColumn(CountColumn))
+    {
+        countKeys.assign(entryCount, 0);
+        for (const std::uint32_t entryIndex : m_order)
+        {
+            const Entry& entry = m_snapshot->entries()[entryIndex];
+            if (entry.isDirectory() && m_entryInfos != nullptr)
+            {
+                const auto info = m_entryInfos->cachedInfo(pathOf(entry));
+                countKeys[entryIndex] = info && info->hasChildCount ? info->childCount : 0;
+            }
+        }
+    }
+
+    const auto buildNaturalKeys = [&](int column) {
+        std::vector<std::string> keys(entryCount);
+        for (const std::uint32_t entryIndex : m_order)
+        {
+            const Entry& entry = m_snapshot->entries()[entryIndex];
+            const QStringView name = m_snapshot->name(entry);
+            QString text;
+            if (column == TypeColumn)
+            {
+                text = extensionOf(name).toString();
+            }
+            else if (m_entryInfos != nullptr)
+            {
+                const auto info = m_entryInfos->cachedInfo(pathOf(entry));
+                if (info)
+                {
+                    switch (column)
+                    {
+                    case OwnerColumn:
+                        text = info->owner;
+                        break;
+                    case VersionColumn:
+                        text = info->version;
+                        break;
+                    default:
+                        text = info->manufacturer;
+                        break;
+                    }
+                }
+            }
+            appendNaturalKey(text, keys[entryIndex]);
+        }
+        return keys;
+    };
+    const auto buildRawKeys = [&](int column) {
+        std::vector<std::string> keys(entryCount);
+        for (const std::uint32_t entryIndex : m_order)
+        {
+            const Entry& entry = m_snapshot->entries()[entryIndex];
+            const QString path = pathOf(entry);
+            QString text;
+            if (column == HashColumn && m_entryInfos != nullptr)
+            {
+                text = m_entryInfos->cachedHash(path).value_or(QString{});
+            }
+            else if (column == GitColumn && m_gitStatuses != nullptr)
+            {
+                text = m_gitStatuses->cachedStatus(m_directory, path).value_or(QString{});
+            }
+            // Big-endian UTF-16: byte order == QString::compare code-unit order.
+            for (const QChar unit : text)
+            {
+                keys[entryIndex].push_back(static_cast<char>(unit.unicode() >> 8));
+                keys[entryIndex].push_back(static_cast<char>(unit.unicode() & 0xFF));
+            }
+        }
+        return keys;
+    };
+
+    std::vector<std::string> typeKeys;
+    std::vector<std::string> ownerKeys;
+    std::vector<std::string> versionKeys;
+    std::vector<std::string> manufacturerKeys;
+    std::vector<std::string> hashKeys;
+    std::vector<std::string> gitKeys;
+    if (needsColumn(TypeColumn))
+    {
+        typeKeys = buildNaturalKeys(TypeColumn);
+    }
+    if (needsColumn(OwnerColumn))
+    {
+        ownerKeys = buildNaturalKeys(OwnerColumn);
+    }
+    if (needsColumn(VersionColumn))
+    {
+        versionKeys = buildNaturalKeys(VersionColumn);
+    }
+    if (needsColumn(ManufacturerColumn))
+    {
+        manufacturerKeys = buildNaturalKeys(ManufacturerColumn);
+    }
+    if (needsColumn(HashColumn))
+    {
+        hashKeys = buildRawKeys(HashColumn);
+    }
+    if (needsColumn(GitColumn))
+    {
+        gitKeys = buildRawKeys(GitColumn);
+    }
+
+    const auto compare = [this, grouped, &groupIndex, &groupBucket, &groupTitleKeys, &sizeKeys, &countKeys,
+                          &typeKeys, &ownerKeys, &versionKeys, &manufacturerKeys, &hashKeys,
+                          &gitKeys](std::uint32_t lhs, std::uint32_t rhs) {
         const Entry& lhsEntry = m_snapshot->entries()[lhs];
         const Entry& rhsEntry = m_snapshot->entries()[rhs];
         if (lhsEntry.isDirectory() != rhsEntry.isDirectory())
         {
             return lhsEntry.isDirectory(); // directories stay on top in both orders
         }
-        if (m_groupMode != GroupMode::None)
+        if (grouped)
         {
-            const int grouped = compareGroupKeys(lhs, rhs);
-            if (grouped != 0)
+            int result = 0;
+            if (m_groupMode == GroupMode::Size)
             {
-                return grouped < 0;
+                result = groupBucket[lhs] < groupBucket[rhs] ? -1 : (groupBucket[lhs] > groupBucket[rhs] ? 1 : 0);
+            }
+            else
+            {
+                result = compareNaturalKeys(groupTitleKeys.at(groupIndex[lhs]), groupTitleKeys.at(groupIndex[rhs]));
+            }
+            if (result != 0)
+            {
+                return result < 0;
             }
         }
         for (const SortKey& key : m_sortKeys)
         {
-            const int result = compareEntries(lhs, rhs, key.column);
+            int result = 0;
+            switch (key.column)
+            {
+            case NameColumn:
+                result = compareNaturalKeys(nameKey(lhs), nameKey(rhs));
+                break;
+            case TypeColumn:
+                result = compareNaturalKeys(typeKeys[lhs], typeKeys[rhs]);
+                break;
+            case SizeColumn:
+                result = sizeKeys[lhs] < sizeKeys[rhs] ? -1 : (sizeKeys[lhs] > sizeKeys[rhs] ? 1 : 0);
+                break;
+            case ModifiedColumn:
+                result = lhsEntry.times.modified < rhsEntry.times.modified
+                             ? -1
+                             : (lhsEntry.times.modified > rhsEntry.times.modified ? 1 : 0);
+                break;
+            case AttributesColumn:
+                result = lhsEntry.attributes < rhsEntry.attributes
+                             ? -1
+                             : (lhsEntry.attributes > rhsEntry.attributes ? 1 : 0);
+                break;
+            case OwnerColumn:
+                result = compareNaturalKeys(ownerKeys[lhs], ownerKeys[rhs]);
+                break;
+            case VersionColumn:
+                result = compareNaturalKeys(versionKeys[lhs], versionKeys[rhs]);
+                break;
+            case ManufacturerColumn:
+                result = compareNaturalKeys(manufacturerKeys[lhs], manufacturerKeys[rhs]);
+                break;
+            case HashColumn:
+                result = hashKeys[lhs].compare(hashKeys[rhs]);
+                break;
+            case CountColumn:
+                result = countKeys[lhs] < countKeys[rhs] ? -1 : (countKeys[lhs] > countKeys[rhs] ? 1 : 0);
+                break;
+            case GitColumn:
+                result = gitKeys[lhs].compare(gitKeys[rhs]);
+                break;
+            default:
+                break;
+            }
             if (result != 0)
             {
                 return key.order == Qt::AscendingOrder ? result < 0 : result > 0;
@@ -598,8 +910,8 @@ void FileTableModel::sortOrder()
         return ascending ? byName < 0 : byName > 0;
     };
 
-    // Parallel sort for big directories; the comparator only reads immutable
-    // snapshot data, so concurrent execution is safe.
+    // Parallel sort for big directories; the comparator only reads the
+    // precomputed immutable vectors, so concurrent execution is safe.
     if (m_order.size() >= parallelSortThreshold)
     {
         std::sort(std::execution::par_unseq, m_order.begin(), m_order.end(), compare);
@@ -890,6 +1202,8 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
                          : QBrush(QApplication::palette().color(QPalette::Active, QPalette::Midlight));
         case Qt::TextAlignmentRole:
             return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+        case Qt::DecorationRole:
+            return (upRow && index.column() == NameColumn) ? QVariant(upRowIcon()) : QVariant{};
         default:
             return {};
         }
@@ -918,7 +1232,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         {
             if (!entry.isDirectory())
             {
-                return formatSize(entry.size);
+                return formatSize(entry.size, m_exactFileSizes);
             }
             // Folders show their computed total size here too, not a separate
             // column. While the size is still being computed (or no size
@@ -931,7 +1245,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             const QString path = joinPath(m_directory, name.toString());
             if (const auto size = m_directorySizes->cachedSize(path))
             {
-                return formatSize(*size);
+                return formatSize(*size, m_exactFileSizes);
             }
             if (m_unavailableSizePaths.contains(rowIndexKey(path)))
             {
@@ -945,7 +1259,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         case TypeColumn:
             return typeText(entry, name);
         case ModifiedColumn:
-            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+            return fileTimeToDateTime(entry.times.modified).toString(QStringLiteral("dd.MM.yyyy HH:mm"));
         case AttributesColumn:
             return attributesText(entry.attributes);
         case OwnerColumn:
@@ -1011,12 +1325,17 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
     case Qt::ForegroundRole:
     {
         const QString nameText = name.toString();
-        if (m_cutPaths.contains(QDir::cleanPath(joinPath(m_directory, nameText)).toLower()))
+        const QString selfPath = QDir::cleanPath(joinPath(m_directory, nameText)).toLower();
+        if (!m_cutPaths.isEmpty() && m_cutPaths.contains(selfPath))
         {
             return QBrush(QColor(128, 128, 128));
         }
-        if (m_highlightNewItems && entry.times.creation > 0
-            && entry.times.creation >= m_newItemThresholdTicks)
+        // New = created within the highlight window, or appeared this
+        // session; a folder is new-red too when a new item lives in it.
+        const bool creationNew = m_highlightNewItems && entry.times.creation > 0
+            && entry.times.creation >= m_newItemThresholdTicks;
+        if (creationNew || m_appearedPaths.contains(selfPath)
+            || (entry.isDirectory() && hasNewDescendant(selfPath)))
         {
             return QBrush(QColor(255, 0, 0));
         }
@@ -1081,9 +1400,9 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     case TypeColumn:
         return tr("Type");
     case ModifiedColumn:
-        return tr("Modified");
+        return tr("Date");
     case AttributesColumn:
-        return tr("Attributes");
+        return tr("Attr");
     case OwnerColumn:
         return tr("Owner");
     case VersionColumn:
@@ -1285,25 +1604,46 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
 
     emit layoutAboutToBeChanged();
     const QModelIndexList persistent = persistentIndexList();
-    const std::vector<std::uint32_t> oldOrder = m_order;
+    // Persistent rows are display rows (they include the ".." row and group
+    // headers), not entry indices, so map through the old display layout.
+    const QList<DisplayRow> oldDisplayRows = m_displayRows;
 
     sortOrder();
     buildDisplayRows();
 
-    // All entries stay visible when only the order changes, so every
-    // persistent index maps to a valid new row.
     std::vector<std::uint32_t> newPosition(m_snapshot->size());
     for (std::uint32_t row = 0; row < static_cast<std::uint32_t>(m_order.size()); ++row)
     {
         newPosition[m_order[row]] = row;
+    }
+    std::vector<int> newDisplayRow(m_snapshot->size(), -1);
+    for (int row = 0; row < static_cast<int>(m_displayRows.size()); ++row)
+    {
+        const DisplayRow& displayRow = m_displayRows.at(static_cast<std::size_t>(row));
+        if (!displayRow.isGroup && !displayRow.isUp)
+        {
+            newDisplayRow[displayRow.entryIndex] = row;
+        }
     }
 
     QModelIndexList updated;
     updated.reserve(persistent.size());
     for (const QModelIndex& index : persistent)
     {
-        const std::uint32_t file = oldOrder[static_cast<std::size_t>(index.row())];
-        updated.push_back(this->index(static_cast<int>(newPosition[file]), index.column()));
+        const int oldRow = index.row();
+        if (oldRow < 0 || oldRow >= static_cast<int>(oldDisplayRows.size()))
+        {
+            updated.push_back(index);
+            continue;
+        }
+        const DisplayRow& displayRow = oldDisplayRows.at(static_cast<std::size_t>(oldRow));
+        if (displayRow.isGroup || displayRow.isUp)
+        {
+            updated.push_back(index); // the ".." row stays first
+            continue;
+        }
+        const int row = newDisplayRow[displayRow.entryIndex];
+        updated.push_back(row >= 0 ? this->index(row, index.column()) : index);
     }
     changePersistentIndexList(persistent, updated);
 

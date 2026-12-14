@@ -205,8 +205,10 @@ UsnQueryResult readUsnSince(const QString& volumeRootPath, std::uint64_t fromUsn
         }
 
         std::uint64_t lastEnd = cursor;
-        DWORD offset = 0;
-        bool malformed = false;
+        // FSCTL_READ_USN_JOURNAL prefixes the returned buffer with the next
+        // USN (8 bytes); the records start after it.
+        DWORD offset = sizeof(USN);
+        bool malformed = chunkBytes < sizeof(USN);
         while (offset < chunkBytes)
         {
             if (chunkBytes - offset < sizeof(USN_RECORD_V2))
@@ -249,7 +251,16 @@ UsnQueryResult readUsnSince(const QString& volumeRootPath, std::uint64_t fromUsn
             lastEnd = static_cast<std::uint64_t>(record->Usn) + recordLength;
             offset += recordLength;
         }
-        if (malformed || lastEnd <= cursor)
+        if (malformed)
+        {
+            result.records.clear();
+            return result;
+        }
+        if (offset == sizeof(USN))
+        {
+            break; // only the USN header came back: the journal is drained
+        }
+        if (lastEnd <= cursor)
         {
             result.records.clear();
             return result;

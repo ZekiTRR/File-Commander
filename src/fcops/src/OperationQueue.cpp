@@ -14,6 +14,7 @@
 #include <QTimeZone>
 
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -391,6 +392,16 @@ QJsonObject journalToJson(const Operation* operation)
         attributeRecords.append(object);
     }
     journal.insert(QStringLiteral("attributeRecords"), attributeRecords);
+
+    QJsonArray backupRecords;
+    for (const UndoBackupRecord& record : operation->undoBackupRecords())
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("originalPath"), record.originalPath);
+        object.insert(QStringLiteral("backupPath"), record.backupPath);
+        backupRecords.append(object);
+    }
+    journal.insert(QStringLiteral("backupRecords"), backupRecords);
     return journal;
 }
 
@@ -463,6 +474,54 @@ QList<UndoAttributeRecord> attributeRecordsFromJson(const QJsonValue& value)
         record.attributes = static_cast<std::uint32_t>(object.value(QStringLiteral("attributes")).toVariant().toUInt());
         record.times = timesFromJson(object.value(QStringLiteral("times")));
         result.append(record);
+    }
+    return result;
+}
+
+QList<UndoBackupRecord> backupRecordsFromJson(const QJsonValue& value){
+    QList<UndoBackupRecord> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (!item.isObject())
+        {
+            continue;
+        }
+        const QJsonObject object = item.toObject();
+        UndoBackupRecord record;
+        record.originalPath = object.value(QStringLiteral("originalPath")).toString();
+        record.backupPath = object.value(QStringLiteral("backupPath")).toString();
+        if (!record.originalPath.isEmpty() && !record.backupPath.isEmpty())
+        {
+            result.append(record);
+        }
+    }
+    return result;
+}
+
+QHash<QString, QString> resolvedTargetsFromJson(const QJsonValue& value)
+{
+    QHash<QString, QString> result;
+    if (!value.isArray())
+    {
+        return result;
+    }
+    for (const QJsonValue& item : value.toArray())
+    {
+        if (!item.isObject())
+        {
+            continue;
+        }
+        const QJsonObject object = item.toObject();
+        const QString key = object.value(QStringLiteral("key")).toString();
+        const QString target = object.value(QStringLiteral("target")).toString();
+        if (!key.isEmpty() && !target.isEmpty())
+        {
+            result.insert(key, target);
+        }
     }
     return result;
 }
@@ -565,7 +624,9 @@ void appendHistoryRecord(const Operation* operation, const QString& path)
     }
     record.insert(QStringLiteral("sources"), jsonStringArray(sources));
     record.insert(QStringLiteral("targetDirectory"), request.targetDirectory);
-    record.insert(QStringLiteral("request"), requestToJson(request));
+    QJsonObject requestJson = requestToJson(request);
+    requestJson.insert(QStringLiteral("priority"), operation->priority()); // atomic, not the racy request copy
+    record.insert(QStringLiteral("request"), requestJson);
 
     const std::lock_guard lock(historyMutex());
     if (historyLineCount() < 0 || historyTrackedPath() != path)
@@ -634,22 +695,6 @@ Operation* OperationQueue::enqueueInternal(OperationRequest request,
             [this, operation] { appendHistoryRecord(operation, effectiveHistoryFilePath()); },
             Qt::DirectConnection);
     connect(operation, &Operation::progressChanged, this, [this, operation] { emit operationUpdated(operation); });
-    // Persist the element-level journal promptly (but throttled to 1/s):
-    // status/finish transitions alone would only snapshot mid-tree progress
-    // if something else happened to trigger a save, so a crash would lose
-    // every element finished since the last transition. Queued because the
-    // signal comes from a worker thread and the snapshot needs this
-    // object's thread for a stable m_operations list.
-    connect(operation, &Operation::elementCompleted, this,
-            [this] {
-                const qint64 now = QDateTime::currentMSecsSinceEpoch();
-                qint64 last = m_lastElementSnapshotMs.load(std::memory_order_relaxed);
-                if (now - last >= 1000 && m_lastElementSnapshotMs.compare_exchange_strong(last, now))
-                {
-                    saveQueueSnapshot();
-                }
-            },
-            Qt::QueuedConnection);
     // Queued: statusChanged is emitted from worker threads, but the snapshot
     // must be written from the queue's own thread so m_operations is stable.
     connect(operation, &Operation::statusChanged, this,
@@ -684,6 +729,23 @@ Operation* OperationQueue::enqueueInternal(OperationRequest request,
 const QList<Operation*>& OperationQueue::operations() const noexcept
 {
     return m_operations;
+}
+
+Operation* OperationQueue::adoptUndoRecord(OperationRequest request, const QStringList& createdTargets,
+                                           const QStringList& createdDirectories,
+                                           const QList<UndoBackupRecord>& backups)
+{
+    if (!request.isUndo && !m_redoStack.isEmpty())
+    {
+        m_redoStack.clear();
+        emit redoStackChanged();
+    }
+    return enqueueInternal(std::move(request),
+                           [&createdTargets, &createdDirectories, &backups](Operation* operation) {
+                               operation->restoreUndoJournal(createdTargets, {}, createdDirectories, {}, {},
+                                                             backups);
+                               operation->markAdoptedAsFinished();
+                           });
 }
 
 Operation* OperationQueue::lastUndoable() const
@@ -731,7 +793,7 @@ void OperationQueue::clearFinished()
 {
     for (qsizetype index = m_operations.size() - 1; index >= 0; --index)
     {
-        if (isFinishedStatus(m_operations.at(index)->status()))
+        if (isFinishedStatus(m_operations.at(index)->status()) && m_operations.at(index)->hasRunReturned())
         {
             m_dispatched.remove(m_operations.at(index));
             m_operations.at(index)->deleteLater();
@@ -848,6 +910,10 @@ QString OperationQueue::effectiveSnapshotPath() const
 
 void OperationQueue::saveQueueSnapshot() const
 {
+    if (m_suppressSnapshotSaves)
+    {
+        return; // restoring: one save is issued after the whole replay
+    }
     if (m_savingSnapshot.exchange(true, std::memory_order_acq_rel))
     {
         return; // a snapshot write is already in progress on another stack
@@ -870,12 +936,26 @@ void OperationQueue::saveQueueSnapshot() const
             continue;
         }
         QJsonObject entry;
-        entry.insert(QStringLiteral("request"), requestToJson(operation->request()));
+        QJsonObject requestJson = requestToJson(operation->request());
+        requestJson.insert(QStringLiteral("priority"), operation->priority());
+        entry.insert(QStringLiteral("request"), requestJson);
         entry.insert(QStringLiteral("status"), operationStatusName(status));
         entry.insert(QStringLiteral("completedSources"), jsonStringArray(operation->completedSources()));
         // Element-level journal (new key; old snapshots lack it and restore
         // with an empty list. Readers that predates this key ignore it.)
         entry.insert(QStringLiteral("completedElements"), jsonStringArray(operation->completedElements()));
+        QJsonArray resolvedTargets;
+        {
+            const QHash<QString, QString> targets = operation->resolvedTargets();
+            for (auto it = targets.cbegin(); it != targets.cend(); ++it)
+            {
+                QJsonObject object;
+                object.insert(QStringLiteral("key"), it.key());
+                object.insert(QStringLiteral("target"), it.value());
+                resolvedTargets.append(object);
+            }
+        }
+        entry.insert(QStringLiteral("resolvedTargets"), resolvedTargets);
         entry.insert(QStringLiteral("journal"), journalToJson(operation));
         entry.insert(QStringLiteral("errors"), errorsToJson(operation->structuredErrors()));
         array.append(entry);
@@ -923,6 +1003,7 @@ int OperationQueue::restoreQueueSnapshot()
     }
 
     int restored = 0;
+    m_suppressSnapshotSaves = true;
     for (const QJsonValue& value : document.array())
     {
         if (!value.isObject())
@@ -935,31 +1016,43 @@ int OperationQueue::restoreQueueSnapshot()
         {
             continue;
         }
+        if (request.isUndo)
+        {
+            // An inverse operation restored without its journal cannot be
+            // replayed safely (it might undo the wrong thing); drop it.
+            continue;
+        }
 
         const QStringList completedSources = stringListFromJson(entry.value(QStringLiteral("completedSources")));
         const QStringList completedElements = stringListFromJson(entry.value(QStringLiteral("completedElements")));
+        const auto resolvedTargets = resolvedTargetsFromJson(entry.value(QStringLiteral("resolvedTargets")));
         const QJsonObject journal = entry.value(QStringLiteral("journal")).toObject();
         const QStringList createdTargets = stringListFromJson(journal.value(QStringLiteral("createdTargets")));
         const auto movedPairs = movedPairsFromJson(journal.value(QStringLiteral("movedPairs")));
         const QStringList createdDirectories = stringListFromJson(journal.value(QStringLiteral("createdDirectories")));
         const auto recycleRecords = recycleRecordsFromJson(journal.value(QStringLiteral("recycleRecords")));
         const auto attributeRecords = attributeRecordsFromJson(journal.value(QStringLiteral("attributeRecords")));
+        const auto backupRecords = backupRecordsFromJson(journal.value(QStringLiteral("backupRecords")));
         const auto errors = errorsFromJson(entry.value(QStringLiteral("errors")));
 
         // Restored operations are loaded paused: their completed sources and
         // undo journal are applied before the worker is allowed to start.
         enqueueInternal(request,
-                        [&completedSources, &completedElements, &createdTargets, &movedPairs, &createdDirectories,
-                         &recycleRecords, &attributeRecords, &errors](Operation* operation) {
+                        [&completedSources, &completedElements, &resolvedTargets, &createdTargets, &movedPairs,
+                         &createdDirectories, &recycleRecords, &attributeRecords, &backupRecords,
+                         &errors](Operation* operation) {
                             operation->setCompletedSources(completedSources);
                             operation->setCompletedElements(completedElements);
+                            operation->setResolvedTargets(resolvedTargets);
                             operation->restoreUndoJournal(createdTargets, movedPairs, createdDirectories,
-                                                          recycleRecords, attributeRecords);
+                                                          recycleRecords, attributeRecords, backupRecords);
                             operation->restoreErrors(errors);
                         },
                         true);
         ++restored;
     }
+    m_suppressSnapshotSaves = false;
+    saveQueueSnapshot(); // one write for the whole replay
     return restored;
 }
 
@@ -981,7 +1074,7 @@ void OperationQueue::pruneFinished()
     bool removed = false;
     for (qsizetype index = 0; index < m_operations.size() && finished > maxFinishedOperations;)
     {
-        if (isFinishedStatus(m_operations.at(index)->status()))
+        if (isFinishedStatus(m_operations.at(index)->status()) && m_operations.at(index)->hasRunReturned())
         {
             m_dispatched.remove(m_operations.at(index));
             m_operations.at(index)->deleteLater();
@@ -1042,8 +1135,8 @@ void OperationQueue::startQueued()
         }
     }
     std::stable_sort(candidates.begin(), candidates.end(), [](const Operation* left, const Operation* right) {
-        const int leftPriority = left->request().priority;
-        const int rightPriority = right->request().priority;
+        const int leftPriority = left->priority();
+        const int rightPriority = right->priority();
         if (leftPriority != rightPriority)
         {
             return leftPriority > rightPriority;
@@ -1059,7 +1152,23 @@ void OperationQueue::startQueued()
         }
         m_dispatched.insert(operation);
         ++occupied;
-        m_pool.start([operation] { operation->run(); });
+        m_pool.start([operation] {
+            try
+            {
+                operation->run();
+            }
+            catch (const std::exception& error)
+            {
+                operation->failAfterException(QString::fromUtf8(error.what()));
+            }
+            catch (...)
+            {
+                operation->failAfterException(QStringLiteral("unknown exception"));
+            }
+            // The final status is set before finished() is emitted; only
+            // now is deleting the operation safe.
+            operation->markRunReturned();
+        });
     }
 }
 

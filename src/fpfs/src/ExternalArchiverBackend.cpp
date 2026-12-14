@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QProcess>
 
+#include <expected>
 #include <utility>
 #include <vector>
 
@@ -19,12 +20,28 @@ namespace {
 // Substitutes the command-template placeholders. Every substituted path is
 // wrapped in double quotes so paths containing spaces survive
 // QProcess::splitCommand as a single argument; templates must therefore not
-// add their own quotes around a placeholder. Paths containing a literal '"'
-// are not escaped (accepted limitation).
-QString substitutePlaceholders(const QString& commandTemplate, const QString& archivePath,
-                               const QString& innerPath = {}, const QString& destinationDirectory = {},
-                               const QString& sourcePath = {}, const QString& password = {})
+// add their own quotes around a placeholder. Values that cannot be
+// represented inside one quoted argument (a literal quote, CR/LF, NUL) are
+// rejected instead of being spliced into the command line: an archive entry
+// named  x" -o"C:\Startup" "y  would otherwise become extra archiver
+// arguments.
+std::expected<QString, QString> substitutePlaceholders(const QString& commandTemplate, const QString& archivePath,
+                                                       const QString& innerPath = {},
+                                                       const QString& destinationDirectory = {},
+                                                       const QString& sourcePath = {}, const QString& password = {})
 {
+    const auto isSafe = [](const QString& value) {
+        return !value.contains(QChar(u'"')) && !value.contains(QChar(u'\r')) && !value.contains(QChar(u'\n'))
+            && !value.contains(QChar(u'\0'));
+    };
+    for (const QString& value : {archivePath, innerPath, destinationDirectory, sourcePath, password})
+    {
+        if (!isSafe(value))
+        {
+            return std::unexpected(
+                QStringLiteral("External archiver argument contains a quote or control character: %1").arg(value));
+        }
+    }
     QString result = commandTemplate;
     result.replace(QStringLiteral("%A"), u'"' + archivePath + u'"');
     result.replace(QStringLiteral("%F"), u'"' + innerPath + u'"');
@@ -52,9 +69,13 @@ ProcessOutcome runCommandTemplate(const QString& commandTemplate, const QString&
                                   const QString& innerPath = {}, const QString& sourcePath = {},
                                   const QString& password = {})
 {
-    const QString commandLine =
+    const std::expected<QString, QString> commandLine =
         substitutePlaceholders(commandTemplate, archivePath, innerPath, {}, sourcePath, password);
-    const QStringList parts = QProcess::splitCommand(commandLine);
+    if (!commandLine)
+    {
+        return {false, {}, commandLine.error()};
+    }
+    const QStringList parts = QProcess::splitCommand(*commandLine);
     if (parts.isEmpty())
     {
         return {false, {}, QStringLiteral("empty external archiver command")};

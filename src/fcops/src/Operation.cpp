@@ -93,6 +93,41 @@ bool sameAbsolutePath(const QString& left, const QString& right)
     return leftPath.compare(rightPath, Qt::CaseInsensitive) == 0;
 }
 
+// A listing entry name may come from a remote server or an archive and is
+// untrusted. Reduce it to one harmless Windows path component; an empty
+// result means "refuse" (the caller reports an error). Without this a name
+// like "..\..\Startup\evil.exe" would escape the destination directory when
+// joined and opened through Win32.
+QString safeLeafComponent(const QString& rawName){
+    if (rawName.contains(u'/') || rawName.contains(u'\\'))
+    {
+        return {};
+    }
+    QString name = rawName;
+    // Win32 strips trailing dots and spaces, so ".. " would become "..".
+    while (!name.isEmpty() && (name.endsWith(u'.') || name.endsWith(u' ')))
+    {
+        name.chop(1);
+    }
+    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") || name.contains(u':'))
+    {
+        return {}; // empty, relative, or an NTFS alternate data stream / drive
+    }
+    const QString stem = name.section(u'.', 0, 0).toUpper();
+    static const QSet<QString> reservedNames = {
+        QStringLiteral("CON"),  QStringLiteral("PRN"),   QStringLiteral("AUX"),  QStringLiteral("NUL"),
+        QStringLiteral("CONIN$"), QStringLiteral("CONOUT$"), QStringLiteral("COM1"), QStringLiteral("COM2"),
+        QStringLiteral("COM3"), QStringLiteral("COM4"),  QStringLiteral("COM5"), QStringLiteral("COM6"),
+        QStringLiteral("COM7"), QStringLiteral("COM8"),  QStringLiteral("COM9"), QStringLiteral("LPT1"),
+        QStringLiteral("LPT2"), QStringLiteral("LPT3"),  QStringLiteral("LPT4"), QStringLiteral("LPT5"),
+        QStringLiteral("LPT6"), QStringLiteral("LPT7"),  QStringLiteral("LPT8"), QStringLiteral("LPT9")};
+    if (reservedNames.contains(stem))
+    {
+        return {};
+    }
+    return name;
+}
+
 std::uint64_t treeSize(const QString& path)
 {
     const QFileInfo info(path);
@@ -125,7 +160,7 @@ QString statusToTarget(const OperationRequest& request)
 }
 
 // Chunk size for the streamed VFS/archive transfers in runVfsCopyOrMove.
-constexpr std::uint64_t vfsChunkBytes = 256ull * 1024ull;
+constexpr std::uint64_t vfsChunkBytes = 1024ull * 1024ull;
 
 // Bound for the one direction that must stay whole-file: uploading to a
 // VFS provider goes through writeFile(QByteArray), which has no streaming
@@ -147,6 +182,13 @@ struct SpoolGuard
         }
     }
 };
+
+// Sibling name for the previous contents of a path that an operation is
+// about to replace; recorded in the undo journal so Ctrl+Z can put it back.
+QString undoBackupPathFor(const QString& path)
+{
+    return path + QStringLiteral(".fcundo-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
 
 // Creates the path for a transfer spool file under
 // <Settings::dataDirectory()>/temp (the executable directory - service
@@ -190,6 +232,54 @@ std::uint64_t partsTotalSize(const QString& firstPart)
         total += static_cast<std::uint64_t>(info.size());
     }
     return total;
+}
+
+// Maps an operation conflict policy to the extractor's conflict policy.
+// Ask has no UI in the extraction path, so it renames like the copy engine's
+// "ask" fallback; Newer/Older compare the archive entry and destination
+// timestamps (an unknown timestamp keeps the historical overwrite).
+ExtractConflictPolicy extractPolicyFor(ConflictPolicy policy, const ExtractConflict& conflict)
+{
+    switch (policy)
+    {
+    case ConflictPolicy::Overwrite:
+        return ExtractConflictPolicy::Overwrite;
+    case ConflictPolicy::Skip:
+        return ExtractConflictPolicy::Skip;
+    case ConflictPolicy::AutoRename:
+    case ConflictPolicy::Ask:
+        return ExtractConflictPolicy::AutoRename;
+    case ConflictPolicy::Newer:
+    case ConflictPolicy::Older:
+        if (conflict.entryModifiedTicks <= 0 || conflict.destinationModifiedTicks <= 0)
+        {
+            return ExtractConflictPolicy::Overwrite;
+        }
+        if (policy == ConflictPolicy::Newer)
+        {
+            return conflict.entryModifiedTicks > conflict.destinationModifiedTicks ? ExtractConflictPolicy::Overwrite
+                                                                                    : ExtractConflictPolicy::Skip;
+        }
+        return conflict.entryModifiedTicks < conflict.destinationModifiedTicks ? ExtractConflictPolicy::Overwrite
+                                                                                : ExtractConflictPolicy::Skip;
+    }
+    return ExtractConflictPolicy::Overwrite;
+}
+
+// Default extract policy before any conflict is known (resolveConflict is
+// consulted for every actual conflict and overrides it).
+ExtractConflictPolicy defaultExtractPolicy(ConflictPolicy policy)
+{
+    switch (policy)
+    {
+    case ConflictPolicy::Skip:
+        return ExtractConflictPolicy::Skip;
+    case ConflictPolicy::AutoRename:
+    case ConflictPolicy::Ask:
+        return ExtractConflictPolicy::AutoRename;
+    default:
+        return ExtractConflictPolicy::Overwrite;
+    }
 }
 
 } // namespace
@@ -236,6 +326,7 @@ Operation::Operation(OperationRequest request, QObject* parent)
     , m_request(std::move(request))
     , m_verifyAfterCopy(Settings::instance().value(QLatin1String(verifyAfterCopyKey), false).toBool())
 {
+    m_priority.store(m_request.priority, std::memory_order_relaxed);
     m_speedLimitBytesPerSecond = settingSpeedLimitBytesPerSecond();
     m_resumeCopies = Settings::instance().value(QLatin1String(resumeCopiesKey), true).toBool();
     m_copyAcl = Settings::instance().value(QLatin1String(copyAclKey), false).toBool();
@@ -352,6 +443,7 @@ void Operation::setCompletedSources(QStringList sources)
 {
     const std::lock_guard lock(m_completedMutex);
     m_completedSources = std::move(sources);
+    m_completedSourceSet = QSet<QString>(m_completedSources.cbegin(), m_completedSources.cend());
 }
 
 QStringList Operation::completedElements() const
@@ -364,6 +456,19 @@ void Operation::setCompletedElements(QStringList elements)
 {
     const std::lock_guard lock(m_completedMutex);
     m_completedElements = std::move(elements);
+    m_completedElementSet = QSet<QString>(m_completedElements.cbegin(), m_completedElements.cend());
+}
+
+QHash<QString, QString> Operation::resolvedTargets() const
+{
+    const std::lock_guard lock(m_resolvedTargetsMutex);
+    return m_resolvedTargets;
+}
+
+void Operation::setResolvedTargets(QHash<QString, QString> targets)
+{
+    const std::lock_guard lock(m_resolvedTargetsMutex);
+    m_resolvedTargets = std::move(targets);
 }
 
 std::uint64_t Operation::speedLimitBytesPerSecond() const noexcept
@@ -413,20 +518,28 @@ int Operation::retryDelayMs() const noexcept
     return m_retryDelayMs;
 }
 
+int Operation::priority() const noexcept
+{
+    return m_priority.load(std::memory_order_relaxed);
+}
+
 void Operation::setPriority(int priority)
 {
-    m_request.priority = priority;
+    // Keep the request untouched: the worker serializes it (history) while
+    // this may run on the UI thread.
+    m_priority.store(priority, std::memory_order_relaxed);
 }
 
 bool Operation::canUndo() const
 {
-    if (m_request.isUndo || m_undoConsumedValue.load(std::memory_order_relaxed))
+    if (m_request.isUndo || m_undoConsumedValue.load(std::memory_order_relaxed)
+        || m_undoUnsafe.load(std::memory_order_relaxed))
     {
         return false;
     }
     const std::lock_guard lock(m_journalMutex);
     return !m_undoCreatedTargets.isEmpty() || !m_undoMovedPairs.isEmpty() || !m_undoCreatedDirectories.isEmpty() ||
-           !m_undoRecycleRecords.isEmpty() || !m_undoAttributeRecords.isEmpty();
+           !m_undoRecycleRecords.isEmpty() || !m_undoAttributeRecords.isEmpty() || !m_undoBackupRecords.isEmpty();
 }
 
 QStringList Operation::undoCreatedTargets() const
@@ -459,6 +572,12 @@ QList<UndoAttributeRecord> Operation::undoAttributeRecords() const
     return m_undoAttributeRecords;
 }
 
+QList<UndoBackupRecord> Operation::undoBackupRecords() const
+{
+    const std::lock_guard lock(m_journalMutex);
+    return m_undoBackupRecords;
+}
+
 bool Operation::undoConsumed() const noexcept
 {
     return m_undoConsumedValue.load(std::memory_order_relaxed);
@@ -473,7 +592,8 @@ void Operation::restoreUndoJournal(const QStringList& createdTargets,
                                    const QList<QPair<QString, QString>>& movedPairs,
                                    const QStringList& createdDirectories,
                                    const QList<UndoRecycleRecord>& recycleRecords,
-                                   const QList<UndoAttributeRecord>& attributeRecords)
+                                   const QList<UndoAttributeRecord>& attributeRecords,
+                                   const QList<UndoBackupRecord>& backupRecords)
 {
     {
         const std::lock_guard lock(m_journalMutex);
@@ -482,6 +602,7 @@ void Operation::restoreUndoJournal(const QStringList& createdTargets,
         m_undoCreatedDirectories = createdDirectories;
         m_undoRecycleRecords = recycleRecords;
         m_undoAttributeRecords = attributeRecords;
+        m_undoBackupRecords = backupRecords;
     }
     emit progressChanged();
 }
@@ -532,13 +653,47 @@ void Operation::recordUndoAttributeRecord(const UndoAttributeRecord& record)
     m_undoAttributeRecords.append(record);
 }
 
+void Operation::recordUndoBackupRecord(const UndoBackupRecord& record)
+{
+    const std::lock_guard lock(m_journalMutex);
+    m_undoBackupRecords.append(record);
+}
+
+void Operation::removeUndoBackupRecord(const QString& originalPath)
+{
+    const std::lock_guard lock(m_journalMutex);
+    for (qsizetype index = m_undoBackupRecords.size() - 1; index >= 0; --index)
+    {
+        if (m_undoBackupRecords.at(index).originalPath == originalPath)
+        {
+            m_undoBackupRecords.removeAt(index);
+            return;
+        }
+    }
+}
+
 void Operation::recordCompletedSource(const QString& source)
 {
     {
         const std::lock_guard lock(m_completedMutex);
-        if (!m_completedSources.contains(source))
+        if (!m_completedSourceSet.contains(source))
         {
+            m_completedSourceSet.insert(source);
             m_completedSources.append(source);
+        }
+        // The source is skipped as a whole from now on; its per-element
+        // entries are dead weight in every later snapshot.
+        for (auto it = m_completedElements.begin(); it != m_completedElements.end();)
+        {
+            if (isPathInsideOrEqual(*it, source))
+            {
+                m_completedElementSet.remove(*it);
+                it = m_completedElements.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
         }
     }
     emit elementCompleted();
@@ -547,15 +702,16 @@ void Operation::recordCompletedSource(const QString& source)
 bool Operation::isCompletedSource(const QString& source) const
 {
     const std::lock_guard lock(m_completedMutex);
-    return m_completedSources.contains(source);
+    return m_completedSourceSet.contains(source);
 }
 
 void Operation::recordCompletedElement(const QString& source)
 {
     {
         const std::lock_guard lock(m_completedMutex);
-        if (!m_completedElements.contains(source))
+        if (!m_completedElementSet.contains(source))
         {
+            m_completedElementSet.insert(source);
             m_completedElements.append(source);
         }
     }
@@ -565,7 +721,7 @@ void Operation::recordCompletedElement(const QString& source)
 bool Operation::isCompletedElement(const QString& source) const
 {
     const std::lock_guard lock(m_completedMutex);
-    return m_completedElements.contains(source);
+    return m_completedElementSet.contains(source);
 }
 
 bool Operation::waitForSpeedLimit(std::uint64_t bytes)
@@ -634,6 +790,25 @@ void Operation::requestCancel()
     m_pauseCondition.notify_all();
 }
 
+bool Operation::hasRunReturned() const noexcept
+{
+    return m_runReturned.load(std::memory_order_relaxed);
+}
+
+void Operation::markRunReturned() noexcept
+{
+    m_runReturned.store(true, std::memory_order_relaxed);
+}
+
+void Operation::markAdoptedAsFinished()
+{
+    noteRunStarted();
+    noteRunFinished();
+    m_runReturned.store(true, std::memory_order_relaxed);
+    setStatus(OperationStatus::Succeeded);
+    emit progressChanged();
+}
+
 void Operation::setPaused(bool paused)
 {
     const bool wasPaused = m_pause.exchange(paused, std::memory_order_relaxed);
@@ -676,6 +851,16 @@ void Operation::setStatus(OperationStatus status)
 void Operation::report(std::uint64_t processedBytes)
 {
     m_processed.store(processedBytes, std::memory_order_relaxed);
+    // CopyFileExW calls its progress routine for every internal chunk; the
+    // GUI only needs a few updates per second. The atomic above is always
+    // current, so a skipped emission loses no data, only a repaint.
+    const auto now = std::chrono::steady_clock::now();
+    if (m_lastProgressEmit.time_since_epoch().count() != 0
+        && now - m_lastProgressEmit < std::chrono::milliseconds(50))
+    {
+        return;
+    }
+    m_lastProgressEmit = now;
     emit progressChanged();
 }
 
@@ -835,7 +1020,8 @@ void Operation::endPauseInterval()
 
 std::uint64_t Operation::computeTotalSize() const
 {
-    const QSet<QString> completed(completedSources().begin(), completedSources().end());
+    const QStringList completedList = completedSources();
+    const QSet<QString> completed(completedList.begin(), completedList.end());
     const QStringList elements = completedElements();
     std::uint64_t total = 0;
     for (const QString& source : m_request.sources)
@@ -882,8 +1068,10 @@ std::optional<std::uint64_t> Operation::scanAheadTotalSize()
         (m_request.type == OperationType::Copy && !involvesVfs())
             ? static_cast<std::uint64_t>(qMax(1, effectiveTargetDirectories(m_request).size()))
             : 1;
-    const QSet<QString> completed(completedSources().begin(), completedSources().end());
-    const QSet<QString> completedElementPaths(completedElements().begin(), completedElements().end());
+    const QStringList completedList = completedSources();
+    const QSet<QString> completed(completedList.begin(), completedList.end());
+    const QStringList completedElementList = completedElements();
+    const QSet<QString> completedElementPaths(completedElementList.begin(), completedElementList.end());
 
     std::uint64_t total = 0;
     int entriesSinceCheck = 0;
@@ -1250,6 +1438,16 @@ bool Operation::verifyCopy(const QString& source, const QString& target)
 
 void Operation::copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements)
 {
+    if (isPathInside(targetDirectory, sourceDirectory))
+    {
+        // Defence in depth: callers validate the top-level pair, but a tree
+        // must never be copied into itself (infinite recursion followed by
+        // deleting the source would lose the whole folder).
+        addStructuredError(OperationErrorInfo{
+            sourceDirectory,
+            QStringLiteral("Cannot copy a folder into itself: %1").arg(sourceDirectory), 0, 1});
+        return;
+    }
     QDirIterator iterator(sourceDirectory,
                           QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
                           QDirIterator::Subdirectories);
@@ -1307,6 +1505,7 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             const QString resolved = resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
             if (resolved.isEmpty())
             {
+                ++m_skippedElements;
                 if (trackElements)
                 {
                     recordCompletedElement(sourcePath); // the skip decision is done
@@ -1969,9 +2168,20 @@ void Operation::runVfsCopyOrMove()
                 {
                     continue; // finished by a previous run; do not resolve again
                 }
-                const QString childTarget = resolveDst(child, joinPath(target, leafName(child)));
+                const QString childLeaf = safeLeafComponent(leafName(child));
+                if (childLeaf.isEmpty())
+                {
+                    addStructuredError(OperationErrorInfo{
+                        child,
+                        QStringLiteral("Refusing to copy an entry with an unsafe name: %1").arg(child),
+                        0, 1});
+                    ok = false;
+                    continue;
+                }
+                const QString childTarget = resolveDst(child, joinPath(target, childLeaf));
                 if (childTarget.isEmpty())
                 {
+                    ++m_skippedElements;
                     recordCompletedElement(child); // the skip decision is done
                     continue; // skipped by policy
                 }
@@ -2049,6 +2259,7 @@ void Operation::runVfsCopyOrMove()
         m_currentFileDone.store(0, std::memory_order_relaxed);
 
         std::optional<SpoolGuard> spool;
+        std::optional<SpoolGuard> localTemp;
         QString outputPath;
         if (targetIsVfs)
         {
@@ -2064,7 +2275,13 @@ void Operation::runVfsCopyOrMove()
         }
         else
         {
-            outputPath = target;
+            // Never truncate the real target: write a unique sibling and
+            // rename it into place only after the transfer (and optional
+            // verification) succeeded. Cancel/failure leaves the old file.
+            outputPath = target + QStringLiteral(".fcpartial-")
+                + QUuid::createUuid().toString(QUuid::WithoutBraces);
+            localTemp.emplace();
+            localTemp->path = outputPath;
             const QString parent = QFileInfo(target).absolutePath();
             if (!parent.isEmpty() && !QFileInfo(parent).isDir() && !QDir().mkpath(parent))
             {
@@ -2270,7 +2487,10 @@ void Operation::runVfsCopyOrMove()
             }
             else
             {
-                const auto targetHash = win::hashFile(target, QLatin1String(verificationAlgorithm));
+                // Verify the temp file, not the target: a bad copy must not
+                // have replaced the existing target yet.
+                const QString hashPath = localTemp ? outputPath : target;
+                const auto targetHash = win::hashFile(hashPath, QLatin1String(verificationAlgorithm));
                 if (!targetHash)
                 {
                     problem = QStringLiteral("could not hash target: %1").arg(targetHash.error().message);
@@ -2289,10 +2509,22 @@ void Operation::runVfsCopyOrMove()
                 addStructuredError(OperationErrorInfo{
                     target,
                     QStringLiteral("Verification failed for %1: %2; %3")
-                        .arg(target, problem, disposeBadTarget(target)),
+                        .arg(target, problem, localTemp ? tr("the existing target was left untouched")
+                                                       : disposeBadTarget(target)),
                     0, 1});
                 return false;
             }
+        }
+
+        if (localTemp)
+        {
+            // Commit only now: the whole transfer and its verification passed.
+            if (auto moved = win::moveFile(outputPath, target, {}); !moved)
+            {
+                addStructuredError(OperationErrorInfo{target, moved.error().message, moved.error().code, 1});
+                return false;
+            }
+            localTemp->path.clear(); // renamed away: nothing left to remove
         }
 
         if (!existed)
@@ -2348,7 +2580,16 @@ void Operation::runVfsCopyOrMove()
         }
 
         const qsizetype errorsBefore = errorCount();
-        const QString candidate = joinPath(m_request.targetDirectory, leafName(source));
+        const QString sourceLeaf = safeLeafComponent(leafName(source));
+        if (sourceLeaf.isEmpty())
+        {
+            addStructuredError(OperationErrorInfo{
+                source,
+                QStringLiteral("Refusing to copy an entry with an unsafe name: %1").arg(source),
+                0, 1});
+            continue;
+        }
+        const QString candidate = joinPath(m_request.targetDirectory, sourceLeaf);
         // Moving onto itself (same folder) is a no-op, mirroring the local
         // path in resolveTargetForCandidate - never auto-rename + delete.
         const QString target =
@@ -2360,13 +2601,30 @@ void Operation::runVfsCopyOrMove()
             recordCompletedSource(source); // skipped by policy
             continue;
         }
+        if (isPathInside(target, source))
+        {
+            addStructuredError(OperationErrorInfo{
+                source,
+                QStringLiteral("Cannot copy or move a folder into itself: %1").arg(source), 0, 1});
+            continue;
+        }
+        const qsizetype skipsBefore = m_skippedElements;
         const bool copied = copyEntry(source, target, 0);
         if (copied && errorCount() == errorsBefore)
         {
             if (move)
             {
-                if (auto removed = removeAt(source); !removed)
+                if (m_skippedElements != skipsBefore)
                 {
+                    addStructuredError(OperationErrorInfo{
+                        source,
+                        QStringLiteral("Move source was not deleted because some items were skipped by the "
+                                       "conflict policy"),
+                        0, 1});
+                }
+                else if (auto removed = removeAt(source); !removed)
+                {
+                    m_undoUnsafe.store(true, std::memory_order_relaxed);
                     if (!m_cancel.load(std::memory_order_relaxed))
                     {
                         addStructuredError(OperationErrorInfo{source, removed.error(), 0, 1});
@@ -2661,10 +2919,52 @@ void Operation::runCopyOrMove()
             m_request.type != OperationType::Copy || effectiveTargetDirectories(m_request).size() <= 1;
         for (const QString& targetDirectory : effectiveTargetDirectories(m_request))
         {
-        const QString target = resolveTarget(source, info, targetDirectory);
+        QString target = resolveTarget(source, info, targetDirectory);
+        if (!target.isEmpty())
+        {
+            // Resume in the same partial target: the snapshot remembers the
+            // destination resolved on the first run. Without this, the
+            // existing partial tree makes AutoRename pick "name (2)" and the
+            // element journal (keyed by source paths under the old target)
+            // never matches again.
+            const QString resumeKey = source + u'\n' + targetDirectory;
+            QString persistedTarget;
+            {
+                const std::lock_guard lock(m_resolvedTargetsMutex);
+                persistedTarget = m_resolvedTargets.value(resumeKey);
+            }
+            const QFileInfo persistedInfo(persistedTarget);
+            const bool sourceIsDirectory = info.isDir() && !info.isSymLink();
+            if (!persistedTarget.isEmpty() && persistedInfo.exists()
+                && persistedInfo.isDir() == sourceIsDirectory)
+            {
+                target = persistedTarget;
+            }
+            else
+            {
+                const std::lock_guard lock(m_resolvedTargetsMutex);
+                m_resolvedTargets.insert(resumeKey, target);
+            }
+        }
         if (target.isEmpty())
         {
             continue; // skipped by policy for this target
+        }
+
+        // A directory can never be copied or moved into itself or into one
+        // of its descendants: the copy would recurse into the directory it
+        // is creating and the following source deletion would then destroy
+        // both the original and the copy. Reject before touching the disk.
+        if (info.isDir() && !info.isSymLink() && isPathInside(target, source))
+        {
+            addStructuredError(OperationErrorInfo{
+                source,
+                (m_request.type == OperationType::Move
+                     ? QStringLiteral("Cannot move a folder into itself: %1")
+                     : QStringLiteral("Cannot copy a folder into itself: %1"))
+                    .arg(source),
+                0, 1});
+            continue;
         }
 
         if (info.isDir() && !info.isSymLink())
@@ -2713,18 +3013,20 @@ void Operation::runCopyOrMove()
                         continue;
                     }
                     const qsizetype copyErrorsBefore = errorCount();
+                    const qsizetype skipsBefore = m_skippedElements;
                     copyTree(source, target, trackElements);
                     if (m_cancel.load(std::memory_order_relaxed))
                     {
                         return;
                     }
-                    if (errorCount() != copyErrorsBefore)
+                    if (errorCount() != copyErrorsBefore || m_skippedElements != skipsBefore)
                     {
-                        // The copy is incomplete: deleting the source now
-                        // would lose the files that failed to copy.
+                        // The copy is incomplete (or conflict-skipped): deleting
+                        // the source now would lose those files.
                         addStructuredError(OperationErrorInfo{
                             source,
-                            QStringLiteral("Move source was not deleted because the copy to %1 was incomplete")
+                            QStringLiteral("Move source was not deleted because the copy to %1 was incomplete or "
+                                           "some items were skipped")
                                 .arg(target),
                             0, 1});
                         continue;
@@ -2733,6 +3035,10 @@ void Operation::runCopyOrMove()
                     if (!deleteTreeChecked(source, 0, deletedBytes, /*accountProgress=*/false,
                                            /*honorCompletedElements=*/false))
                     {
+                        // The copy exists but the source is partially gone:
+                        // recycling the copy through undo would lose those
+                        // already-deleted source files.
+                        m_undoUnsafe.store(true, std::memory_order_relaxed);
                         if (!m_cancel.load(std::memory_order_relaxed))
                         {
                             addStructuredError(OperationErrorInfo{
@@ -3017,10 +3323,24 @@ void Operation::runSplit()
             return;
         }
         waitPauseAware();
-        QFile part(partPath(source, partIndex));
-        if (!part.open(QIODevice::WriteOnly))
+        const QString finalPath = partPath(source, partIndex);
+        const bool partExisted = QFileInfo::exists(finalPath);
+        if (partExisted && m_request.conflictPolicy != ConflictPolicy::Overwrite)
         {
-            addError(part.fileName() + QStringLiteral(": ") + part.errorString());
+            // Never leave a half-written or silently mixed part set behind.
+            addStructuredError(OperationErrorInfo{
+                finalPath, tr("Split part already exists: %1").arg(finalPath), 0, 1});
+            return;
+        }
+        // Write to a unique temp and only rename it into place when complete:
+        // cancelling must not leave an unjournaled partial part behind.
+        const QString tempPath = finalPath + QStringLiteral(".fcpart-")
+            + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        SpoolGuard tempGuard{tempPath};
+        QFile part(tempPath);
+        if (!part.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            addError(tempPath + QStringLiteral(": ") + part.errorString());
             return;
         }
         std::uint64_t partWritten = 0;
@@ -3040,11 +3360,11 @@ void Operation::runSplit()
             }
             if (!waitForSpeedLimit(static_cast<std::uint64_t>(read)))
             {
-                return; // cancelled while throttled (partial part stays, as on cancel)
+                return; // cancelled while throttled: temp is removed by the guard
             }
             if (part.write(buffer.constData(), read) != read)
             {
-                addError(part.fileName() + QStringLiteral(": write failed"));
+                addError(tempPath + QStringLiteral(": write failed"));
                 return;
             }
             partWritten += static_cast<std::uint64_t>(read);
@@ -3052,7 +3372,39 @@ void Operation::runSplit()
             m_currentFileDone.store(written, std::memory_order_relaxed);
             report(written);
         }
-        recordCreatedTarget(part.fileName());
+        if (!part.flush() || part.error() != QFileDevice::NoError)
+        {
+            addError(tempPath + QStringLiteral(": ") + part.errorString());
+            return;
+        }
+        part.close();
+
+        QString backupPath;
+        if (partExisted)
+        {
+            backupPath = undoBackupPathFor(finalPath);
+            if (!QFile::rename(finalPath, backupPath))
+            {
+                addError(finalPath + QStringLiteral(": cannot move the existing part aside"));
+                return;
+            }
+            recordUndoBackupRecord({finalPath, backupPath});
+        }
+        if (!QFile::rename(tempPath, finalPath))
+        {
+            if (!backupPath.isEmpty())
+            {
+                QFile::rename(backupPath, finalPath);
+                removeUndoBackupRecord(finalPath);
+            }
+            addError(finalPath + QStringLiteral(": cannot commit the new part"));
+            return;
+        }
+        tempGuard.path.clear();
+        if (!partExisted)
+        {
+            recordCreatedTarget(finalPath);
+        }
         ++partIndex;
     }
 }
@@ -3072,15 +3424,22 @@ void Operation::runCombine()
         target = base + QStringLiteral(".combined");
     }
     const bool targetExisted = QFileInfo::exists(target);
-    QFile output(target);
-    if (!output.open(QIODevice::WriteOnly))
+    if (targetExisted && m_request.conflictPolicy != ConflictPolicy::Overwrite)
     {
-        addError(target + QStringLiteral(": ") + output.errorString());
+        addStructuredError(OperationErrorInfo{
+            target, tr("Combine target already exists: %1").arg(target), 0, 1});
         return;
     }
-    if (!targetExisted)
+    // Assemble into a temp file: cancelling or running out of disk must not
+    // truncate a pre-existing target (the old code opened it with WriteOnly).
+    const QString tempPath = target + QStringLiteral(".fcpart-")
+        + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    SpoolGuard tempGuard{tempPath};
+    QFile output(tempPath);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
-        recordCreatedTarget(target);
+        addError(tempPath + QStringLiteral(": ") + output.errorString());
+        return;
     }
     setCurrentFile(target);
     m_currentFileTotal.store(m_total.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -3111,13 +3470,46 @@ void Operation::runCombine()
             }
             if (output.write(chunk) != chunk.size())
             {
-                addError(target + QStringLiteral(": write failed"));
+                addError(tempPath + QStringLiteral(": write failed"));
                 return;
             }
             written += static_cast<std::uint64_t>(chunk.size());
             m_currentFileDone.store(written, std::memory_order_relaxed);
             report(written);
         }
+    }
+    if (!output.flush() || output.error() != QFileDevice::NoError)
+    {
+        addError(tempPath + QStringLiteral(": ") + output.errorString());
+        return;
+    }
+    output.close();
+
+    QString backupPath;
+    if (targetExisted)
+    {
+        backupPath = undoBackupPathFor(target);
+        if (!QFile::rename(target, backupPath))
+        {
+            addError(target + QStringLiteral(": cannot move the existing target aside"));
+            return;
+        }
+        recordUndoBackupRecord({target, backupPath});
+    }
+    if (!QFile::rename(tempPath, target))
+    {
+        if (!backupPath.isEmpty())
+        {
+            QFile::rename(backupPath, target);
+            removeUndoBackupRecord(target);
+        }
+        addError(target + QStringLiteral(": cannot commit the combined file"));
+        return;
+    }
+    tempGuard.path.clear();
+    if (!targetExisted)
+    {
+        recordCreatedTarget(target);
     }
 }
 
@@ -3161,6 +3553,50 @@ void Operation::runExtract()
         ExtractOptions options;
         options.cancel = m_cancelSource.token();
         options.chunkSizeBytes = static_cast<std::size_t>(vfsChunkBytes);
+        options.conflictPolicy = defaultExtractPolicy(m_request.conflictPolicy);
+        // Per-source policies are keyed by the archive:// path of the selected
+        // entry; a conflict deeper in the tree first tries its own path, then
+        // the selected root it was extracted from.
+        options.resolveConflict = [this, &location, &currentArchive](const ExtractConflict& conflict) {
+            ConflictPolicy policy = m_request.conflictPolicy;
+            const QString entryKey = makeArchivePath(currentArchive, conflict.entryPath);
+            const auto entryPolicy = m_request.perSourcePolicies.constFind(entryKey);
+            if (entryPolicy != m_request.perSourcePolicies.constEnd())
+            {
+                policy = entryPolicy.value();
+            }
+            else
+            {
+                const auto sourcePolicy =
+                    m_request.perSourcePolicies.constFind(makeArchivePath(currentArchive, location.inner));
+                if (sourcePolicy != m_request.perSourcePolicies.constEnd())
+                {
+                    policy = sourcePolicy.value();
+                }
+            }
+            return extractPolicyFor(policy, conflict);
+        };
+        options.journal = [this](const ExtractJournalEntry& entry) {
+            switch (entry.kind)
+            {
+            case ExtractJournalEntry::Kind::Created:
+                if (entry.isDirectory)
+                {
+                    recordCreatedDirectory(entry.path);
+                }
+                else
+                {
+                    recordCreatedTarget(entry.path);
+                }
+                break;
+            case ExtractJournalEntry::Kind::Replaced:
+                recordUndoBackupRecord(UndoBackupRecord{entry.path, entry.backupPath});
+                break;
+            case ExtractJournalEntry::Kind::Restored:
+                removeUndoBackupRecord(entry.path);
+                break;
+            }
+        };
         const std::uint64_t processedBase = m_processed.load(std::memory_order_relaxed);
         std::uint64_t lastBytesDone = 0;
         options.progress = [this, processedBase, &lastBytesDone](const ArchiveProgress& progress) {
@@ -3296,6 +3732,21 @@ void Operation::runSetAttributes()
             report(m_processed.load(std::memory_order_relaxed) + sourceSize);
         }
     }
+}
+
+void Operation::failAfterException(const QString& message)
+{
+    const OperationStatus current = m_status.load(std::memory_order_relaxed);
+    if (current == OperationStatus::Succeeded || current == OperationStatus::Failed
+        || current == OperationStatus::Cancelled)
+    {
+        return; // run() already finished; never emit finished twice
+    }
+    addStructuredError(OperationErrorInfo{{}, QStringLiteral("Unexpected error: %1").arg(message), 0, 1});
+    noteRunFinished();
+    setStatus(OperationStatus::Failed);
+    emit progressChanged();
+    emit finished();
 }
 
 void Operation::run()
@@ -3514,6 +3965,68 @@ void Operation::run()
     }
     emit progressChanged();
     emit finished();
+}
+
+UndoBackupResult restoreUndoBackup(const UndoBackupRecord& record, QString* error)
+{
+    const auto fail = [error](const QString& message) {
+        if (error != nullptr)
+        {
+            *error = message;
+        }
+        return UndoBackupResult::Failed;
+    };
+    const QFileInfo backupInfo(record.backupPath);
+    if (record.backupPath.isEmpty() || (!backupInfo.exists() && !backupInfo.isSymLink()))
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("The backup of %1 is missing: %2")
+                         .arg(record.originalPath, record.backupPath);
+        }
+        return UndoBackupResult::BackupMissing;
+    }
+
+    const auto renameEntry = [](const QString& from, const QString& to) {
+        const QFileInfo info(from);
+        return info.isDir() && !info.isSymLink() ? QDir().rename(from, to) : QFile::rename(from, to);
+    };
+    const auto removeEntry = [](const QString& path) {
+        const QFileInfo info(path);
+        if (info.isDir() && !info.isSymLink())
+        {
+            QDir(path).removeRecursively();
+        }
+        else
+        {
+            QFile::remove(path);
+        }
+    };
+
+    QDir().mkpath(QFileInfo(record.originalPath).absolutePath());
+    QString displaced;
+    if (QFileInfo::exists(record.originalPath) || QFileInfo(record.originalPath).isSymLink())
+    {
+        displaced = record.originalPath + QStringLiteral(".fcdisplaced-")
+            + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (!renameEntry(record.originalPath, displaced))
+        {
+            return fail(QStringLiteral("Could not displace the current entry: %1").arg(record.originalPath));
+        }
+    }
+    if (!renameEntry(record.backupPath, record.originalPath))
+    {
+        if (!displaced.isEmpty())
+        {
+            renameEntry(displaced, record.originalPath); // roll back
+        }
+        return fail(QStringLiteral("Could not restore the backup of %1").arg(record.originalPath));
+    }
+    if (!displaced.isEmpty())
+    {
+        removeEntry(displaced);
+    }
+    return UndoBackupResult::Restored;
 }
 
 } // namespace fc

@@ -1,6 +1,8 @@
 #include "fcops/Operation.h"
 #include "fcops/OperationQueue.h"
 #include "fcwin/FileOps.h"
+#include "fpfs/ArchivePath.h"
+#include "fpfs/ArchiveProvider.h"
 
 #include <QDir>
 #include <QFile>
@@ -80,6 +82,12 @@ private slots:
     void historyRecordIncludesRequest();
     void setAttributesAppliesAndJournals();
     void redoStackLifecycle();
+    void directoryIntoItselfRejected();
+    void moveJournalsUndoPair();
+    void extractJournalsUndo();
+    void adoptUndoRecordIsUndoable();
+    void moveWithSkipKeepsSource();
+    void resumeReusesResolvedTarget();
 };
 
 void OperationQueueTest::maxParallelClamps()
@@ -337,6 +345,11 @@ void OperationQueueTest::snapshotRoundtrip()
     QVERIFY(QDir().mkpath(blockerTarget));
     QVERIFY(QDir().mkpath(smallTarget));
 
+    // Journal a replacement on the still-queued operation; its backup record
+    // must survive the snapshot roundtrip.
+    const QString replacedPath = dir.filePath(QStringLiteral("replaced.txt"));
+    const QString backupPath = replacedPath + QStringLiteral(".fcundo-test");
+
     {
         fc::OperationQueue queue;
         queue.setQueueSnapshotPath(snapshotPath);
@@ -355,6 +368,7 @@ void OperationQueueTest::snapshotRoundtrip()
         smallRequest.priority = 5;
         fc::Operation* small = queue.enqueue(std::move(smallRequest));
         QVERIFY(small != nullptr);
+        small->restoreUndoJournal({}, {}, {}, {}, {}, {{replacedPath, backupPath}});
 
         queue.saveQueueSnapshot();
         QVERIFY(QFile::exists(snapshotPath));
@@ -381,6 +395,9 @@ void OperationQueueTest::snapshotRoundtrip()
     QCOMPARE(restoredSmall->request().priority, 5);
     QVERIFY(restoredSmall->status() == fc::OperationStatus::Paused ||
             restoredSmall->status() == fc::OperationStatus::Queued);
+    QCOMPARE(restoredSmall->undoBackupRecords().size(), 1);
+    QCOMPARE(restoredSmall->undoBackupRecords().constFirst().originalPath, replacedPath);
+    QCOMPARE(restoredSmall->undoBackupRecords().constFirst().backupPath, backupPath);
 }
 
 void OperationQueueTest::retryFailedOperation()
@@ -568,6 +585,215 @@ void OperationQueueTest::redoStackLifecycle()
     QVERIFY(queue.enqueue(std::move(branch)) != nullptr);
     QVERIFY(!queue.canRedo());
     QVERIFY(waitForFinishedCount(finishedSpy, 3));
+}
+
+void OperationQueueTest::directoryIntoItselfRejected()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceDir = dir.filePath(QStringLiteral("tree"));
+    QVERIFY(QDir().mkpath(sourceDir + QStringLiteral("/child")));
+    writeFile(sourceDir + QStringLiteral("/keep.txt"), "payload");
+
+    for (const bool move : {false, true})
+    {
+        for (const QString& target : {sourceDir, sourceDir + QStringLiteral("/child")})
+        {
+            fc::OperationRequest request;
+            request.type = move ? fc::OperationType::Move : fc::OperationType::Copy;
+            request.sources = {sourceDir};
+            request.targetDirectory = target;
+            fc::Operation operation(std::move(request));
+            operation.run();
+
+            QCOMPARE(operation.status(), fc::OperationStatus::Failed);
+            QVERIFY(!operation.errors().isEmpty());
+            // Nothing was copied into the source and nothing was deleted.
+            QVERIFY(QFileInfo::exists(sourceDir + QStringLiteral("/keep.txt")));
+            QVERIFY(!QFileInfo::exists(sourceDir + QStringLiteral("/tree")));
+            QVERIFY(!QFileInfo::exists(sourceDir + QStringLiteral("/child/tree")));
+        }
+    }
+}
+
+void OperationQueueTest::moveJournalsUndoPair()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceDir = dir.filePath(QStringLiteral("source"));
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(QDir().mkpath(targetDir));
+    writeFile(sourceDir + QStringLiteral("/file.txt"), "moved");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Move;
+    request.sources = {sourceDir};
+    request.targetDirectory = targetDir;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    const QString movedTo = targetDir + QStringLiteral("/source");
+    QVERIFY(QFileInfo::exists(movedTo + QStringLiteral("/file.txt")));
+    QVERIFY(!QFileInfo::exists(sourceDir));
+    QVERIFY(operation.canUndo());
+    QCOMPARE(operation.undoMovedPairs().size(), 1);
+    QCOMPARE(operation.undoMovedPairs().constFirst().first, sourceDir);
+    QCOMPARE(operation.undoMovedPairs().constFirst().second, movedTo);
+
+    // The inverse request the UI queues for Ctrl+Z restores the original.
+    fc::OperationRequest undoRequest;
+    undoRequest.type = fc::OperationType::Move;
+    undoRequest.sources = {movedTo};
+    undoRequest.targetDirectory = dir.path();
+    undoRequest.isUndo = true;
+    fc::Operation undo(std::move(undoRequest));
+    undo.run();
+    QCOMPARE(undo.status(), fc::OperationStatus::Succeeded);
+    QCOMPARE(readFile(sourceDir + QStringLiteral("/file.txt")), QByteArray("moved"));
+}
+
+void OperationQueueTest::extractJournalsUndo()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceDir = dir.filePath(QStringLiteral("archive-src"));
+    QVERIFY(QDir().mkpath(sourceDir));
+    writeFile(sourceDir + QStringLiteral("/file.txt"), "archive-content");
+    const QString archivePath = dir.filePath(QStringLiteral("archive.zip"));
+    fc::CreateArchiveOptions createOptions;
+    createOptions.format = fc::CreateArchiveOptions::Format::Zip;
+    const auto created = fc::ArchiveProvider::createArchive(
+        archivePath, {sourceDir + QStringLiteral("/file.txt")}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(targetDir));
+    const QString target = targetDir + QStringLiteral("/file.txt");
+    writeFile(target, "disk-content");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Extract;
+    request.sources = {fc::makeArchivePath(archivePath, QString())};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::Overwrite;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QCOMPARE(readFile(target), QByteArray("archive-content"));
+    QVERIFY(operation.canUndo());
+    QCOMPARE(operation.undoBackupRecords().size(), 1);
+    const fc::UndoBackupRecord backup = operation.undoBackupRecords().constFirst();
+    QCOMPARE(backup.originalPath, target);
+    QCOMPARE(readFile(backup.backupPath), QByteArray("disk-content"));
+    // The replaced path was not "created": undo must restore, not recycle it.
+    QVERIFY(!operation.undoCreatedTargets().contains(target));
+
+    QString error;
+    const fc::UndoBackupResult undoResult = fc::restoreUndoBackup(backup, &error);
+    QVERIFY2(undoResult == fc::UndoBackupResult::Restored, qPrintable(error));
+    QCOMPARE(readFile(target), QByteArray("disk-content"));
+}
+
+void OperationQueueTest::adoptUndoRecordIsUndoable()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    fc::OperationQueue queue;
+    queue.setQueueSnapshotPath(dir.filePath(QStringLiteral("snapshot.json")));
+    queue.setHistoryFilePath(dir.filePath(QStringLiteral("history.jsonl")));
+    QSignalSpy finishedSpy(&queue, &fc::OperationQueue::operationFinished);
+    QVERIFY(finishedSpy.isValid());
+
+    const QString created = dir.filePath(QStringLiteral("created.txt"));
+    const QString createdDirectory = dir.filePath(QStringLiteral("created-dir"));
+    const QString original = dir.filePath(QStringLiteral("original.txt"));
+    const QString backup = original + QStringLiteral(".fcundo-test");
+    writeFile(created, "new");
+    writeFile(original, "new-version");
+    writeFile(backup, "old-version");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Extract;
+    request.sources = {QStringLiteral("archive://C:/x/a.zip")};
+    request.targetDirectory = dir.path();
+    fc::Operation* adopted = queue.adoptUndoRecord(std::move(request), {created}, {createdDirectory},
+                                                  {{original, backup}});
+    QVERIFY(adopted != nullptr);
+    // Adopted operations are finished without running: startQueued ignores
+    // them and no finished signal is emitted.
+    QCOMPARE(adopted->status(), fc::OperationStatus::Succeeded);
+    QVERIFY(adopted->hasRunReturned());
+    QCOMPARE(finishedSpy.count(), 0);
+    QVERIFY(adopted->canUndo());
+    QVERIFY(queue.lastUndoable() == adopted);
+    QCOMPARE(adopted->undoCreatedTargets(), QStringList{created});
+    QCOMPARE(adopted->undoCreatedDirectories(), QStringList{createdDirectory});
+    QCOMPARE(adopted->undoBackupRecords().size(), 1);
+    QCOMPARE(adopted->undoBackupRecords().constFirst().originalPath, original);
+    QCOMPARE(adopted->undoBackupRecords().constFirst().backupPath, backup);
+}
+
+void OperationQueueTest::moveWithSkipKeepsSource()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceTree = dir.filePath(QStringLiteral("source/tree"));
+    QVERIFY(QDir().mkpath(sourceTree));
+    writeFile(sourceTree + QStringLiteral("/kept.txt"), "kept");
+    writeFile(sourceTree + QStringLiteral("/skipped.txt"), "source-version");
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(targetDir + QStringLiteral("/tree")));
+    writeFile(targetDir + QStringLiteral("/tree/skipped.txt"), "target-version");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Move;
+    request.sources = {sourceTree};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::Skip;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    // The skipped file exists only in the source, so the move must not
+    // delete the source tree.
+    QCOMPARE(operation.status(), fc::OperationStatus::Failed);
+    QVERIFY(QFileInfo::exists(sourceTree + QStringLiteral("/skipped.txt")));
+    QCOMPARE(readFile(sourceTree + QStringLiteral("/skipped.txt")), QByteArray("source-version"));
+    QCOMPARE(readFile(targetDir + QStringLiteral("/tree/skipped.txt")), QByteArray("target-version"));
+    QCOMPARE(readFile(targetDir + QStringLiteral("/tree/kept.txt")), QByteArray("kept"));
+}
+
+void OperationQueueTest::resumeReusesResolvedTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceTree = dir.filePath(QStringLiteral("source/tree"));
+    QVERIFY(QDir().mkpath(sourceTree));
+    writeFile(sourceTree + QStringLiteral("/a.txt"), "a-new");
+    writeFile(sourceTree + QStringLiteral("/b.txt"), "b");
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    const QString partialTarget = targetDir + QStringLiteral("/tree");
+    QVERIFY(QDir().mkpath(partialTarget));
+    writeFile(partialTarget + QStringLiteral("/a.txt"), "a-old");
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {sourceTree};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    fc::Operation operation(std::move(request));
+    operation.setCompletedElements({sourceTree + QStringLiteral("/a.txt")});
+    operation.setResolvedTargets(
+        {{sourceTree + u'\n' + targetDir, partialTarget}});
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    // Resume merged into the existing partial tree instead of "tree (2)".
+    QCOMPARE(readFile(partialTarget + QStringLiteral("/a.txt")), QByteArray("a-old"));
+    QCOMPARE(readFile(partialTarget + QStringLiteral("/b.txt")), QByteArray("b"));
+    QVERIFY(!QFileInfo::exists(targetDir + QStringLiteral("/tree (2)")));
 }
 
 QTEST_GUILESS_MAIN(OperationQueueTest)

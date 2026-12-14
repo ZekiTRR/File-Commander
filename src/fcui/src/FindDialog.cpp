@@ -27,6 +27,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableView>
@@ -178,78 +179,106 @@ bool tryMapToIndexQuery(const SearchQuery& query, FileIndexQuery& out, QString& 
 }
 
 // Post-filter for indexed results: exclusions and the non-recursive option
-// are not part of the FileIndexQuery.
-bool indexedMatchExcluded(const QString& path, const SearchQuery& query)
+// are not part of the FileIndexQuery. The masks are compiled once per search
+// instead of once per match.
+class IndexedExclusionFilter
 {
-    const QString normalizedPath = QDir::fromNativeSeparators(path);
-    const QString root = QDir::fromNativeSeparators(query.rootPath);
-    QString relative = normalizedPath;
-    if (normalizedPath.size() > root.size() && normalizedPath.startsWith(root + u'/'))
+public:
+    explicit IndexedExclusionFilter(const SearchQuery& query)
+        : m_root(QDir::fromNativeSeparators(query.rootPath))
+        , m_includeSubdirectories(query.includeSubdirectories)
     {
-        relative = normalizedPath.mid(root.size() + 1);
-    }
-    else if (normalizedPath.compare(root, Qt::CaseInsensitive) == 0)
-    {
-        return true;
-    }
-    const QStringList segments = relative.split(u'/', Qt::SkipEmptyParts);
-    if (!query.includeSubdirectories && segments.size() > 1)
-    {
-        return true;
-    }
-    const QString leaf = segments.isEmpty() ? QString{} : segments.last();
-    const QString suffix = QFileInfo(leaf).suffix().toLower();
-    for (const QString& rawExtension : query.excludeExtensions)
-    {
-        QString extension = rawExtension.trimmed().toLower();
-        if (extension.startsWith(u'.'))
+        for (const QString& rawExtension : query.excludeExtensions)
         {
-            extension = extension.mid(1);
+            QString extension = rawExtension.trimmed().toLower();
+            if (extension.startsWith(u'.'))
+            {
+                extension = extension.mid(1);
+            }
+            if (!extension.isEmpty())
+            {
+                m_extensions.insert(extension);
+            }
         }
-        if (!extension.isEmpty() && extension == suffix)
+        const auto wildcardOptions = query.caseSensitive ? QRegularExpression::NoPatternOption
+                                                         : QRegularExpression::CaseInsensitiveOption;
+        for (const QString& rawMask : query.excludeNameMask.split(u';', Qt::SkipEmptyParts))
+        {
+            const QString mask = rawMask.trimmed();
+            if (!mask.isEmpty())
+            {
+                m_nameMasks.append(QRegularExpression(
+                    QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
+                    wildcardOptions));
+            }
+        }
+        for (const QString& rawMask : query.excludeDirectories)
+        {
+            const QString mask = rawMask.trimmed();
+            if (!mask.isEmpty())
+            {
+                m_directoryMasks.append(QRegularExpression(
+                    QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
+                    QRegularExpression::CaseInsensitiveOption));
+            }
+        }
+    }
+
+    [[nodiscard]] bool excludes(const QString& path) const
+    {
+        const QString normalizedPath = QDir::fromNativeSeparators(path);
+        QString relative = normalizedPath;
+        if (normalizedPath.size() > m_root.size() && normalizedPath.startsWith(m_root + u'/'))
+        {
+            relative = normalizedPath.mid(m_root.size() + 1);
+        }
+        else if (normalizedPath.compare(m_root, Qt::CaseInsensitive) == 0)
         {
             return true;
         }
-    }
-    const auto wildcardOptions = query.caseSensitive ? QRegularExpression::NoPatternOption
-                                                     : QRegularExpression::CaseInsensitiveOption;
-    for (const QString& rawMask : query.excludeNameMask.split(u';', Qt::SkipEmptyParts))
-    {
-        const QString mask = rawMask.trimmed();
-        if (!mask.isEmpty()
-            && QRegularExpression(QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
-                                  wildcardOptions)
-                   .match(leaf)
-                   .hasMatch())
+        const QStringList segments = relative.split(u'/', Qt::SkipEmptyParts);
+        if (!m_includeSubdirectories && segments.size() > 1)
         {
             return true;
         }
-    }
-    const QString relativeDirectory = segments.size() > 1 ? segments.first(segments.size() - 1).join(u'/') : QString{};
-    for (const QString& rawMask : query.excludeDirectories)
-    {
-        const QString mask = rawMask.trimmed();
-        if (mask.isEmpty())
-        {
-            continue;
-        }
-        const QRegularExpression expression(
-            QStringLiteral("\\A(?:%1)\\z").arg(QRegularExpression::wildcardToRegularExpression(mask)),
-            QRegularExpression::CaseInsensitiveOption);
-        if (expression.match(relativeDirectory).hasMatch())
+        const QString leaf = segments.isEmpty() ? QString{} : segments.last();
+        const QString suffix = QFileInfo(leaf).suffix().toLower();
+        if (m_extensions.contains(suffix))
         {
             return true;
         }
-        for (qsizetype index = 0; index + 1 < segments.size(); ++index)
+        for (const QRegularExpression& expression : m_nameMasks)
         {
-            if (expression.match(segments.at(index)).hasMatch())
+            if (expression.match(leaf).hasMatch())
             {
                 return true;
             }
         }
+        const QString relativeDirectory = segments.size() > 1 ? segments.first(segments.size() - 1).join(u'/') : QString{};
+        for (const QRegularExpression& expression : m_directoryMasks)
+        {
+            if (expression.match(relativeDirectory).hasMatch())
+            {
+                return true;
+            }
+            for (qsizetype index = 0; index + 1 < segments.size(); ++index)
+            {
+                if (expression.match(segments.at(index)).hasMatch())
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
-    return false;
-}
+
+private:
+    QString m_root;
+    bool m_includeSubdirectories = true;
+    QSet<QString> m_extensions;
+    QList<QRegularExpression> m_nameMasks;
+    QList<QRegularExpression> m_directoryMasks;
+};
 
 } // namespace
 
@@ -387,6 +416,19 @@ private:
 
     std::vector<Row> m_rows;
 };
+
+FindDialog::~FindDialog()
+{
+    m_closing = true;
+    m_indexSearchToken = 0;
+    // The indexed query runs in QtConcurrent::run, which cannot be cancelled.
+    // m_index is a child of this dialog, so wait for the worker before the
+    // dialog is destroyed and the worker dereferences a dangling pointer.
+    if (m_indexWatcher != nullptr && !m_indexWatcher->isFinished())
+    {
+        m_indexWatcher->waitForFinished();
+    }
+}
 
 FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     : QDialog(parent)
@@ -1051,10 +1093,11 @@ bool FindDialog::startIndexedSearch(const SearchQuery& query)
         m_progressLabel->setText(tr("Finished (index, files only): %1 matches").arg(matches.size()));
     });
     watcher->setFuture(QtConcurrent::run([index = m_index, indexQuery, query] {
+        const IndexedExclusionFilter exclusion(query);
         QList<IndexedMatch> kept;
         for (const IndexedMatch& match : index->query(indexQuery))
         {
-            if (!indexedMatchExcluded(match.path, query))
+            if (!exclusion.excludes(match.path))
             {
                 kept.append(match);
             }

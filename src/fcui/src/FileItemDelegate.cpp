@@ -1,5 +1,6 @@
 #include "fcui/FileItemDelegate.h"
 
+#include "fcui/ActionIcons.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/IconService.h"
 
@@ -29,6 +30,16 @@ constexpr int compactViewKind = 6;
 constexpr std::uint32_t cloudRecallOnDataAccessAttribute = 0x00400000u; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
 constexpr std::uint32_t cloudRecallOnOpenAttribute = 0x00040000u;       // FILE_ATTRIBUTE_RECALL_ON_OPEN
 constexpr std::uint32_t cloudOfflineAttribute = 0x00001000u;            // FILE_ATTRIBUTE_OFFLINE
+
+// Total Commander's own parent-directory glyph (WCMICONS idx015,
+// cm_GoToParent) for the synthetic ".." row, via the shared action-icon
+// resolution (TC pack by default). Cached: resolving re-reads the user
+// icon overrides on every call.
+const QIcon& upRowIcon()
+{
+    static const QIcon icon = actionIcons::resolvedActionIcon(QStringLiteral("up"));
+    return icon;
+}
 
 // Badge anchored to the top-right corner of the item icon: a small blue
 // cloud for on-demand (recall) placeholders, a red circled cross when the
@@ -130,6 +141,26 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const QWidget* widget = opt.widget;
     QStyle* style = widget != nullptr ? widget->style() : QApplication::style();
 
+    // Inactive panel: selected rows keep their marks but painted muted
+    // (mostly base color blended toward highlight, plain text color), so
+    // the eye lands on the active panel first. The panel sets the
+    // "fcPanelActive" property on its views (PanelWidget::setPanelActive);
+    // an absent property means active (dialogs and other hosts).
+    const QVariant activeProperty = widget != nullptr ? widget->property("fcPanelActive") : QVariant();
+    const bool panelActive = !activeProperty.isValid() || activeProperty.toBool();
+    if (!panelActive && (opt.state & QStyle::State_Selected) != 0)
+    {
+        const QColor highlight = opt.palette.color(QPalette::Highlight);
+        const QColor base = opt.palette.color(QPalette::Base);
+        const auto blend = [](int hi, int ba) { return (hi * 35 + ba * 65) / 100; };
+        QPalette muted = opt.palette;
+        muted.setColor(QPalette::Highlight,
+                       QColor(blend(highlight.red(), base.red()), blend(highlight.green(), base.green()),
+                              blend(highlight.blue(), base.blue())));
+        muted.setColor(QPalette::HighlightedText, opt.palette.color(QPalette::Text));
+        opt.palette = muted;
+    }
+
     // Let the style paint background, selection and focus; the icon and text
     // are painted here so nothing is allocated per cell.
     const QString text = opt.text;
@@ -146,6 +177,10 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const Entry* entry = (model != nullptr && index.column() == FileTableModel::NameColumn)
                              ? model->entryAt(index)
                              : nullptr;
+    // Synthetic ".." row: no snapshot entry, but it still gets an icon
+    // (Total Commander's parent arrow, see upRowIcon()).
+    const bool isUpRow = model != nullptr && index.column() == FileTableModel::NameColumn
+        && model->isUpRow(index.row());
     // Raw FILE_ATTRIBUTE_* bits for the cloud badge: the model role wins,
     // with the snapshot entry (already handed to this delegate for the
     // Name column) as fallback.
@@ -165,7 +200,12 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
     // Fetches the icon/thumbnail pixmap for this cell at the requested
     // logical size, or a null pixmap when unavailable.
-    const auto fetchIcon = [this, model, entry, &opt, &index, widget, style](int logicalSize) {
+    const auto fetchIcon = [this, model, entry, isUpRow, &opt, &index, widget, style](int logicalSize) {
+        const qreal upDpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
+        if (isUpRow)
+        {
+            return upRowIcon().pixmap(QSize(logicalSize, logicalSize), upDpr);
+        }
         if (m_icons == nullptr || model == nullptr || entry == nullptr)
         {
             return QPixmap{};
@@ -190,7 +230,30 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const bool selected = (opt.state & QStyle::State_Selected) != 0;
     const QColor textColor = foregroundColor(opt, index, selected);
 
-    if (customListMode && entry != nullptr)
+    // Cursor bar on the active panel: the current row stays visible even
+    // when unmarked (after a folder opens, the cursor sits on the first
+    // file with nothing selected). Painted over the style background,
+    // under the icon/text below; skipped in custom list modes and on
+    // the inactive panel (TC keeps its cursor invisible there).
+    if (panelActive && !selected && !customListMode && widget != nullptr)
+    {
+        if (const auto* view = qobject_cast<const QAbstractItemView*>(widget))
+        {
+            const QModelIndex current = view->currentIndex();
+            if (current.isValid() && current.model() == index.model() && current.row() == index.row())
+            {
+                const QColor highlight = opt.palette.color(QPalette::Highlight);
+                const QColor base = opt.palette.color(QPalette::Base);
+                const auto blend = [](int hi, int ba) { return (hi * 30 + ba * 70) / 100; };
+                painter->fillRect(opt.rect,
+                                  QColor(blend(highlight.red(), base.red()),
+                                         blend(highlight.green(), base.green()),
+                                         blend(highlight.blue(), base.blue())));
+            }
+        }
+    }
+
+    if (customListMode && (entry != nullptr || isUpRow))
     {
         const QRect rect = opt.rect;
         const int requestedSize = opt.decorationSize.isValid() && !opt.decorationSize.isEmpty()
@@ -295,7 +358,8 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         return;
     }
 
-    if (index.column() == FileTableModel::NameColumn && m_icons != nullptr && entry != nullptr)
+    if (index.column() == FileTableModel::NameColumn && (entry != nullptr || isUpRow)
+        && (m_icons != nullptr || isUpRow))
     {
         const QRect iconRect = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &opt, widget);
         const int styleSize = style->pixelMetric(QStyle::PM_SmallIconSize, nullptr, widget);
@@ -340,6 +404,49 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     painter->setPen(textColor);
 
     const QFontMetrics metrics(opt.font);
+
+    // TC date cell: date at the left edge, time right-aligned.
+    if (index.column() == FileTableModel::ModifiedColumn)
+    {
+        const QStringList parts = text.split(u' ');
+        if (parts.size() == 2)
+        {
+            painter->drawText(textRect, static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter), parts.at(0));
+            painter->drawText(textRect, static_cast<int>(Qt::AlignRight | Qt::AlignVCenter), parts.at(1));
+            painter->restore();
+            return;
+        }
+    }
+
+    // TC aligned extension inside the Name cell: base name left (elided
+    // right), extension without dot at the right edge. Directories, "..",
+    // dotfiles and narrow cells fall through to the combined rendering.
+    if (index.column() == FileTableModel::NameColumn && entry != nullptr && !entry->isDirectory()
+        && model != nullptr)
+    {
+        const QString baseName = model->nameView(index).toString();
+        const int dot = baseName.lastIndexOf(u'.');
+        if (dot > 0 && dot + 1 < baseName.size() && baseName.size() <= text.size())
+        {
+            const QString namePart = baseName.left(dot);
+            const QString extPart = baseName.mid(dot + 1);
+            const QString suffix = text.mid(baseName.size()); // tag annotations
+            const int extWidth = metrics.horizontalAdvance(extPart);
+            constexpr int gap = 8;
+            if (extWidth > 0 && textRect.width() > extWidth + gap + 24)
+            {
+                const int nameAvail = textRect.width() - extWidth - gap;
+                painter->drawText(QRect(textRect.x(), textRect.y(), nameAvail, textRect.height()),
+                                  static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter),
+                                  metrics.elidedText(namePart + suffix, Qt::ElideRight, nameAvail));
+                painter->drawText(QRect(textRect.right() - extWidth, textRect.y(), extWidth, textRect.height()),
+                                  static_cast<int>(Qt::AlignRight | Qt::AlignVCenter), extPart);
+                painter->restore();
+                return;
+            }
+        }
+    }
+
     const Qt::TextElideMode elideMode =
         index.column() == FileTableModel::NameColumn ? Qt::ElideMiddle : Qt::ElideRight;
     const QString elided = metrics.elidedText(text, elideMode, textRect.width());

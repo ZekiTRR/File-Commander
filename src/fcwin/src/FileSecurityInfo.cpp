@@ -454,7 +454,10 @@ QStringList enumerateHardLinkPaths(const QString& path)
     }
 
     QProcess process;
-    process.setProgram(QStringLiteral("fsutil.exe"));
+    // Resolve through %SystemRoot% instead of the current directory / PATH:
+    // an unqualified name can load an attacker's fsutil.exe.
+    process.setProgram(QDir::toNativeSeparators(
+        qEnvironmentVariable("SystemRoot", QStringLiteral("C:/Windows")) + QStringLiteral("/System32/fsutil.exe")));
     process.setArguments({QStringLiteral("hardlink"), QStringLiteral("list"), queryArg});
     process.start();
     if (!process.waitForStarted(5000))

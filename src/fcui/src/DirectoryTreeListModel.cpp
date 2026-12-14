@@ -1,9 +1,14 @@
 #include "fcui/DirectoryTreeListModel.h"
 
 #include "fccore/PathUtils.h"
+#include "fccore/Settings.h"
+#include "fccore/TimeUtils.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QApplication>
+#include <QBrush>
+#include <QColor>
+#include <QDateTime>
 #include <QDir>
 #include <QIcon>
 #include <QMimeData>
@@ -24,9 +29,11 @@ struct DirectoryTreeListModel::Node
     QString path;
     Node* parent = nullptr;
     std::vector<std::unique_ptr<Node>> children;
+    std::size_t row = 0; // position in parent->children, for O(1) parent()
     bool isDirectory = false;
     bool loaded = false;
     bool loading = false;
+    std::int64_t creation = 0; // FILETIME ticks; 0 = unknown
 };
 
 namespace {
@@ -64,6 +71,88 @@ DirectoryTreeListModel::DirectoryTreeListModel(QObject* parent)
 {
     m_root->isDirectory = true;
     m_root->loaded = true;
+    reloadHighlightSettings();
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("view/highlightNewItems")
+            || key == QStringLiteral("view/highlightNewMaxAgeHours"))
+        {
+            reloadHighlightSettings();
+        }
+    });
+}
+
+void DirectoryTreeListModel::reloadHighlightSettings()
+{
+    const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), true).toBool();
+    const int hours = std::clamp(
+        Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760);
+    const std::int64_t threshold =
+        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
+    if (enabled == m_highlightNewItems && threshold == m_highlightThresholdTicks)
+    {
+        return;
+    }
+    m_highlightNewItems = enabled;
+    m_highlightThresholdTicks = threshold;
+    std::vector<Node*> stack{m_root.get()};
+    while (!stack.empty())
+    {
+        Node* node = stack.back();
+        stack.pop_back();
+        if (node == nullptr)
+        {
+            continue;
+        }
+        if (node != m_root.get())
+        {
+            const QModelIndex nodeIndex = indexForNode(node);
+            if (nodeIndex.isValid())
+            {
+                emit dataChanged(nodeIndex, nodeIndex);
+            }
+        }
+        for (const auto& child : node->children)
+        {
+            stack.push_back(child.get());
+        }
+    }
+}
+
+void DirectoryTreeListModel::setAppearedPaths(const QSet<QString>& paths)
+{
+    QSet<QString> normalized;
+    normalized.reserve(paths.size());
+    for (const QString& path : paths)
+    {
+        normalized.insert(QDir::cleanPath(path).toLower());
+    }
+    if (normalized == m_appearedPaths)
+    {
+        return;
+    }
+    m_appearedPaths = std::move(normalized);
+    std::vector<Node*> stack{m_root.get()};
+    while (!stack.empty())
+    {
+        Node* node = stack.back();
+        stack.pop_back();
+        if (node == nullptr)
+        {
+            continue;
+        }
+        if (node != m_root.get())
+        {
+            const QModelIndex nodeIndex = indexForNode(node);
+            if (nodeIndex.isValid())
+            {
+                emit dataChanged(nodeIndex, nodeIndex);
+            }
+        }
+        for (const auto& child : node->children)
+        {
+            stack.push_back(child.get());
+        }
+    }
 }
 
 DirectoryTreeListModel::~DirectoryTreeListModel()
@@ -106,7 +195,9 @@ void DirectoryTreeListModel::setRoot(const QString& rootPath, const QList<TreeLi
         child->path = joinPath(rootPath, entry.name);
         child->parent = m_root.get();
         child->isDirectory = entry.isDirectory;
+        child->creation = entry.creation;
         child->loaded = !entry.isDirectory; // files are never fetched
+        child->row = m_root->children.size();
         m_root->children.push_back(std::move(child));
     }
     endResetModel();
@@ -128,15 +219,9 @@ QModelIndex DirectoryTreeListModel::indexForNode(const Node* node) const
     {
         return {};
     }
-    const auto& siblings = node->parent->children;
-    for (std::size_t row = 0; row < siblings.size(); ++row)
-    {
-        if (siblings[row].get() == node)
-        {
-            return createIndex(static_cast<int>(row), 0, const_cast<Node*>(node));
-        }
-    }
-    return {};
+    // Qt calls parent() for every index; row is maintained on insertion, so
+    // this is O(1) instead of scanning all siblings.
+    return createIndex(static_cast<int>(node->row), 0, const_cast<Node*>(node));
 }
 
 QString DirectoryTreeListModel::pathForIndex(const QModelIndex& index) const
@@ -217,6 +302,26 @@ QVariant DirectoryTreeListModel::data(const QModelIndex& index, int role) const
         return QDir::toNativeSeparators(node->path);
     case Qt::DecorationRole:
         return node->isDirectory ? folderIcon() : fileIcon();
+    case Qt::ForegroundRole:
+    {
+        if (m_highlightNewItems && node->creation > 0 && node->creation >= m_highlightThresholdTicks)
+        {
+            return QBrush(QColor(255, 0, 0));
+        }
+        if (!m_appearedPaths.isEmpty() && !node->path.isEmpty())
+        {
+            const QString nodePath = QDir::cleanPath(node->path).toLower();
+            const QString prefix = nodePath + u'/';
+            for (const QString& appeared : m_appearedPaths)
+            {
+                if (appeared == nodePath || appeared.startsWith(prefix))
+                {
+                    return QBrush(QColor(255, 0, 0));
+                }
+            }
+        }
+        return {};
+    }
     default:
         return {};
     }
@@ -306,7 +411,9 @@ void DirectoryTreeListModel::fetchMore(const QModelIndex& parent)
             child->path = joinPath(node->path, child->name);
             child->parent = node;
             child->isDirectory = entry.isDirectory();
+            child->creation = entry.times.creation;
             child->loaded = !child->isDirectory; // files are never fetched
+            child->row = children.size();
             children.push_back(std::move(child));
         }
 

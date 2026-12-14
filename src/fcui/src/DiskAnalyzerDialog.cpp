@@ -1882,7 +1882,10 @@ void DiskAnalyzerDialog::showItemContextMenu(const QPoint& globalPosition, const
         auto* containing = menu.addAction(tr("Open Containing Folder"));
         connect(containing, &QAction::triggered, this, [path] {
             const QString native = QDir::toNativeSeparators(path);
-            if (!QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,") + native}))
+            if (!QProcess::startDetached(
+                    QDir::toNativeSeparators(qEnvironmentVariable("SystemRoot", QStringLiteral("C:/Windows"))
+                                             + QStringLiteral("/explorer.exe")),
+                    {QStringLiteral("/select,") + native}))
             {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
             }

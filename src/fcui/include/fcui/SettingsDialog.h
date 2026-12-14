@@ -150,9 +150,12 @@ private:
     QCheckBox* m_confirmDeleteCheck = nullptr;
     QCheckBox* m_indexFilesCheck = nullptr;
     QCheckBox* m_countFolderSizesCheck = nullptr;
+    QCheckBox* m_exactFileSizesCheck = nullptr;
+    QCheckBox* m_showNavButtonsCheck = nullptr;
+    QCheckBox* m_showRefreshButtonCheck = nullptr;
+    QCheckBox* m_showTreeButtonCheck = nullptr;
     QCheckBox* m_smartWorkspaceCheck = nullptr;
     QCheckBox* m_thumbnailsCheck = nullptr;
-    QCheckBox* m_previewPaneCheck = nullptr;
     QCheckBox* m_showCommandLineCheck = nullptr;
     QCheckBox* m_verifySftpHostKeysCheck = nullptr;
     QCheckBox* m_singleInstanceCheck = nullptr;
@@ -167,6 +170,7 @@ private:
     QCheckBox* m_searchUseIndexCheck = nullptr;
 
     QLineEdit* m_previewCommandEdit = nullptr;
+    QLineEdit* m_editorCommandEdit = nullptr;
     QLineEdit* m_unrarPathEdit = nullptr;
     QSpinBox* m_viewerCacheSpin = nullptr;
     QSpinBox* m_slideshowIntervalSpin = nullptr;

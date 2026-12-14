@@ -604,16 +604,25 @@ void ImageViewerWidget::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     case Qt::Key_R:
-        rotateClockwise();
-        event->accept();
+        if (m_transformsEnabled)
+        {
+            rotateClockwise();
+            event->accept();
+        }
         return;
     case Qt::Key_H:
-        flipHorizontal();
-        event->accept();
+        if (m_transformsEnabled)
+        {
+            flipHorizontal();
+            event->accept();
+        }
         return;
     case Qt::Key_V:
-        flipVertical();
-        event->accept();
+        if (m_transformsEnabled)
+        {
+            flipVertical();
+            event->accept();
+        }
         return;
     default:
         QWidget::keyPressEvent(event);

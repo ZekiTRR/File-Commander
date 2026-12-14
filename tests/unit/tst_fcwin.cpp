@@ -35,6 +35,11 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
+
 namespace {
 
 // Win32 FILE_ATTRIBUTE_* values used by the assertions below.
@@ -101,6 +106,7 @@ private slots:
     void wdxHostLoadsStubPlugin();
     void masterPasswordStoreRoundtrip();
     void vfsSchemeAndAuthorityParsing();
+    void serializedVfsProviderSerializesCalls();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -991,6 +997,59 @@ void FcwinTest::vfsSchemeAndAuthorityParsing()
              QStringLiteral("Ubuntu 24.04 LTS"));
     QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl:///Ubuntu/home")).distro(), QStringLiteral("Ubuntu"));
     QCOMPARE(fc::win::WslProvider(QStringLiteral("wsl://")).distro(), QString());
+}
+
+void FcwinTest::serializedVfsProviderSerializesCalls()
+{
+    class GateProvider final : public fc::win::VfsProvider
+    {
+    public:
+        std::atomic<int> active{0};
+        std::atomic<int> maxActive{0};
+
+        std::expected<std::vector<fc::win::VfsEntryInfo>, QString> listDirectory(const QString&) override
+        {
+            return std::vector<fc::win::VfsEntryInfo>{};
+        }
+        std::expected<QByteArray, QString> readFile(const QString&, std::uint64_t) override
+        {
+            enter();
+            return QByteArrayLiteral("payload");
+        }
+        std::expected<void, QString> writeFile(const QString&, const QByteArray&) override
+        {
+            enter();
+            return {};
+        }
+        std::expected<void, QString> makeDirectory(const QString&) override { return {}; }
+        std::expected<void, QString> removePath(const QString&, bool) override { return {}; }
+        std::expected<void, QString> renamePath(const QString&, const QString&) override { return {}; }
+
+    private:
+        void enter()
+        {
+            const int now = ++active;
+            int previous = maxActive.load();
+            while (now > previous && !maxActive.compare_exchange_weak(previous, now))
+            {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            --active;
+        }
+    };
+
+    auto owned = std::make_unique<GateProvider>();
+    GateProvider* raw = owned.get();
+    auto serialized = fc::win::makeSerializedVfsProvider(std::move(owned));
+    QVERIFY(serialized != nullptr);
+
+    std::thread first([&serialized] { (void)serialized->readFile(QStringLiteral("/a"), 0); });
+    std::thread second([&serialized] { (void)serialized->writeFile(QStringLiteral("/b"), QByteArrayLiteral("x")); });
+    first.join();
+    second.join();
+
+    // Without the serializing wrapper both calls would overlap and this is 2.
+    QCOMPARE(raw->maxActive.load(), 1);
 }
 
 QTEST_MAIN(FcwinTest)

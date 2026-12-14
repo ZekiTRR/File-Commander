@@ -21,9 +21,11 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QPen>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QStyle>
 #include <QSet>
 #include <QShowEvent>
 #include <QShortcut>
@@ -33,11 +35,11 @@
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QMetaType>
-#include <QSpacerItem>
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <functional>
 #include <utility>
 
@@ -208,6 +210,76 @@ public:
     }
 
 protected:
+    void tabLayoutChange() override
+    {
+        QTabBar::tabLayoutChange();
+        m_owner->scheduleNewTabButtonPosition();
+    }
+
+    // The style draws light frame lines along the tab bar's top edge and
+    // along its base (both across the empty stretches too) - they read
+    // as second separator lines with the tabs hanging from/on them. The
+    // only separator line must be fcTopRule under the toolbars
+    // (MainWindow), with the tab tops below it, so erase every such line
+    // wherever no tab (or scroll button) covers it: repaint the whole
+    // tab-bar height outside the covered intervals with the flat tab-bar
+    // background (the stylesheet already paints it flat there).
+    void paintEvent(QPaintEvent* event) override
+    {
+        QTabBar::paintEvent(event);
+        // tabRect() extends past the visible tab shape on the right (tab
+        // overlap zone), where the style still draws the top-edge line -
+        // that leftover segment beside the tab must go too. The visible
+        // right border sits a few px right of the tab's close button, so
+        // anchor the covered interval there instead of at tabRect().right().
+        QList<QRect> closeButtons;
+        for (QWidget* child : findChildren<QWidget*>())
+        {
+            if (child->parentWidget() == this && child->isVisible()
+                && QString::fromLatin1(child->metaObject()->className()) == QStringLiteral("CloseButton"))
+            {
+                closeButtons.append(child->geometry());
+            }
+        }
+        std::sort(closeButtons.begin(), closeButtons.end(),
+                  [](const QRect& a, const QRect& b) { return a.left() < b.left(); });
+        QList<QPair<int, int>> covered; // x intervals [left, right) to keep
+        for (int i = 0; i < count(); ++i)
+        {
+            const QRect rect = tabRect(i);
+            const int right = (i < closeButtons.size()) ? closeButtons.at(i).right() + 2 : rect.right() + 1;
+            covered.append({rect.left(), right});
+        }
+        // Hidden scroll buttons keep a default (0,0,100x30) geometry:
+        // counting them would protect a 100px stretch beside the first
+        // tab from the erase. Only visible children cover their area.
+        for (QWidget* child : findChildren<QWidget*>())
+        {
+            if (child->parentWidget() == this && child->isVisible()
+                && QString::fromLatin1(child->metaObject()->className()) != QStringLiteral("CloseButton"))
+            {
+                covered.append({child->x(), child->x() + child->width()});
+            }
+        }
+        std::sort(covered.begin(), covered.end());
+        QPainter painter(this);
+        painter.setPen(Qt::NoPen);
+        const QBrush brush(palette().color(QPalette::Window));
+        int x = 0;
+        for (const auto& interval : covered)
+        {
+            if (interval.first > x)
+            {
+                painter.fillRect(QRect(x, 0, interval.first - x, height()), brush);
+            }
+            x = qMax(x, interval.second);
+        }
+        if (x < width())
+        {
+            painter.fillRect(QRect(x, 0, width() - x, height()), brush);
+        }
+    }
+
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton)
@@ -470,6 +542,10 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     m_tabs->setTabsClosable(true);
     m_tabs->setMovable(false);
     m_tabs->setDocumentMode(true);
+    m_tabs->setUsesScrollButtons(true);
+    m_tabs->setElideMode(Qt::ElideRight);
+    m_tabs->tabBar()->setExpanding(false);
+    refreshTabStyle(); // refreshed again on ApplicationPaletteChange (see event())
 
     // The "+" button is a sibling of the tab widget (see the layout
     // below), not a QTabWidget corner widget: the corner area is laid
@@ -487,8 +563,8 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         painter.drawLine(2, 8, 14, 8);
         newTabButton->setIcon(QIcon(pixmap));
     }
-    newTabButton->setIconSize(QSize(16, 16));
-    newTabButton->setFixedSize(28, 28);
+    newTabButton->setIconSize(QSize(12, 12));
+    newTabButton->setFixedSize(16, 16);
     newTabButton->setAutoRaise(false);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
     newTabButton->setAccessibleName(tr("New Tab"));
@@ -507,17 +583,18 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     // Per-tab close buttons are named in updateTabTitle() (tabLayoutChange
     // is a protected signal, unreachable from here).
 
-    // Reserve a 34px column at the right edge for the "+" button, which
-    // positionNewTabButton() centers vertically on the tab bar.
-    auto* layout = new QHBoxLayout(this);
+    // No reserved column for "+": positionNewTabButton() places it right
+    // after the last tab (or hides it when the tabs overflow). The drive
+    // combo lives in each panel's header row (left of the tree button).
+    // The top spacing keeps the tab tops below the single separator
+    // line under the toolbars (fcTopRule in MainWindow), with a modest
+    // gap: the tab bar's own top-edge line is erased in paintEvent, so
+    // the tabs' top borders sit under the rule without touching it.
+    auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
+    layout->addSpacing(9);
     layout->addWidget(m_tabs, 1);
-    layout->addSpacing(34);
-    if (layout->count() > 1 && layout->itemAt(1) != nullptr)
-    {
-        m_newTabSpacer = layout->itemAt(1)->spacerItem();
-    }
 
     const auto addShortcut = [this](const QKeySequence& sequence, const std::function<void()>& handler) {
         auto* shortcut = new QShortcut(sequence, m_tabs);
@@ -589,17 +666,6 @@ void PanelTabs::setNewTabButtonExternal(QWidget* parent, int rightColumnWidth, Q
     m_newTabButtonExternal = external;
     m_newTabButtonColumnWidth = columnWidth;
     m_externalStripLayout = effectiveStripLayout;
-    if (m_newTabSpacer != nullptr)
-    {
-        // External placement frees the reserved internal column (the
-        // tab widget then extends to this widget's right edge, up to
-        // the external column); internal placement restores it.
-        m_newTabSpacer->changeSize(external ? 0 : 34, 0);
-        if (layout() != nullptr)
-        {
-            layout()->invalidate();
-        }
-    }
     if (m_newTabButton->parentWidget() != desiredParent)
     {
         m_newTabButton->setParent(desiredParent);
@@ -621,7 +687,7 @@ void PanelTabs::positionNewTabButton()
         return;
     }
     const int tabBarTop = m_tabs->y() + tabBar->y();
-    const int y = tabBarTop + (tabBar->height() - m_newTabButton->height()) / 2;
+    int y = tabBarTop + (tabBar->height() - m_newTabButton->height()) / 2;
     if (m_externalStripLayout != nullptr)
     {
         // The strip buttons must start below the tab bar row that the
@@ -648,20 +714,38 @@ void PanelTabs::positionNewTabButton()
         }
     }
     int x = 0;
-    if (!m_newTabButtonExternal)
+    bool fits = true;
+    if (!m_newTabButtonExternal || m_newTabButtonColumnWidth <= 0)
     {
-        x = width() - 34 + (34 - m_newTabButton->width()) / 2;
+        // Internal (and flush-external): immediately after the last tab,
+        // hidden when the tabs overflow the bar (Ctrl+T still works).
+        const int tabBarLeft = m_tabs->x() + tabBar->x();
+        const int count = tabBar->count();
+        if (count <= 0)
+        {
+            fits = false;
+        }
+        else
+        {
+            const QRect last = tabBar->tabRect(count - 1);
+            x = tabBarLeft + last.right() + 6;
+            y = tabBarTop + last.center().y() - m_newTabButton->height() / 2;
+            fits = last.isValid() && !last.isEmpty()
+                && x + m_newTabButton->width() <= tabBarLeft + tabBar->width();
+        }
     }
-    else if (m_newTabButtonColumnWidth > 0)
+    else
     {
         // Centered over the external column that starts at this
         // widget's right edge (the between-panels strip column).
         x = width() + (m_newTabButtonColumnWidth - m_newTabButton->width()) / 2;
     }
-    else
+    if (!fits)
     {
-        x = width() - m_newTabButton->width();
+        m_newTabButton->setVisible(false);
+        return;
     }
+    m_newTabButton->setVisible(true);
     if (m_newTabButton->parentWidget() == this)
     {
         m_newTabButton->setGeometry(x, y, m_newTabButton->width(), m_newTabButton->height());
@@ -705,7 +789,96 @@ bool PanelTabs::event(QEvent* event)
     {
         scheduleNewTabButtonPosition();
     }
+    if (event->type() == QEvent::ApplicationPaletteChange)
+    {
+        refreshTabStyle();
+    }
     return handled;
+}
+
+void PanelTabs::setPaneActive(bool active)
+{
+    if (m_paneActiveKnown && m_paneActive == active)
+    {
+        return;
+    }
+    m_paneActiveKnown = true;
+    m_paneActive = active;
+    refreshTabStyle();
+}
+
+void PanelTabs::refreshTabStyle()
+{
+    if (m_tabs == nullptr)
+    {
+        return;
+    }
+    // Tab greys only (no blue anywhere): TC relationship measured on
+    // Total Commander 11.58 - current tab the lightest, other tabs
+    // darker, inactive pane overall darker than the active one. All
+    // values are additive lightness steps over one palette-derived mid
+    // grey, so both themes keep the ordering.
+    const QPalette pal = palette();
+    const QColor base = pal.color(QPalette::Base);
+    const auto blend2 = [](const QColor& first, const QColor& second, int firstPercent) {
+        const auto channel = [&](int f, int s) { return (f * firstPercent + s * (100 - firstPercent)) / 100; };
+        return QColor(channel(first.red(), second.red()), channel(first.green(), second.green()),
+                      channel(first.blue(), second.blue()));
+    };
+    const auto grayify = [](const QColor& color) {
+        const int gray = qGray(color.rgb());
+        return QColor(gray, gray, gray);
+    };
+    const QColor grayWindow = grayify(pal.color(QPalette::Window));
+    const QColor grayButton = grayify(pal.color(QPalette::Button));
+    const QColor grayText = grayify(pal.color(QPalette::WindowText));
+    // Mid face/button grey nudged toward the text grey so the tabs stay
+    // distinguishable from the pane background.
+    const QColor mid = blend2(blend2(grayButton, grayWindow, 50), grayText, 88);
+    const auto shiftedGray = [&mid](int delta) {
+        const int gray = qBound(0, mid.red() + delta, 255);
+        return QColor(gray, gray, gray).name();
+    };
+    QString unselected;
+    QString selected;
+    QString hover;
+    QString scrollButton;
+    if (m_paneActive)
+    {
+        unselected = shiftedGray(8);
+        selected = shiftedGray(26);
+        hover = shiftedGray(16);
+        scrollButton = shiftedGray(12);
+    }
+    else
+    {
+        unselected = shiftedGray(0);
+        selected = shiftedGray(16);
+        hover = shiftedGray(8);
+        scrollButton = shiftedGray(4);
+    }
+    // The single separator line under the toolbars is drawn by MainWindow
+    // across the whole central width (fcTopRule); the tab bar keeps a
+    // top margin below that line so the tabs never touch it (and the
+    // per-pane border-top that used to fragment the line is gone). The
+    // selected tab is raised (no top margin, rounded top corners,
+    // side/top border, open bottom) so it stands out by shape,
+    // unselected tabs sit 2px lower without a frame. Overflow scroll
+    // buttons get a large, contrasting hit area (Double Commander
+    // style) instead of the style's tiny arrows.
+    const QString separator = grayify(blend2(pal.color(QPalette::WindowText), base, 35)).name();
+    m_tabs->setStyleSheet(
+        QStringLiteral("QTabWidget::pane { border: none; }"
+                       "QTabBar { margin-top: 4px; background: %6; border: none; }"
+                       "QTabBar::tab { background: %1; border: none; padding: 2px 18px; margin-top: 2px; }"
+                       "QTabBar::tab:selected { background: %2; border: 1px solid %4; border-bottom: none;"
+                       " border-top-left-radius: 5px; border-top-right-radius: 5px; margin-top: 0px; }"
+                       "QTabBar::tab:hover { background: %3; }"
+                       "QTabBar::tab:selected:hover { background: %2; }"
+                       "QTabBar QToolButton { min-width: 22px; min-height: 20px; background: %5;"
+                       " border: 1px solid %4; }"
+                       "QTabBar QToolButton:hover { background: %3; }")
+            .arg(unselected, selected, hover, separator, scrollButton, grayWindow.name()));
 }
 
 PanelTabs::~PanelTabs()
@@ -1033,6 +1206,7 @@ QList<TabSessionState> PanelTabs::tabSessionStates() const
         state.group = tabGroup(index);
         state.id = tabIdAt(index);
         state.prefix = tabPrefix(index);
+        state.viewMode = panels().at(index)->currentViewMode();
         states.append(state);
     }
     return states;
@@ -1089,6 +1263,15 @@ void PanelTabs::applyStateToTab(int index, const TabSessionState& state, bool re
         prefix = storedTabDecoration(id, "prefix").trimmed();
     }
 
+    // View mode before the lock: Flat/Branch entry inside setViewMode
+    // must not be refused by a restored locked tab.
+    if (state.viewMode >= 0)
+    {
+        if (auto* panel = qobject_cast<PanelWidget*>(widget))
+        {
+            panel->restoreViewMode(state.viewMode);
+        }
+    }
     setTabPinned(index, state.pinned);
     setTabLocked(index, state.locked);
     setTabColor(index, color);
@@ -1127,6 +1310,10 @@ QString PanelTabs::serializeTabStates(const QList<TabSessionState>& states)
         {
             object.insert(QStringLiteral("prefix"), state.prefix);
         }
+        if (state.viewMode >= 0)
+        {
+            object.insert(QStringLiteral("viewMode"), qBound(0, state.viewMode, 10));
+        }
         array.append(object);
     }
     return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
@@ -1155,6 +1342,8 @@ QList<TabSessionState> PanelTabs::deserializeTabStates(const QStringView& text)
         state.group = object.value(QStringLiteral("group")).toString();
         state.id = object.value(QStringLiteral("id")).toString();
         state.prefix = object.value(QStringLiteral("prefix")).toString();
+        const QJsonValue viewModeValue = object.value(QStringLiteral("viewMode"));
+        state.viewMode = viewModeValue.isDouble() ? qBound(0, viewModeValue.toInt(), 10) : -1;
         states.append(state);
     }
     return states;

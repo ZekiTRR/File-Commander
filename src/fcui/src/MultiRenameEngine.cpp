@@ -59,6 +59,7 @@ QString formatCounter(qint64 value, int padding)
 //   N<from>        single character at <from> (negative counts from the end)
 //   N<from>,<len>  <len> characters starting at <from>
 //   N<from>:<to>   characters <from>..<to>, swapped when to < from
+//   N<from>-<to>   same, TC hyphen syntax ([N2-5], [N2-], [N2--5], ...)
 // 1-based positions, clamped to the string bounds (DC's UTF8Copy semantics).
 QString replaceRange(const QString& token, const QString& orig)
 {
@@ -102,6 +103,28 @@ QString replaceRange(const QString& token, const QString& orig)
             {
                 to = length + from + 1;
                 from = std::max(to - len + 1, qint64{1});
+            }
+        }
+        else if (const qsizetype hyphen = token.indexOf(u'-', 2); hyphen > 0)
+        {
+            // TC hyphen range: [N2-5], [N2-] (to end), [N-8-5], [N2--5]
+            from = parseIntOr(token.mid(1, hyphen - 1), 1);
+            const QString right = token.mid(hyphen + 1);
+            to = right.isEmpty() ? length : parseIntOr(right, std::numeric_limits<qint64>::max());
+            if (from < 0 || to < 0)
+            {
+                if (from < 0)
+                {
+                    from = length + from + 1;
+                }
+                if (to < 0)
+                {
+                    to = length + to + 1;
+                }
+            }
+            if (to < from)
+            {
+                std::swap(from, to);
             }
         }
         else

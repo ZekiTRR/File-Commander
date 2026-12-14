@@ -41,7 +41,7 @@ namespace {
 // Fixed thickness of the between-panels strip along the panels axis.
 // Mirrors MainWindow::kMiddleBarThickness (the splitter gutter size);
 // keep the two in sync.
-constexpr int kMiddleBarThickness = 40;
+constexpr int kMiddleBarThickness = 32; // TC vertical bar width
 
 // Host-layout direction for the between-panels strip: stacked panels
 // get a horizontal strip (LeftToRight), side-by-side panels a vertical
@@ -163,7 +163,7 @@ void ToolbarHost::applyMiddleThickness()
         return;
     }
     // The strip's thickness along the panels axis is fixed (never
-    // resizable): 40px of gutter while a middle bar is built, 0 while
+    // resizable): 32px of gutter while a middle bar is built, 0 while
     // none is. Enforcing it via min==max makes QSplitter clamp the
     // host on drags, window resizes and restoreState() alike, so the
     // strip cannot balloon into a wide empty column beside the panels.
@@ -752,7 +752,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             }
             int pixels = effectiveIconSize(def);
             if (isMiddle) {
-                // The strip thickness is fixed (40px), so middle-strip
+                // The strip thickness is fixed (32px), so middle-strip
                 // buttons must fit it regardless of the icon size: the
                 // auto size follows the panel icon size (48px by
                 // default) and an explicit larger size would overflow
@@ -924,7 +924,7 @@ void ToolbarHost::addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectN
 
 void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
 {
-    if (!Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), false).toBool())
+    if (!Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), true).toBool())
     {
         return;
     }
@@ -952,7 +952,7 @@ void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames
         const char* actionId;
     };
     static const FKeyEntry entries[] = {
-        {"F3 View", "view"},       {"F4 Open With", "openWith"}, {"F5 Copy", "copy"},
+        {"F3 View", "view"},       {"F4 Edit", "edit"},          {"F5 Copy", "copy"},
         {"F6 Move", "move"},       {"F7 New Folder", "newFolder"}, {"F8 Delete", "delete"},
         {"F9 User Menu", "userMenu"}, {"F10 Exit", "quit"},
     };

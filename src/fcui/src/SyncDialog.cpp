@@ -182,10 +182,17 @@ CompareOutcome runCompare(const QString& leftRoot, const QString& rightRoot, con
     };
 
     progress->phase.store(1, std::memory_order_relaxed);
-    const auto leftSnapshot = win::readDirectoryRecursive(leftRoot);
-    if (!leftSnapshot) {
+    const auto leftRead = win::readDirectoryRecursiveDetailed(leftRoot);
+    if (!leftRead) {
         outcome.error = SyncDialog::tr("Cannot read the left directory (%1): %2")
-                            .arg(QDir::toNativeSeparators(leftRoot), leftSnapshot.error().message);
+                            .arg(QDir::toNativeSeparators(leftRoot), leftRead.error().message);
+        return outcome;
+    }
+    if (leftRead->truncated) {
+        // A partial listing would make existing files look absent on this
+        // side, and Mirror would then delete them on the other side.
+        outcome.error = SyncDialog::tr("The left directory is too large to compare completely (%1)")
+                            .arg(QDir::toNativeSeparators(leftRoot));
         return outcome;
     }
     if (token.isCancelled()) {
@@ -194,10 +201,15 @@ CompareOutcome runCompare(const QString& leftRoot, const QString& rightRoot, con
     }
 
     progress->phase.store(2, std::memory_order_relaxed);
-    const auto rightSnapshot = win::readDirectoryRecursive(rightRoot);
-    if (!rightSnapshot) {
+    const auto rightRead = win::readDirectoryRecursiveDetailed(rightRoot);
+    if (!rightRead) {
         outcome.error = SyncDialog::tr("Cannot read the right directory (%1): %2")
-                            .arg(QDir::toNativeSeparators(rightRoot), rightSnapshot.error().message);
+                            .arg(QDir::toNativeSeparators(rightRoot), rightRead.error().message);
+        return outcome;
+    }
+    if (rightRead->truncated) {
+        outcome.error = SyncDialog::tr("The right directory is too large to compare completely (%1)")
+                            .arg(QDir::toNativeSeparators(rightRoot));
         return outcome;
     }
     if (token.isCancelled()) {
@@ -208,8 +220,8 @@ CompareOutcome runCompare(const QString& leftRoot, const QString& rightRoot, con
     progress->phase.store(3, std::memory_order_relaxed);
     std::vector<FileMeta> leftFiles;
     std::vector<FileMeta> rightFiles;
-    collectSide(*leftSnapshot, leftFiles, outcome.leftDirectories);
-    collectSide(*rightSnapshot, rightFiles, outcome.rightDirectories);
+    collectSide(leftRead->snapshot, leftFiles, outcome.leftDirectories);
+    collectSide(rightRead->snapshot, rightFiles, outcome.rightDirectories);
 
     QHash<QString, std::size_t> rightIndexByPath;
     rightIndexByPath.reserve(static_cast<int>(rightFiles.size()));

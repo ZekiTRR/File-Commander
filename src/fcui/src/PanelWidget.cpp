@@ -6,11 +6,13 @@
 #include "fcsearch/SearchEngine.h"
 #include "fpfs/ArchivePath.h"
 #include "fpfs/ArchiveProvider.h"
+#include "fcui/ActionIcons.h"
 #include "fcui/ArchiveDialog.h"
 #include "fcui/BookmarksDialog.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/DirectoryTreeListModel.h"
+#include "fcui/DirectoryTreeModel.h"
 #include "fcui/EntryInfoService.h"
 #include "fcui/GitStatusService.h"
 #include "fcui/ExternalPreviewer.h"
@@ -42,6 +44,7 @@
 #include <QHBoxLayout>
 #include <QFontMetrics>
 #include <QHeaderView>
+#include <QLocale>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -243,8 +246,57 @@ protected:
 
     void keyPressEvent(QKeyEvent* event) override
     {
+        // Space/Ins are normally consumed by the view shortcuts before a
+        // QKeyEvent exists; handle them here as the single fallback so
+        // the base class (plain Space = solo Select) never also runs.
+        if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Insert)
+        {
+            PanelWidget* panel = nullptr;
+            for (QWidget* ancestor = parentWidget(); ancestor != nullptr && panel == nullptr;
+                 ancestor = ancestor->parentWidget())
+            {
+                panel = qobject_cast<PanelWidget*>(ancestor);
+            }
+            if (panel != nullptr)
+            {
+                const bool advance = event->key() == Qt::Key_Insert
+                    || (event->modifiers() & Qt::ControlModifier) == 0;
+                panel->toggleCurrentSelection(advance);
+            }
+            event->accept();
+            return;
+        }
+        // Plain cursor keys move the cursor only (TC): arrowing to a file
+        // must not solo-select it, or the first Space would un-mark it.
+        // Shift (range) and Ctrl (anchor) keep the base behavior below.
+        if (event->modifiers() == Qt::NoModifier)
+        {
+            CursorAction action = QAbstractItemView::MoveDown;
+            bool plainNav = true;
+            switch (event->key())
+            {
+            case Qt::Key_Up: action = QAbstractItemView::MoveUp; break;
+            case Qt::Key_Down: action = QAbstractItemView::MoveDown; break;
+            case Qt::Key_PageUp: action = QAbstractItemView::MovePageUp; break;
+            case Qt::Key_PageDown: action = QAbstractItemView::MovePageDown; break;
+            case Qt::Key_Home: action = QAbstractItemView::MoveHome; break;
+            case Qt::Key_End: action = QAbstractItemView::MoveEnd; break;
+            default: plainNav = false; break;
+            }
+            if (plainNav)
+            {
+                if (const QModelIndex target = moveCursor(action, Qt::NoModifier); target.isValid())
+                {
+                    selectionModel()->setCurrentIndex(target, QItemSelectionModel::NoUpdate);
+                    scrollTo(target);
+                }
+                event->accept();
+                return;
+            }
+        }
         const QString text = event->text();
-        if (!text.isEmpty() && text.at(0).isPrint() && (event->modifiers() & ~Qt::ShiftModifier) == Qt::NoModifier)
+        if (event->key() != Qt::Key_Space && !text.isEmpty() && text.at(0).isPrint()
+            && (event->modifiers() & ~Qt::ShiftModifier) == Qt::NoModifier)
         {
             m_typeAhead += text;
             m_typeAheadTimer.start();
@@ -257,19 +309,36 @@ protected:
     }
 
 private:
+    // Incremental cursor jump: searches from just below the cursor and
+    // wraps once, moving only the cursor (marks are preserved). Typing
+    // the same letter repeatedly cycles through its matches ("aa", "aaa"
+    // collapse back to "a"), like TC/DC quick search.
     bool selectByPrefix(const QString& prefix)
     {
         const auto* tableModel = qobject_cast<const FileTableModel*>(model());
-        if (tableModel == nullptr)
+        if (tableModel == nullptr || prefix.isEmpty())
         {
             return false;
         }
-        for (int row = 0; row < tableModel->rowCount(); ++row)
+        QString needle = prefix;
+        bool repeated = needle.size() > 1;
+        for (int i = 1; i < needle.size() && repeated; ++i)
         {
+            repeated = needle.at(i) == needle.at(0);
+        }
+        if (repeated)
+        {
+            needle = needle.left(1);
+        }
+        const int total = tableModel->rowCount();
+        const int current = currentIndex().row();
+        for (int step = 1; step <= total; ++step)
+        {
+            const int row = current >= 0 ? (current + step) % total : step - 1;
             const QStringView name = tableModel->nameView(tableModel->index(row, 0));
-            if (name.startsWith(prefix, Qt::CaseInsensitive))
+            if (name.startsWith(needle, Qt::CaseInsensitive))
             {
-                selectRow(row);
+                selectionModel()->setCurrentIndex(tableModel->index(row, 0), QItemSelectionModel::NoUpdate);
                 scrollTo(tableModel->index(row, 0));
                 return true;
             }
@@ -292,6 +361,9 @@ public:
     explicit FileListView(QWidget* parent = nullptr)
         : QListView(parent)
     {
+        m_typeAheadTimer.setSingleShot(true);
+        m_typeAheadTimer.setInterval(800);
+        connect(&m_typeAheadTimer, &QTimer::timeout, this, [this] { m_typeAhead.clear(); });
     }
 
     void setDropHandler(DropHandler handler)
@@ -332,37 +404,105 @@ protected:
         QListView::dropEvent(event);
     }
 
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        // See FileTableView::keyPressEvent: Space/Ins handled exactly once
+        // (shortcut or here, never the base), plain arrows move cursor only.
+        if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Insert)
+        {
+            PanelWidget* panel = nullptr;
+            for (QWidget* ancestor = parentWidget(); ancestor != nullptr && panel == nullptr;
+                 ancestor = ancestor->parentWidget())
+            {
+                panel = qobject_cast<PanelWidget*>(ancestor);
+            }
+            if (panel != nullptr)
+            {
+                const bool advance = event->key() == Qt::Key_Insert
+                    || (event->modifiers() & Qt::ControlModifier) == 0;
+                panel->toggleCurrentSelection(advance);
+            }
+            event->accept();
+            return;
+        }
+        if (event->modifiers() == Qt::NoModifier)
+        {
+            CursorAction action = QAbstractItemView::MoveDown;
+            bool plainNav = true;
+            switch (event->key())
+            {
+            case Qt::Key_Up: action = QAbstractItemView::MoveUp; break;
+            case Qt::Key_Down: action = QAbstractItemView::MoveDown; break;
+            case Qt::Key_PageUp: action = QAbstractItemView::MovePageUp; break;
+            case Qt::Key_PageDown: action = QAbstractItemView::MovePageDown; break;
+            case Qt::Key_Home: action = QAbstractItemView::MoveHome; break;
+            case Qt::Key_End: action = QAbstractItemView::MoveEnd; break;
+            default: plainNav = false; break;
+            }
+            if (plainNav)
+            {
+                if (const QModelIndex target = moveCursor(action, Qt::NoModifier); target.isValid())
+                {
+                    selectionModel()->setCurrentIndex(target, QItemSelectionModel::NoUpdate);
+                    scrollTo(target);
+                }
+                event->accept();
+                return;
+            }
+        }
+        const QString text = event->text();
+        if (event->key() != Qt::Key_Space && !text.isEmpty() && text.at(0).isPrint()
+            && (event->modifiers() & ~Qt::ShiftModifier) == Qt::NoModifier)
+        {
+            m_typeAhead += text;
+            m_typeAheadTimer.start();
+            if (selectByPrefix(m_typeAhead))
+            {
+                return;
+            }
+        }
+        QListView::keyPressEvent(event);
+    }
+
 private:
+    // Same incremental cursor jump as the table view (FileTableView).
+    bool selectByPrefix(const QString& prefix)
+    {
+        const auto* tableModel = qobject_cast<const FileTableModel*>(model());
+        if (tableModel == nullptr || prefix.isEmpty())
+        {
+            return false;
+        }
+        QString needle = prefix;
+        bool repeated = needle.size() > 1;
+        for (int i = 1; i < needle.size() && repeated; ++i)
+        {
+            repeated = needle.at(i) == needle.at(0);
+        }
+        if (repeated)
+        {
+            needle = needle.left(1);
+        }
+        const int total = tableModel->rowCount();
+        const int current = currentIndex().row();
+        for (int step = 1; step <= total; ++step)
+        {
+            const int row = current >= 0 ? (current + step) % total : step - 1;
+            const QStringView name = tableModel->nameView(tableModel->index(row, 0));
+            if (name.startsWith(needle, Qt::CaseInsensitive))
+            {
+                selectionModel()->setCurrentIndex(tableModel->index(row, 0), QItemSelectionModel::NoUpdate);
+                scrollTo(tableModel->index(row, 0));
+                return true;
+            }
+        }
+        return false;
+    }
+
     DropHandler m_dropHandler;
+    QString m_typeAhead;
+    QTimer m_typeAheadTimer;
 };
-
-// Sort direction arrows taken from Double Commander's theme
-// (view-sort-ascending / view-sort-descending, 32px with 2x pixel ratio).
-const QPixmap& sortAscendingPixmap()
-{
-    static const QPixmap pixmap = [] {
-        QPixmap result(QStringLiteral(":/sort-ascending.png"));
-        if (!result.isNull() && result.devicePixelRatio() == 1.0 && result.width() > 16)
-        {
-            result.setDevicePixelRatio(2.0);
-        }
-        return result;
-    }();
-    return pixmap;
-}
-
-const QPixmap& sortDescendingPixmap()
-{
-    static const QPixmap pixmap = [] {
-        QPixmap result(QStringLiteral(":/sort-descending.png"));
-        if (!result.isNull() && result.devicePixelRatio() == 1.0 && result.width() > 16)
-        {
-            result.setDevicePixelRatio(2.0);
-        }
-        return result;
-    }();
-    return pixmap;
-}
 
 // Flat file-manager style header (Double Commander / Salamander-like):
 // no raised button chrome, just text with padding, a subtle bottom rule
@@ -379,8 +519,24 @@ protected:
         const QPalette pal = palette();
         const QColor textColor = pal.color(QPalette::WindowText);
 
+        const bool isSortSection = logicalIndex == sortIndicatorSection();
+
         painter->save();
-        painter->fillRect(rect, pal.color(QPalette::Window));
+        if (isSortSection)
+        {
+            // TC sorted-column tint (kHeaderSort): highlight blended into
+            // the window color so it stays subtle in both themes.
+            const QColor hi = pal.color(QPalette::Highlight);
+            const QColor win = pal.color(QPalette::Window);
+            const auto blendChannel = [](int h, int w) { return (h * 30 + w * 70) / 100; };
+            painter->fillRect(rect,
+                              QColor(blendChannel(hi.red(), win.red()), blendChannel(hi.green(), win.green()),
+                                     blendChannel(hi.blue(), win.blue())));
+        }
+        else
+        {
+            painter->fillRect(rect, pal.color(QPalette::Window));
+        }
 
         QColor ruleColor = textColor;
         ruleColor.setAlpha(70);
@@ -399,37 +555,34 @@ protected:
             }
         }
 
-        const bool isSortSection = logicalIndex == sortIndicatorSection();
-        const QPixmap& arrowPixmap =
-            sortIndicatorOrder() == Qt::DescendingOrder ? sortDescendingPixmap() : sortAscendingPixmap();
-        const QSizeF arrowSize = arrowPixmap.isNull() ? QSizeF(16, 16) : arrowPixmap.deviceIndependentSize();
-        const int rightInset = isSortSection ? -static_cast<int>(arrowSize.width()) - 14 : -8;
-        const QRect textRect = rect.adjusted(8, 0, rightInset, 0);
-        painter->setFont(font());
+        // TC sorted header: bold text, small triangle at the left of the
+        // caption (TCClone PaintColumns), no right-side arrow.
+        QFont sectionFont = font();
+        if (isSortSection)
+        {
+            sectionFont.setBold(true);
+        }
+        const int leftInset = isSortSection ? 18 : 8;
+        const QRect textRect = rect.adjusted(leftInset, 0, -8, 0);
+        painter->setFont(sectionFont);
         painter->setPen(textColor);
-        const QString elided = QFontMetrics(font()).elidedText(text, Qt::ElideRight, std::max(0, textRect.width()));
+        const QString elided =
+            QFontMetrics(sectionFont).elidedText(text, Qt::ElideRight, std::max(0, textRect.width()));
         painter->drawText(textRect, static_cast<int>(alignment), elided);
 
-        if (isSortSection && !arrowPixmap.isNull())
+        if (isSortSection)
         {
-            const QPointF topLeft(rect.right() - 8 - arrowSize.width(), rect.center().y() - arrowSize.height() / 2.0);
-            painter->drawPixmap(QRectF(topLeft, arrowSize), arrowPixmap, QRectF(arrowPixmap.rect()));
-        }
-        else if (isSortSection)
-        {
-            // Fallback if the theme icons failed to load.
-            const QPointF center(rect.right() - 12, rect.center().y());
             const bool descending = sortIndicatorOrder() == Qt::DescendingOrder;
-            const QPolygonF arrow({
-                center + QPointF(-5.0, descending ? -3.0 : 3.0),
-                center + QPointF(5.0, descending ? -3.0 : 3.0),
-                center + QPointF(0.0, descending ? 4.0 : -4.0),
+            const int ax = rect.left() + 4;
+            const int cy = rect.center().y();
+            const QPolygon triangle({
+                QPoint(ax, descending ? cy - 4 : cy + 4),
+                QPoint(ax + 9, descending ? cy - 4 : cy + 4),
+                QPoint(ax + 4, descending ? cy + 5 : cy - 5),
             });
-            QColor arrowColor = textColor;
-            arrowColor.setAlpha(180);
-            painter->setBrush(arrowColor);
+            painter->setBrush(textColor);
             painter->setPen(Qt::NoPen);
-            painter->drawPolygon(arrow);
+            painter->drawPolygon(triangle);
         }
         painter->restore();
     }
@@ -443,22 +596,28 @@ protected:
 // pair-trade math agree instead of fighting over a larger floor.
 constexpr int minimumColumnWidth = 10;
 
-// Human-readable size for the status bar (mirrors FileTableModel::formatSize).
-QString formatSizeForStatus(std::uint64_t bytes)
+// TC-style thousands grouping with non-breaking spaces (TCClone util.cpp),
+// used by the volume label and the TC-format status line (whole KB).
+QString formatThousandsNBSP(std::uint64_t value)
 {
-    constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
-    if (bytes < 1024)
+    const QString digits = QString::number(value);
+    QString out;
+    int count = 0;
+    for (int i = digits.size() - 1; i >= 0; --i)
     {
-        return QString::number(bytes) + QStringLiteral(" B");
+        if (count > 0 && count % 3 == 0)
+        {
+            out.prepend(QChar(0x00A0));
+        }
+        out.prepend(digits.at(i));
+        ++count;
     }
-    double value = static_cast<double>(bytes);
-    int unit = 0;
-    while (value >= 1024.0 && unit + 1 < static_cast<int>(unitNames.size()))
-    {
-        value /= 1024.0;
-        ++unit;
-    }
-    return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
+    return out;
+}
+
+QString formatKb(std::uint64_t bytes)
+{
+    return formatThousandsNBSP(bytes / 1024);
 }
 
 // Named column layout profiles (visibility + widths per logical column).
@@ -474,7 +633,7 @@ struct ColumnProfile
 QList<ColumnProfile> builtinColumnProfiles()
 {
     return {
-        {QStringLiteral("Default"), {5, 6, 7, 8, 9, 10}, {}, true},
+        {QStringLiteral("Default"), {2, 5, 6, 7, 8, 9, 10}, {}, true}, // TC set: no Type column
         {QStringLiteral("Explorer"), {5, 8, 9, 10}, {}, true},
         {QStringLiteral("Developer"), {}, {}, true},
     };
@@ -634,7 +793,16 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_backButton = makeButton(QStyle::SP_ArrowBack, tr("Back (Alt+Left)"));
     m_forwardButton = makeButton(QStyle::SP_ArrowForward, tr("Forward (Alt+Right)"));
     m_upButton = makeButton(QStyle::SP_ArrowUp, tr("Up (Backspace)"));
-    auto* refreshButton = makeButton(QStyle::SP_BrowserReload, tr("Refresh (Ctrl+R)"));
+    {
+        // TC's own parent-directory glyph (WCMICONS idx015, cm_GoToParent),
+        // via the action-icon resolution (pack by default, user override wins).
+        const QIcon upIcon = actionIcons::resolvedActionIcon(QStringLiteral("up"));
+        if (!upIcon.isNull())
+        {
+            m_upButton->setIcon(upIcon);
+        }
+    }
+    m_refreshButton = makeButton(QStyle::SP_BrowserReload, tr("Refresh (Ctrl+R)"));
 
     m_treeButton = new QToolButton(this);
     m_treeButton->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
@@ -646,9 +814,13 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_driveCombo = new QComboBox(this);
     m_driveCombo->setToolTip(tr("Drive"));
     m_driveCombo->setAccessibleName(tr("Drive"));
-    m_driveCombo->setMinimumWidth(140);
+    m_driveCombo->setMinimumWidth(72);
     m_driveCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     populateDrives();
+
+    m_volumeLabel = new QLabel(this);
+    m_volumeLabel->setAccessibleName(tr("Volume"));
+    m_volumeLabel->setVisible(false); // updateVolumeLabel() shows it for local paths
 
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setPlaceholderText(tr("Path"));
@@ -660,6 +832,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_breadcrumbLayout = new QHBoxLayout(m_breadcrumbBar);
     m_breadcrumbLayout->setContentsMargins(0, 0, 0, 0);
     m_breadcrumbLayout->setSpacing(2);
+    m_breadcrumbBar->installEventFilter(this); // re-elide crumbs on resize
 
     m_bookmarksButton = new QToolButton(this);
     m_bookmarksButton->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
@@ -678,52 +851,74 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_viewModeCombo->addItem(tr("Tiles"), TilesMode);
     m_viewModeCombo->addItem(tr("Gallery"), GalleryMode);
     m_viewModeCombo->addItem(tr("Compact"), CompactMode);
-    m_viewModeCombo->addItem(tr("Preview"), PreviewMode);
     m_viewModeCombo->addItem(tr("Tree in list"), TreeListMode);
     m_viewModeCombo->addItem(tr("Flat view"), FlatMode);
     m_viewModeCombo->addItem(tr("Branch view"), BranchMode);
+    const int headerControlHeight = m_viewModeCombo->sizeHint().height();
+    m_viewModeCombo->setFixedHeight(headerControlHeight);
 
     m_filterButton = new QToolButton(this);
     m_filterButton->setText(tr("Filter"));
     m_filterButton->setCheckable(true);
     m_filterButton->setAutoRaise(true);
+    m_filterButton->setFixedHeight(headerControlHeight);
     m_filterButton->setToolTip(tr("Filter by extension / attributes"));
     m_filterButton->setAccessibleName(accessibleNameFromToolTip(tr("Filter by extension / attributes")));
     connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
     m_filterEdit = new QLineEdit(this);
-    m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Esc to clear)"));
+    m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Enter/Down to browse, Esc to clear)"));
     m_filterEdit->setAccessibleName(tr("Quick filter"));
     m_filterEdit->setClearButtonEnabled(true);
     m_filterEdit->hide();
 
-    auto* toolbar = new QHBoxLayout();
-    toolbar->setContentsMargins(0, 0, 0, 0);
-    toolbar->addWidget(m_backButton);
-    toolbar->addWidget(m_forwardButton);
-    toolbar->addWidget(m_upButton);
-    toolbar->addWidget(refreshButton);
-    toolbar->addWidget(m_treeButton);
-    toolbar->addWidget(m_driveCombo);
-    toolbar->addWidget(m_breadcrumbBar, 1);
-    toolbar->addWidget(m_pathEdit, 1);
-    toolbar->addWidget(m_bookmarksButton);
-    toolbar->addWidget(m_filterButton);
-    toolbar->addWidget(m_viewModeCombo);
+    m_headerBar = new QWidget(this);
+    m_headerBar->setObjectName(QStringLiteral("fcHeaderBar"));
+    m_headerLayout = new QHBoxLayout(m_headerBar);
+    m_headerLayout->setContentsMargins(0, 0, 0, 0);
+    m_headerLayout->addWidget(m_backButton);
+    m_headerLayout->addWidget(m_forwardButton);
+    m_headerLayout->addWidget(m_upButton);
+    m_headerLayout->addWidget(m_refreshButton);
+    m_headerLayout->addWidget(m_driveCombo); // drive selector, left of the tree button
+    m_headerLayout->addWidget(m_treeButton);
+    m_headerLayout->addWidget(m_breadcrumbBar, 1);
+    m_headerLayout->addWidget(m_pathEdit, 1);
+    m_headerLayout->addWidget(m_bookmarksButton);
+    m_headerLayout->addWidget(m_filterButton);
+    m_headerLayout->addWidget(m_viewModeCombo);
+    applyHeaderButtonVisibility();
 
     m_model = new FileTableModel(this);
     m_directorySizes = new DirectorySizeService(this);
     m_model->setDirectorySizeService(m_directorySizes);
     m_directorySizes->setEnabled(
         Settings::instance()
-            .value(QLatin1String(settingsKey::behaviorCountFolderSizes), true)
+            .value(QLatin1String(settingsKey::behaviorCountFolderSizes), false)
             .toBool());
+    m_model->setExactFileSizes(Settings::instance()
+                                    .value(QLatin1String(settingsKey::behaviorExactFileSizes), true)
+                                    .toBool());
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QLatin1String(settingsKey::behaviorCountFolderSizes))
         {
             m_directorySizes->setEnabled(Settings::instance()
-                                              .value(QLatin1String(settingsKey::behaviorCountFolderSizes), true)
+                                              .value(QLatin1String(settingsKey::behaviorCountFolderSizes), false)
                                               .toBool());
+        }
+        else if (key == QLatin1String(settingsKey::behaviorExactFileSizes))
+        {
+            m_model->setExactFileSizes(Settings::instance()
+                                           .value(QLatin1String(settingsKey::behaviorExactFileSizes), true)
+                                           .toBool());
+            updateStatusSelection();
+        }
+        else if (key == QLatin1String(settingsKey::behaviorShowNavButtons)
+                 || key == QLatin1String(settingsKey::behaviorShowRefreshButton)
+                 || key == QLatin1String(settingsKey::behaviorShowTreeButton))
+        {
+            applyHeaderButtonVisibility();
+            scheduleBreadcrumbUpdate();
         }
         else if (key == QStringLiteral("behavior/thumbnails")
                  && !Settings::instance().value(key, true).toBool()
@@ -731,11 +926,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         {
             setViewMode(DetailsMode);
         }
-        else if (key == QStringLiteral("behavior/previewPane")
-                 && !Settings::instance().value(key, true).toBool() && m_currentViewMode == PreviewMode)
-        {
-            setViewMode(DetailsMode);
-        }
+
     });
     m_entryInfos = new EntryInfoService(this);
     m_model->setEntryInfoService(m_entryInfos);
@@ -762,7 +953,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_view->setContextMenuPolicy(Qt::CustomContextMenu);
     m_view->verticalHeader()->hide();
     m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 10);
+    m_view->verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 4);
+    m_view->horizontalHeader()->setFixedHeight(m_view->fontMetrics().height() + 6);
     m_view->horizontalHeader()->setSectionsMovable(true);
     // All columns are user-resizable (Interactive). The Name column used to
     // be Stretch, which squeezed it to icon width whenever the fixed-width
@@ -962,7 +1154,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_model->setFileColorRules(FileColorsDialog::loadFromSettings());
     const auto applyHighlightNewItems = [this]() {
         m_model->setHighlightNewItems(
-            Settings::instance().value(QStringLiteral("view/highlightNewItems"), false).toBool(),
+            Settings::instance().value(QStringLiteral("view/highlightNewItems"), true).toBool(),
             Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt());
     };
     applyHighlightNewItems();
@@ -982,7 +1174,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     tableView->setAcceptDrops(true);
     tableView->setDropIndicatorShown(true);
     tableView->setDragDropMode(QAbstractItemView::DragDrop);
-    tableView->setDefaultDropAction(Qt::MoveAction);
+    tableView->setDefaultDropAction(Qt::CopyAction);
     const auto handleExternalDrop = [this](const QMimeData* mimeData, Qt::DropAction action, int row) {
         QStringList sources;
         for (const QUrl& url : mimeData->urls())
@@ -1033,7 +1225,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     listView->setDragEnabled(true);
     listView->setAcceptDrops(true);
     listView->setDragDropMode(QAbstractItemView::DragDrop);
-    listView->setDefaultDropAction(Qt::MoveAction);
+    listView->setDefaultDropAction(Qt::CopyAction);
     listView->setDropHandler(handleExternalDrop);
     m_listView->viewport()->installEventFilter(this); // fast wheel scrolling
 
@@ -1044,7 +1236,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_treeListView->setDragEnabled(true);
     m_treeListView->setAcceptDrops(true);
     m_treeListView->setDragDropMode(QAbstractItemView::DragDrop);
-    m_treeListView->setDefaultDropAction(Qt::MoveAction);
+    m_treeListView->setDefaultDropAction(Qt::CopyAction);
     m_treeListView->setContextMenuPolicy(Qt::CustomContextMenu);
     m_treeListView->setHeaderHidden(true);
     m_treeListView->setUniformRowHeights(true);
@@ -1060,12 +1252,14 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_previewPane->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_previewPane->hide();
     m_previewSplitter = new QSplitter(Qt::Horizontal, this);
+    m_previewSplitter->setHandleWidth(5);
     m_previewSplitter->addWidget(m_viewStack);
     m_previewSplitter->addWidget(m_previewPane);
     m_previewSplitter->setChildrenCollapsible(false);
     m_previewSplitter->setStretchFactor(0, 1);
 
     m_contentSplitter = new QSplitter(Qt::Horizontal, this);
+    m_contentSplitter->setHandleWidth(5);
     m_contentSplitter->addWidget(m_tree);
     m_contentSplitter->addWidget(m_previewSplitter);
     m_contentSplitter->setStretchFactor(0, 0);
@@ -1076,15 +1270,20 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->addLayout(toolbar);
+    layout->addWidget(m_headerBar);
     layout->addWidget(m_filterEdit);
     layout->addWidget(m_contentSplitter, 1);
-    layout->addWidget(m_statusLabel);
+    // Bottom row: TC status line left, drive free space right.
+    auto* bottomRow = new QHBoxLayout();
+    bottomRow->setContentsMargins(0, 0, 10, 0);
+    bottomRow->addWidget(m_statusLabel, 1);
+    bottomRow->addWidget(m_volumeLabel);
+    layout->addLayout(bottomRow);
 
     connect(m_backButton, &QToolButton::clicked, this, &PanelWidget::goBack);
     connect(m_forwardButton, &QToolButton::clicked, this, &PanelWidget::goForward);
     connect(m_upButton, &QToolButton::clicked, this, &PanelWidget::goUp);
-    connect(refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
+    connect(m_refreshButton, &QToolButton::clicked, this, &PanelWidget::refresh);
     connect(m_treeButton, &QToolButton::toggled, this, &PanelWidget::setTreeVisible);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
     connect(m_viewModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
@@ -1109,9 +1308,18 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
 
     if (icons != nullptr)
     {
-        // Icon loads finish on the GUI thread; repaint visible rows only.
-        connect(icons, &IconService::iconReady, m_view->viewport(), qOverload<>(&QWidget::update));
-        connect(icons, &IconService::iconReady, m_listView->viewport(), qOverload<>(&QWidget::update));
+        // Icon loads finish on the GUI thread. Coalesce them: a directory
+        // of 1000 files completes hundreds of icons in a burst, and one
+        // viewport repaint per icon would repaint every visible row each
+        // time. A short single-shot timer repaints once per burst.
+        auto* iconRepaintTimer = new QTimer(this);
+        iconRepaintTimer->setSingleShot(true);
+        iconRepaintTimer->setInterval(40);
+        connect(iconRepaintTimer, &QTimer::timeout, this, [this] {
+            m_view->viewport()->update();
+            m_listView->viewport()->update();
+        });
+        connect(icons, &IconService::iconReady, iconRepaintTimer, qOverload<>(&QTimer::start));
     }
 
     const auto installViewShortcuts = [this](QAbstractItemView* view) {
@@ -1119,17 +1327,35 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         upShortcut->setContext(Qt::WidgetShortcut);
         connect(upShortcut, &QShortcut::activated, this, &PanelWidget::goUp);
 
-        auto* switchShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), view);
-        switchShortcut->setContext(Qt::WidgetShortcut);
-        connect(switchShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
+        // Space toggles the mark under the cursor and advances (TC
+        // behavior); Ctrl+Space toggles in place; Ins toggles and
+        // advances. Bound to the views only, so Space still types a
+        // space in the address bar and quick filter.
+        auto* toggleShortcut = new QShortcut(QKeySequence(Qt::Key_Space), view);
+        toggleShortcut->setContext(Qt::WidgetShortcut);
+        connect(toggleShortcut, &QShortcut::activated, this, [this] { toggleCurrentSelection(true); });
 
-        auto* previewShortcut = new QShortcut(QKeySequence(Qt::Key_Space), view);
-        previewShortcut->setContext(Qt::WidgetShortcut);
-        connect(previewShortcut, &QShortcut::activated, this, &PanelWidget::previewCurrent);
+        auto* toggleCtrlShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Space), view);
+        toggleCtrlShortcut->setContext(Qt::WidgetShortcut);
+        connect(toggleCtrlShortcut, &QShortcut::activated, this, [this] { toggleCurrentSelection(false); });
+
+        auto* toggleAdvanceShortcut = new QShortcut(QKeySequence(Qt::Key_Insert), view);
+        toggleAdvanceShortcut->setContext(Qt::WidgetShortcut);
+        connect(toggleAdvanceShortcut, &QShortcut::activated, this, [this] { toggleCurrentSelection(true); });
     };
     installViewShortcuts(m_view);
     installViewShortcuts(m_listView);
     installViewShortcuts(m_treeListView);
+
+    // Tab / Shift+Tab switch panes from anywhere inside the panel (views,
+    // address bar, filter, combos), like TC/DC. The command-line bar is a
+    // MainWindow widget and keeps standard focus traversal.
+    auto* switchPanelShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), this);
+    switchPanelShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(switchPanelShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelRequested);
+    auto* switchPanelBackShortcut = new QShortcut(QKeySequence(Qt::Key_Backtab), this);
+    switchPanelBackShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(switchPanelBackShortcut, &QShortcut::activated, this, &PanelWidget::switchPanelBackRequested);
     connect(m_treeListView, &QAbstractItemView::activated, this, &PanelWidget::activateTreeIndex);
     connect(m_treeListView, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
         showContextMenu(m_treeListView, position);
@@ -1180,7 +1406,21 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     addressEscape->setContext(Qt::WidgetShortcut);
     connect(addressEscape, &QShortcut::activated, this, &PanelWidget::hideAddressEdit);
 
-    connect(m_filterEdit, &QLineEdit::textChanged, this, [this](const QString& text) { m_model->setFilter(text); });
+    // Quick filter: debounce the full model rebuild (filter -> sort ->
+    // display rows) so typing in a large directory does not reset the model
+    // on every keystroke.
+    auto* filterDebounce = new QTimer(this);
+    filterDebounce->setSingleShot(true);
+    filterDebounce->setInterval(120);
+    connect(m_filterEdit, &QLineEdit::textChanged, filterDebounce, [filterDebounce](const QString& text) {
+        filterDebounce->setProperty("pendingText", text);
+        filterDebounce->start();
+    });
+    connect(filterDebounce, &QTimer::timeout, this, [this, filterDebounce] {
+        m_model->setFilter(filterDebounce->property("pendingText").toString());
+    });
+    connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { focusView(); });
+    m_filterEdit->installEventFilter(this);
     auto* filterShortcut = new QShortcut(QKeySequence::Find, this);
     filterShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(filterShortcut, &QShortcut::activated, this, &PanelWidget::showQuickFilter);
@@ -1219,13 +1459,26 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_reloadTimer->setSingleShot(true);
     m_reloadTimer->setInterval(300);
     connect(m_reloadTimer, &QTimer::timeout, this, [this] {
-        if (!m_currentPath.isEmpty())
+        // The watcher may still fire for a folder we just left; reloading an
+        // archive/VFS listing because a local directory changed is wrong.
+        if (!m_currentPath.isEmpty() && !isArchivePath() && !win::isVfsPath(m_currentPath)
+            && !isVirtualFolderPath())
         {
             loadDirectory(m_currentPath);
         }
     });
     connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
         m_reloadTimer->start();
+    });
+
+    // Session-appeared items stay red for a while, then expire (the
+    // creation-age highlight rule, when enabled, still covers them).
+    m_appearedExpiryTimer = new QTimer(this);
+    m_appearedExpiryTimer->setSingleShot(true);
+    m_appearedExpiryTimer->setInterval(30 * 60 * 1000);
+    connect(m_appearedExpiryTimer, &QTimer::timeout, this, [this] {
+        m_appearedPaths.clear();
+        applyAppearedPaths();
     });
 
     m_iconSizeUserSet = Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
@@ -1277,6 +1530,10 @@ QStringList PanelWidget::selectedPaths() const
     }
     const QModelIndexList rows = m_view->selectionModel()->selectedRows();
     paths.reserve(rows.size());
+    // Invariant for the whole selection: hoisted out of the loop because
+    // isArchivePath()/isVfsPath() parse the path each time they are called.
+    const bool virtualFolder = isVirtualFolderPath();
+    const bool schemePath = virtualFolder || win::isVfsPath(m_currentPath) || isArchivePath();
     for (const QModelIndex& index : rows)
     {
         const QStringView name = m_model->nameView(index); // empty for group header rows
@@ -1286,9 +1543,7 @@ QStringList PanelWidget::selectedPaths() const
         }
         const QString joined = joinPath(m_currentPath, name.toString());
         // Virtual-folder entries are named by their full local path.
-        paths.append(isVirtualFolderPath()
-                         ? name.toString()
-                         : (win::isVfsPath(m_currentPath) || isArchivePath() ? joined : QDir::cleanPath(joined)));
+        paths.append(virtualFolder ? name.toString() : (schemePath ? joined : QDir::cleanPath(joined)));
     }
     return paths;
 }
@@ -1324,9 +1579,209 @@ QString PanelWidget::currentItemPath() const
                                                                                        : QDir::cleanPath(joined));
 }
 
+QStringList PanelWidget::selectedOrCursorPaths() const
+{
+    QStringList paths = selectedPaths();
+    if (!paths.isEmpty())
+    {
+        return paths;
+    }
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        const QString path = currentItemPath();
+        // The tree-list root represents the panel directory itself: falling
+        // back to it would operate on the whole folder, so only real
+        // entries below the root count as the cursor item.
+        if (!path.isEmpty() && QDir::cleanPath(path) != QDir::cleanPath(m_currentPath))
+        {
+            return {path};
+        }
+        return {};
+    }
+    if (m_view == nullptr || m_model == nullptr)
+    {
+        return {};
+    }
+    const QModelIndex index = m_view->currentIndex();
+    if (!index.isValid() || m_model->isUpRow(index.row())
+        || m_model->nameView(index).isEmpty())
+    {
+        return {};
+    }
+    const QString path = currentItemPath();
+    return path.isEmpty() ? QStringList{} : QStringList{path};
+}
+
+void PanelWidget::toggleCurrentSelection(bool advance)
+{
+    // Pressed during an async load: the visible rows still belong to the
+    // old snapshot and the finish would wipe the mark. Defer to the
+    // finish (applyPendingToggleAfterLoad) so the first Space in the new
+    // folder marks its cursor file instead of being swallowed.
+    if (m_navInFlight)
+    {
+        m_pendingToggleAfterLoad = true;
+        m_pendingToggleAdvance = advance;
+        return;
+    }
+    QAbstractItemView* view = nullptr;
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        view = m_treeListView;
+    }
+    else if (m_view != nullptr)
+    {
+        view = m_view; // shares its selection model with the list view
+    }
+    if (view == nullptr || view->selectionModel() == nullptr)
+    {
+        return;
+    }
+    const QModelIndex index = view->currentIndex();
+    if (!index.isValid())
+    {
+        return;
+    }
+    const bool treeMode = view == m_treeListView;
+    if (!treeMode && (m_model->isUpRow(index.row()) || m_model->nameView(index).isEmpty()))
+    {
+        // ".." and group headers are never marked; Space/Ins still step
+        // the cursor to the next row so marking from the top of a folder
+        // starts immediately instead of being stuck on "..".
+        if (advance)
+        {
+            if (const QModelIndex next = index.sibling(index.row() + 1, index.column());
+                next.isValid() && next.row() < view->model()->rowCount(index.parent()))
+            {
+                view->selectionModel()->setCurrentIndex(next, QItemSelectionModel::NoUpdate);
+                view->scrollTo(next);
+            }
+        }
+        return;
+    }
+    // Solo-selected cursor row (the state a mouse click leaves behind):
+    // Space/Ins must START marking from here, not un-mark the clicked
+    // file (TC: click only moves the cursor, first Space marks it). So
+    // with advance, a lone selection on the cursor row is kept and only
+    // the cursor steps on. Ctrl+Space (advance=false) still toggles it
+    // off, and in a multi-selection Space toggles the cursor row off as
+    // usual.
+    bool keepSoloMark = false;
+    if (advance)
+    {
+        const QModelIndexList selectedRows = view->selectionModel()->selectedRows();
+        keepSoloMark = selectedRows.size() == 1 && selectedRows.first().row() == index.row();
+    }
+    if (!keepSoloMark)
+    {
+        view->selectionModel()->select(index, QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
+    }
+    if (advance)
+    {
+        if (const QModelIndex next = index.sibling(index.row() + 1, index.column()); next.isValid()
+            && next.row() < view->model()->rowCount(index.parent()))
+        {
+            // Cursor only: advancing must not change the selection.
+            view->selectionModel()->setCurrentIndex(next, QItemSelectionModel::NoUpdate);
+            view->scrollTo(next);
+        }
+    }
+}
+
+void PanelWidget::applyPendingToggleAfterLoad()
+{
+    if (!m_pendingToggleAfterLoad)
+    {
+        return;
+    }
+    m_pendingToggleAfterLoad = false;
+    toggleCurrentSelection(m_pendingToggleAdvance);
+}
+
+void PanelWidget::moveCurrentIndex(int delta)
+{
+    QAbstractItemView* view = nullptr;
+    if (m_viewStack != nullptr)
+    {
+        if (m_viewStack->currentWidget() == m_treeListView)
+        {
+            view = m_treeListView;
+        }
+        else if (m_viewStack->currentWidget() == m_listView)
+        {
+            view = m_listView;
+        }
+    }
+    view = view != nullptr ? view : m_view;
+    if (view == nullptr || view->selectionModel() == nullptr)
+    {
+        return;
+    }
+    const QModelIndex current = view->currentIndex();
+    const QModelIndex target = current.isValid()
+        ? current.sibling(current.row() + (delta > 0 ? 1 : -1), current.column())
+        : QModelIndex{};
+    const bool inRange = target.isValid() && target.row() < view->model()->rowCount(target.parent());
+    if (inRange)
+    {
+        view->selectionModel()->setCurrentIndex(target, QItemSelectionModel::NoUpdate);
+        view->scrollTo(target);
+    }
+}
+
 void PanelWidget::focusView()
 {
+    // Focus the currently stacked view, not always the Details table:
+    // in List/Icons/TreeList modes the table is hidden and focusing it
+    // would leave the panel without keyboard input.
+    if (m_viewStack != nullptr)
+    {
+        if (QWidget* current = m_viewStack->currentWidget())
+        {
+            current->setFocus(Qt::OtherFocusReason);
+            return;
+        }
+    }
     m_view->setFocus(Qt::OtherFocusReason);
+}
+
+void PanelWidget::setPanelActive(bool active)
+{
+    if (m_panelActiveKnown && m_panelActive == active)
+    {
+        return;
+    }
+    m_panelActiveKnown = true;
+    m_panelActive = active;
+    setProperty("fcPanelActive", active);
+    for (QAbstractItemView* view : QList<QAbstractItemView*>({m_view, m_listView, m_treeListView}))
+    {
+        if (view != nullptr)
+        {
+            view->setProperty("fcPanelActive", active);
+            view->viewport()->update();
+        }
+    }
+    if (m_headerBar != nullptr)
+    {
+        if (!active)
+        {
+            m_headerBar->setStyleSheet(QString());
+        }
+        else
+        {
+            // Subtle tint: mostly the base color with a share of the
+            // highlight, so header text stays readable in both themes.
+            const QColor highlight = palette().color(QPalette::Highlight);
+            const QColor base = palette().color(QPalette::Base);
+            const auto blend = [](int hi, int ba) { return (hi * 30 + ba * 70) / 100; };
+            m_headerBar->setStyleSheet(
+                QStringLiteral("background-color: rgb(%1, %2, %3);")
+                    .arg(blend(highlight.red(), base.red()))
+                    .arg(blend(highlight.green(), base.green()))
+                    .arg(blend(highlight.blue(), base.blue())));
+        }
+    }
 }
 
 void PanelWidget::fitNameColumn()
@@ -1544,10 +1999,29 @@ void PanelWidget::showEvent(QShowEvent* event)
         // at their real width, after layout settles.
         scheduleAutoFitColumns(!m_autoFitApplied);
     }
+    scheduleBreadcrumbUpdate();
 }
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (watched == m_breadcrumbBar && event->type() == QEvent::Resize)
+    {
+        scheduleBreadcrumbUpdate();
+    }
+    // Quick filter: Up/Down return keyboard focus to the file list (and
+    // step the cursor), keeping the filter active. Enter does the same
+    // via the returnPressed connection in the constructor. Escape still
+    // clears and hides the filter.
+    if (watched == m_filterEdit && event->type() == QEvent::KeyPress)
+    {
+        const auto* keyEvent = static_cast<const QKeyEvent*>(event);
+        if (keyEvent->key() == Qt::Key_Down || keyEvent->key() == Qt::Key_Up)
+        {
+            focusView();
+            moveCurrentIndex(keyEvent->key() == Qt::Key_Down ? 1 : -1);
+            return true;
+        }
+    }
     // Mouse side buttons (XButton1/XButton2): back/forward navigation,
     // like the toolbar buttons and Alt+Left/Right.
     if (event->type() == QEvent::MouseButtonPress)
@@ -1697,6 +2171,20 @@ void PanelWidget::applyColumnProfile(const QString& profileName, bool applyWidth
     fitNameColumn();
 }
 
+void PanelWidget::toggleColumnVisibility(int logical)
+{
+    auto* header = m_view != nullptr ? m_view->horizontalHeader() : nullptr;
+    if (header == nullptr || logical == FileTableModel::NameColumn || logical < 0
+        || logical >= FileTableModel::ColumnCount)
+    {
+        return;
+    }
+    header->setSectionHidden(logical, !header->isSectionHidden(logical));
+    fitNameColumn();
+    saveViewState(); // persist immediately (manual toggles survive restart)
+    scheduleBreadcrumbUpdate();
+}
+
 void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
 {
     auto* header = m_view->horizontalHeader();
@@ -1812,9 +2300,8 @@ void PanelWidget::showColumnVisibilityMenu(const QPoint& headerPosition)
         action->setCheckable(true);
         action->setChecked(!header->isSectionHidden(logical));
         action->setData(logical);
-        connect(action, &QAction::triggered, this, [this, header, logical](bool checked) {
-            header->setSectionHidden(logical, !checked);
-            fitNameColumn();
+        connect(action, &QAction::triggered, this, [this, logical](bool) {
+            toggleColumnVisibility(logical);
         });
     }
     menu.exec(header->mapToGlobal(headerPosition));
@@ -2000,9 +2487,17 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     }
     m_currentPath = path;
     emit navigationStarted(path);
-    m_pathEdit->setText((win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme)
-                             ? path
-                             : QDir::toNativeSeparators(path))
+    const bool schemeNavigation =
+        win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme);
+    if (schemeNavigation && m_directoryWatcher != nullptr && !m_watchedPath.isEmpty())
+    {
+        // Stop watching the local folder we are leaving: its changes must
+        // not reload an archive/VFS listing.
+        m_directoryWatcher->removePath(m_watchedPath);
+        m_watchedPath.clear();
+    }
+    const QString displayPath = fc::redactUrlPassword(path);
+    m_pathEdit->setText((schemeNavigation ? displayPath : QDir::toNativeSeparators(displayPath))
                         + (m_flatActive ? tr("  [Flat: %1]").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{}));
     m_pathEdit->hide();
     m_breadcrumbBar->show();
@@ -2010,6 +2505,10 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     updateDriveSelection();
     m_filterEdit->clear(); // resets the model filter through textChanged
     m_filterEdit->hide();
+    // Keyboard focus returns to the file list after navigation (the
+    // address edit was hidden above; without this, focus lands on an
+    // unrelated widget and arrows/F-keys stop driving the panel).
+    focusView();
     if (historyPos >= 0)
     {
         m_historyPos = historyPos;
@@ -2029,6 +2528,7 @@ void PanelWidget::rollbackFailedNavigation()
         return;
     }
     m_navInFlight = false;
+    m_pendingToggleAfterLoad = false; // navigation failed: drop deferred Space
     m_pendingSelectPath.clear();
     m_history = m_navPreviousHistory;
     m_historyPos = m_navPreviousHistoryPos;
@@ -2197,11 +2697,20 @@ void PanelWidget::hideAddressEdit()
 {
     m_pathEdit->hide();
     m_breadcrumbBar->show();
-    m_view->setFocus(Qt::ShortcutFocusReason);
+    focusView();
 }
 
 void PanelWidget::updateBreadcrumbs()
 {
+    // Identical path/width/font as last render: skip the teardown/rebuild
+    // (it visibly blinked the path on every resize/show settle).
+    if (m_breadcrumbCacheValid && m_breadcrumbBar->width() > 0
+        && m_currentPath == m_breadcrumbCachePath && m_breadcrumbBar->width() == m_breadcrumbCacheWidth
+        && m_breadcrumbBar->font() == m_breadcrumbCacheFont)
+    {
+        return;
+    }
+    m_breadcrumbBar->setUpdatesEnabled(false);
     while (QLayoutItem* item = m_breadcrumbLayout->takeAt(0))
     {
         // deleteLater: a breadcrumb button may be the sender of the click that
@@ -2215,32 +2724,31 @@ void PanelWidget::updateBreadcrumbs()
     }
     if (m_currentPath.isEmpty())
     {
+        m_breadcrumbCacheValid = false;
+        m_breadcrumbBar->setUpdatesEnabled(true);
         return;
     }
 
-    const auto addComponent = [this](const QString& path, const QString& label, bool last) {
-        auto* button = new QToolButton(m_breadcrumbBar);
-        button->setText(label);
-        button->setAccessibleName(tr("Go to %1").arg(QDir::toNativeSeparators(path)));
-        button->setAutoRaise(true);
-        if (last)
-        {
-            QFont boldFont = button->font();
-            boldFont.setBold(true);
-            button->setFont(boldFont);
-        }
-        connect(button, &QToolButton::clicked, this, [this, path] { navigateTo(path); });
-        m_breadcrumbLayout->addWidget(button);
-        if (!last)
-        {
-            auto* separator = new QLabel(QStringLiteral("›"), m_breadcrumbBar);
-            m_breadcrumbLayout->addWidget(separator);
-        }
+    // Collect first, render after elision (see the render block below):
+    // branches only describe components, widths decide what is shown.
+    struct Crumb
+    {
+        QString path;
+        QString label;
+        bool last = false;
+    };
+    QVector<Crumb> crumbs;
+    // Leading crumbs that are never elided away (archive: drive root +
+    // the archive file itself; everything else: just the root/authority).
+    qsizetype protectedHead = 1;
+    const auto addComponent = [&crumbs](const QString& path, const QString& label, bool last) {
+        crumbs.append(Crumb{path, label, last});
     };
 
     const ArchiveLocation archive = parseArchivePath(m_currentPath);
     if (archive.isArchive)
     {
+        protectedHead = 2;
         const QString driveRoot = rootPathOf(archive.archiveFile);
         addComponent(driveRoot, QDir::toNativeSeparators(driveRoot), false);
         addComponent(makeArchivePath(archive.archiveFile, {}),
@@ -2256,11 +2764,8 @@ void PanelWidget::updateBreadcrumbs()
                          innerParts.at(index),
                          index == innerParts.size() - 1);
         }
-        m_breadcrumbLayout->addStretch(1);
-        return;
     }
-
-    if (isVirtualFolderPath())
+    else if (isVirtualFolderPath())
     {
         VirtualFolderKind kind;
         QString name;
@@ -2269,26 +2774,22 @@ void PanelWidget::updateBreadcrumbs()
                                   ? tr("Smart Folder: %1").arg(name)
                                   : tr("Collection: %1").arg(name);
         addComponent(m_currentPath, label, true);
-        m_breadcrumbLayout->addStretch(1);
-        return;
     }
-
-    if (win::isVfsPath(m_currentPath))
+    else if (win::isVfsPath(m_currentPath))
     {
         const auto [authority, remainder] = win::splitVfsPath(m_currentPath);
         const QStringList parts = remainder.split(u'/', Qt::SkipEmptyParts);
-        addComponent(authority + u'/', authority, parts.isEmpty());
+        addComponent(authority + u'/', fc::redactUrlPassword(authority), parts.isEmpty());
         QString accumulated = authority;
         for (qsizetype index = 0; index < parts.size(); ++index)
         {
             accumulated += u'/' + parts.at(index);
             addComponent(accumulated, parts.at(index), index == parts.size() - 1);
         }
-        m_breadcrumbLayout->addStretch(1);
-        return;
     }
-
-    const QString root = rootPathOf(m_currentPath);
+    else
+    {
+        const QString root = rootPathOf(m_currentPath);
     QString accumulated = root;
 
     QString rootLabel = QDir::toNativeSeparators(root);
@@ -2307,7 +2808,165 @@ void PanelWidget::updateBreadcrumbs()
             addComponent(accumulated, parts.at(index), index == parts.size() - 1);
         }
     }
+    } // else (local path)
+
+    // Render with elision: when the full path is wider than the bar, drop
+    // middle crumbs (after the protected head, before the current dir)
+    // into one "…" crumb that opens the path editor; if even that does
+    // not fit, elide the current-dir label itself (full path in tooltip).
+    const QFontMetrics normalMetrics(m_breadcrumbBar->font());
+    QFont boldFont = m_breadcrumbBar->font();
+    boldFont.setBold(true);
+    const QFontMetrics boldMetrics(boldFont);
+    const int separatorWidth = normalMetrics.horizontalAdvance(QStringLiteral("›")) + 4;
+    constexpr int buttonPadding = 16;
+    const auto crumbWidth = [&normalMetrics, &boldMetrics](const Crumb& crumb) {
+        return (crumb.last ? boldMetrics : normalMetrics).horizontalAdvance(crumb.label) + 16;
+    };
+    const int available = m_breadcrumbBar->width();
+    QList<int> kept;
+    for (int i = 0; i < crumbs.size(); ++i)
+    {
+        kept.append(i);
+    }
+    QStringList droppedPaths;
+    const auto totalWidth = [&]() {
+        int width = 0;
+        for (int keptIndex : kept)
+        {
+            width += crumbWidth(crumbs[keptIndex]);
+        }
+        if (!droppedPaths.isEmpty())
+        {
+            width += normalMetrics.horizontalAdvance(QStringLiteral("…")) + buttonPadding;
+        }
+        const int renderedCount = kept.size() + (droppedPaths.isEmpty() ? 0 : 1);
+        if (renderedCount > 1)
+        {
+            width += separatorWidth * (renderedCount - 1);
+        }
+        return width;
+    };
+    // The "…" crumb only collapses in Details mode (other modes show the
+    // full path; buttons elide their own text when truly out of room).
+    const bool mayElideCrumbs = m_currentViewMode == DetailsMode;
+    if (available > 0 && mayElideCrumbs)
+    {
+        while (totalWidth() > available && kept.size() > protectedHead + 1)
+        {
+            droppedPaths.append(crumbs[kept[static_cast<int>(protectedHead)]].path);
+            kept.removeAt(static_cast<int>(protectedHead));
+        }
+    }
+    bool lastElided = false;
+    int lastBudget = 0;
+    if (available > 0 && mayElideCrumbs && !crumbs.isEmpty() && totalWidth() > available)
+    {
+        lastBudget = available - (totalWidth() - crumbWidth(crumbs.last())) - buttonPadding;
+        lastElided = lastBudget > 24
+            && boldMetrics.horizontalAdvance(crumbs.last().label) > lastBudget;
+    }
+
+    struct RenderCrumb
+    {
+        Crumb crumb;
+        bool ellipsis = false;
+    };
+    QList<RenderCrumb> rendered;
+    for (int pos = 0; pos < kept.size(); ++pos)
+    {
+        if (pos == protectedHead && !droppedPaths.isEmpty())
+        {
+            rendered.append(RenderCrumb{{}, true});
+        }
+        rendered.append(RenderCrumb{crumbs[kept[pos]], false});
+    }
+
+    for (qsizetype i = 0; i < rendered.size(); ++i)
+    {
+        const RenderCrumb& rc = rendered[i];
+        auto* button = new QToolButton(m_breadcrumbBar);
+        button->setAutoRaise(true);
+        if (rc.ellipsis)
+        {
+            button->setText(QStringLiteral("…"));
+            QStringList droppedNative;
+            for (const QString& dropped : droppedPaths)
+            {
+                droppedNative.append(QDir::toNativeSeparators(fc::redactUrlPassword(dropped)));
+            }
+            const QString joined = droppedNative.join(QStringLiteral(" › "));
+            button->setAccessibleName(tr("Hidden parent folders: %1").arg(joined));
+            button->setToolTip(joined);
+            connect(button, &QToolButton::clicked, this, [this] { showAddressEdit(); });
+        }
+        else
+        {
+            QString label = rc.crumb.label;
+            if (rc.crumb.last && lastElided)
+            {
+                label = boldMetrics.elidedText(label, Qt::ElideRight, lastBudget);
+            }
+            button->setText(label);
+            button->setAccessibleName(
+                tr("Go to %1").arg(QDir::toNativeSeparators(fc::redactUrlPassword(rc.crumb.path))));
+            if (rc.crumb.last)
+            {
+                QFont crumbBold = button->font();
+                crumbBold.setBold(true);
+                button->setFont(crumbBold);
+                QString tip = tr("Click to type the full path");
+                if (lastElided)
+                {
+                    tip += QStringLiteral("\n")
+                        + QDir::toNativeSeparators(fc::redactUrlPassword(rc.crumb.path));
+                }
+                button->setToolTip(tip);
+            }
+            const QString path = rc.crumb.path;
+            const bool isLast = rc.crumb.last;
+            connect(button, &QToolButton::clicked, this, [this, path, isLast] {
+                // The last component is the current directory: clicking it
+                // opens the editable path field instead of navigating nowhere.
+                if (isLast)
+                {
+                    showAddressEdit();
+                }
+                else
+                {
+                    navigateTo(path);
+                }
+            });
+        }
+        m_breadcrumbLayout->addWidget(button);
+        if (i + 1 < rendered.size())
+        {
+            auto* separator = new QLabel(QStringLiteral("›"), m_breadcrumbBar);
+            m_breadcrumbLayout->addWidget(separator);
+        }
+    }
+    m_breadcrumbCachePath = m_currentPath;
+    m_breadcrumbCacheWidth = m_breadcrumbBar->width();
+    m_breadcrumbCacheFont = m_breadcrumbBar->font();
+    m_breadcrumbCacheValid = m_breadcrumbCacheWidth > 0;
     m_breadcrumbLayout->addStretch(1);
+    m_breadcrumbBar->setUpdatesEnabled(true);
+}
+
+void PanelWidget::scheduleBreadcrumbUpdate()
+{
+    if (m_breadcrumbUpdatePending)
+    {
+        return;
+    }
+    m_breadcrumbUpdatePending = true;
+    QTimer::singleShot(0, this, [this] {
+        m_breadcrumbUpdatePending = false;
+        if (m_breadcrumbBar != nullptr && m_breadcrumbBar->isVisible())
+        {
+            updateBreadcrumbs();
+        }
+    });
 }
 
 void PanelWidget::selectByMask(const QString& mask)
@@ -2400,7 +3059,7 @@ void PanelWidget::hideQuickFilter()
 {
     m_filterEdit->clear();
     m_filterEdit->hide();
-    m_view->setFocus(Qt::ShortcutFocusReason);
+    focusView();
 }
 
 void PanelWidget::setTreeVisible(bool visible)
@@ -2579,7 +3238,11 @@ void PanelWidget::applyFontZoom()
         {
             header->setFont(scaled);
         }
-        m_view->verticalHeader()->setDefaultSectionSize(m_view->fontMetrics().height() + 10);
+        m_view->verticalHeader()->setDefaultSectionSize(m_view->fontMetrics().height() + 4);
+        if (auto* header = m_view->horizontalHeader())
+        {
+            header->setFixedHeight(m_view->fontMetrics().height() + 6);
+        }
     }
     if (m_listView != nullptr)
     {
@@ -2594,6 +3257,12 @@ void PanelWidget::applyFontZoom()
     {
         m_tree->setFont(scaled);
         m_tree->setIconSize(QSize(sidebarIconPx, sidebarIconPx));
+    }
+    if (m_viewModeCombo != nullptr && m_filterButton != nullptr)
+    {
+        const int headerControlHeight = m_viewModeCombo->sizeHint().height();
+        m_viewModeCombo->setFixedHeight(headerControlHeight);
+        m_filterButton->setFixedHeight(headerControlHeight);
     }
     if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_listView)
     {
@@ -2676,9 +3345,10 @@ void PanelWidget::setViewMode(int mode)
     {
         mode = DetailsMode;
     }
-    if (mode == PreviewMode
-        && !Settings::instance().value(QStringLiteral("behavior/previewPane"), true).toBool())
+    if (mode == PreviewMode)
     {
+        // Preview mode was removed from the mode list; persisted sessions
+        // carrying 7 coerce to Details (enum slot kept for compatibility).
         mode = DetailsMode;
     }
     const int requested = mode;
@@ -2748,7 +3418,7 @@ void PanelWidget::setViewMode(int mode)
         }
     }
 
-    const int renderMode = enteringFlat || requested == PreviewMode ? DetailsMode : requested;
+    const int renderMode = enteringFlat ? DetailsMode : requested;
     if (renderMode == DetailsMode)
     {
         m_viewStack->setCurrentWidget(m_view);
@@ -2757,7 +3427,10 @@ void PanelWidget::setViewMode(int mode)
     }
     else if (renderMode == TreeListMode)
     {
-        syncTreeListRoot();
+        if (m_treeListDirty || m_treeListModel->rootPath() != m_currentPath)
+        {
+            syncTreeListRoot();
+        }
         m_viewStack->setCurrentWidget(m_treeListView);
     }
     else
@@ -2766,12 +3439,7 @@ void PanelWidget::setViewMode(int mode)
         applyListMetrics(renderMode);
     }
 
-    const bool showPreview = requested == PreviewMode;
-    m_previewPane->setVisible(showPreview);
-    if (showPreview)
-    {
-        updatePreviewForIndex(m_view->currentIndex());
-    }
+    m_previewPane->setVisible(false); // Preview mode removed; pane stays dormant
 
     const int comboIndex = m_viewModeCombo->findData(requested);
     if (comboIndex >= 0 && m_viewModeCombo->currentIndex() != comboIndex)
@@ -2792,6 +3460,14 @@ void PanelWidget::setViewMode(int mode)
 
     Settings::instance().setValue(QStringLiteral("view/modeV2"), requested);
     Settings::instance().setValue(QStringLiteral("view/mode"), requested); // legacy key mirror
+}
+
+void PanelWidget::toggleDirectoryTree()
+{
+    if (m_tree != nullptr)
+    {
+        setTreeVisible(!m_tree->isVisible());
+    }
 }
 
 void PanelWidget::toggleFlatView()
@@ -2821,19 +3497,28 @@ void PanelWidget::exitFlatToCursorItem()
 
 void PanelWidget::selectFirstEntryRow()
 {
-    if (m_view == nullptr || m_model == nullptr)
+    placeCursorOnFirstEntry(true);
+}
+
+void PanelWidget::placeCursorOnFirstEntry(bool clearSelection)
+{
+    // TC initial state after a folder opens: cursor on the first real
+    // entry, nothing marked. Cursor movement must never select the row
+    // (QAbstractItemView::setCurrentIndex would ClearAndSelect it, which
+    // made the first Space press un-mark it instead of marking).
+    if (m_view == nullptr || m_model == nullptr || m_view->selectionModel() == nullptr)
     {
         return;
     }
+    QItemSelectionModel* selection = m_view->selectionModel();
+    if (clearSelection)
+    {
+        selection->clearSelection();
+    }
     if (m_flatActive && m_model->isUpRow(0))
     {
-        const QModelIndex index = m_model->index(0, FileTableModel::NameColumn);
-        m_view->setCurrentIndex(index);
-        if (m_view->selectionModel() != nullptr)
-        {
-            m_view->selectionModel()->select(index,
-                                              QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-        }
+        selection->setCurrentIndex(m_model->index(0, FileTableModel::NameColumn),
+                                    QItemSelectionModel::NoUpdate);
         m_view->scrollToTop();
         return;
     }
@@ -2842,12 +3527,7 @@ void PanelWidget::selectFirstEntryRow()
         const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
         if (m_model->entryAt(index) != nullptr)
         {
-            m_view->setCurrentIndex(index);
-            if (m_view->selectionModel() != nullptr)
-            {
-                m_view->selectionModel()->select(index,
-                                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-            }
+            selection->setCurrentIndex(index, QItemSelectionModel::NoUpdate);
             m_view->scrollToTop();
             return;
         }
@@ -2872,9 +3552,36 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
     }
     bool first = true;
     bool any = false;
+    const auto selectMatch = [&](const QModelIndex& index) {
+        const QItemSelectionModel::SelectionFlags flags =
+            first ? (QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows)
+                  : (QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        selection->select(index, flags);
+        // No cursor placement here: the caller restores the previous
+        // cursor row explicitly (forcing it onto the first match made
+        // Space un-mark preserved selections one by one).
+        first = false;
+        any = true;
+    };
     for (const QString& path : paths)
     {
         const QString target = QDir::cleanPath(path);
+        // O(1) path -> row lookup maintained by the model. The linear scan
+        // below stays only as a fallback (case-insensitive spellings) and for
+        // virtual folders, whose row names are full paths rather than leaves.
+        if (!isVirtualFolderPath())
+        {
+            const int matchRow = m_model->rowForPath(target);
+            if (matchRow >= 0)
+            {
+                const QModelIndex match = m_model->index(matchRow, FileTableModel::NameColumn);
+                if (m_model->entryAt(match) != nullptr)
+                {
+                    selectMatch(match);
+                    continue;
+                }
+            }
+        }
         for (int row = 0; row < m_model->rowCount(); ++row)
         {
             const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
@@ -2894,16 +3601,7 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
             {
                 continue;
             }
-            const QItemSelectionModel::SelectionFlags flags =
-                first ? (QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows)
-                      : (QItemSelectionModel::Select | QItemSelectionModel::Rows);
-            selection->select(index, flags);
-            if (first)
-            {
-                m_view->setCurrentIndex(index);
-            }
-            first = false;
-            any = true;
+            selectMatch(index);
             break;
         }
     }
@@ -2913,11 +3611,13 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
     }
 }
 
-void PanelWidget::selectPathRow(const QString& path)
+bool PanelWidget::selectPathRow(const QString& path)
 {
-    if (m_view == nullptr || m_model == nullptr)
+    // Cursor only (NoUpdate): placing the cursor must not disturb the
+    // selection (pending-select after create, reload cursor restore).
+    if (m_view == nullptr || m_model == nullptr || m_view->selectionModel() == nullptr)
     {
-        return;
+        return false;
     }
     const QString targetName = QFileInfo(path).fileName();
     for (int row = 0; row < m_model->rowCount(); ++row)
@@ -2930,16 +3630,12 @@ void PanelWidget::selectPathRow(const QString& path)
         }
         if (m_model->nameView(index).compare(targetName, Qt::CaseInsensitive) == 0)
         {
-            m_view->setCurrentIndex(index);
-            if (m_view->selectionModel() != nullptr)
-            {
-                m_view->selectionModel()->select(index,
-                                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-            }
+            m_view->selectionModel()->setCurrentIndex(index, QItemSelectionModel::NoUpdate);
             m_view->scrollTo(index, QAbstractItemView::EnsureVisible);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 void PanelWidget::enterFlatListing(const QString& rootPath)
@@ -2954,12 +3650,37 @@ void PanelWidget::exitFlatListing()
     m_flatRoot.clear();
 }
 
+void PanelWidget::applyAppearedPaths()
+{
+    if (m_model != nullptr)
+    {
+        m_model->setAppearedPaths(m_appearedPaths);
+    }
+    if (m_tree != nullptr)
+    {
+        if (auto* treeModel = qobject_cast<DirectoryTreeModel*>(m_tree->model()))
+        {
+            treeModel->setAppearedPaths(m_appearedPaths);
+        }
+    }
+    if (m_treeListModel != nullptr)
+    {
+        m_treeListModel->setAppearedPaths(m_appearedPaths);
+    }
+}
+
 void PanelWidget::syncTreeListRoot()
 {
     if (m_treeListModel == nullptr)
     {
         return;
     }
+    if (m_navInFlight)
+    {
+        m_treeListDirty = true; // populate when the load finishes
+        return;
+    }
+    m_treeListDirty = false;
     if (isArchivePath() || isVfsPath() || isVirtualFolderPath() || m_flatActive || m_currentPath.isEmpty())
     {
         m_treeListModel->setRoot(m_currentPath, {});
@@ -2974,9 +3695,21 @@ void PanelWidget::syncTreeListRoot()
         {
             continue; // group header row
         }
-        entries.append({m_model->nameView(index).toString(), entry->isDirectory()});
+        entries.append({m_model->nameView(index).toString(), entry->isDirectory(), entry->times.creation});
     }
     m_treeListModel->setRoot(m_currentPath, entries);
+}
+
+void PanelWidget::refreshTreeListIfVisible()
+{
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        syncTreeListRoot();
+    }
+    else
+    {
+        m_treeListDirty = true;
+    }
 }
 
 void PanelWidget::activateTreeIndex(const QModelIndex& index)
@@ -3026,18 +3759,19 @@ void PanelWidget::updateStatusSelection()
     }
     const bool treeMode = m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView;
     quint64 total = 0;
-    int selectedCount = 0;
+    int selFiles = 0;
+    int selDirs = 0;
     int pendingFolders = 0;
     int unavailableFolders = 0; // size walk gave up (sizeUnavailable): not pending, not counted
     if (treeMode)
     {
         const QStringList paths = selectedPaths();
-        selectedCount = static_cast<int>(paths.size());
         for (const QString& path : paths)
         {
             const QFileInfo info(path);
             if (info.isDir())
             {
+                ++selDirs;
                 if (const auto size = m_directorySizes->cachedSize(path))
                 {
                     total += *size;
@@ -3054,6 +3788,7 @@ void PanelWidget::updateStatusSelection()
             }
             else
             {
+                ++selFiles;
                 total += static_cast<quint64>(std::max<qint64>(info.size(), 0));
             }
         }
@@ -3061,16 +3796,16 @@ void PanelWidget::updateStatusSelection()
     else
     {
         const QModelIndexList selected = m_view->selectionModel()->selectedRows();
-        selectedCount = static_cast<int>(selected.size());
         for (const QModelIndex& index : selected)
         {
             const Entry* entry = m_model->entryAt(index);
             if (entry == nullptr)
             {
-                continue;
+                continue; // ".."/group rows are neither files nor dirs
             }
             if (entry->isDirectory())
             {
+                ++selDirs;
                 const QString path = joinPath(m_currentPath, m_model->nameView(index).toString());
                 if (const auto size = m_directorySizes->cachedSize(path))
                 {
@@ -3088,29 +3823,54 @@ void PanelWidget::updateStatusSelection()
             }
             else
             {
+                ++selFiles;
                 total += entry->size;
             }
         }
     }
 
+    // Totals over the whole listing (files only contribute bytes, like
+    // TC; selected folder bytes above may include recursive cached sizes,
+    // so the selected KB can exceed the total when a big subdir is marked).
+    quint64 totalAllBytes = 0;
+    int totalFiles = 0;
+    int totalDirs = 0;
+    for (int row = 0; row < m_model->rowCount(); ++row)
+    {
+        const Entry* entry = m_model->entryAt(m_model->index(row, FileTableModel::NameColumn));
+        if (entry == nullptr)
+        {
+            continue;
+        }
+        if (entry->isDirectory())
+        {
+            ++totalDirs;
+        }
+        else
+        {
+            ++totalFiles;
+            totalAllBytes += entry->size;
+        }
+    }
+
     const QString flatPrefix =
         m_flatActive ? tr("Flat ▸ %1 — ").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{};
-    if (selectedCount == 0)
+    QString text = flatPrefix
+        + tr("%1 k / %2 k in %3 / %4 file(s), %5 / %6 dir(s)")
+              .arg(formatKb(total), formatKb(totalAllBytes))
+              .arg(selFiles)
+              .arg(totalFiles)
+              .arg(selDirs)
+              .arg(totalDirs);
+    if (pendingFolders > 0)
     {
-        m_statusLabel->setText(flatPrefix + tr("%n item(s)", nullptr, m_model->rowCount()));
-        return;
+        text += tr(" (computing folders...)");
     }
-    const QString sizeText = formatSizeForStatus(total);
-    m_statusLabel->setText(flatPrefix
-                           + (pendingFolders > 0
-                                  ? tr("%1 selected, total size at least %2 (computing folders...)")
-                                        .arg(selectedCount)
-                                        .arg(sizeText)
-                                  : unavailableFolders > 0
-                                        ? tr("%1 selected, total size %2 (some folder sizes unavailable)")
-                                              .arg(selectedCount)
-                                              .arg(sizeText)
-                                        : tr("%1 selected, total size %2").arg(selectedCount).arg(sizeText)));
+    else if (unavailableFolders > 0)
+    {
+        text += tr(" (some folder sizes unavailable)");
+    }
+    m_statusLabel->setText(text);
 }
 
 void PanelWidget::showFilterDialog()
@@ -3167,12 +3927,14 @@ void PanelWidget::populateDrives()
             continue;
         }
         const QString root = QDir::fromNativeSeparators(storage.rootPath());
-        QString label = storage.displayName();
-        if (label.isEmpty())
+        // TC drive combo caption: the drive letter only ("c:"); the
+        // volume name lives in the volume label next to the combo.
+        QString itemText = QDir::toNativeSeparators(root);
+        if (root.size() >= 2 && root.at(1) == u':')
         {
-            label = root;
+            itemText = root.left(2).toLower();
         }
-        m_driveCombo->addItem(driveIcon, QStringLiteral("%1 (%2)").arg(label, root), root);
+        m_driveCombo->addItem(driveIcon, itemText, root);
     }
 }
 
@@ -3208,6 +3970,36 @@ void PanelWidget::showDriveMenu()
     }
 }
 
+void PanelWidget::applyHeaderButtonVisibility()
+{
+    const bool showNav =
+        Settings::instance().value(QLatin1String(settingsKey::behaviorShowNavButtons), true).toBool();
+    const bool showRefresh =
+        Settings::instance().value(QLatin1String(settingsKey::behaviorShowRefreshButton), true).toBool();
+    const bool showTree =
+        Settings::instance().value(QLatin1String(settingsKey::behaviorShowTreeButton), true).toBool();
+    if (m_backButton != nullptr)
+    {
+        m_backButton->setVisible(showNav);
+    }
+    if (m_forwardButton != nullptr)
+    {
+        m_forwardButton->setVisible(showNav);
+    }
+    if (m_upButton != nullptr)
+    {
+        m_upButton->setVisible(showNav);
+    }
+    if (m_refreshButton != nullptr)
+    {
+        m_refreshButton->setVisible(showRefresh);
+    }
+    if (m_treeButton != nullptr)
+    {
+        m_treeButton->setVisible(showTree);
+    }
+}
+
 void PanelWidget::updateDriveSelection()
 {
     const int index = m_driveCombo->findData(rootPathOf(m_currentPath));
@@ -3216,6 +4008,33 @@ void PanelWidget::updateDriveSelection()
         const QSignalBlocker blocker(m_driveCombo);
         m_driveCombo->setCurrentIndex(index);
     }
+    updateVolumeLabel();
+}
+
+void PanelWidget::updateVolumeLabel()
+{
+    if (m_volumeLabel == nullptr)
+    {
+        return;
+    }
+    QString text;
+    if (!m_currentPath.isEmpty() && !isArchivePath() && !win::isVfsPath(m_currentPath)
+        && !isVirtualFolderPath())
+    {
+        const QString root = rootPathOf(m_currentPath);
+        const QStorageInfo storage(root);
+        if (storage.isValid() && storage.isReady() && storage.bytesAvailable() >= 0
+            && storage.bytesTotal() >= 0 && !root.isEmpty())
+        {
+            const QString driveText = root.size() >= 2 && root.at(1) == u':'
+                ? root.left(2).toLower()
+                : QDir::toNativeSeparators(root);
+            text = tr("%1  %2 free")
+                       .arg(driveText, QLocale().formattedDataSize(storage.bytesAvailable()));
+        }
+    }
+    m_volumeLabel->setText(text);
+    m_volumeLabel->setVisible(!text.isEmpty());
 }
 
 void PanelWidget::showBookmarksMenu()
@@ -3225,7 +4044,7 @@ void PanelWidget::showBookmarksMenu()
         Settings::instance().value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
     for (const QString& bookmark : bookmarks)
     {
-        QAction* action = menu.addAction(QDir::toNativeSeparators(bookmark));
+        QAction* action = menu.addAction(QDir::toNativeSeparators(fc::redactUrlPassword(bookmark)));
         connect(action, &QAction::triggered, this, [this, bookmark] { navigateTo(bookmark); });
     }
     if (!bookmarks.isEmpty())
@@ -3239,7 +4058,7 @@ void PanelWidget::showBookmarksMenu()
         QMenu* recentMenu = menu.addMenu(tr("Recent"));
         for (const QString& path : recent)
         {
-            QAction* action = recentMenu->addAction(QDir::toNativeSeparators(path));
+            QAction* action = recentMenu->addAction(QDir::toNativeSeparators(fc::redactUrlPassword(path)));
             connect(action, &QAction::triggered, this, [this, path] { navigateTo(path); });
         }
         menu.addSeparator();
@@ -3266,21 +4085,23 @@ void PanelWidget::addBookmark()
         return;
     }
     Settings& settings = Settings::instance();
+    const QString storedPath = fc::redactUrlPassword(m_currentPath);
     QStringList bookmarks = settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
-    if (bookmarks.contains(m_currentPath))
+    if (bookmarks.contains(storedPath))
     {
         return;
     }
-    bookmarks.append(m_currentPath);
+    bookmarks.append(storedPath);
     settings.setValue(QLatin1String(settingsKey::navigationBookmarks), bookmarks);
 }
 
 void PanelWidget::recordRecentDirectory(const QString& path)
 {
     Settings& settings = Settings::instance();
+    const QString storedPath = fc::redactUrlPassword(path);
     QStringList recent = settings.value(QLatin1String(settingsKey::navigationRecent)).toStringList();
-    recent.removeAll(path);
-    recent.prepend(path);
+    recent.removeAll(storedPath);
+    recent.prepend(storedPath);
     while (recent.size() > 20)
     {
         recent.removeLast();
@@ -3381,6 +4202,56 @@ void PanelWidget::loadDirectory(const QString& path)
         const DirectoryResult result = watcher->result();
         if (result)
         {
+            // Session-appeared tracking: on a same-folder reload (watcher
+            // refresh, post-operation refresh), names that only exist in
+            // the new snapshot appeared since the last load - paint them
+            // (and folders containing them) red, like creation-age items.
+            // Runs BEFORE m_loadedPath is overwritten below.
+            {
+                QSet<QString> appearedNow;
+                const auto appearedKey = [](const QString& p) { return QDir::cleanPath(p).toLower(); };
+                if (m_model != nullptr && m_model->snapshot() != nullptr && !m_loadedPath.isEmpty()
+                    && path == m_loadedPath && !isArchivePath() && !win::isVfsPath(path)
+                    && !isVirtualFolderPath())
+                {
+                    const DirectorySnapshotPtr oldSnapshot = m_model->snapshot();
+                    QSet<QString> oldNames;
+                    for (const Entry& oldEntry : oldSnapshot->entries())
+                    {
+                        oldNames.insert(oldSnapshot->name(oldEntry).toString());
+                    }
+                    const DirectorySnapshotPtr newSnapshot = *result;
+                    for (const Entry& newEntry : newSnapshot->entries())
+                    {
+                        const QString name = newSnapshot->name(newEntry).toString();
+                        if (!name.isEmpty() && !oldNames.contains(name))
+                        {
+                            appearedNow.insert(appearedKey(joinPath(path, name)));
+                        }
+                    }
+                }
+                if (!m_pendingSelectPath.isEmpty())
+                {
+                    appearedNow.insert(appearedKey(m_pendingSelectPath));
+                }
+                bool changed = false;
+                for (const QString& appearedPath : appearedNow)
+                {
+                    if (!m_appearedPaths.contains(appearedPath))
+                    {
+                        m_appearedPaths.insert(appearedPath);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    if (m_appearedExpiryTimer != nullptr)
+                    {
+                        m_appearedExpiryTimer->start();
+                    }
+                    applyAppearedPaths();
+                }
+            }
             m_loadedPath = path;
             m_navInFlight = false;
             // Capture the outgoing selection by path so a reload of
@@ -3393,6 +4264,17 @@ void PanelWidget::loadDirectory(const QString& path)
                  && m_viewStack->currentWidget() == m_view)
                     ? selectedPaths()
                     : QStringList{};
+            // Previous cursor row (by path, never the ".." row) so a reload
+            // restores the cursor where it was instead of forcing it onto
+            // the first preserved-selected row.
+            QString previouslyCursorPath;
+            if (m_pendingSelectPath.isEmpty() && m_view != nullptr && m_model != nullptr
+                && m_viewStack != nullptr && m_viewStack->currentWidget() == m_view
+                && m_view->currentIndex().isValid() && !m_model->isUpRow(m_view->currentIndex().row())
+                && !m_model->nameView(m_view->currentIndex()).isEmpty())
+            {
+                previouslyCursorPath = currentItemPath();
+            }
             // ".." row: always in Flat view (it marks the flat root),
             // otherwise everywhere except at a drive root.
             m_model->setShowUpEntry(m_flatActive || !isRootPath(m_currentPath));
@@ -3403,8 +4285,9 @@ void PanelWidget::loadDirectory(const QString& path)
             // Defer so startup layout (restored window geometry,
             // splitter/dock settlement) reaches its final width first.
             scheduleAutoFitColumns(!m_autoFitApplied);
-            syncTreeListRoot();
+            refreshTreeListIfVisible();
             updateStatusSelection();
+            updateVolumeLabel(); // free space may have changed on this drive
             emit pathChanged(m_currentPath, m_model->rowCount());
 
             m_tree->setCurrentPath(m_currentPath);
@@ -3424,7 +4307,33 @@ void PanelWidget::loadDirectory(const QString& path)
             else if (!previouslySelected.isEmpty())
             {
                 selectPathsExact(previouslySelected);
+                if (!previouslyCursorPath.isEmpty() && !selectPathRow(previouslyCursorPath))
+                {
+                    placeCursorOnFirstEntry(false);
+                }
             }
+            else if (!previouslyCursorPath.isEmpty())
+            {
+                if (!selectPathRow(previouslyCursorPath))
+                {
+                    selectFirstEntryRow();
+                }
+            }
+            else
+            {
+                // Fresh folder: TC initial state (cursor on first entry,
+                // nothing marked) so the first Space marks immediately.
+                selectFirstEntryRow();
+            }
+
+            // Re-assert keyboard focus at load finish (transient focus
+            // widgets during navigation must not swallow the first key
+            // press) and apply any Space pressed while loading.
+            if (property("fcPanelActive").toBool())
+            {
+                focusView();
+            }
+            applyPendingToggleAfterLoad();
 
             if (m_watchedPath != m_currentPath)
             {
@@ -3534,9 +4443,15 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
-        syncTreeListRoot();
+        refreshTreeListIfVisible();
         updateStatusSelection();
         emit pathChanged(path, m_model->rowCount());
+        selectFirstEntryRow(); // TC initial cursor state (see local finish)
+        if (property("fcPanelActive").toBool())
+        {
+            focusView();
+        }
+        applyPendingToggleAfterLoad();
     });
 
     watcher->setFuture(QtConcurrent::run([location, cached, password]() -> ArchiveResult {
@@ -3622,9 +4537,15 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                 m_firstSnapshotLoaded = true;
                 m_autoFitViewportWidth = -1;
                 scheduleAutoFitColumns(!m_autoFitApplied);
-                syncTreeListRoot();
+                refreshTreeListIfVisible();
                 updateStatusSelection();
                 emit pathChanged(path, m_model->rowCount());
+                selectFirstEntryRow(); // TC initial cursor state (see local finish)
+                if (property("fcPanelActive").toBool())
+                {
+                    focusView();
+                }
+                applyPendingToggleAfterLoad();
             });
 
     watcher->setFuture(QtConcurrent::run(
@@ -3719,9 +4640,15 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
-        syncTreeListRoot();
+        refreshTreeListIfVisible();
         updateStatusSelection();
         emit pathChanged(path, m_model->rowCount());
+        selectFirstEntryRow(); // TC initial cursor state (see local finish)
+        if (property("fcPanelActive").toBool())
+        {
+            focusView();
+        }
+        applyPendingToggleAfterLoad();
         if (listing.missingCount > 0)
         {
             m_statusLabel->setText(tr("%1 item(s) no longer exist").arg(listing.missingCount));

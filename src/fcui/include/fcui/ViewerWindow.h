@@ -70,10 +70,19 @@ public:
     // Switches the viewer to another file (quick-view follow). Ignored
     // while the image has unsaved preview transforms.
     void setPath(const QString& path);
+    // F4 Edit entry point: switch to the text page and focus the editor
+    // (text files are loaded editable; other content stays read-only and
+    // the mode chosen by content classification wins after load).
+    void openForEditing();
 
 public slots:
     void navigateNext();
     void navigatePrevious();
+
+signals:
+    // Emitted after closeEvent accepted the close (the embedded quick view
+    // uses it to restore the panes it replaced).
+    void closedByUser();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -206,7 +215,17 @@ private:
     bool m_imageKeepViewState = false;
     TextEncoding m_textEncoding = TextEncoding::Utf8;
     QString m_savedText; // text buffer as loaded/last saved
+    // Edit mode (F4) vs view mode (F3/Ctrl+Q): only edit mode may modify
+    // the file (text buffer editable, hex writable, image transforms
+    // enabled). Set once by openForEditing() before the async load lands.
+    bool m_editMode = false;
     bool m_textEditable = false;
+    // Last load's classification, remembered so openForEditing() called
+    // after the async load landed can re-apply editability correctly.
+    bool m_textLoaded = false;
+    bool m_loadTruncated = false;
+    bool m_loadIsPdf = false;
+    qsizetype m_loadContentSize = 0;
     bool m_textCrLf = false;
     bool m_imageModified = false;
     QAction* m_saveImageAction = nullptr;
