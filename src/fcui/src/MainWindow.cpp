@@ -8368,8 +8368,10 @@ void MainWindow::applySettings()
     {
         m_toolbarHost->setMiddleBarHorizontal(orientation == Qt::Vertical);
         const QList<ToolbarDef> defs = ToolbarDefinitions::load();
-        m_toolbarHost->rebuild(this, defs,
-                               m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
+        // No base icon size is passed: the toolbar keeps its own base size.
+        // Deriving it from the active panel made the toolbar icons change
+        // size whenever any setting was applied, even unchanged ones.
+        m_toolbarHost->rebuild(this, defs);
         refreshMiddleBar(defs);
         fixMiddleSplitter();
     }

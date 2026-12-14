@@ -444,6 +444,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     m_previewCommandEdit = new QLineEdit(this);
     m_previewCommandEdit->setPlaceholderText(tr("e.g. C:\\Program Files\\QuickLook\\QuickLook.exe"));
+    // Long command templates need room: about five times the default field.
+    m_previewCommandEdit->setMinimumWidth(720);
     m_viewerCacheSpin = new QSpinBox(this);
     m_viewerCacheSpin->setRange(16, 2048);
     m_viewerCacheSpin->setSuffix(tr(" MiB"));
