@@ -351,6 +351,10 @@ private:
     int m_fontZoom = 100;
     bool m_zoomSyncState = false;
     int m_wheelZoomAccum = 0;
+    // Last view/iconSizePx value pushed to the panels (-1: none stored).
+    // Guards applySettings() so an unrelated settings change never forces
+    // the icon size onto every panel again.
+    int m_lastAppliedIconSize = -1;
     QHash<QString, QAction*> m_toolbarActions;
     QListWidget* m_stagingList = nullptr;
     QStringList m_stagingPaths;

@@ -467,6 +467,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* detectPreviewButton = new QPushButton(tr("Detect"), this);
     auto* previewRow = new QHBoxLayout();
     previewRow->addWidget(m_previewCommandEdit, 1);
+    previewRow->addSpacing(8); // keep the field detached from the buttons
     previewRow->addWidget(browsePreviewButton);
     previewRow->addWidget(detectPreviewButton);
 
@@ -475,6 +476,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* browseEditorButton = new QPushButton(tr("Browse..."), this);
     auto* editorRow = new QHBoxLayout();
     editorRow->addWidget(m_editorCommandEdit, 1);
+    editorRow->addSpacing(8);
     editorRow->addWidget(browseEditorButton);
 
     m_maxParallelSpin = new QSpinBox(this);
@@ -1821,6 +1823,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     pagesNavLayout->setContentsMargins(0, 0, 0, 0);
     pagesNavLayout->addWidget(m_pagesSearch);
     pagesNavLayout->addWidget(m_pagesTree, 1);
+    // Keep the navigation usable at any interface zoom: the splitter must
+    // not squeeze it down to a few truncated characters.
+    pagesNav->setMinimumWidth(200);
+    m_pagesTree->setMinimumWidth(180);
+    m_pagesTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     auto* pagesSplitter = new QSplitter(Qt::Horizontal, this);
     pagesSplitter->setChildrenCollapsible(false);
     pagesSplitter->addWidget(pagesNav);

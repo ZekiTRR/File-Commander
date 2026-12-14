@@ -283,6 +283,13 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             applyStatusBarVisibility();
         }
     });
+    {
+        // Remember the icon size already in effect: applySettings() must
+        // only push it when it actually changed, otherwise it marks every
+        // panel as "user set" and replaces natural Thumbnails/Gallery sizes.
+        const QVariant initialIconSize = Settings::instance().value(QStringLiteral("view/iconSizePx"));
+        m_lastAppliedIconSize = initialIconSize.isValid() ? initialIconSize.toInt() : -1;
+    }
     m_icons = new IconService(this);
     m_queue = new OperationQueue(this);
     // Global live index: one long-lived index + one tree watcher, created
@@ -8333,8 +8340,14 @@ void MainWindow::applySettings()
 
     const bool showHidden =
         settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();
+    // Icon size: only push it when the stored value actually changed.
+    // Applying it on every settings change forced the generic size onto all
+    // panels (marking them "user set") and discarded the natural
+    // Thumbnails/Gallery sizes, even when nothing icon-related was edited.
     const QVariant iconSizeValue = settings.value(QStringLiteral("view/iconSizePx"));
-    const int iconPixels = std::clamp(iconSizeValue.toInt(), 16, 256);
+    const int iconPixels = iconSizeValue.isValid() ? std::clamp(iconSizeValue.toInt(), 16, 256) : -1;
+    const bool iconSizeChanged = iconPixels != m_lastAppliedIconSize;
+    m_lastAppliedIconSize = iconPixels;
     for (PanelTabs* pane : m_panes)
     {
         if (pane == nullptr)
@@ -8344,14 +8357,17 @@ void MainWindow::applySettings()
         for (PanelWidget* panel : pane->panels())
         {
             panel->model()->setShowHidden(showHidden);
-            if (iconSizeValue.isValid())
+            if (iconSizeChanged)
             {
-                panel->setIconPixelSize(iconPixels);
-            }
-            else
-            {
-                // No stored override: natural per-mode sizes (Gallery/Thumbnails).
-                panel->resetIconPixelSize();
+                if (iconPixels >= 0)
+                {
+                    panel->setIconPixelSize(iconPixels);
+                }
+                else
+                {
+                    // No stored override: natural per-mode sizes (Gallery/Thumbnails).
+                    panel->resetIconPixelSize();
+                }
             }
             panel->refresh();
         }
