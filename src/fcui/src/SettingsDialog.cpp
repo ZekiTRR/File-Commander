@@ -50,6 +50,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -3035,6 +3036,11 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     m_loadingSettingsToolbar = true;
     const int index = m_currentSettingsToolbar;
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
+    // The Drive bar entry (row m_toolbars.size()) has no toolbar
+    // definition of its own: the toolbar controls are disabled and its
+    // settings are edited in the Drive bar group further down the page,
+    // which is always enabled.
+    const bool isDriveBar = index >= 0 && index == m_toolbars.size();
     m_toolbarPositionCombo->setEnabled(hasToolbar);
     m_toolbarIconSizeCombo->setEnabled(hasToolbar);
     m_toolbarButtonSizeCombo->setEnabled(hasToolbar);
@@ -3064,6 +3070,18 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     }
     m_loadingSettingsToolbar = false;
     refreshSettingsButtonList();
+    if (isDriveBar && m_settingsToolbarList->hasFocus())
+    {
+        // The Drive bar controls live further down the scrollable page:
+        // bring them into view when the entry is picked in the list.
+        if (auto* scroll = m_pagesStack != nullptr
+                ? qobject_cast<QScrollArea*>(m_pagesStack->currentWidget())
+                : nullptr)
+        {
+            scroll->ensureWidgetVisible(m_driveBarCombo, 0, 20);
+        }
+        m_driveBarCombo->setFocus();
+    }
 }
 
 void SettingsDialog::refreshSettingsToolbarList()
@@ -3074,8 +3092,19 @@ void SettingsDialog::refreshSettingsToolbarList()
     {
         m_settingsToolbarList->addItem(def.name.isEmpty() ? tr("(unnamed)") : def.name);
     }
+    // The drive bar is not part of toolbars.xml (it is built from the
+    // mounted drives at run time), but it is listed here as one extra
+    // entry so its settings are reachable from the same list. Its row is
+    // always m_toolbars.size().
+    auto* driveItem = new QListWidgetItem(style()->standardIcon(QStyle::SP_DriveHDIcon),
+                                         tr("Drive bar (disks)"), m_settingsToolbarList);
+    driveItem->setToolTip(tr("Separate dynamic bar, configured below"));
     int row = m_currentSettingsToolbar;
-    if (!m_toolbars.isEmpty())
+    if (row == m_toolbars.size())
+    {
+        // Drive bar entry selected: keep it (it is the last row).
+    }
+    else if (!m_toolbars.isEmpty())
     {
         row = qBound(0, row, m_toolbars.size() - 1);
     }
