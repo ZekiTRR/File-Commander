@@ -58,4 +58,20 @@ namespace fc {
 // \\?\UNC\) prefix is ignored; the result never carries it.
 [[nodiscard]] QString parentDirectory(const QString& path);
 
+// True when `path` is `directory` itself or lies underneath it. Comparison
+// is case-insensitive and accepts either separator (Windows semantics).
+// Scheme URLs ("archive://", "ftp://", ...) are compared textually so their
+// "//" survives; local paths are cleaned first ("a/../b" is resolved).
+[[nodiscard]] bool isPathInsideOrEqual(const QString& path, const QString& directory);
+
+// Like isPathInsideOrEqual(), but excludes the equal case: true only for a
+// proper descendant. This is the check that prevents copying or moving a
+// directory into itself.
+[[nodiscard]] bool isPathInside(const QString& path, const QString& directory);
+
+// Drops the password from URL-style userinfo while keeping the rest intact:
+// "ftp://user:secret@host/dir" -> "ftp://user@host/dir". Used before a path
+// is displayed or persisted; plain local paths are returned unchanged.
+[[nodiscard]] QString redactUrlPassword(const QString& path);
+
 } // namespace fc

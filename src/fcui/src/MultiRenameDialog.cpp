@@ -1,5 +1,6 @@
 #include "fcui/MultiRenameDialog.h"
 
+#include "fccore/NameUtils.h"
 #include "fccore/Settings.h"
 #include "fcwin/FileMetadata.h"
 #include "fcwin/PluginSdk.h"
@@ -28,8 +29,10 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableView>
@@ -51,6 +54,24 @@ namespace {
 // for metadata-only renames, which are fast even for hundreds of files.
 constexpr int chunkSize = 16;
 constexpr int previewDelayMs = 100;
+
+// TC-style thousands grouping (NBSP) for preview sizes.
+QString formatThousandsNBSP(std::uint64_t value)
+{
+    const QString digits = QString::number(value);
+    QString out;
+    int count = 0;
+    for (int i = digits.size() - 1; i >= 0; --i)
+    {
+        if (count > 0 && count % 3 == 0)
+        {
+            out.prepend(QChar(0x00A0));
+        }
+        out.prepend(digits.at(i));
+        ++count;
+    }
+    return out;
+}
 constexpr int maxReportedFailures = 10;
 
 std::expected<void, QString> renameFile(const QString& from, const QString& to)
@@ -102,7 +123,7 @@ QString formatDurationHms(const QString& secondsText)
 QComboBox* makeStyleCombo(QWidget* parent)
 {
     auto* combo = new QComboBox(parent);
-    combo->addItem(QCoreApplication::translate("MultiRenameDialog", "No change"));
+    combo->addItem(QCoreApplication::translate("MultiRenameDialog", "Unchanged"));
     combo->addItem(QCoreApplication::translate("MultiRenameDialog", "UPPERCASE"));
     combo->addItem(QCoreApplication::translate("MultiRenameDialog", "lowercase"));
     combo->addItem(QCoreApplication::translate("MultiRenameDialog", "Capitalize first letter"));
@@ -163,8 +184,25 @@ QVariant MultiRenameModel::data(const QModelIndex& index, int role) const
     switch (role)
     {
     case Qt::DisplayRole:
+        switch (index.column())
+        {
+        case OldNameColumn:
+            return row.oldName;
+        case ExtColumn:
+            return row.oldExt;
+        case NewNameColumn:
+            return row.newName;
+        case SizeColumn:
+            return row.isDirectory ? QStringLiteral("<DIR>") : formatThousandsNBSP(row.size);
+        case DateColumn:
+            return row.date.isValid() ? row.date.toString(QStringLiteral("dd.MM.yyyy HH:mm:ss")) : QString{};
+        case LocationColumn:
+            return row.location;
+        default:
+            return {};
+        }
     case Qt::EditRole:
-        return index.column() == OldNameColumn ? row.oldName : row.newName;
+        return index.column() == NewNameColumn ? row.newName : QVariant{};
     case Qt::ForegroundRole:
         if (!row.conflict.isEmpty())
         {
@@ -182,7 +220,8 @@ QVariant MultiRenameModel::data(const QModelIndex& index, int role) const
         }
         return {};
     case Qt::TextAlignmentRole:
-        return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
+        return static_cast<int>((index.column() == SizeColumn ? Qt::AlignRight : Qt::AlignLeft)
+                                | Qt::AlignVCenter);
     default:
         return {};
     }
@@ -207,9 +246,17 @@ QVariant MultiRenameModel::headerData(int section, Qt::Orientation orientation, 
     switch (section)
     {
     case OldNameColumn:
-        return tr("Old Name");
+        return tr("Old name");
+    case ExtColumn:
+        return tr("Ext.");
     case NewNameColumn:
-        return tr("New Name");
+        return tr("New name");
+    case SizeColumn:
+        return tr("Size");
+    case DateColumn:
+        return tr("Date");
+    case LocationColumn:
+        return tr("Location");
     default:
         return {};
     }
@@ -237,18 +284,22 @@ MultiRenameDialog::MultiRenameDialog(const QStringList& paths, QWidget* parent)
     loadPresets();
     refreshPresetCombo(Settings::instance().value(QStringLiteral("multiRename/lastPresetV1")).toString());
     refreshPreview();
-    resize(920, 660);
+    resize(1020, 620);
+    setMinimumSize(760, 480);
 }
 
 void MultiRenameDialog::buildUi()
 {
-    setWindowTitle(tr("Multi Rename"));
+    setWindowTitle(tr("Multi-Rename Tool"));
 
     // Preset row.
     m_presetCombo = new QComboBox(this);
     m_presetCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_presetCombo->setVisible(false); // state holder only; F2 menu is the UI
     m_presetMenuButton = new QToolButton(this);
-    m_presetMenuButton->setText(tr("Presets"));
+    m_presetMenuButton->setText(tr("F2  Load/save settings"));
+    m_presetMenuButton->setToolTip(tr("Load/save settings (F2)"));
+    m_presetMenuButton->setAccessibleName(tr("Load/save settings"));
     m_presetMenuButton->setPopupMode(QToolButton::InstantPopup);
     auto* presetMenu = new QMenu(m_presetMenuButton);
     const auto addPresetAction = [&presetMenu, this](const QString& text, auto&& slot) {
@@ -347,10 +398,31 @@ void MultiRenameDialog::buildUi()
     });
     m_presetMenuButton->setMenu(presetMenu);
 
-    auto* presetRow = new QHBoxLayout();
-    presetRow->addWidget(new QLabel(tr("Preset:"), this));
-    presetRow->addWidget(m_presetCombo, 1);
-    presetRow->addWidget(m_presetMenuButton);
+    // TC "F2 Load/save settings": preset list as a dynamic Load submenu
+    // at the top of the same menu (rebuilt on show; the hidden preset
+    // combo remains the state holder for refreshPresetCombo()).
+    auto* loadMenu = new QMenu(tr("Load settings"), presetMenu);
+    presetMenu->insertMenu(presetMenu->actions().constFirst(), loadMenu);
+    connect(presetMenu, &QMenu::aboutToShow, this, [this, loadMenu] {
+        loadMenu->clear();
+        if (m_presets.isEmpty())
+        {
+            auto* none = loadMenu->addAction(tr("(none)"));
+            none->setEnabled(false);
+            return;
+        }
+        for (int i = 0; i < m_presets.size(); ++i)
+        {
+            auto* action = loadMenu->addAction(m_presets.at(i).name);
+            action->setCheckable(true);
+            action->setChecked(
+                m_presets.at(i).name.compare(m_loadedPresetName, Qt::CaseInsensitive) == 0);
+            connect(action, &QAction::triggered, this, [this, i] { loadPresetAt(i); });
+        }
+    });
+    auto* f2Shortcut = new QShortcut(QKeySequence(Qt::Key_F2), this);
+    f2Shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(f2Shortcut, &QShortcut::activated, this, [this] { m_presetMenuButton->showMenu(); });
 
     // Name / extension mask groups with token insertion menus.
     m_nameMaskEdit = new QComboBox(this);
@@ -360,79 +432,110 @@ void MultiRenameDialog::buildUi()
     m_extMaskEdit = new QComboBox(this);
     m_extMaskEdit->setEditable(true);
     m_extMaskEdit->setInsertPolicy(QComboBox::NoInsert);
-    m_extStyleCombo = makeStyleCombo(this);
 
-    const auto makeInsertButton = [this](QComboBox* target) {
-        auto* button = new QToolButton(this);
-        button->setText(tr("Insert"));
-        button->setPopupMode(QToolButton::InstantPopup);
-        auto* menu = new QMenu(button);
-        const auto addToken = [menu, target](const QString& caption, const QString& token) {
-            connect(menu->addAction(caption), &QAction::triggered, target, [target, token] {
-                QLineEdit* edit = target->lineEdit();
-                edit->setFocus();
-                edit->insert(token);
-            });
-        };
-        addToken(tr("[N]  Name"), QStringLiteral("[N]"));
-        addToken(tr("[E]  Extension"), QStringLiteral("[E]"));
-        addToken(tr("[N1:3]  Name, chars 1 to 3"), QStringLiteral("[N1:3]"));
-        addToken(tr("[N2,3]  Name, 3 chars from position 2"), QStringLiteral("[N2,3]"));
-        addToken(tr("[N-3]  Name, 3rd from the end"), QStringLiteral("[N-3]"));
-        addToken(tr("[C]  Counter"), QStringLiteral("[C]"));
-        addToken(tr("[C1]  Counter starting at 1"), QStringLiteral("[C1]"));
-        addToken(tr("[P-1]  Parent folder"), QStringLiteral("[P-1]"));
-        addToken(tr("[P-2]  Grandparent folder"), QStringLiteral("[P-2]"));
-        addToken(tr("[A]  Full path"), QStringLiteral("[A]"));
-        addToken(tr("[G]  GUID"), QStringLiteral("[G]"));
-        addToken(tr("[V:Name]  Variable"), QStringLiteral("[V:Name]"));
-        addToken(tr("Date/time [yyyy-MM-dd]"), QStringLiteral("[yyyy-MM-dd]"));
-        addToken(tr("Time [hh]-[nn]-[ss]"), QStringLiteral("[hh]-[nn]-[ss]"));
-        addToken(tr("[=DC().GETFILESIZE{}]  File size"), QStringLiteral("[=DC().GETFILESIZE{}]"));
-        addToken(tr("[=Plugin(<Exif>).Width{}]  Photo width"), QStringLiteral("[=Plugin(<Exif>).Width{}]"));
-        addToken(tr("[=Plugin(<Exif>).Date taken{}]  Date taken"),
-                 QStringLiteral("[=Plugin(<Exif>).Date taken{}]"));
-        menu->addSeparator();
-        addToken(tr("%n  Name (legacy)"), QStringLiteral("%n"));
-        addToken(tr("%e  Extension (legacy)"), QStringLiteral("%e"));
-        addToken(tr("%c  Counter (legacy)"), QStringLiteral("%c"));
-        addToken(tr("%p  Parent folder (legacy)"), QStringLiteral("%p"));
-        button->setMenu(menu);
+    // TC token buttons: insert the token at the mask edit's cursor.
+    const auto makeTokenButton = [this](const QString& text, QComboBox* target, const QString& token) {
+        auto* button = new QPushButton(text, this);
+        connect(button, &QPushButton::clicked, this, [target, token] {
+            QLineEdit* edit = target->lineEdit();
+            edit->setFocus();
+            edit->insert(token);
+        });
         return button;
     };
 
-    auto* nameGroup = new QGroupBox(tr("File name"), this);
-    auto* nameLayout = new QHBoxLayout(nameGroup);
-    nameLayout->addWidget(m_nameMaskEdit, 1);
-    nameLayout->addWidget(makeInsertButton(m_nameMaskEdit));
-    nameLayout->addWidget(m_nameStyleCombo);
+    auto* nameBlock = new QWidget(this);
+    auto* nameLayout = new QVBoxLayout(nameBlock);
+    nameLayout->setContentsMargins(0, 0, 0, 0);
+    nameLayout->addWidget(new QLabel(tr("Rename mask: file name"), nameBlock));
+    nameLayout->addWidget(m_nameMaskEdit);
+    auto* nameTokens = new QGridLayout();
+    nameTokens->setContentsMargins(0, 0, 0, 0);
+    nameTokens->addWidget(makeTokenButton(tr("[N]  Name"), m_nameMaskEdit, QStringLiteral("[N]")), 0, 0);
+    nameTokens->addWidget(makeTokenButton(QStringLiteral("±"), m_nameMaskEdit, QStringLiteral("±")), 0, 1);
+    nameTokens->addWidget(makeTokenButton(tr("[YMD]  Date"), m_nameMaskEdit, QStringLiteral("[YMD]")), 0, 2);
+    nameTokens->addWidget(makeTokenButton(tr("[N#-#]  Range"), m_nameMaskEdit, QStringLiteral("[N#-#]")), 1, 0);
+    nameTokens->addWidget(makeTokenButton(QStringLiteral("#"), m_nameMaskEdit, QStringLiteral("#")), 1, 1);
+    nameTokens->addWidget(makeTokenButton(tr("[hms]  Time"), m_nameMaskEdit, QStringLiteral("[hms]")), 1, 2);
+    nameTokens->addWidget(makeTokenButton(tr("[C]  Counter"), m_nameMaskEdit, QStringLiteral("[C]")), 2, 0);
+    nameTokens->addWidget(makeTokenButton(tr("[=?]  Plugin"), m_nameMaskEdit, QStringLiteral("[=]")), 2, 1, 1, 2);
+    nameLayout->addLayout(nameTokens);
 
-    auto* extGroup = new QGroupBox(tr("Extension"), this);
-    auto* extLayout = new QHBoxLayout(extGroup);
-    extLayout->addWidget(m_extMaskEdit, 1);
-    extLayout->addWidget(makeInsertButton(m_extMaskEdit));
-    extLayout->addWidget(m_extStyleCombo);
+    auto* extBlock = new QWidget(this);
+    auto* extLayout = new QVBoxLayout(extBlock);
+    extLayout->setContentsMargins(0, 0, 0, 0);
+    extLayout->addWidget(new QLabel(tr("Extension"), extBlock));
+    extLayout->addWidget(m_extMaskEdit);
+    extLayout->addWidget(makeTokenButton(tr("[E]  Ext."), m_extMaskEdit, QStringLiteral("[E]")));
+    extLayout->addWidget(makeTokenButton(tr("[E#-#]  Range"), m_extMaskEdit, QStringLiteral("[E#-#]")));
+    extLayout->addWidget(makeTokenButton(tr("[C]  Counter"), m_extMaskEdit, QStringLiteral("[C]")));
+    extLayout->addStretch(1);
 
     // Find & replace group.
-    m_findEdit = new QLineEdit(this);
-    m_replaceEdit = new QLineEdit(this);
-    m_repExtCheck = new QCheckBox(tr("Also in extension"), this);
-    m_regexCheck = new QCheckBox(tr("Regular expression"), this);
-    m_subsCheck = new QCheckBox(tr("Use substitutions ($1, $2...)"), this);
-    m_caseSensCheck = new QCheckBox(tr("Case sensitive"), this);
-    m_onlyFirstCheck = new QCheckBox(tr("Only first"), this);
-    auto* findGroup = new QGroupBox(tr("Find && Replace"), this);
-    auto* findForm = new QFormLayout(findGroup);
-    findForm->addRow(tr("Find:"), m_findEdit);
+    m_findEdit = new QComboBox(this);
+    m_findEdit->setEditable(true);
+    m_findEdit->setInsertPolicy(QComboBox::NoInsert);
+    m_replaceEdit = new QComboBox(this);
+    m_replaceEdit->setEditable(true);
+    m_replaceEdit->setInsertPolicy(QComboBox::NoInsert);
+    m_caseSensCheck = new QCheckBox(QStringLiteral("^"), this);
+    m_caseSensCheck->setToolTip(tr("Respect upper/lowercase"));
+    m_caseSensCheck->setAccessibleName(tr("Case sensitive"));
+    m_onlyFirstCheck = new QCheckBox(tr("1x"), this);
+    m_onlyFirstCheck->setToolTip(tr("Only first occurrence"));
+    m_repExtCheck = new QCheckBox(QStringLiteral("[E]"), this);
+    m_repExtCheck->setToolTip(tr("Also in extension"));
+    m_regexCheck = new QCheckBox(tr("RegEx"), this);
+    m_subsCheck = new QCheckBox(tr("Subst."), this);
+    m_subsCheck->setToolTip(tr("Use substitutions ($1, $2...)"));
+    auto* findBlock = new QWidget(this);
+    auto* findLayout = new QVBoxLayout(findBlock);
+    findLayout->setContentsMargins(0, 0, 0, 0);
+    findLayout->addWidget(new QLabel(tr("Search & Replace"), findBlock));
+    auto* findForm = new QFormLayout();
+    findForm->addRow(tr("Search for:"), m_findEdit);
     findForm->addRow(tr("Replace with:"), m_replaceEdit);
+    findLayout->addLayout(findForm);
     auto* findOptions = new QHBoxLayout();
+    findOptions->addWidget(m_caseSensCheck);
+    findOptions->addWidget(m_onlyFirstCheck);
     findOptions->addWidget(m_repExtCheck);
     findOptions->addWidget(m_regexCheck);
     findOptions->addWidget(m_subsCheck);
-    findOptions->addWidget(m_caseSensCheck);
-    findOptions->addWidget(m_onlyFirstCheck);
     findOptions->addStretch(1);
-    findForm->addRow(QString{}, findOptions);
+    findLayout->addLayout(findOptions);
+    auto* caseRow = new QHBoxLayout();
+    caseRow->addWidget(new QLabel(tr("Upper/lowercase"), findBlock));
+    caseRow->addWidget(m_nameStyleCombo, 1);
+    auto* caseHelpButton = new QPushButton(QStringLiteral("?"), findBlock);
+    caseHelpButton->setToolTip(tr("Upper/lowercase help"));
+    caseHelpButton->setAccessibleName(tr("Upper/lowercase help"));
+    connect(caseHelpButton, &QPushButton::clicked, this, [this] {
+        QMessageBox::information(
+            this, tr("Upper/lowercase"),
+            tr("Unchanged: do not change case.\n"
+               "lowercase: convert all letters to lowercase.\n"
+               "UPPERCASE: convert all letters to uppercase.\n"
+               "Capitalize first letter: lowercase everything, then uppercase the first letter.\n"
+               "Capitalize Every Word: uppercase the first letter of every word."));
+    });
+    caseRow->addWidget(caseHelpButton);
+    auto* quickSaveButton = new QToolButton(findBlock);
+    quickSaveButton->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+    quickSaveButton->setToolTip(tr("Save settings"));
+    quickSaveButton->setAccessibleName(tr("Save settings"));
+    connect(quickSaveButton, &QToolButton::clicked, this, [this] {
+        if (m_loadedPresetName.isEmpty())
+        {
+            m_presetMenuButton->showMenu();
+        }
+        else
+        {
+            savePresetNamed(m_loadedPresetName);
+        }
+    });
+    caseRow->addWidget(quickSaveButton);
+    findLayout->addLayout(caseRow);
 
     // Counter + log row.
     m_counterStart = new QSpinBox(this);
@@ -441,38 +544,26 @@ void MultiRenameDialog::buildUi()
     m_counterInterval->setRange(-1000000, 1000000);
     m_counterWidth = new QSpinBox(this);
     m_counterWidth->setRange(0, 12);
-    m_counterWidth->setSuffix(tr(" digits"));
     m_logCheck = new QCheckBox(tr("Log renames to:"), this);
     m_logFileEdit = new QLineEdit(this);
     m_logFileEdit->setPlaceholderText(QStringLiteral("rename.log"));
     m_logAppendCheck = new QCheckBox(tr("Append"), this);
-    auto* logBrowse = new QPushButton(tr("Browse..."), this);
-    connect(logBrowse, &QPushButton::clicked, this, [this] {
-        const QString filePath = QFileDialog::getSaveFileName(this, tr("Rename log file"), m_logFileEdit->text(),
-                                                              tr("Log files (*.log *.txt);;All files (*)"));
-        if (!filePath.isEmpty())
-        {
-            m_logFileEdit->setText(filePath);
-        }
-    });
-
-    auto* counterGroup = new QGroupBox(tr("Counter & log"), this);
-    auto* counterForm = new QFormLayout(counterGroup);
-    auto* counterRow = new QHBoxLayout();
-    counterRow->addWidget(new QLabel(tr("Start:"), this));
-    counterRow->addWidget(m_counterStart);
-    counterRow->addWidget(new QLabel(tr("Interval:"), this));
-    counterRow->addWidget(m_counterInterval);
-    counterRow->addWidget(new QLabel(tr("Width:"), this));
-    counterRow->addWidget(m_counterWidth);
-    counterRow->addStretch(1);
-    counterForm->addRow(QString{}, counterRow);
-    auto* logRow = new QHBoxLayout();
-    logRow->addWidget(m_logCheck);
-    logRow->addWidget(m_logFileEdit, 1);
-    logRow->addWidget(logBrowse);
-    logRow->addWidget(m_logAppendCheck);
-    counterForm->addRow(QString{}, logRow);
+    m_logCheck->setVisible(false);
+    m_logFileEdit->setVisible(false);
+    m_logAppendCheck->setVisible(false);
+    // Log-to-file controls have no TC counterpart: the widgets stay
+    // created (preset JSON round-trip) but are not laid out; the session
+    // log is available via the Result list button instead.
+    auto* counterBlock = new QWidget(this);
+    auto* counterLayout = new QVBoxLayout(counterBlock);
+    counterLayout->setContentsMargins(0, 0, 0, 0);
+    counterLayout->addWidget(new QLabel(tr("Define counter [C]"), counterBlock));
+    auto* counterForm = new QFormLayout();
+    counterForm->addRow(tr("Start at:"), m_counterStart);
+    counterForm->addRow(tr("Step by:"), m_counterInterval);
+    counterForm->addRow(tr("Digits:"), m_counterWidth);
+    counterLayout->addLayout(counterForm);
+    counterLayout->addStretch(1);
 
     m_model = new MultiRenameModel(this);
     m_table = new QTableView(this);
@@ -481,13 +572,17 @@ void MultiRenameDialog::buildUi()
     m_table->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
     m_table->setAlternatingRowColors(true);
     m_table->verticalHeader()->hide();
-    m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::OldNameColumn, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::ExtColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::NewNameColumn, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::SizeColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::DateColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(MultiRenameModel::LocationColumn, QHeaderView::Stretch);
 
     m_presetCombo->setAccessibleName(tr("Rename preset"));
     m_nameMaskEdit->setAccessibleName(tr("File name mask"));
     m_nameStyleCombo->setAccessibleName(tr("File name case style"));
     m_extMaskEdit->setAccessibleName(tr("Extension mask"));
-    m_extStyleCombo->setAccessibleName(tr("Extension case style"));
     m_findEdit->setAccessibleName(tr("Find text"));
     m_replaceEdit->setAccessibleName(tr("Replace text"));
     m_counterStart->setAccessibleName(tr("Counter start"));
@@ -506,10 +601,17 @@ void MultiRenameDialog::buildUi()
     m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     if (QPushButton* ok = m_buttons->button(QDialogButtonBox::Ok))
     {
-        ok->setText(tr("Rename"));
+        ok->setText(tr("Start!"));
+    }
+    if (QPushButton* cancel = m_buttons->button(QDialogButtonBox::Cancel))
+    {
+        cancel->setText(tr("Close"));
     }
     m_undoButton = m_buttons->addButton(tr("Undo"), QDialogButtonBox::ActionRole);
     m_undoButton->setEnabled(false);
+    m_resultButton = m_buttons->addButton(tr("Result list"), QDialogButtonBox::ActionRole);
+    m_resultButton->setEnabled(false);
+    connect(m_resultButton, &QPushButton::clicked, this, &MultiRenameDialog::showResultList);
 
     m_previewTimer = new QTimer(this);
     m_previewTimer->setSingleShot(true);
@@ -535,9 +637,8 @@ void MultiRenameDialog::buildUi()
     connect(m_nameMaskEdit->lineEdit(), &QLineEdit::textChanged, this, markChanged);
     connect(m_extMaskEdit->lineEdit(), &QLineEdit::textChanged, this, markChanged);
     connect(m_nameStyleCombo, &QComboBox::currentIndexChanged, this, markChanged);
-    connect(m_extStyleCombo, &QComboBox::currentIndexChanged, this, markChanged);
-    connect(m_findEdit, &QLineEdit::textChanged, this, markChanged);
-    connect(m_replaceEdit, &QLineEdit::textChanged, this, markChanged);
+    connect(m_findEdit, &QComboBox::currentTextChanged, this, markChanged);
+    connect(m_replaceEdit, &QComboBox::currentTextChanged, this, markChanged);
     connect(m_repExtCheck, &QCheckBox::toggled, this, markChanged);
     connect(m_regexCheck, &QCheckBox::toggled, this, markChanged);
     connect(m_subsCheck, &QCheckBox::toggled, this, markChanged);
@@ -555,7 +656,6 @@ void MultiRenameDialog::buildUi()
                         m_nameMaskEdit,
                         m_nameStyleCombo,
                         m_extMaskEdit,
-                        m_extStyleCombo,
                         m_findEdit,
                         m_replaceEdit,
                         m_repExtCheck,
@@ -572,15 +672,28 @@ void MultiRenameDialog::buildUi()
                         m_table};
 
     auto* layout = new QVBoxLayout(this);
-    layout->addLayout(presetRow);
-    layout->addWidget(nameGroup);
-    layout->addWidget(extGroup);
-    layout->addWidget(findGroup);
-    layout->addWidget(counterGroup);
+    auto* topRow = new QHBoxLayout();
+    topRow->addWidget(nameBlock, 3);
+    topRow->addWidget(extBlock, 1);
+    topRow->addWidget(findBlock, 2);
+    topRow->addWidget(counterBlock, 1);
+    topRow->addWidget(m_presetMenuButton);
+    layout->addLayout(topRow);
     layout->addWidget(m_table, 1);
-    layout->addWidget(m_statusLabel);
     layout->addWidget(m_progress);
-    layout->addWidget(m_buttons);
+    auto* bottomRow = new QHBoxLayout();
+    bottomRow->addWidget(m_statusLabel, 1);
+    auto* refreshPreviewButton = new QToolButton(this);
+    refreshPreviewButton->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
+    refreshPreviewButton->setToolTip(tr("Refresh preview"));
+    refreshPreviewButton->setAccessibleName(tr("Refresh preview"));
+    connect(refreshPreviewButton, &QToolButton::clicked, this, [this] {
+        m_previewTimer->stop();
+        refreshPreview();
+    });
+    bottomRow->addWidget(refreshPreviewButton);
+    bottomRow->addWidget(m_buttons);
+    layout->addLayout(bottomRow);
 }
 
 void MultiRenameDialog::schedulePreview()
@@ -595,6 +708,7 @@ void MultiRenameDialog::onControlsChanged()
         return;
     }
     m_presetDirty = true;
+    m_hasRun = false;
     m_manualNames.clear(); // template edits supersede direct name edits
     schedulePreview();
 }
@@ -606,9 +720,9 @@ MultiRenamePreset MultiRenameDialog::currentPreset() const
     preset.nameMask = m_nameMaskEdit->currentText();
     preset.extMask = m_extMaskEdit->currentText();
     preset.nameStyle = m_nameStyleCombo->currentIndex();
-    preset.extStyle = m_extStyleCombo->currentIndex();
-    preset.find = m_findEdit->text();
-    preset.replace = m_replaceEdit->text();
+    preset.extStyle = preset.nameStyle; // TC single Upper/lowercase combo drives both
+    preset.find = m_findEdit->currentText();
+    preset.replace = m_replaceEdit->currentText();
     preset.replaceExtension = m_repExtCheck->isChecked();
     preset.regExp = m_regexCheck->isChecked();
     preset.useSubstitutions = m_subsCheck->isChecked();
@@ -628,7 +742,6 @@ void MultiRenameDialog::applyPresetToControls(const MultiRenamePreset& preset)
     const QSignalBlocker blocker1(m_nameMaskEdit);
     const QSignalBlocker blocker2(m_extMaskEdit);
     const QSignalBlocker blocker3(m_nameStyleCombo);
-    const QSignalBlocker blocker4(m_extStyleCombo);
     const QSignalBlocker blocker5(m_findEdit);
     const QSignalBlocker blocker6(m_replaceEdit);
     const QSignalBlocker blocker7(m_counterStart);
@@ -638,9 +751,8 @@ void MultiRenameDialog::applyPresetToControls(const MultiRenamePreset& preset)
     m_nameMaskEdit->setCurrentText(preset.nameMask);
     m_extMaskEdit->setCurrentText(preset.extMask);
     m_nameStyleCombo->setCurrentIndex(std::clamp(preset.nameStyle, 0, 4));
-    m_extStyleCombo->setCurrentIndex(std::clamp(preset.extStyle, 0, 4));
-    m_findEdit->setText(preset.find);
-    m_replaceEdit->setText(preset.replace);
+    m_findEdit->setCurrentText(preset.find);
+    m_replaceEdit->setCurrentText(preset.replace);
     m_repExtCheck->setChecked(preset.replaceExtension);
     m_regexCheck->setChecked(preset.regExp);
     m_subsCheck->setChecked(preset.useSubstitutions);
@@ -798,18 +910,37 @@ void MultiRenameDialog::savePresetNamed(const QString& name)
     Settings::instance().setValue(QStringLiteral("multiRename/lastPresetV1"), name);
 }
 
+bool MultiRenameDialog::loadPresetAt(int index)
+{
+    if (m_loadingPreset || index < 0 || index >= m_presets.size())
+    {
+        return false;
+    }
+    const QString& name = m_presets.at(index).name;
+    if (name.compare(m_loadedPresetName, Qt::CaseInsensitive) == 0)
+    {
+        return true;
+    }
+    if (!confirmDiscardIfModified())
+    {
+        return false;
+    }
+    m_loadedPresetName = name;
+    applyPresetToControls(m_presets.at(index));
+    m_presetDirty = false;
+    m_manualNames.clear();
+    Settings::instance().setValue(QStringLiteral("multiRename/lastPresetV1"), name);
+    schedulePreview();
+    return true;
+}
+
 void MultiRenameDialog::onPresetSelected(int index)
 {
     if (m_loadingPreset || index < 0 || index >= m_presets.size())
     {
         return;
     }
-    const QString& name = m_presets.at(index).name;
-    if (name.compare(m_loadedPresetName, Qt::CaseInsensitive) == 0)
-    {
-        return;
-    }
-    if (!confirmDiscardIfModified())
+    if (!loadPresetAt(index))
     {
         const QSignalBlocker blocker(m_presetCombo);
         for (int i = 0; i < m_presets.size(); ++i)
@@ -820,14 +951,7 @@ void MultiRenameDialog::onPresetSelected(int index)
                 break;
             }
         }
-        return;
     }
-    m_loadedPresetName = name;
-    applyPresetToControls(m_presets.at(index));
-    m_presetDirty = false;
-    m_manualNames.clear();
-    Settings::instance().setValue(QStringLiteral("multiRename/lastPresetV1"), name);
-    schedulePreview();
 }
 
 void MultiRenameDialog::loadNamesFromLines(const QStringList& lines, const QString& sourceDescription)
@@ -1035,6 +1159,11 @@ void MultiRenameDialog::refreshPreview()
         const MultiRenameItem& entry = m_entries.at(i);
         MultiRenamePreviewRow row;
         row.oldName = entry.name;
+        row.oldExt = fc::extensionOf(entry.name).toString();
+        row.size = entry.size;
+        row.isDirectory = entry.isDirectory;
+        row.date = entry.modified;
+        row.location = QDir::toNativeSeparators(QFileInfo(entry.path).dir().path());
         if (!globalProblem.isEmpty())
         {
             row.newName = entry.name;
@@ -1121,6 +1250,10 @@ void MultiRenameDialog::refreshPreview()
     {
         m_statusLabel->setText(tr("%1 of %2 file(s) have conflicting target names.").arg(conflictCount).arg(rowCount));
     }
+    else if (!m_hasRun)
+    {
+        m_statusLabel->setText(tr("Please press 'Start!' to start renaming!"));
+    }
     else
     {
         m_statusLabel->setText(tr("%1 of %2 file(s) will be renamed.").arg(changeCount).arg(rowCount));
@@ -1135,6 +1268,10 @@ void MultiRenameDialog::updateButtons()
         ok->setEnabled(!m_busy && m_model->hasChanges() && !m_model->hasConflicts());
     }
     m_undoButton->setEnabled(!m_busy && !m_undoList.isEmpty());
+    if (m_resultButton != nullptr)
+    {
+        m_resultButton->setEnabled(!m_busy && !m_logLines.isEmpty());
+    }
 }
 
 void MultiRenameDialog::applyRenames()
@@ -1194,8 +1331,25 @@ void MultiRenameDialog::undoRenames()
     startQueue(std::move(ops), true);
 }
 
+void MultiRenameDialog::showResultList()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Result list"));
+    dialog.resize(560, 360);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* edit = new QPlainTextEdit(&dialog);
+    edit->setReadOnly(true);
+    edit->setPlainText(m_logLines.join(u'\n'));
+    layout->addWidget(edit, 1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
+
 void MultiRenameDialog::startQueue(QList<RenameOp> ops, bool undo)
 {
+    m_hasRun = true;
     m_queue = std::move(ops);
     m_queueIndex = 0;
     m_queueIsUndo = undo;
@@ -1339,7 +1493,11 @@ void MultiRenameDialog::setBusy(bool busy)
     }
     if (QPushButton* cancel = m_buttons->button(QDialogButtonBox::Cancel))
     {
-        cancel->setText(busy ? tr("Stop") : tr("Cancel"));
+        cancel->setText(busy ? tr("Stop") : tr("Close"));
+    }
+    if (!busy)
+    {
+        m_subsCheck->setEnabled(m_regexCheck->isChecked());
     }
     updateButtons();
 }

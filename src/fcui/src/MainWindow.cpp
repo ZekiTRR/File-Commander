@@ -35,6 +35,7 @@
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
 #include "fpfs/ArchivePath.h"
+#include "fcui/NetworkConnectDialog.h"
 #include "fpfs/ArchiveProvider.h"
 #include "fcui/FileTags.h"
 #include "fcui/FileTableModel.h"
@@ -73,6 +74,7 @@
 #include <QApplication>
 #include <array>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -84,6 +86,7 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHash>
+#include <QSet>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -97,8 +100,10 @@
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QKeyEvent>
+#include <QComboBox>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTextEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QContextMenuEvent>
@@ -228,6 +233,25 @@ QRect defaultWindowRect(const QRect& available)
     return {topLeft, QSize(width, height)};
 }
 
+// Text-like extensions opened in the editor by F4 when no editor command
+// is configured; everything else goes to the system default application.
+bool isTextLikeFile(const QString& path)
+{
+    static const QSet<QString> extensions = {
+        QStringLiteral("txt"),   QStringLiteral("log"),  QStringLiteral("md"),   QStringLiteral("rst"),
+        QStringLiteral("ini"),   QStringLiteral("cfg"),  QStringLiteral("conf"), QStringLiteral("json"),
+        QStringLiteral("xml"),   QStringLiteral("html"), QStringLiteral("htm"),  QStringLiteral("css"),
+        QStringLiteral("js"),    QStringLiteral("ts"),   QStringLiteral("py"),   QStringLiteral("rb"),
+        QStringLiteral("pl"),    QStringLiteral("java"), QStringLiteral("c"),    QStringLiteral("h"),
+        QStringLiteral("cpp"),   QStringLiteral("hpp"),  QStringLiteral("cs"),   QStringLiteral("go"),
+        QStringLiteral("rs"),    QStringLiteral("sh"),   QStringLiteral("ps1"),  QStringLiteral("bat"),
+        QStringLiteral("cmd"),   QStringLiteral("sql"),  QStringLiteral("csv"),  QStringLiteral("tsv"),
+        QStringLiteral("yaml"),  QStringLiteral("yml"),  QStringLiteral("toml"), QStringLiteral("php"),
+        QStringLiteral("lua"),   QStringLiteral("vim"),  QStringLiteral("asm"),  QStringLiteral("s"),
+    };
+    return extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
 QLineEdit* focusedLineEdit()
 {
     return qobject_cast<QLineEdit*>(QApplication::focusWidget());
@@ -302,6 +326,8 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     }
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks |
                    QMainWindow::GroupedDragging);
+    // Flat TC-like top: no bright separator line under the toolbars.
+    setStyleSheet(QStringLiteral("QToolBar { border: none; }"));
     if (!m_primary)
     {
         m_queue->setQueueSnapshotPath(QString()); // secondary windows do not own the snapshot
@@ -360,6 +386,9 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     m_outerSplitter->setChildrenCollapsible(false);
     m_leftColumn->setChildrenCollapsible(false);
     m_rightColumn->setChildrenCollapsible(false);
+    m_outerSplitter->setHandleWidth(6);
+    m_leftColumn->setHandleWidth(6);
+    m_rightColumn->setHandleWidth(6);
     m_outerSplitter->setSizes({600, 600});
 
     m_panes[0] = new PanelTabs(m_icons, m_leftColumn);
@@ -375,6 +404,17 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     auto* centralLayout = new QVBoxLayout(central);
     centralLayout->setContentsMargins(0, 0, 0, 0);
     centralLayout->setSpacing(0);
+    // One continuous separator line under the top toolbars, spanning the
+    // whole central width (panes and middle strip alike). The tab bars
+    // keep their own top spacing below it, so tabs never touch the line.
+    // NOTE: palette(mid) is invisible in the dark theme (== background),
+    // so the grey is computed from the live palette instead (see
+    // updateTopRuleStyle) and refreshed on palette changes.
+    m_topRule = new QWidget(central);
+    m_topRule->setObjectName(QStringLiteral("fcTopRule"));
+    m_topRule->setFixedHeight(1);
+    updateTopRuleStyle();
+    centralLayout->addWidget(m_topRule);
     centralLayout->addWidget(m_outerSplitter, 1);
     // Visible command line under the panes (expanded %f/%p/%t on Enter).
     // Created before the backing QLineEdit below so that lookups by the
@@ -522,6 +562,10 @@ void MainWindow::createOperationsDock()
     connect(operationsPanel, &OperationsPanel::redoRequested, this, &MainWindow::redoLastOperation);
     dock->setWidget(operationsPanel);
     addDockWidget(Qt::BottomDockWidgetArea, dock);
+    // Fresh profiles start with panels filling the window (TC/DC-style);
+    // restoreSession()'s restoreState re-shows the dock for users whose
+    // saved window state had it open.
+    dock->hide();
     m_operationsDock = dock;
 
     connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation*) { refreshAllPanes(); });
@@ -556,10 +600,12 @@ void MainWindow::createOperationsDock()
     stagingLayout->addLayout(stagingButtons);
     stagingDock->setWidget(stagingWidget);
     addDockWidget(Qt::RightDockWidgetArea, stagingDock);
+    stagingDock->hide(); // see Operations dock: hidden on fresh profiles
     m_stagingDock = stagingDock;
 
     auto* quickAccessDock = new QDockWidget(tr("Quick Access"), this);
     quickAccessDock->setObjectName(QStringLiteral("quickAccessDock"));
+    m_quickAccessDock = quickAccessDock;
     m_quickAccess = new QuickAccessPanel(m_icons, quickAccessDock);
     auto* quickAccess = m_quickAccess;
     connect(quickAccess, &QuickAccessPanel::pathRequested, this, [this](const QString& path) {
@@ -570,6 +616,7 @@ void MainWindow::createOperationsDock()
     });
     quickAccessDock->setWidget(quickAccess);
     addDockWidget(Qt::LeftDockWidgetArea, quickAccessDock);
+    quickAccessDock->hide(); // see Operations dock: hidden on fresh profiles
 }
 
 QMenu* MainWindow::buildFileTagsMenu(const QStringList& paths, int dataOffset)
@@ -802,6 +849,7 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 panel->navigateTo(requestedPath);
             });
     connect(panel, &PanelWidget::switchPanelRequested, this, [this, panel] { switchPanel(panel); });
+    connect(panel, &PanelWidget::switchPanelBackRequested, this, [this] { cyclePanelFocus(-1); });
     connect(panel, &PanelWidget::dropRequested, this, &MainWindow::handleDrop);
     connect(panel, &PanelWidget::dropLinkRequested, this, &MainWindow::handleDropLink);
     connect(panel, &PanelWidget::contextMenuRequested, this,
@@ -1206,6 +1254,36 @@ void MainWindow::syncTerminalToPanel(PanelWidget* panel)
     m_terminalWidget->changeDirectory(cleaned);
 }
 
+void MainWindow::changeEvent(QEvent* event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)
+    {
+        updateTopRuleStyle();
+    }
+}
+
+void MainWindow::updateTopRuleStyle()
+{
+    if (m_topRule == nullptr)
+    {
+        return;
+    }
+    // Visible mid-grey in both themes: blend WindowText into Base and
+    // desaturate (the same separator relationship the tab borders use).
+    // palette(mid) cannot be used here: in the dark theme it equals the
+    // background, which made the rule invisible.
+    const QPalette pal = palette();
+    const QColor text = pal.color(QPalette::WindowText);
+    const QColor base = pal.color(QPalette::Base);
+    const int gray = qGray(QColor((text.red() * 35 + base.red() * 65) / 100,
+                                  (text.green() * 35 + base.green() * 65) / 100,
+                                  (text.blue() * 35 + base.blue() * 65) / 100)
+                            .rgb());
+    m_topRule->setStyleSheet(
+        QStringLiteral("QWidget#fcTopRule { background: %1; }").arg(QColor(gray, gray, gray).name()));
+}
+
 void MainWindow::setActivePanel(PanelWidget* panel)
 {
     if (panel == nullptr)
@@ -1215,6 +1293,21 @@ void MainWindow::setActivePanel(PanelWidget* panel)
     const bool panelChanged = m_activePanel.data() != panel;
     m_activePanel = panel;
     m_activeTabs = tabsForPanel(panel);
+    // Visual active-pane state: tinted header + full-strength selection on
+    // the active panel, muted selection elsewhere (PanelWidget/FileItemDelegate).
+    for (PanelTabs* tabs : m_panes)
+    {
+        if (tabs == nullptr)
+        {
+            continue;
+        }
+        // Gray tabs in the non-focused panes (TC), blue tabs in the active one.
+        tabs->setPaneActive(tabs->panels().contains(panel));
+        for (PanelWidget* panePanel : tabs->panels())
+        {
+            panePanel->setPanelActive(panePanel == panel);
+        }
+    }
     updateWindowTitle();
     if (m_quickAccess != nullptr && panel != nullptr)
     {
@@ -1493,6 +1586,14 @@ void MainWindow::ensurePane(int index)
 
 void MainWindow::setPaneCount(int count)
 {
+    if (m_quickViewActive)
+    {
+        closeQuickView();
+        if (m_quickViewActive)
+        {
+            return; // viewer has unsaved changes: keep the current layout
+        }
+    }
     count = count == 4 ? 4 : 2;
     if (count == 4)
     {
@@ -1606,7 +1707,7 @@ void MainWindow::copySelected()
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -1642,7 +1743,7 @@ void MainWindow::copyToMultipleTargets()
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -1748,7 +1849,7 @@ void MainWindow::moveSelected()
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -1815,11 +1916,19 @@ QStringList imageNavigationPaths(PanelWidget* panel, const QString& selectedPath
 
 void MainWindow::viewSelected()
 {
+    // F3 toggles (TC/DC): pressing it while the floating F3 viewer is open
+    // closes that viewer instead of opening another one. The viewer's own
+    // internal F3 shortcut closes it while the viewer window has focus.
+    if (m_viewViewer != nullptr)
+    {
+        m_viewViewer->close();
+        return;
+    }
     if (!m_activePanel)
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.size() != 1)
     {
         statusBar()->showMessage(tr("Select exactly one item to view"), 2000);
@@ -1831,23 +1940,217 @@ void MainWindow::viewSelected()
         return;
     }
     auto* viewer = new ViewerWindow(paths.first(), this);
+    m_viewViewer = viewer;
+    connect(viewer, &ViewerWindow::closedByUser, this, [this, viewer] {
+        if (m_viewViewer == viewer)
+        {
+            m_viewViewer = nullptr;
+        }
+    });
     int navIndex = -1;
     viewer->setNavigationContext(imageNavigationPaths(m_activePanel.data(), paths.first(), &navIndex), navIndex);
     viewer->show();
 }
 
-void MainWindow::toggleViewer()
+bool MainWindow::launchExternalEditor(const QString& path, const QString& commandTemplate)
 {
-    if (m_quickView != nullptr)
+    const QStringList parts = QProcess::splitCommand(commandTemplate);
+    if (parts.isEmpty())
     {
-        m_quickView->close();
+        statusBar()->showMessage(tr("Editor command is empty"), 3000);
+        return false;
+    }
+    const placeholders::Context ctx =
+        placeholderContextForPanel(m_activePanel.data(), QStringList{path}, path);
+    if (placeholders::containsPerItemVariables(parts))
+    {
+        placeholders::LaunchOptions options;
+        options.parent = this;
+        QString error;
+        if (placeholders::launch(parts.first(), parts.mid(1), options, ctx, &error))
+        {
+            return true;
+        }
+        statusBar()->showMessage(tr("Could not launch editor: %1").arg(error), 5000);
+        return false;
+    }
+    // The template names no file: expand its tokens, then append the path
+    // as one raw argument (never re-expanded, so % in file names is safe).
+    QStringList tempFiles;
+    const auto expandCollect = [&ctx, &tempFiles](const QString& token) {
+        auto result = placeholders::expand(token, ctx);
+        tempFiles.append(result.tempFiles);
+        return result.text;
+    };
+    const QString program = expandCollect(parts.first());
+    QStringList arguments;
+    for (int i = 1; i < parts.size(); ++i)
+    {
+        arguments.append(expandCollect(parts.at(i)));
+    }
+    arguments.append(path);
+    const QString workingDir = m_activePanel != nullptr ? m_activePanel->currentPath() : QString();
+    const bool ok = QProcess::startDetached(program, arguments, workingDir);
+    for (const QString& tempFile : tempFiles)
+    {
+        QFile::remove(tempFile);
+    }
+    if (!ok)
+    {
+        statusBar()->showMessage(tr("Could not launch editor: %1").arg(program), 5000);
+    }
+    return ok;
+}
+
+void MainWindow::editSelected()
+{
+    // F4 toggles like F3: with the floating edit viewer open, close it.
+    // (An external editor is not ours to close; each F4 press launches it.)
+    if (m_editViewer != nullptr)
+    {
+        m_editViewer->close();
         return;
     }
     if (!m_activePanel)
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
+    if (paths.size() != 1)
+    {
+        statusBar()->showMessage(tr("Select exactly one item to edit"), 2000);
+        return;
+    }
+    if (QFileInfo(paths.first()).isDir())
+    {
+        statusBar()->showMessage(tr("Select a file to edit"), 2000);
+        return;
+    }
+    if (m_activePanel->isArchivePath())
+    {
+        m_activePanel->openArchiveEntry(paths.first());
+        return;
+    }
+    // External editor routing (Settings > Preview > Editor command):
+    // an explicitly configured command (empty = built-in viewer) is used
+    // for every file. With no configured command, text-like files go to
+    // notepad and everything else to the system default application for
+    // its extension (images/PDF/media open their associated viewer,
+    // not the text editor).
+    const QVariant storedCommand =
+        Settings::instance().value(QLatin1String(settingsKey::editorCommand));
+    if (storedCommand.isValid())
+    {
+        const QString editorTemplate = storedCommand.toString().trimmed();
+        if (!editorTemplate.isEmpty() && launchExternalEditor(paths.first(), editorTemplate))
+        {
+            return;
+        }
+    }
+    else if (isTextLikeFile(paths.first()))
+    {
+        if (launchExternalEditor(paths.first(), QStringLiteral("notepad.exe %f")))
+        {
+            return;
+        }
+    }
+    else if (QDesktopServices::openUrl(QUrl::fromLocalFile(paths.first())))
+    {
+        return;
+    }
+    // Built-in editor: the viewer in edit mode (text editable, hex
+    // writable, image transforms enabled; F3/quick view stay read-only).
+    auto* viewer = new ViewerWindow(paths.first(), this);
+    m_editViewer = viewer;
+    connect(viewer, &ViewerWindow::closedByUser, this, [this, viewer] {
+        if (m_editViewer == viewer)
+        {
+            m_editViewer = nullptr;
+        }
+    });
+    // F4 inside the edit viewer closes it: the MainWindow WindowShortcut
+    // does not fire while the separate viewer window has focus.
+    auto* closeOnF4 = new QShortcut(QKeySequence(Qt::Key_F4), viewer);
+    closeOnF4->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(closeOnF4, &QShortcut::activated, viewer, [viewer] { viewer->close(); });
+    viewer->openForEditing();
+    viewer->show();
+}
+
+void MainWindow::unpackSelectedArchive()
+{
+    if (!m_activePanel)
+    {
+        return;
+    }
+    PanelWidget* target = otherPanel();
+    if (target == nullptr || target->isArchivePath())
+    {
+        statusBar()->showMessage(tr("Unpacking needs a local folder in the other panel"), 2500);
+        return;
+    }
+    const QString targetPath = target->currentPath();
+    if (targetPath.isEmpty() || win::isVfsPath(targetPath) || isVirtualFolderPath(targetPath))
+    {
+        statusBar()->showMessage(tr("Unpacking needs a local folder in the other panel"), 2500);
+        return;
+    }
+    QStringList sources;
+    for (const QString& path : m_activePanel->selectedOrCursorPaths())
+    {
+        if (QFileInfo(path).isFile())
+        {
+            sources.append(makeArchivePath(path, {}));
+        }
+    }
+    if (sources.isEmpty())
+    {
+        statusBar()->showMessage(tr("Select an archive file to unpack"), 2500);
+        return;
+    }
+    extractArchiveEntries(sources, targetPath);
+}
+
+void MainWindow::openNetworkConnect()
+{
+    NetworkConnectDialog dialog(this);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    const QString authority = dialog.authority();
+    const win::VfsCredentials credentials = dialog.credentials();
+    win::cacheVfsCredentials(authority, credentials);
+    Settings& settings = Settings::instance();
+    QStringList connections = settings.value(QStringLiteral("network/connections")).toStringList();
+    const QString url = dialog.url();
+    if (!connections.contains(url))
+    {
+        connections.append(url);
+        settings.setValue(QStringLiteral("network/connections"), connections);
+    }
+    if (dialog.remember())
+    {
+        win::storeCredential(authority, credentials);
+    }
+    if (m_activePanel != nullptr)
+    {
+        m_activePanel->navigateTo(url);
+    }
+}
+
+void MainWindow::toggleViewer()
+{
+    if (m_quickViewActive)
+    {
+        closeQuickView();
+        return;
+    }
+    if (!m_activePanel)
+    {
+        return;
+    }
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.size() != 1)
     {
         statusBar()->showMessage(tr("Select exactly one item to view"), 2000);
@@ -1868,12 +2171,121 @@ void MainWindow::toggleViewer()
         statusBar()->showMessage(tr("Select a file to view"), 2000);
         return;
     }
-    m_quickView = new ViewerWindow(paths.first(), this);
-    int navIndex = -1;
-    m_quickView->setNavigationContext(
-        imageNavigationPaths(m_activePanel.data(), paths.first(), &navIndex), navIndex);
-    m_quickView->setAttribute(Qt::WA_DeleteOnClose);
-    m_quickView->show();
+    showQuickView(paths.first());
+}
+
+// Total Commander-style quick view: the pane(s) opposite the active one are
+// replaced by a viewer. With four panes both panes of the opposite column are
+// hidden and a single viewer spans that whole column; toggling back restores
+// them with their previous sizes.
+void MainWindow::showQuickView(const QString& path)
+{
+    if (m_activeTabs == nullptr)
+    {
+        return;
+    }
+    const int activeIndex = paneIndexOf(m_activeTabs);
+    if (activeIndex < 0)
+    {
+        return;
+    }
+    QSplitter* column = (activeIndex % 2 == 0) ? m_rightColumn : m_leftColumn;
+    if (column == nullptr)
+    {
+        return;
+    }
+    QList<PanelTabs*> opposite;
+    for (int index = 0; index < m_paneCount; ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane != nullptr && (index % 2) != (activeIndex % 2))
+        {
+            opposite.append(pane);
+        }
+    }
+    if (opposite.isEmpty())
+    {
+        return;
+    }
+
+    m_quickViewColumn = column;
+    m_quickViewColumnSizes = column->sizes();
+    m_quickViewHiddenPanes = opposite;
+    for (PanelTabs* pane : opposite)
+    {
+        pane->hide();
+        pane->setParent(nullptr); // detached from the splitter, kept alive
+    }
+
+    auto* viewer = new ViewerWindow(path, column);
+    // QMainWindow defaults to a top-level window; clear the window flag so it
+    // really embeds into the splitter instead of floating above the panes.
+    viewer->setWindowFlags(Qt::Widget);
+    // The viewer's own F3/Ctrl+Q shortcuts close it directly; restore the
+    // panes afterwards instead of leaving a hidden viewer in the splitter.
+    connect(viewer, &ViewerWindow::closedByUser, this, [this] {
+        QTimer::singleShot(0, this, [this] {
+            if (m_quickViewActive)
+            {
+                closeQuickView();
+            }
+        });
+    });
+    int navigationIndex = -1;
+    viewer->setNavigationContext(imageNavigationPaths(m_activePanel.data(), path, &navigationIndex),
+                                 navigationIndex);
+    column->addWidget(viewer);
+    column->setSizes({1});
+    viewer->show();
+    m_quickView = viewer;
+    m_quickViewActive = true;
+}
+
+void MainWindow::closeQuickView()
+{
+    if (!m_quickViewActive)
+    {
+        return;
+    }
+    if (m_quickView != nullptr && !m_quickView->close())
+    {
+        return; // e.g. unsaved edits and the user cancelled
+    }
+    if (ViewerWindow* viewer = m_quickView.data())
+    {
+        m_quickView = nullptr;
+        viewer->hide();
+        viewer->setParent(nullptr);
+        viewer->deleteLater();
+    }
+    restoreQuickViewLayout();
+}
+
+void MainWindow::restoreQuickViewLayout()
+{
+    if (!m_quickViewActive)
+    {
+        return;
+    }
+    m_quickViewActive = false;
+    if (m_quickViewColumn != nullptr)
+    {
+        for (PanelTabs* pane : m_quickViewHiddenPanes)
+        {
+            if (pane != nullptr)
+            {
+                m_quickViewColumn->addWidget(pane);
+                pane->show();
+            }
+        }
+        if (!m_quickViewColumnSizes.isEmpty())
+        {
+            m_quickViewColumn->setSizes(m_quickViewColumnSizes);
+        }
+    }
+    m_quickViewHiddenPanes.clear();
+    m_quickViewColumn = nullptr;
+    m_quickViewColumnSizes.clear();
 }
 
 void MainWindow::deleteSelected(bool permanent)
@@ -1882,7 +2294,7 @@ void MainWindow::deleteSelected(bool permanent)
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -2053,7 +2465,7 @@ void MainWindow::renameSelected()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.size() != 1)
     {
         statusBar()->showMessage(tr("Select exactly one item to rename"), 2000);
@@ -2373,7 +2785,7 @@ void MainWindow::openWithSelected()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -2388,7 +2800,7 @@ void MainWindow::showProperties()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.isEmpty())
     {
         return;
@@ -2599,6 +3011,33 @@ void MainWindow::zoomReset()
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    // Window-wide file shortcuts (Delete, Ctrl+A/Z/Y/X/C/V file clipboard)
+    // must not steal editing keys from text fields: when focus is in a
+    // line/text edit, ignore the ShortcutOverride so the key press is
+    // delivered to the field instead of triggering the QAction.
+    if (event->type() == QEvent::ShortcutOverride)
+    {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        QWidget* focus = QApplication::focusWidget();
+        const auto* combo = qobject_cast<const QComboBox*>(focus);
+        const bool textFocus = qobject_cast<const QLineEdit*>(focus) != nullptr
+            || qobject_cast<const QTextEdit*>(focus) != nullptr
+            || qobject_cast<const QPlainTextEdit*>(focus) != nullptr
+            || (combo != nullptr && combo->isEditable());
+        if (textFocus)
+        {
+            const int key = keyEvent->key();
+            const bool ctrl = (keyEvent->modifiers() & Qt::ControlModifier) != 0;
+            const bool editingKey = key == Qt::Key_Delete
+                || (ctrl && (key == Qt::Key_A || key == Qt::Key_C || key == Qt::Key_V
+                             || key == Qt::Key_X || key == Qt::Key_Y || key == Qt::Key_Z));
+            if (editingKey)
+            {
+                event->ignore();
+                return false;
+            }
+        }
+    }
     // Right-click in the between-panels gutter (splitter handle region,
     // also when the middle bar is hidden at zero width): offer the
     // Show Middle Bar / Customize menu. This filter is installed
@@ -2693,8 +3132,12 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 void MainWindow::handleDrop(const QStringList& sources, const QString& targetDirectory, bool move)
 {
     // Dropping items back onto their own folder does nothing (explicit
-    // duplication in place is what Copy/Paste is for).
+    // duplication in place is what Copy/Paste is for), and a folder can
+    // never be dropped onto itself or into one of its own subfolders: the
+    // copy+delete fallback would otherwise copy the tree into itself and
+    // then delete the source (losing the whole folder).
     QStringList effective;
+    bool droppedIntoSelf = false;
     for (const QString& source : sources)
     {
         const QString parent = parentDirectory(source);
@@ -2703,11 +3146,18 @@ void MainWindow::handleDrop(const QStringList& sources, const QString& targetDir
         {
             continue;
         }
+        if (fc::isPathInsideOrEqual(targetDirectory, source))
+        {
+            droppedIntoSelf = true;
+            continue;
+        }
         effective.append(source);
     }
     if (effective.isEmpty())
     {
-        statusBar()->showMessage(tr("The items are already in this folder"), 2500);
+        statusBar()->showMessage(droppedIntoSelf ? tr("A folder cannot be dropped into itself")
+                                                 : tr("The items are already in this folder"),
+                                 2500);
         return;
     }
     enqueueCopyOrMove(effective, targetDirectory, move);
@@ -2783,9 +3233,33 @@ void MainWindow::enqueueCopyOrMove(const QStringList& sources, const QString& ta
         statusBar()->showMessage(tr("Use \"Add to Collection\" to put files into a virtual folder"), 2500);
         return;
     }
+    // Final UI-level guard: never queue a tree copy/move into one of its own
+    // descendants (paste, drop, staging and command paths all land here).
+    // Equality is allowed: Copy duplicates in place via auto-rename and Move
+    // is a no-op handled by the engine.
+    QStringList effective;
+    bool skippedSelf = false;
+    for (const QString& source : sources)
+    {
+        if (fc::isPathInside(targetDirectory, source))
+        {
+            skippedSelf = true;
+            continue;
+        }
+        effective.append(source);
+    }
+    if (effective.isEmpty())
+    {
+        statusBar()->showMessage(tr("A folder cannot be copied or moved into itself"), 2500);
+        return;
+    }
+    if (skippedSelf)
+    {
+        statusBar()->showMessage(tr("Skipped folders that cannot be copied into themselves"), 2500);
+    }
     OperationRequest request;
     request.type = move ? OperationType::Move : OperationType::Copy;
-    request.sources = sources;
+    request.sources = effective;
     request.targetDirectory = targetDirectory;
     if (!prepareCopyOrMoveConflicts(request))
     {
@@ -2852,7 +3326,7 @@ void MainWindow::duplicateSelected()
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -2872,7 +3346,7 @@ void MainWindow::createShortcutSelected()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.size() != 1)
     {
         statusBar()->showMessage(tr("Select exactly one item to create a shortcut for"), 2500);
@@ -2899,7 +3373,7 @@ void MainWindow::changeAttributesSelected()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -2925,7 +3399,7 @@ void MainWindow::runAsAdministratorSelected()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -2956,7 +3430,7 @@ void MainWindow::copyFilesToClipboard(bool move)
     {
         return;
     }
-    const QStringList sources = m_activePanel->selectedPaths();
+    const QStringList sources = m_activePanel->selectedOrCursorPaths();
     if (sources.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -3079,7 +3553,7 @@ void MainWindow::openMultiRename()
     {
         return;
     }
-    const QStringList paths = m_activePanel->selectedPaths();
+    const QStringList paths = m_activePanel->selectedOrCursorPaths();
     if (paths.isEmpty())
     {
         statusBar()->showMessage(tr("Nothing selected"), 2000);
@@ -3463,12 +3937,17 @@ struct ArchiveExtractGroup
 ArchiveEditProgressCallback MainWindow::makeArchiveProgressCallback(QProgressDialog* progress)
 {
     const QPointer<QProgressDialog> guard(progress);
-    return [this, guard](const ArchiveProgress& snapshot) {
-        // The callback runs on a QtConcurrent worker; marshal the widget
-        // update back to the GUI thread (the dialog itself is never touched
-        // from the worker).
+    return [guard](const ArchiveProgress& snapshot) {
+        // The callback runs on a QtConcurrent worker and may outlive the
+        // window. Marshal through the application object (which outlives
+        // every window) and only touch the dialog if it still exists.
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr)
+        {
+            return;
+        }
         QMetaObject::invokeMethod(
-            this,
+            app,
             [guard, snapshot] {
                 if (guard == nullptr)
                 {
@@ -3631,12 +4110,33 @@ void MainWindow::extractArchiveEntries(const QStringList& sources, const QString
     progress->show();
     const ArchiveEditProgressCallback progressCallback = makeArchiveProgressCallback(progress);
 
+    // Undo journal of this extraction, collected on the worker thread and
+    // handed to the operation queue once the future finishes, so Ctrl+Z can
+    // remove what was extracted and restore what was overwritten.
+    struct ExtractUndoJournal
+    {
+        QStringList createdTargets;
+        QStringList createdDirectories;
+        QList<UndoBackupRecord> backups;
+    };
+    auto undoJournal = std::make_shared<ExtractUndoJournal>();
+
     auto* watcher = new QFutureWatcher<std::expected<ExtractReport, QString>>(this);
     connect(watcher, &QFutureWatcherBase::finished, this,
-            [this, watcher, progress, targetDirectory] {
+            [this, watcher, progress, targetDirectory, undoJournal, sources] {
                 const auto result = watcher->result();
                 watcher->deleteLater();
                 progress->deleteLater();
+                if (!undoJournal->createdTargets.isEmpty() || !undoJournal->createdDirectories.isEmpty()
+                    || !undoJournal->backups.isEmpty())
+                {
+                    OperationRequest undoRequest;
+                    undoRequest.type = OperationType::Extract;
+                    undoRequest.sources = sources;
+                    undoRequest.targetDirectory = targetDirectory;
+                    m_queue->adoptUndoRecord(std::move(undoRequest), undoJournal->createdTargets,
+                                             undoJournal->createdDirectories, undoJournal->backups);
+                }
                 if (!result)
                 {
                     if (archiveOperationWasCancelled(result.error()))
@@ -3707,8 +4207,8 @@ void MainWindow::extractArchiveEntries(const QStringList& sources, const QString
                 dialog.exec();
             });
     watcher->setFuture(QtConcurrent::run(
-        [groups = std::move(groups), targetDirectory, token = cancelSource->token(),
-         progressCallback]() -> std::expected<ExtractReport, QString> {
+        [groups = std::move(groups), targetDirectory, token = cancelSource->token(), progressCallback,
+         undoJournal]() -> std::expected<ExtractReport, QString> {
             ExtractReport total;
             for (const ArchiveExtractGroup& group : groups)
             {
@@ -3721,6 +4221,34 @@ void MainWindow::extractArchiveEntries(const QStringList& sources, const QString
                     ExtractOptions options;
                     options.cancel = token;
                     options.progress = progressCallback;
+                    options.journal = [undoJournal](const ExtractJournalEntry& entry) {
+                        switch (entry.kind)
+                        {
+                        case ExtractJournalEntry::Kind::Created:
+                            if (entry.isDirectory)
+                            {
+                                undoJournal->createdDirectories.append(entry.path);
+                            }
+                            else
+                            {
+                                undoJournal->createdTargets.append(entry.path);
+                            }
+                            break;
+                        case ExtractJournalEntry::Kind::Replaced:
+                            undoJournal->backups.append(UndoBackupRecord{entry.path, entry.backupPath});
+                            break;
+                        case ExtractJournalEntry::Kind::Restored:
+                            for (qsizetype index = undoJournal->backups.size() - 1; index >= 0; --index)
+                            {
+                                if (undoJournal->backups.at(index).originalPath == entry.path)
+                                {
+                                    undoJournal->backups.removeAt(index);
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    };
                     auto extracted = group.provider->extractWithReport(inner, targetDirectory, options);
                     if (!extracted)
                     {
@@ -3729,6 +4257,8 @@ void MainWindow::extractArchiveEntries(const QStringList& sources, const QString
                     total.warnings.insert(total.warnings.end(), extracted->warnings.cbegin(),
                                           extracted->warnings.cend());
                     total.skippedPaths.append(extracted->skippedPaths);
+                    total.entriesSkipped += extracted->entriesSkipped;
+                    total.entriesReplaced += extracted->entriesReplaced;
                     total.filesExtracted += extracted->filesExtracted;
                     total.directoriesCreated += extracted->directoriesCreated;
                     total.symlinksCreated += extracted->symlinksCreated;
@@ -4559,12 +5089,29 @@ void MainWindow::undoLastOperation()
     const QStringList createdDirectories = operation->undoCreatedDirectories();
     const QList<UndoRecycleRecord> recycleRecords = operation->undoRecycleRecords();
     const QList<UndoAttributeRecord> attributeRecords = operation->undoAttributeRecords();
+    const QList<UndoBackupRecord> backupRecords = operation->undoBackupRecords();
     const OperationRequest originalRequest = operation->request();
     operation->markUndoConsumed();
     // The original request stays redoable until a fresh operation branches.
     m_queue->pushRedo(originalRequest);
 
     bool queuedInverse = false;
+
+    // Restore entries that operations replaced (extract/split/combine
+    // overwrites) before anything is recycled. The target path is protected
+    // even when the restore fails: recycling it would leave neither the new
+    // nor the old content.
+    QSet<QString> restoredBackupPaths;
+    for (auto it = backupRecords.crbegin(); it != backupRecords.crend(); ++it)
+    {
+        QString error;
+        const UndoBackupResult result = restoreUndoBackup(*it, &error);
+        restoredBackupPaths.insert(QDir::cleanPath(it->originalPath));
+        if (result != UndoBackupResult::Restored && !error.isEmpty())
+        {
+            statusBar()->showMessage(tr("Undo could not restore %1: %2").arg(it->originalPath, error), 5000);
+        }
+    }
 
     // Inverse of a recycle: restore the items from the Recycle Bin. Done on a
     // worker thread, the shell calls can take a moment.
@@ -4637,11 +5184,11 @@ void MainWindow::undoLastOperation()
     // Inverse of moves: move everything back to its origin directory. Done
     // first so cross-volume fallbacks do not recycle the moved-back targets.
     QHash<QString, QStringList> targetsByOrigin;
-    QStringList movedTargetPaths;
+    QSet<QString> movedTargetPaths;
     for (const auto& [source, target] : movedPairs)
     {
-        targetsByOrigin[QFileInfo(source).absolutePath()].append(target);
-        movedTargetPaths.append(QDir::cleanPath(target));
+        targetsByOrigin[parentDirectory(source)].append(target);
+        movedTargetPaths.insert(QDir::cleanPath(target));
     }
     for (auto it = targetsByOrigin.cbegin(); it != targetsByOrigin.cend(); ++it)
     {
@@ -4656,11 +5203,40 @@ void MainWindow::undoLastOperation()
     }
 
     // Inverse of copies/splits/combines/extracts: recycle what was created,
-    // newest first.
+    // newest first. Anything below a moved target is left alone: the
+    // move-back inverse runs in parallel (up to maxParallel operations), and
+    // recycling its children would race it and could lose files.
+    const auto underMovedTarget = [&movedTargetPaths](QString path) {
+        while (!path.isEmpty())
+        {
+            if (movedTargetPaths.contains(path))
+            {
+                return true;
+            }
+            const QString parent = parentDirectory(path);
+            if (parent == path)
+            {
+                break;
+            }
+            path = parent;
+        }
+        return false;
+    };
     QStringList recycleTargets;
+    const auto protectsRestoredBackup = [&restoredBackupPaths](const QString& target) {
+        const QString clean = QDir::cleanPath(target);
+        for (const QString& restored : restoredBackupPaths)
+        {
+            if (isPathInsideOrEqual(clean, restored))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     for (auto it = createdTargets.rbegin(); it != createdTargets.rend(); ++it)
     {
-        if (!movedTargetPaths.contains(QDir::cleanPath(*it)))
+        if (!underMovedTarget(QDir::cleanPath(*it)) && !protectsRestoredBackup(*it))
         {
             recycleTargets.append(*it);
         }
@@ -4715,7 +5291,10 @@ void MainWindow::undoLastOperation()
     // contents are still being recycled may survive this pass).
     for (auto it = createdDirectories.rbegin(); it != createdDirectories.rend(); ++it)
     {
-        QDir().rmdir(*it);
+        if (!protectsRestoredBackup(*it))
+        {
+            QDir().rmdir(*it);
+        }
     }
     if (queuedInverse)
     {
@@ -4806,8 +5385,9 @@ void MainWindow::runPanelCommand()
         statusBar()->showMessage(tr("The command line needs a local folder"), 2500);
         return;
     }
-    if (!QProcess::startDetached(QStringLiteral("cmd.exe"),
-                                 {QStringLiteral("/d"), QStringLiteral("/c"), command}, workingDir))
+    if (!QProcess::startDetached(
+            QDir::toNativeSeparators(qEnvironmentVariable("ComSpec", QStringLiteral("C:/Windows/System32/cmd.exe"))),
+            {QStringLiteral("/d"), QStringLiteral("/c"), command}, workingDir))
     {
         statusBar()->showMessage(tr("Could not start command: %1").arg(command), 2500);
     }
@@ -5075,7 +5655,9 @@ void MainWindow::openTerminalIn(const QString& directory)
     {
         return;
     }
-    if (QProcess::startDetached(QStringLiteral("cmd.exe"), {}, nativeDirectory))
+    if (QProcess::startDetached(
+            QDir::toNativeSeparators(qEnvironmentVariable("ComSpec", QStringLiteral("C:/Windows/System32/cmd.exe"))),
+            {}, nativeDirectory))
     {
         return;
     }
@@ -5329,6 +5911,10 @@ void MainWindow::createViewMenu()
     }
     viewMenu->addAction(m_operationsDock->toggleViewAction());
     viewMenu->addAction(m_stagingDock->toggleViewAction());
+    if (auto* quickAccessDock = findChild<QDockWidget*>(QStringLiteral("quickAccessDock")))
+    {
+        viewMenu->addAction(quickAccessDock->toggleViewAction());
+    }
     viewMenu->addSeparator();
     viewMenu->addAction(iconSizeMenu->menuAction());
     viewMenu->addAction(fileColorsAction);
@@ -5887,6 +6473,65 @@ void MainWindow::createActions()
     viewAction->setShortcut(QKeySequence(Qt::Key_F3));
     connect(viewAction, &QAction::triggered, this, &MainWindow::viewSelected);
 
+    auto* editAction = new QAction(tr("Edit"), this);
+    editAction->setShortcut(QKeySequence(Qt::Key_F4));
+    connect(editAction, &QAction::triggered, this, &MainWindow::editSelected);
+
+    // TC default.bar view-mode / tree buttons: toolbar-only anchors that
+    // switch the active panel's view mode directly (the parameterized
+    // setViewMode dispatch has no registered anchor and would be dead).
+    const auto makeViewModeAction = [this](const char* text, int mode) {
+        auto* action = new QAction(tr(text), this);
+        connect(action, &QAction::triggered, this, [this, mode] {
+            if (m_activePanel != nullptr)
+            {
+                m_activePanel->restoreViewMode(mode);
+            }
+        });
+        return action;
+    };
+    auto* briefViewAction = makeViewModeAction("Brief View", PanelWidget::ListMode);
+    auto* detailsViewAction = makeViewModeAction("Details View", PanelWidget::DetailsMode);
+    auto* thumbsViewAction = makeViewModeAction("Thumbnails View", PanelWidget::ThumbnailsMode);
+
+    auto* separateTreeAction = new QAction(tr("Separate Tree"), this);
+    connect(separateTreeAction, &QAction::triggered, this, [this] {
+        if (m_activePanel != nullptr)
+        {
+            m_activePanel->toggleDirectoryTree();
+        }
+    });
+
+    auto* unpackArchiveAction = new QAction(tr("Unpack Archive"), this);
+    connect(unpackArchiveAction, &QAction::triggered, this, &MainWindow::unpackSelectedArchive);
+
+    auto* networkConnectAction = new QAction(tr("Connect to Server..."), this);
+    connect(networkConnectAction, &QAction::triggered, this, &MainWindow::openNetworkConnect);
+    auto* networkConnectNewAction = new QAction(tr("New Network Connection..."), this);
+    connect(networkConnectNewAction, &QAction::triggered, this, &MainWindow::openNetworkConnect);
+
+    auto* copyFullNamesAction = new QAction(tr("Copy Full Names to Clipboard"), this);
+    connect(copyFullNamesAction, &QAction::triggered, this, [this] {
+        if (m_activePanel == nullptr)
+        {
+            return;
+        }
+        const QStringList paths = m_activePanel->selectedOrCursorPaths();
+        if (paths.isEmpty())
+        {
+            statusBar()->showMessage(tr("Nothing selected"), 2000);
+            return;
+        }
+        QStringList names;
+        names.reserve(paths.size());
+        for (const QString& path : paths)
+        {
+            names.append(QDir::toNativeSeparators(QDir::cleanPath(path)));
+        }
+        QApplication::clipboard()->setText(names.join(u'\n'));
+        statusBar()->showMessage(tr("Copied %n name(s) with full path", nullptr, paths.size()), 2500);
+    });
+
     auto* toggleViewerAction = new QAction(tr("Toggle Viewer"), this);
     toggleViewerAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
     toggleViewerAction->setToolTip(tr("Toggle Viewer (Ctrl+Q)"));
@@ -6221,6 +6866,7 @@ void MainWindow::createActions()
     fileMenu->addAction(redoAction);
     fileMenu->addSeparator();
     fileMenu->addAction(viewAction);
+    fileMenu->addAction(editAction);
     fileMenu->addAction(toggleViewerAction);
     fileMenu->addAction(flatViewAction);
     fileMenu->addAction(copyAction);
@@ -6293,6 +6939,12 @@ void MainWindow::createActions()
     selectionMenu->addAction(selectRegexAction);
     selectionMenu->addAction(invertAction);
 
+    // Conventional menu order: File / Selection / View / Tools / ...
+    // (createViewMenu used to run at the very end, appending View last.
+    // It only depends on the docks created before createActions, so it
+    // is safe to build here.)
+    createViewMenu();
+
     // Performance toggles, persisted in Settings and observed by the
     // panels (folder sizes) and the Find dialog (file index).
     auto* indexFilesAction = new QAction(tr("Index Files"), this);
@@ -6306,7 +6958,7 @@ void MainWindow::createActions()
     auto* folderSizesAction = new QAction(tr("Calculate Folder Sizes"), this);
     folderSizesAction->setCheckable(true);
     folderSizesAction->setChecked(
-        Settings::instance().value(QLatin1String(settingsKey::behaviorCountFolderSizes), true).toBool());
+        Settings::instance().value(QLatin1String(settingsKey::behaviorCountFolderSizes), false).toBool());
     connect(folderSizesAction, &QAction::toggled, this, [](bool checked) {
         Settings::instance().setValue(QLatin1String(settingsKey::behaviorCountFolderSizes), checked);
     });
@@ -6361,10 +7013,6 @@ void MainWindow::createActions()
     navigationMenu->addAction(orientationAction);
     navigationMenu->addAction(m_fourPanesAction);
 
-    QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
-    helpMenu->addAction(keyboardShortcutsAction);
-    helpMenu->addAction(aboutAction);
-
     QMenu* workspacesMenu = menuBar()->addMenu(tr("&Workspaces"));
     auto* saveWorkspaceAction = new QAction(tr("Save Current..."), this);
     connect(saveWorkspaceAction, &QAction::triggered, this, &MainWindow::saveWorkspace);
@@ -6386,6 +7034,11 @@ void MainWindow::createActions()
         }
     });
 
+    // Help last, per Windows convention.
+    QMenu* helpMenu = menuBar()->addMenu(tr("&Help"));
+    helpMenu->addAction(keyboardShortcutsAction);
+    helpMenu->addAction(aboutAction);
+
     registerToolbarAction(QStringLiteral("back"), backAction);
     registerToolbarAction(QStringLiteral("forward"), forwardAction);
     registerToolbarAction(QStringLiteral("up"), upAction);
@@ -6395,6 +7048,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("move"), moveAction);
     registerToolbarAction(QStringLiteral("delete"), deleteAction);
     registerToolbarAction(QStringLiteral("view"), viewAction);
+    registerToolbarAction(QStringLiteral("edit"), editAction);
     registerToolbarAction(QStringLiteral("settings"), settingsAction);
     registerToolbarAction(QStringLiteral("duplicate"), duplicateAction);
     registerToolbarAction(QStringLiteral("copyfiles"), copyFilesAction);
@@ -6413,6 +7067,14 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("addToCollection"), addToCollectionAction);
     registerToolbarAction(QStringLiteral("toggleViewer"), toggleViewerAction);
     registerToolbarAction(QStringLiteral("flatView"), flatViewAction);
+    registerToolbarAction(QStringLiteral("briefView"), briefViewAction);
+    registerToolbarAction(QStringLiteral("detailsView"), detailsViewAction);
+    registerToolbarAction(QStringLiteral("thumbsView"), thumbsViewAction);
+    registerToolbarAction(QStringLiteral("separateTree"), separateTreeAction);
+    registerToolbarAction(QStringLiteral("unpackArchive"), unpackArchiveAction);
+    registerToolbarAction(QStringLiteral("networkConnect"), networkConnectAction);
+    registerToolbarAction(QStringLiteral("networkConnectNew"), networkConnectNewAction);
+    registerToolbarAction(QStringLiteral("copyFullNames"), copyFullNamesAction);
     registerToolbarAction(QStringLiteral("driveLeft"), driveLeftAction);
     registerToolbarAction(QStringLiteral("driveRight"), driveRightAction);
     registerToolbarAction(QStringLiteral("goToPath"), goToPathAction);
@@ -6497,6 +7159,7 @@ void MainWindow::createActions()
         {QStringLiteral("copy"), copyAction},
         {QStringLiteral("move"), moveAction},
         {QStringLiteral("view"), viewAction},
+        {QStringLiteral("edit"), editAction},
         {QStringLiteral("toggleViewer"), toggleViewerAction},
         {QStringLiteral("flatView"), flatViewAction},
         {QStringLiteral("delete"), deleteAction},
@@ -6672,7 +7335,6 @@ void MainWindow::createActions()
                            m_activePanel ? std::clamp(m_activePanel->iconPixelSize(), 16, 48) : 24);
 
     rebuildToolbar();
-    createViewMenu();
 }
 
 void MainWindow::showKeyboardShortcuts()
@@ -6847,7 +7509,13 @@ void MainWindow::updateJumpListFromSettings()
     }
     const QStringList recent =
         Settings::instance().value(QLatin1String(settingsKey::navigationRecent)).toStringList();
-    win::updateJumpList(recent);
+    QStringList redacted;
+    redacted.reserve(recent.size());
+    for (const QString& path : recent)
+    {
+        redacted.append(fc::redactUrlPassword(path));
+    }
+    win::updateJumpList(redacted);
 }
 
 void MainWindow::updateTrayIcon()
@@ -6914,6 +7582,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
     Settings& settings = Settings::instance();
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
+    settings.setValue(QStringLiteral("window/splitterLeftColumn"), m_leftColumn->saveState());
+    settings.setValue(QStringLiteral("window/splitterRightColumn"), m_rightColumn->saveState());
     settings.setValue(QStringLiteral("window/state"), saveState(2));
 
     for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
@@ -6988,6 +7658,17 @@ void MainWindow::restoreSession()
     {
         settings.setValue(QStringLiteral("layout/splitterContainerV1"), true);
     }
+    // 4-pane row splits persist alongside the outer splitter.
+    if (const QByteArray leftState = settings.value(QStringLiteral("window/splitterLeftColumn")).toByteArray();
+        !leftState.isEmpty())
+    {
+        m_leftColumn->restoreState(leftState);
+    }
+    if (const QByteArray rightState = settings.value(QStringLiteral("window/splitterRightColumn")).toByteArray();
+        !rightState.isEmpty())
+    {
+        m_rightColumn->restoreState(rightState);
+    }
     const QByteArray windowState = settings.value(QStringLiteral("window/state")).toByteArray();
     if (!windowState.isEmpty())
     {
@@ -6996,6 +7677,25 @@ void MainWindow::restoreSession()
         // applied. The post-restore middle-bar re-orientation below is
         // deliberately NOT a toolbar rebuild (that crashed layout).
         restoreState(windowState, 2); // docks and toolbars
+    }
+    // One-time migration: panels start full-width (TC/DC-style), so hide
+    // the three chrome docks once even when a saved window state had them
+    // open. Explicitly reopening them afterwards sticks (marker below).
+    if (!settings.value(QStringLiteral("layout/docksCompactV1"), false).toBool())
+    {
+        if (m_operationsDock != nullptr)
+        {
+            m_operationsDock->hide();
+        }
+        if (m_stagingDock != nullptr)
+        {
+            m_stagingDock->hide();
+        }
+        if (m_quickAccessDock != nullptr)
+        {
+            m_quickAccessDock->hide();
+        }
+        settings.setValue(QStringLiteral("layout/docksCompactV1"), true);
     }
     // A saved geometry can be a pathological wide-short "strip" (e.g. a
     // full-width 1917x587 normal rect): restoring it verbatim makes the
@@ -7235,13 +7935,20 @@ QList<ToolbarDef> MainWindow::materializeMiddleBar(const QList<ToolbarDef>& defs
             return defs;
         }
     }
-    const auto makeNavButton = [](const QString& path, const QString& label) {
+    // TC vertical bar (TCClone/data/vertical.bar): the frequent F-key
+    // operations stacked between the panels. Bookmarks/drives parameters
+    // are kept for signature compatibility but no longer used.
+    Q_UNUSED(bookmarks);
+    Q_UNUSED(driveRoots);
+    const auto makeTcActionButton = [](const char* id) {
         ToolbarButtonDef button;
         button.type = ToolbarButtonType::Action;
-        button.id = QStringLiteral("goToPath");
-        button.parameters = {path};
-        button.label = label;
-        button.tooltip = QDir::toNativeSeparators(path);
+        button.id = QString::fromLatin1(id);
+        return button;
+    };
+    const auto makeTcSeparator = [] {
+        ToolbarButtonDef button;
+        button.type = ToolbarButtonType::Separator;
         return button;
     };
 
@@ -7249,49 +7956,13 @@ QList<ToolbarDef> MainWindow::materializeMiddleBar(const QList<ToolbarDef>& defs
     middle.name = tr("Middle Bar");
     middle.position = QStringLiteral("middle");
     middle.visible = true;
+    middle.buttons = {makeTcActionButton("view"),        makeTcActionButton("edit"),
+                      makeTcActionButton("copy"),        makeTcActionButton("move"),
+                      makeTcSeparator(),                 makeTcActionButton("createArchive"),
+                      makeTcActionButton("newFolder")};
 
-    QStringList seen;
-    bool addedBookmark = false;
-    for (const QString& path : bookmarks)
-    {
-        if (path.isEmpty() || seen.contains(path))
-        {
-            continue;
-        }
-        seen.append(path);
-        QString label = QFileInfo(path).fileName();
-        if (label.isEmpty())
-        {
-            label = path;
-        }
-        middle.buttons.append(makeNavButton(path, label));
-        addedBookmark = true;
-    }
-
-    QStringList validDrives;
-    for (const QString& root : driveRoots)
-    {
-        if (!root.isEmpty() && !seen.contains(root) && !validDrives.contains(root))
-        {
-            validDrives.append(root);
-        }
-    }
-    if (addedBookmark && !validDrives.isEmpty())
-    {
-        ToolbarButtonDef separator;
-        separator.type = ToolbarButtonType::Separator;
-        separator.separatorStyle = 1; // space
-        middle.buttons.append(separator);
-    }
-    for (const QString& root : validDrives)
-    {
-        QString label = QFileInfo(root).fileName();
-        if (label.isEmpty())
-        {
-            label = root.size() >= 2 ? root.left(2) : root;
-        }
-        middle.buttons.append(makeNavButton(root, label));
-    }
+    // (Bookmark/drive navigation buttons were replaced by the TC
+    // vertical-bar actions above.)
 
     QList<ToolbarDef> result = defs;
     result.append(middle);
@@ -7311,19 +7982,21 @@ QList<ToolbarDef> MainWindow::migrateLegacyMiddleBar(const QList<ToolbarDef>& de
     bool changed = false;
     if (!hasMiddleDef && !initialized)
     {
-        // First run of this build: the user asked for the gutter to be used,
-        // so materialize a visible Middle Bar with bookmarks + drives. The
-        // marker keeps a later explicit deletion from being undone.
+        // First run of this build: materialize a visible Middle Bar with
+        // bookmarks + drives only when the legacy toggle asked for the
+        // gutter; otherwise the strip stays opt-in (no def is created).
+        // The marker keeps a later explicit deletion from being undone.
         const QStringList bookmarks =
             settings.value(QLatin1String(settingsKey::navigationBookmarks)).toStringList();
-        result = materializeMiddleBar(defs, true, bookmarks, middleBarDriveRoots());
+        result = materializeMiddleBar(defs, legacyToggle, bookmarks, middleBarDriveRoots());
         changed = result.size() != defs.size();
     }
-    else if (hasMiddleDef && !initialized)
+    else if (hasMiddleDef && !initialized && legacyToggle)
     {
-        // One-time default: show the existing Middle Bar even if it was
-        // saved hidden (older builds materialized it unchecked). Later
-        // explicit choices stick because the marker is set below.
+        // Legacy toggle was on: show the existing Middle Bar even if it was
+        // saved hidden. Without the toggle, a hidden def stays hidden (the
+        // strip is opt-in, like TC/DC chrome); explicit choices stick
+        // because the marker is set below.
         for (ToolbarDef& def : result)
         {
             if (def.position == QStringLiteral("middle") && !def.visible)
@@ -7615,25 +8288,10 @@ void MainWindow::applySettings()
         m_fourPanesAction->setChecked(paneCount == 4);
     }
 
-    const QVariant modeValue = settings.value(QStringLiteral("view/modeV2"));
-    if (modeValue.isValid())
-    {
-        const int defaultMode = std::clamp(modeValue.toInt(), 0, 10);
-        for (PanelTabs* pane : m_panes)
-        {
-            if (pane == nullptr)
-            {
-                continue;
-            }
-            for (PanelWidget* panel : pane->panels())
-            {
-                if (panel->currentViewMode() != defaultMode)
-                {
-                    panel->restoreViewMode(defaultMode);
-                }
-            }
-        }
-    }
+    // The global view/modeV2 is only the default for newly created panels.
+    // Existing panels keep their own modes: forcing one global mode onto
+    // every panel here would flatten a deliberate "left Details, right
+    // Icons" setup whenever any unrelated setting is applied.
 
     const bool showHidden =
         settings.value(QLatin1String(settingsKey::behaviorShowHidden), false).toBool();

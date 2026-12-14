@@ -203,6 +203,92 @@ void eraseCredential(const QString& authority)
     CredDeleteW(credentialTarget(authority).c_str(), CRED_TYPE_GENERIC, 0);
 }
 
+// Serializes every call into one provider. FTP/SFTP/WebDAV/MTP keep session
+// state (handles, COM objects, working directory) that is not reentrant, and
+// the panel shares one cached provider between listing, preview, extraction
+// and rename workers. The mutex lives inside the provider so every
+// shared_ptr copy shares it and no call site can forget to lock.
+//
+// Every public method is overridden and delegates to m_inner (never to
+// this->...): the base defaults chain readRange()->readFile() and
+// forEachChunk()->readRange(), which would self-deadlock on a non-recursive
+// mutex. Callbacks (the forEachChunk sink) run under the lock and must not
+// call back into the same provider.
+class SerializedVfsProvider final : public VfsProvider
+{
+public:
+    explicit SerializedVfsProvider(std::unique_ptr<VfsProvider> inner)
+        : m_inner(std::move(inner))
+    {
+    }
+
+    [[nodiscard]] std::expected<std::vector<VfsEntryInfo>, QString>
+    listDirectory(const QString& path) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->listDirectory(path);
+    }
+
+    [[nodiscard]] std::expected<QByteArray, QString> readFile(const QString& path,
+                                                              std::uint64_t maxBytes = 0) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->readFile(path, maxBytes);
+    }
+
+    [[nodiscard]] std::expected<QByteArray, QString> readRange(const QString& path, std::uint64_t offset,
+                                                               std::uint64_t length) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->readRange(path, offset, length);
+    }
+
+    [[nodiscard]] std::expected<void, QString>
+    forEachChunk(const QString& path, std::uint64_t offset, std::uint64_t chunkSize,
+                 const std::function<bool(const QByteArray&)>& sink) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->forEachChunk(path, offset, chunkSize, sink);
+    }
+
+    [[nodiscard]] std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->writeFile(path, data);
+    }
+
+    [[nodiscard]] std::expected<void, QString> makeDirectory(const QString& path) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->makeDirectory(path);
+    }
+
+    [[nodiscard]] std::expected<void, QString> removePath(const QString& path, bool recursive) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->removePath(path, recursive);
+    }
+
+    [[nodiscard]] std::expected<void, QString> renamePath(const QString& from, const QString& to) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->renamePath(from, to);
+    }
+
+private:
+    std::unique_ptr<VfsProvider> m_inner;
+    mutable QMutex m_mutex;
+};
+
+std::unique_ptr<VfsProvider> makeSerializedVfsProvider(std::unique_ptr<VfsProvider> inner)
+{
+    if (inner == nullptr)
+    {
+        return nullptr;
+    }
+    return std::make_unique<SerializedVfsProvider>(std::move(inner));
+}
+
 std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
     const QString& vfsPath,
     const std::function<std::optional<VfsCredentials>(const QString& authority)>& credentialsProvider)
@@ -239,7 +325,7 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
 
     if (scheme == QStringLiteral("registry"))
     {
-        return createRegistryProvider(authority);
+        return makeSerializedVfsProvider(createRegistryProvider(authority));
     }
 
     // Local-delegation providers: no credentials are consulted (SMB uses the
@@ -247,23 +333,23 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
     // user by construction), so they never prompt or abort creation.
     if (scheme == QStringLiteral("smb"))
     {
-        return createSmbProvider(authority);
+        return makeSerializedVfsProvider(createSmbProvider(authority));
     }
 
     if (scheme == QStringLiteral("wsl"))
     {
-        return createWslProvider(authority);
+        return makeSerializedVfsProvider(createWslProvider(authority));
     }
 
     if (scheme == QStringLiteral("libraries"))
     {
-        return createLibrariesProvider(authority);
+        return makeSerializedVfsProvider(createLibrariesProvider(authority));
     }
 
     if (scheme == QStringLiteral("mtp"))
     {
 #ifdef FCWIN_HAVE_MTP
-        return createMtpProvider(authority);
+        return makeSerializedVfsProvider(createMtpProvider(authority));
 #else
         return std::unexpected(QStringLiteral("MTP provider is not available in this build"));
 #endif
@@ -276,7 +362,7 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
         {
             return std::unexpected(credentials.error());
         }
-        return createWebDavProvider(QUrl(authority), *credentials);
+        return makeSerializedVfsProvider(createWebDavProvider(QUrl(authority), *credentials));
     }
 
     if (scheme == QStringLiteral("ftp") || scheme == QStringLiteral("ftps"))
@@ -287,7 +373,7 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
         {
             return std::unexpected(credentials.error());
         }
-        return createFtpProvider(QUrl(authority), *credentials);
+        return makeSerializedVfsProvider(createFtpProvider(QUrl(authority), *credentials));
 #else
         return std::unexpected(QStringLiteral("FTP provider is not available in this build"));
 #endif
@@ -300,7 +386,7 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
         {
             return std::unexpected(credentials.error());
         }
-        return createSftpProvider(QUrl(authority), *credentials);
+        return makeSerializedVfsProvider(createSftpProvider(QUrl(authority), *credentials));
     }
 
     return std::unexpected(QStringLiteral("Unsupported virtual-filesystem scheme: %1").arg(scheme));

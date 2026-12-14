@@ -133,7 +133,8 @@ add_library(fcui STATIC
     src/VirtualFolders.cpp
     src/ViewerWindow.cpp
     src/MainWindow.cpp
-    resources.qrc)
+    resources.qrc
+    tcicons.qrc)
 
 target_include_directories(fcui PUBLIC include)
 target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent PRIVATE Qt6::Xml)

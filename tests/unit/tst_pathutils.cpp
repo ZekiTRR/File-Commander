@@ -15,6 +15,10 @@ private slots:
     void prefixesLongWin32Paths();
     void keepsUncPrefix();
     void joinsPaths();
+    void pathContainment_data();
+    void pathContainment();
+    void strictPathContainment();
+    void redactsUrlPasswords();
 };
 
 void PathUtilsTest::parentDirectory_data()
@@ -92,6 +96,54 @@ void PathUtilsTest::joinsPaths()
     QCOMPARE(fc::joinPath(QStringLiteral("C:/dir"), QStringLiteral("file")), QStringLiteral("C:/dir/file"));
     QCOMPARE(fc::joinPath(QStringLiteral("C:/dir/"), QStringLiteral("file")), QStringLiteral("C:/dir/file"));
     QCOMPARE(fc::joinPath(QString(), QStringLiteral("file")), QStringLiteral("file"));
+}
+
+void PathUtilsTest::pathContainment_data()
+{
+    QTest::addColumn<QString>("path");
+    QTest::addColumn<QString>("directory");
+    QTest::addColumn<bool>("expected");
+
+    QTest::newRow("equal") << "C:/dir" << "C:/dir" << true;
+    QTest::newRow("equal case") << "c:/DIR" << "C:/dir" << true;
+    QTest::newRow("equal trailing slash") << "C:/dir/" << "C:/dir" << true;
+    QTest::newRow("child") << "C:/dir/child" << "C:/dir" << true;
+    QTest::newRow("deep child") << "C:/dir/a/b" << "C:/dir" << true;
+    QTest::newRow("native separators") << "C:\\dir\\child" << "C:/dir" << true;
+    QTest::newRow("parent is not inside child") << "C:/dir" << "C:/dir/child" << false;
+    QTest::newRow("name prefix is not containment") << "C:/dir2" << "C:/dir" << false;
+    QTest::newRow("other drive") << "D:/dir/child" << "C:/dir" << false;
+    QTest::newRow("empty path") << "" << "C:/dir" << false;
+    QTest::newRow("empty directory") << "C:/dir" << "" << false;
+    QTest::newRow("url child") << "archive://x.zip!/a/b" << "archive://x.zip!/a" << true;
+    QTest::newRow("url prefix is not containment") << "archive://x.zip!/ab" << "archive://x.zip!/a" << false;
+    QTest::newRow("different url schemes") << "ftp://host/dir" << "C:/dir" << false;
+}
+
+void PathUtilsTest::pathContainment()
+{
+    QFETCH(QString, path);
+    QFETCH(QString, directory);
+    QFETCH(bool, expected);
+    QCOMPARE(fc::isPathInsideOrEqual(path, directory), expected);
+}
+
+void PathUtilsTest::strictPathContainment()
+{
+    QVERIFY(!fc::isPathInside(QStringLiteral("C:/dir"), QStringLiteral("C:/dir")));
+    QVERIFY(!fc::isPathInside(QStringLiteral("C:/dir/"), QStringLiteral("C:/dir")));
+    QVERIFY(fc::isPathInside(QStringLiteral("C:/dir/child"), QStringLiteral("C:/dir")));
+    QVERIFY(!fc::isPathInside(QStringLiteral("C:/dir2"), QStringLiteral("C:/dir")));
+}
+
+void PathUtilsTest::redactsUrlPasswords()
+{
+    QCOMPARE(fc::redactUrlPassword(QStringLiteral("ftp://user:secret@host:21/dir")),
+             QStringLiteral("ftp://user@host:21/dir"));
+    QCOMPARE(fc::redactUrlPassword(QStringLiteral("sftp://user@host/dir")), QStringLiteral("sftp://user@host/dir"));
+    QCOMPARE(fc::redactUrlPassword(QStringLiteral("ftp://host:2121/dir")), QStringLiteral("ftp://host:2121/dir"));
+    QCOMPARE(fc::redactUrlPassword(QStringLiteral("C:/local/path")), QStringLiteral("C:/local/path"));
+    QCOMPARE(fc::redactUrlPassword(QStringLiteral("archive://C:/a.zip!/x")), QStringLiteral("archive://C:/a.zip!/x"));
 }
 
 QTEST_APPLESS_MAIN(PathUtilsTest)

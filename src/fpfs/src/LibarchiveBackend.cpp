@@ -316,10 +316,17 @@ std::expected<OpenedArchive, QString> openLibarchiveArchive(const QString& archi
             return std::unexpected(archiveError(archive.get()));
         }
 
-        QString name = QString::fromWCharArray(archive_entry_pathname_w(entry));
+        QString name;
+        if (const wchar_t* wideName = archive_entry_pathname_w(entry); wideName != nullptr)
+        {
+            name = QString::fromWCharArray(wideName);
+        }
         if (name.isEmpty())
         {
-            name = QString::fromUtf8(archive_entry_pathname(entry));
+            if (const char* narrowName = archive_entry_pathname(entry); narrowName != nullptr)
+            {
+                name = QString::fromUtf8(narrowName);
+            }
         }
         const std::optional<QString> normalized = normalizeArchivePath(name);
         const std::uint32_t currentIndex = index++;

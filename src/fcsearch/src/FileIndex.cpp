@@ -73,6 +73,13 @@ public:
         // query() with SQLITE_BUSY the moment a write transaction is open.
         QSqlQuery pragma(m_database);
         pragma.exec(QStringLiteral("PRAGMA busy_timeout = 5000"));
+        // WAL lets the UI read while the indexer writes and makes short
+        // watermark updates much cheaper (no per-transaction fsync of the
+        // whole rollback journal). NORMAL is the recommended durability
+        // trade-off for WAL. Both are best-effort: a read-only or network
+        // database may refuse them and still works as before.
+        pragma.exec(QStringLiteral("PRAGMA journal_mode = WAL"));
+        pragma.exec(QStringLiteral("PRAGMA synchronous = NORMAL"));
         return true;
     }
 
@@ -85,6 +92,24 @@ private:
     QString m_connectionName;
     QSqlDatabase m_database;
 };
+
+// Full recursive snapshot or an error: indexing must never treat the
+// 250k-entry safety cap as a complete tree (the update path would then
+// delete every row missing from the truncated prefix).
+std::expected<DirectorySnapshotPtr, win::WinError> readCompleteTree(const QString& path)
+{
+    auto result = win::readDirectoryRecursiveDetailed(path);
+    if (!result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (result->truncated)
+    {
+        return std::unexpected(
+            win::WinError{0, QStringLiteral("Directory tree is too large to read completely: %1").arg(path)});
+    }
+    return result->snapshot;
+}
 
 // "<context>: <SQLite error text>" for queryChecked()/lastError().
 QString sqlFailure(const QString& context, const QSqlError& error)
@@ -847,7 +872,7 @@ UsnAttemptResult tryUsnIndexUpdate(const IndexWorkParams& params)
         {
             return UsnAttemptResult{true, {}};
         }
-        const auto snapshotResult = win::readDirectoryRecursive(dir);
+        const auto snapshotResult = readCompleteTree(dir);
         if (!snapshotResult)
         {
             return {};
@@ -1067,7 +1092,7 @@ IndexWorkResult runFullIndexWork(const IndexWorkParams& params)
     // Exactly one recursive snapshot per rebuild/update. Names are paths
     // relative to the root with '/' separators. A failed root read aborts
     // before the existing index is touched.
-    const auto snapshotResult = win::readDirectoryRecursive(params.rootPath);
+    const auto snapshotResult = readCompleteTree(params.rootPath);
     if (!snapshotResult || isCancelled(params))
     {
         return {};
@@ -1342,7 +1367,7 @@ IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
         const QFileInfo info(path);
         if (info.exists() && info.isDir() && !info.isSymLink())
         {
-            const auto snapshotResult = win::readDirectoryRecursive(path);
+            const auto snapshotResult = readCompleteTree(path);
             if (!snapshotResult)
             {
                 return {};
@@ -1882,7 +1907,13 @@ void FileIndex::postToGui(const std::shared_ptr<TaskState>& state, std::function
             {
                 return;
             }
-            guard->m_busy.store(false, std::memory_order_relaxed);
+            // Only the current task may clear the busy flag: a stale queued
+            // completion (open() already started a new task) must not.
+            if (guard->m_task == state)
+            {
+                guard->m_busy.store(false, std::memory_order_relaxed);
+                guard->m_task.reset();
+            }
             // Results from a superseded operation are dropped.
             if (state->generation == guard->m_generation)
             {

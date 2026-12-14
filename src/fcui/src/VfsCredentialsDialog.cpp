@@ -1,5 +1,6 @@
 #include "fcui/VfsCredentialsDialog.h"
 
+#include "fccore/PathUtils.h"
 #include "fcwin/MasterPasswordStore.h"
 
 #include <QCheckBox>
@@ -61,7 +62,7 @@ VfsCredentialsDialog::VfsCredentialsDialog(const QString& authority, QWidget* pa
     : QDialog(parent)
     , m_authority(authority)
 {
-    setWindowTitle(tr("Log in to %1").arg(authority));
+    setWindowTitle(tr("Log in to %1").arg(fc::redactUrlPassword(authority)));
     setModal(true);
 
     m_usernameEdit = new QLineEdit(QUrl(authority).userName(), this);
@@ -70,7 +71,7 @@ VfsCredentialsDialog::VfsCredentialsDialog(const QString& authority, QWidget* pa
     m_passwordEdit->setEchoMode(QLineEdit::Password);
     m_usernameEdit->setAccessibleName(tr("Username"));
     m_passwordEdit->setAccessibleName(tr("Password"));
-    m_passwordEdit->setAccessibleDescription(tr("Password for %1").arg(authority));
+    m_passwordEdit->setAccessibleDescription(tr("Password for %1").arg(fc::redactUrlPassword(authority)));
 
     m_rememberCheck = new QCheckBox(tr("Remember in Windows Credential Manager"), this);
 
@@ -172,18 +173,18 @@ std::optional<win::VfsCredentials> promptVfsCredentials(const QString& authority
     if (dialog.remember())
     {
         win::storeCredential(authority, credentials);
-    }
-    // In addition to the mechanisms above: keep the portable vault in
-    // sync whenever it is unlocked, so the login survives on machines /
-    // profiles where the Windows Credential Manager entry is absent.
-    // A vault failure does not fail the login itself.
-    if (vault.isUnlocked())
-    {
-        if (const auto saved = vault.setEntry(authority, serializeVaultCredentials(credentials)); !saved)
+        // In addition to the mechanisms above: keep the portable vault in
+        // sync whenever it is unlocked, so the login survives on machines /
+        // profiles where the Windows Credential Manager entry is absent.
+        // A vault failure does not fail the login itself.
+        if (vault.isUnlocked())
         {
-            QMessageBox::warning(parent, dialog.tr("Log in to %1").arg(authority),
-                                 dialog.tr("Credentials were accepted but could not be saved to the master vault:\n%1")
-                                     .arg(saved.error()));
+            if (const auto saved = vault.setEntry(authority, serializeVaultCredentials(credentials)); !saved)
+            {
+                QMessageBox::warning(parent, dialog.tr("Log in to %1").arg(authority),
+                                     dialog.tr("Credentials were accepted but could not be saved to the master vault:\n%1")
+                                         .arg(saved.error()));
+            }
         }
     }
     return credentials;

@@ -56,7 +56,7 @@ DirectoryTreeModel::DirectoryTreeModel(QObject* parent)
 
 void DirectoryTreeModel::reloadHighlightSettings()
 {
-    const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), false).toBool();
+    const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), true).toBool();
     const int hours = std::clamp(
         Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760);
     const std::int64_t threshold =
@@ -67,7 +67,11 @@ void DirectoryTreeModel::reloadHighlightSettings()
     }
     m_highlightNewItems = enabled;
     m_highlightThresholdTicks = threshold;
+    emitAllNodesChanged();
+}
 
+void DirectoryTreeModel::emitAllNodesChanged()
+{
     // Rare user action: repaint every node so ForegroundRole picks the new
     // setting up immediately.
     std::vector<Node*> stack{m_root.get()};
@@ -92,6 +96,22 @@ void DirectoryTreeModel::reloadHighlightSettings()
             stack.push_back(child.get());
         }
     }
+}
+
+void DirectoryTreeModel::setAppearedPaths(const QSet<QString>& paths)
+{
+    QSet<QString> normalized;
+    normalized.reserve(paths.size());
+    for (const QString& path : paths)
+    {
+        normalized.insert(QDir::cleanPath(path).toLower());
+    }
+    if (normalized == m_appearedPaths)
+    {
+        return;
+    }
+    m_appearedPaths = std::move(normalized);
+    emitAllNodesChanged();
 }
 
 DirectoryTreeModel::~DirectoryTreeModel()
@@ -223,11 +243,26 @@ QVariant DirectoryTreeModel::data(const QModelIndex& index, int role) const
         }
         return m_folderIcon;
     case Qt::ForegroundRole:
+    {
         if (m_highlightNewItems && node->creation > 0 && node->creation >= m_highlightThresholdTicks)
         {
             return QBrush(QColor(255, 0, 0));
         }
+        // Appeared this session: the node itself and every ancestor folder.
+        if (!m_appearedPaths.isEmpty() && !node->path.isEmpty())
+        {
+            const QString nodePath = QDir::cleanPath(node->path).toLower();
+            const QString prefix = nodePath + u'/';
+            for (const QString& appeared : m_appearedPaths)
+            {
+                if (appeared == nodePath || appeared.startsWith(prefix))
+                {
+                    return QBrush(QColor(255, 0, 0));
+                }
+            }
+        }
         return {};
+    }
     case Qt::UserRole:
         return node->path;
     default:

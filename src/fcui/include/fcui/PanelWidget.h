@@ -2,6 +2,7 @@
 
 #include "fccore/CancelToken.h"
 
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -64,6 +65,13 @@ public:
     // results (operationFinished) in the status bar.
     [[nodiscard]] GitStatusService* gitStatusService() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
+    // selectedPaths(), or the single cursor item when nothing is selected
+    // (the ".." row never counts): the TC/DC file-operation fallback.
+    [[nodiscard]] QStringList selectedOrCursorPaths() const;
+    // Toggles the mark on the cursor row; with advance=true the cursor
+    // moves to the next row afterwards (Space and Ins), without it stays
+    // (Ctrl+Space).
+    void toggleCurrentSelection(bool advance);
     // Path of the current (cursor) item, or empty when there is none.
     [[nodiscard]] QString currentItemPath() const;
     [[nodiscard]] bool isArchivePath() const;
@@ -99,6 +107,13 @@ public:
     void setFontZoomPercent(int percent);
     [[nodiscard]] int fontZoomPercent() const;
     void focusView();
+    // Marks this panel active/inactive for painting: the header bar is
+    // tinted and file selection painted at full strength only on the
+    // active panel (inactive selection is muted). Driven by MainWindow
+    // from focus changes; the delegate reads the "fcPanelActive" property
+    // set on the views here.
+    void setPanelActive(bool active);
+    [[nodiscard]] bool isPanelActive() const { return m_panelActive; }
     void saveViewState() const;
     void exportListing();
     void openArchiveEntry(const QString& virtualPath);
@@ -124,6 +139,11 @@ public slots:
     // Toggles Flat view on this panel (MainWindow's rebindable
     // "flatView" hotkey action calls this on the active panel).
     void toggleFlatView();
+    // Toggles one column's visibility (header menu), persists view state.
+    void toggleColumnVisibility(int logical);
+    // Toggles this panel's side directory tree (TC separate-tree button).
+    void toggleDirectoryTree();
+    [[nodiscard]] QComboBox* driveComboWidget() const { return m_driveCombo; }
     // Selects the row for path after the next directory load finishes
     // (used after creating a file so it becomes the current row).
     void queueSelectPath(const QString& path);
@@ -135,6 +155,8 @@ signals:
     // Emitted synchronously in navigate() before the async load finishes.
     void navigationStarted(const QString& path);
     void switchPanelRequested();
+    // Shift+Tab: focus the previous pane (wrapping).
+    void switchPanelBackRequested();
     // clickedPaths is empty for a click on the directory background (no
     // item under the cursor); directoryPath is the panel's current path.
     void contextMenuRequested(const QPoint& globalPosition, const QStringList& clickedPaths,
@@ -163,16 +185,31 @@ private:
     void autoFitColumnsOnFirstLoad(bool force = false);
     void scheduleAutoFitColumns(bool allowForcePass);
     void showColumnVisibilityMenu(const QPoint& headerPosition);
+    // Toggles one column's visibility (header menu), persists view state.
     void applyColumnProfile(const QString& profileName, bool applyWidths = false);
     void showFilterDialog();
     void updateStatusSelection();
+    // Moves the current index of the visible view by delta rows (used to
+    // return keyboard focus from the quick filter into the file list).
+    void moveCurrentIndex(int delta);
+    // Applies a Space/Ins toggle pressed while a directory load was in
+    // flight (marking the old snapshot would be wiped by the finish).
+    void applyPendingToggleAfterLoad();
     void exitFlatToCursorItem();
     void selectFirstEntryRow();
-    void selectPathRow(const QString& path);
+    // Cursor-only placement on the first entry row (TC initial state:
+    // cursor on the first file, nothing marked). clearSelection=false
+    // keeps a restored selection when only the cursor needs a home.
+    void placeCursorOnFirstEntry(bool clearSelection);
+    bool selectPathRow(const QString& path);
     void selectPathsExact(const QStringList& paths);
     void enterFlatListing(const QString& rootPath);
     void exitFlatListing();
     void syncTreeListRoot();
+    void refreshTreeListIfVisible();
+    // Pushes m_appearedPaths (session-new items, painted red) to the file
+    // list model and both tree models.
+    void applyAppearedPaths();
     void navigate(const QString& path, bool recordHistory);
     // Common navigation body. historyPos >= 0 moves the history cursor to
     // that position instead of recording a new entry; the previous
@@ -193,6 +230,8 @@ private:
     void recordRecentDirectory(const QString& path);
     void updateNavigationButtons();
     void updateBreadcrumbs();
+    // Coalesced re-elision of breadcrumbs after resize/show settles.
+    void scheduleBreadcrumbUpdate();
     void showAddressEdit();
     void hideAddressEdit();
     void showQuickFilter();
@@ -207,6 +246,9 @@ private:
     void applyListMetrics(int mode);
     void previewCurrent();
     void populateDrives();
+    void updateVolumeLabel();
+    // Shows/hides the header nav/refresh/tree buttons per settings.
+    void applyHeaderButtonVisibility();
     void updateDriveSelection();
     void showBookmarksMenu();
     void addBookmark();
@@ -217,6 +259,13 @@ private:
     // sectionResized handler): sizes are traded against the neighboring
     // column from these drag-start snapshots, never accumulated per emit.
     bool m_nameDragActive = false;
+    bool m_breadcrumbUpdatePending = false;
+    // Last rendered breadcrumb signature: identical path+width+font
+    // skips the teardown/rebuild that made the path visibly blink.
+    QString m_breadcrumbCachePath;
+    int m_breadcrumbCacheWidth = -1;
+    QFont m_breadcrumbCacheFont;
+    bool m_breadcrumbCacheValid = false;
     int m_nameDragStartName = 0;
     int m_nameDragNeighbor = -1;
     int m_nameDragNeighborStart = 0;
@@ -225,6 +274,10 @@ private:
     bool m_userResizedColumns = false;
     int m_autoFitViewportWidth = -1;
 
+    QWidget* m_headerBar = nullptr; // container of the navigation toolbar row
+    QHBoxLayout* m_headerLayout = nullptr;
+    bool m_panelActive = false;
+    bool m_panelActiveKnown = false;
     QLineEdit* m_pathEdit = nullptr;
     QLineEdit* m_filterEdit = nullptr;
     QWidget* m_breadcrumbBar = nullptr;
@@ -233,6 +286,9 @@ private:
     QListView* m_listView = nullptr;
     QTreeView* m_treeListView = nullptr;
     DirectoryTreeListModel* m_treeListModel = nullptr;
+    // The tree-in-list model is populated lazily: loads while another view is
+    // active only set this flag instead of rebuilding hundreds of nodes.
+    bool m_treeListDirty = true;
     PreviewPane* m_previewPane = nullptr;
     QSplitter* m_previewSplitter = nullptr;
     QStackedWidget* m_viewStack = nullptr;
@@ -242,6 +298,7 @@ private:
     FileTableModel* m_model = nullptr;
     QLabel* m_statusLabel = nullptr;
     QComboBox* m_driveCombo = nullptr;
+    QLabel* m_volumeLabel = nullptr; // "[label]  NN k of NN k free" (TC drive bar)
     DirectorySizeService* m_directorySizes = nullptr;
     EntryInfoService* m_entryInfos = nullptr;
     GitStatusService* m_gitStatuses = nullptr;
@@ -252,6 +309,8 @@ private:
     bool m_flatCursorToTopPending = false;
     bool m_flatAtTop = false;
     QString m_pendingSelectPath;
+    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session (painted red)
+    QTimer* m_appearedExpiryTimer = nullptr;
     int m_iconPixelSize = 48;
     bool m_iconSizeUserSet = false;
     int m_fontZoom = 100;
@@ -260,6 +319,7 @@ private:
     QToolButton* m_backButton = nullptr;
     QToolButton* m_forwardButton = nullptr;
     QToolButton* m_upButton = nullptr;
+    QToolButton* m_refreshButton = nullptr;
     QToolButton* m_treeButton = nullptr;
     QToolButton* m_bookmarksButton = nullptr;
     QObject* m_watcher = nullptr;
@@ -280,6 +340,8 @@ private:
     QString m_navPreviousFlatRoot;
     int m_navPreviousViewMode = DetailsMode;
     bool m_navInFlight = false;
+    bool m_pendingToggleAfterLoad = false;
+    bool m_pendingToggleAdvance = true;
     QString m_watchedPath;
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;

@@ -541,6 +541,10 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     auto* closeOnF3 = new QShortcut(QKeySequence(Qt::Key_F3), this);
     closeOnF3->setContext(Qt::WidgetWithChildrenShortcut);
     connect(closeOnF3, &QShortcut::activated, this, [this] { close(); });
+    // Esc closes the viewer too (closeEvent still guards unsaved edits).
+    auto* closeOnEsc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    closeOnEsc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(closeOnEsc, &QShortcut::activated, this, [this] { close(); });
 
     // Folder navigation in Image mode (enabled by setMode()). Space is
     // intentionally not bound: it is the panel-side preview toggle.
@@ -725,9 +729,11 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
 
     m_hexEditor->setData(content, m_path);
     // The buffer holds at most maxFileBytes; never allow saving a truncated
-    // view over the real file.
+    // view over the real file. View mode (F3) is always read-only.
     const bool truncated = QFileInfo(m_path).size() > content.size();
-    m_hexEditor->setReadOnly(truncated);
+    m_loadTruncated = truncated;
+    m_loadContentSize = content.size();
+    m_hexEditor->setReadOnly(truncated || !m_editMode);
     m_saveButton->setEnabled(false);
 
     // No dedicated PDF viewer by design: PDFs show their raw bytes
@@ -736,6 +742,7 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     // this build): it lands on the metadata stub page, with the raw
     // views populated underneath (read-only).
     const bool isPdf = looksLikePdf(m_path, content);
+    m_loadIsPdf = isPdf;
     const bool isMedia = looksLikeMedia(m_path);
     if (isPdf)
     {
@@ -777,6 +784,7 @@ void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool tr
 {
     if (looksLikeText(content))
     {
+        m_textLoaded = true;
         const QByteArray textData = content.size() > maxTextBytes ? content.first(maxTextBytes) : content;
         int encodingCode = 0;
         const QString decoded = decodeText(textData, &encodingCode);
@@ -796,7 +804,7 @@ void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool tr
         // text: a truncated view must never overwrite the real file. A PDF
         // that merely looks text-like stays read-only here too (the Text
         // page remains available for inspection; Hex is the byte editor).
-        m_textEditable = !isPdf && !truncated && content.size() <= maxTextBytes;
+        m_textEditable = m_editMode && !isPdf && !truncated && content.size() <= maxTextBytes;
         m_text->setReadOnly(!m_textEditable);
         refreshSaveState();
         if (switchToMode)
@@ -814,6 +822,7 @@ void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool tr
             m_text->clear();
             m_savedText.clear();
             m_textEditable = false;
+            m_text->setReadOnly(true);
             refreshSaveState();
         }
         else
@@ -1153,6 +1162,31 @@ void ViewerWindow::setPath(const QString& path)
     load();
 }
 
+void ViewerWindow::openForEditing()
+{
+    m_editMode = true;
+    setMode(Mode::Text);
+    // Called after the async load already landed (tests, future callers):
+    // re-apply editability from the remembered load classification. The
+    // F4 path calls this synchronously after construction, before the
+    // load callback can run, so this is a no-op there.
+    if (m_textLoaded && m_text != nullptr)
+    {
+        m_textEditable = !m_loadIsPdf && !m_loadTruncated && m_loadContentSize <= maxTextBytes;
+        m_text->setReadOnly(!m_textEditable);
+        refreshSaveState();
+    }
+    if (m_hexEditor != nullptr)
+    {
+        m_hexEditor->setReadOnly(m_loadTruncated);
+    }
+    refreshImageEditState();
+    if (m_text != nullptr)
+    {
+        m_text->setFocus(Qt::OtherFocusReason);
+    }
+}
+
 void ViewerWindow::navigateNext()
 {
     navigateToIndex(m_navigationIndex + 1);
@@ -1287,7 +1321,7 @@ bool ViewerWindow::isTextModified() const
 void ViewerWindow::refreshSaveState()
 {
     const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly();
-    const bool modified = hexModified || isTextModified() || m_imageModified;
+    const bool modified = m_editMode && (hexModified || isTextModified() || m_imageModified);
     if (m_saveButton != nullptr)
     {
         m_saveButton->setEnabled(modified);
@@ -1353,9 +1387,13 @@ std::optional<QString> ViewerWindow::saveTextBuffer()
 void ViewerWindow::refreshImageEditState()
 {
     const bool hasImage = m_imageView != nullptr && m_imageView->hasImage();
+    if (m_imageView != nullptr)
+    {
+        m_imageView->setTransformsEnabled(m_editMode);
+    }
     for (QAction* action : m_imageTransformActions)
     {
-        action->setEnabled(hasImage);
+        action->setEnabled(hasImage && m_editMode);
     }
     for (QAction* action : m_imageViewActions)
     {
@@ -1363,13 +1401,13 @@ void ViewerWindow::refreshImageEditState()
     }
     if (m_saveImageAction != nullptr)
     {
-        m_saveImageAction->setEnabled(hasImage && m_imageModified);
+        m_saveImageAction->setEnabled(hasImage && m_imageModified && m_editMode);
     }
 }
 
 void ViewerWindow::transformImage(int kind)
 {
-    if (m_imageView == nullptr || !m_imageView->hasImage())
+    if (!m_editMode || m_imageView == nullptr || !m_imageView->hasImage())
     {
         return;
     }
@@ -1393,6 +1431,10 @@ void ViewerWindow::transformImage(int kind)
 
 std::optional<QString> ViewerWindow::saveImageBuffer()
 {
+    if (!m_editMode)
+    {
+        return tr("Editing is disabled in the viewer. Open the file with F4 to edit.");
+    }
     if (m_imageView == nullptr || !m_imageView->hasImage())
     {
         return tr("No image to save.");
@@ -1409,7 +1451,11 @@ std::optional<QString> ViewerWindow::saveImageBuffer()
 
 bool ViewerWindow::saveWithConfirmation()
 {
-    const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified();
+    if (!m_editMode)
+    {
+        return true; // view mode never writes (single save funnel)
+    }
+    const bool hexModified = m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly();
     const bool textModified = isTextModified();
     const bool imageModified = m_imageModified && m_imageView != nullptr && m_imageView->hasImage();
     if (!hexModified && !textModified && !imageModified)
@@ -1462,7 +1508,9 @@ bool ViewerWindow::saveWithConfirmation()
 
 void ViewerWindow::closeEvent(QCloseEvent* event)
 {
-    if ((m_hexEditor != nullptr && m_hexEditor->isModified()) || isTextModified() || m_imageModified)
+    if (m_editMode
+        && ((m_hexEditor != nullptr && m_hexEditor->isModified() && !m_hexEditor->isReadOnly())
+            || isTextModified() || m_imageModified))
     {
         const QMessageBox::StandardButton answer =
             QMessageBox::question(this, tr("Unsaved changes"),
@@ -1486,6 +1534,10 @@ void ViewerWindow::closeEvent(QCloseEvent* event)
     // included -- is torn down. Plugins are not unloaded here.
     closePluginViewer();
     QMainWindow::closeEvent(event);
+    if (event->isAccepted())
+    {
+        emit closedByUser();
+    }
 }
 
 } // namespace fc

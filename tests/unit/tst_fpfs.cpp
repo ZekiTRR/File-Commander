@@ -126,6 +126,9 @@ private slots:
     void encryptedSevenZip();
     void multiVolumeSevenZip();
     void extractWithReportPreservesTimesAndFiles();
+    void extractConflictPolicies();
+    void extractJournalCreatedEntries();
+    void extractCancelRestoresReplacedEntry();
     void archiveEditRoundTrip();
     void streamedReadsMatchReadFile();
     void multiVolumeZipOpens();
@@ -986,6 +989,193 @@ void FpfsTest::extractWithReportPreservesTimesAndFiles()
             file.setPermissions(file.permissions() | QFileDevice::WriteOwner);
         }
     }
+}
+
+void FpfsTest::extractConflictPolicies()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = temp.path() + QStringLiteral("/conflict-src");
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/file.txt"), QByteArrayLiteral("archive")));
+    const QString archivePath = temp.path() + QStringLiteral("/conflict.zip");
+    CreateArchiveOptions createOptions;
+    createOptions.format = CreateArchiveOptions::Format::Zip;
+    const auto created =
+        ArchiveProvider::createArchive(archivePath, {sourceDir + QStringLiteral("/file.txt")}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    QList<ExtractJournalEntry> journal;
+    const auto optionsFor = [&journal](ExtractConflictPolicy policy) {
+        ExtractOptions options;
+        options.conflictPolicy = policy;
+        options.journal = [&journal](const ExtractJournalEntry& entry) { journal.append(entry); };
+        return options;
+    };
+    const auto prepareTarget = [&temp](const QString& name) {
+        const QString target = temp.path() + u'/' + name;
+        QDir().mkpath(target);
+        writeTextFile(target + QStringLiteral("/file.txt"), QByteArrayLiteral("disk"));
+        return target;
+    };
+
+    // Overwrite: the pre-existing file is moved aside and journaled Replaced.
+    {
+        const QString target = prepareTarget(QStringLiteral("overwrite"));
+        journal.clear();
+        const auto report =
+            provider->extractWithReport(QString{}, target, optionsFor(ExtractConflictPolicy::Overwrite));
+        QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+        QCOMPARE(report->entriesReplaced, std::uint64_t{1});
+        QCOMPARE(readWholeFile(target + QStringLiteral("/file.txt")), QByteArrayLiteral("archive"));
+        QCOMPARE(journal.size(), qsizetype{1});
+        QVERIFY(journal.first().kind == ExtractJournalEntry::Kind::Replaced);
+        QCOMPARE(journal.first().path, target + QStringLiteral("/file.txt"));
+        QVERIFY(journal.first().backupPath.startsWith(target + QStringLiteral("/file.txt.fcundo-")));
+        QCOMPARE(readWholeFile(journal.first().backupPath), QByteArrayLiteral("disk"));
+    }
+
+    // Skip: the existing entry is left alone and counted as skipped.
+    {
+        const QString target = prepareTarget(QStringLiteral("skip"));
+        journal.clear();
+        const auto report = provider->extractWithReport(QString{}, target, optionsFor(ExtractConflictPolicy::Skip));
+        QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+        QCOMPARE(report->entriesSkipped, std::uint64_t{1});
+        QCOMPARE(report->entriesReplaced, std::uint64_t{0});
+        QCOMPARE(readWholeFile(target + QStringLiteral("/file.txt")), QByteArrayLiteral("disk"));
+        QVERIFY(journal.isEmpty());
+    }
+
+    // AutoRename: the archive entry lands in "file (2).txt".
+    {
+        const QString target = prepareTarget(QStringLiteral("rename"));
+        journal.clear();
+        const auto report =
+            provider->extractWithReport(QString{}, target, optionsFor(ExtractConflictPolicy::AutoRename));
+        QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+        QCOMPARE(readWholeFile(target + QStringLiteral("/file.txt")), QByteArrayLiteral("disk"));
+        QCOMPARE(readWholeFile(target + QStringLiteral("/file (2).txt")), QByteArrayLiteral("archive"));
+        QCOMPARE(journal.size(), qsizetype{1});
+        QVERIFY(journal.first().kind == ExtractJournalEntry::Kind::Created);
+        QCOMPARE(journal.first().path, target + QStringLiteral("/file (2).txt"));
+        QVERIFY(!journal.first().isDirectory);
+    }
+
+    // Refuse: extraction fails and the existing file is untouched.
+    {
+        const QString target = prepareTarget(QStringLiteral("refuse"));
+        const auto report =
+            provider->extractWithReport(QString{}, target, optionsFor(ExtractConflictPolicy::Refuse));
+        QVERIFY(!report.has_value());
+        QCOMPARE(readWholeFile(target + QStringLiteral("/file.txt")), QByteArrayLiteral("disk"));
+    }
+}
+
+void FpfsTest::extractJournalCreatedEntries()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const QString archivePath = temp.path() + QStringLiteral("/journal.zip");
+    CreateArchiveOptions createOptions;
+    createOptions.format = CreateArchiveOptions::Format::Zip;
+    const auto created = ArchiveProvider::createArchive(archivePath, {sourceDir}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    const QString target = temp.path() + QStringLiteral("/journal-target");
+    QList<ExtractJournalEntry> journal;
+    ExtractOptions options;
+    options.journal = [&journal](const ExtractJournalEntry& entry) { journal.append(entry); };
+
+    const auto report = provider->extractWithReport(QString{}, target, options);
+    QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+    QCOMPARE(report->entriesReplaced, std::uint64_t{0});
+
+    QStringList createdDirectories;
+    QStringList createdFiles;
+    for (const ExtractJournalEntry& entry : journal) {
+        QVERIFY(entry.kind == ExtractJournalEntry::Kind::Created);
+        if (entry.isDirectory) {
+            createdDirectories.append(entry.path);
+        } else {
+            createdFiles.append(entry.path);
+        }
+    }
+    // Every missing ancestor is journaled exactly once, top-down; the
+    // extraction root itself never is.
+    QCOMPARE(createdDirectories.count(target + QStringLiteral("/src")), qsizetype{1});
+    QCOMPARE(createdDirectories.count(target + QStringLiteral("/src/sub")), qsizetype{1});
+    QVERIFY(!createdDirectories.contains(target));
+    QVERIFY(createdFiles.contains(target + QStringLiteral("/src/root.txt")));
+    QVERIFY(createdFiles.contains(target + QStringLiteral("/src/sub/nested.txt")));
+    QCOMPARE(createdDirectories.size() + createdFiles.size(), journal.size());
+
+    // Extracting the same archive again merges the existing directories:
+    // they are not created (or counted) twice.
+    journal.clear();
+    const auto merged = provider->extractWithReport(QString{}, target, options);
+    QVERIFY2(merged.has_value(), qPrintable(merged ? QString{} : merged.error()));
+    QCOMPARE(merged->directoriesCreated, std::uint64_t{0});
+    for (const ExtractJournalEntry& entry : journal) {
+        QVERIFY(!entry.isDirectory);
+        QVERIFY(entry.kind == ExtractJournalEntry::Kind::Replaced);
+    }
+    QCOMPARE(merged->entriesReplaced, std::uint64_t{2});
+}
+
+void FpfsTest::extractCancelRestoresReplacedEntry()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = temp.path() + QStringLiteral("/cancel-src");
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/big.bin"), QByteArray(256 * 1024, 'z')));
+    const QString archivePath = temp.path() + QStringLiteral("/cancel.zip");
+    CreateArchiveOptions createOptions;
+    createOptions.format = CreateArchiveOptions::Format::Zip;
+    createOptions.compressionLevel = 0;
+    const auto created =
+        ArchiveProvider::createArchive(archivePath, {sourceDir + QStringLiteral("/big.bin")}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    const QString target = temp.path() + QStringLiteral("/cancel-target");
+    QVERIFY(QDir().mkpath(target));
+    QVERIFY(writeTextFile(target + QStringLiteral("/big.bin"), QByteArrayLiteral("old")));
+
+    CancelSource cancelSource;
+    QList<ExtractJournalEntry> journal;
+    ExtractOptions options;
+    options.cancel = cancelSource.token();
+    options.chunkSizeBytes = 4096;
+    options.progress = [&cancelSource](const ArchiveProgress& progress) {
+        if (progress.bytesDone > 0) {
+            cancelSource.cancel();
+        }
+    };
+    options.journal = [&journal](const ExtractJournalEntry& entry) { journal.append(entry); };
+
+    const auto report = provider->extractWithReport(QString{}, target, options);
+    QVERIFY(!report.has_value());
+    QVERIFY2(report.error().contains(QStringLiteral("cancel"), Qt::CaseInsensitive),
+             qPrintable(report.error()));
+
+    // The partial output is gone and the overwritten file is back.
+    QCOMPARE(readWholeFile(target + QStringLiteral("/big.bin")), QByteArrayLiteral("old"));
+    QCOMPARE(journal.size(), qsizetype{2});
+    QVERIFY(journal.at(0).kind == ExtractJournalEntry::Kind::Replaced);
+    QVERIFY(journal.at(1).kind == ExtractJournalEntry::Kind::Restored);
+    QCOMPARE(journal.at(1).path, journal.at(0).path);
+    QVERIFY(!QFileInfo::exists(journal.at(0).backupPath));
 }
 
 void FpfsTest::archiveEditRoundTrip()

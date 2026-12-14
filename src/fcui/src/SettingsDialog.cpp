@@ -68,6 +68,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"copy", "Copy to Other Panel", "F5"},
     {"move", "Move to Other Panel", "F6"},
     {"view", "View", "F3"},
+    {"edit", "Edit", "F4"},
     {"toggleViewer", "Toggle Viewer", "Ctrl+Q"},
     {"flatView", "Flat View", "Ctrl+B"},
     {"delete", "Delete to Recycle Bin", "F8"},
@@ -309,10 +310,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_confirmDeleteCheck = new QCheckBox(tr("Confirm permanent deletion"), this);
     m_indexFilesCheck = new QCheckBox(tr("Index files for fast search"), this);
     m_countFolderSizesCheck = new QCheckBox(tr("Calculate folder sizes"), this);
+    m_exactFileSizesCheck = new QCheckBox(tr("Show exact file sizes (bytes)"), this);
+    m_showNavButtonsCheck = new QCheckBox(tr("Show navigation buttons (Back/Forward/Up)"), this);
+    m_showRefreshButtonCheck = new QCheckBox(tr("Show refresh button"), this);
+    m_showTreeButtonCheck = new QCheckBox(tr("Show directory tree button"), this);
     m_smartWorkspaceCheck = new QCheckBox(tr("Restore smart workspace on startup"), this);
     m_smartWorkspaceCheck->setToolTip(tr("Takes effect on the next start"));
     m_thumbnailsCheck = new QCheckBox(tr("Generate thumbnails"), this);
-    m_previewPaneCheck = new QCheckBox(tr("Show preview pane"), this);
     m_showCommandLineCheck = new QCheckBox(tr("Show panel command line"), this);
     m_verifySftpHostKeysCheck = new QCheckBox(tr("Verify SFTP host keys (trust on first use)"), this);
     m_verifySftpHostKeysCheck->setToolTip(
@@ -369,9 +373,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(m_confirmDeleteCheck);
     panelsForm->addRow(m_indexFilesCheck);
     panelsForm->addRow(m_countFolderSizesCheck);
+    panelsForm->addRow(m_exactFileSizesCheck);
+    panelsForm->addRow(m_showNavButtonsCheck);
+    panelsForm->addRow(m_showRefreshButtonCheck);
+    panelsForm->addRow(m_showTreeButtonCheck);
     panelsForm->addRow(m_smartWorkspaceCheck);
     panelsForm->addRow(m_thumbnailsCheck);
-    panelsForm->addRow(m_previewPaneCheck);
     panelsForm->addRow(m_showCommandLineCheck);
     panelsForm->addRow(m_verifySftpHostKeysCheck);
     panelsForm->addRow(m_singleInstanceCheck);
@@ -408,6 +415,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     previewRow->addWidget(m_previewCommandEdit, 1);
     previewRow->addWidget(browsePreviewButton);
     previewRow->addWidget(detectPreviewButton);
+
+    m_editorCommandEdit = new QLineEdit(this);
+    m_editorCommandEdit->setPlaceholderText(tr("e.g. notepad++.exe %f  (empty = built-in viewer)"));
+    auto* browseEditorButton = new QPushButton(tr("Browse..."), this);
+    auto* editorRow = new QHBoxLayout();
+    editorRow->addWidget(m_editorCommandEdit, 1);
+    editorRow->addWidget(browseEditorButton);
 
     m_maxParallelSpin = new QSpinBox(this);
     m_maxParallelSpin->setRange(1, 16);
@@ -469,7 +483,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* previewPage = new QWidget(this);
     auto* previewForm = new QFormLayout(previewPage);
     previewForm->addRow(tr("Previewer command:"), previewRow);
-    previewForm->addRow(tr("The selected file is appended as one argument (Space previews)."), new QWidget(this));
+    previewForm->addRow(tr("The selected file is appended as one argument."), new QWidget(this));
+    previewForm->addRow(tr("Editor command (F4):"), editorRow);
+    previewForm->addRow(tr("External editor template; %f is the file to edit. Empty selects the "
+                           "built-in viewer. Default when never set: notepad.exe %f."),
+                        new QWidget(this));
     previewForm->addRow(tr("UnRAR executable:"), unrarRow);
     previewForm->addRow(tr("Used to open RAR archives when the built-in reader cannot."), new QWidget(this));
     previewForm->addRow(tr("Image viewer cache:"), m_viewerCacheSpin);
@@ -486,6 +504,13 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         const QString detected = ExternalPreviewer::detectCommand();
         if (!detected.isEmpty()) {
             m_previewCommandEdit->setText(detected);
+        }
+    });
+    connect(browseEditorButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, tr("Select Editor"), QString(),
+                                                          tr("Programs (*.exe *.bat *.cmd *.com);;All files (*.*)"));
+        if (!path.isEmpty()) {
+            m_editorCommandEdit->setText(QStringLiteral("\"%1\" %f").arg(QDir::toNativeSeparators(path)));
         }
     });
 
@@ -537,8 +562,33 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         }
     });
 
+    auto* shortcutSearch = new QLineEdit(this);
+    shortcutSearch->setPlaceholderText(tr("Search by action, id or shortcut..."));
+    shortcutSearch->setClearButtonEnabled(true);
+    shortcutSearch->setAccessibleName(tr("Search shortcuts"));
+    connect(shortcutSearch, &QLineEdit::textChanged, this, [this](const QString& text) {
+        for (int rowIndex = 0; rowIndex < m_shortcutTable->rowCount(); ++rowIndex) {
+            const QTableWidgetItem* labelItem = m_shortcutTable->item(rowIndex, 0);
+            const QString label = labelItem != nullptr ? labelItem->text() : QString();
+            const QString id = rowIndex < static_cast<int>(m_shortcutRows.size())
+                                   ? m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).id
+                                   : QString();
+            const QString sequence = rowIndex < static_cast<int>(m_shortcutRows.size())
+                                            && m_shortcutRows.at(static_cast<std::size_t>(rowIndex)).edit != nullptr
+                                         ? m_shortcutRows.at(static_cast<std::size_t>(rowIndex))
+                                               .edit->keySequence()
+                                               .toString(QKeySequence::NativeText)
+                                         : QString();
+            const bool matches = text.isEmpty() || label.contains(text, Qt::CaseInsensitive)
+                || id.contains(text, Qt::CaseInsensitive)
+                || sequence.contains(text, Qt::CaseInsensitive);
+            m_shortcutTable->setRowHidden(rowIndex, !matches);
+        }
+    });
+
     auto* hotkeysPage = new QWidget(this);
     auto* hotkeysLayout = new QVBoxLayout(hotkeysPage);
+    hotkeysLayout->addWidget(shortcutSearch);
     hotkeysLayout->addWidget(m_shortcutTable, 1);
     hotkeysLayout->addWidget(resetAllShortcutsButton, 0, Qt::AlignRight);
 
@@ -1389,6 +1439,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_paneCountCombo->setAccessibleName(tr("Panel count"));
     m_highlightNewMaxAgeSpin->setAccessibleName(tr("New items max age"));
     m_previewCommandEdit->setAccessibleName(tr("Previewer command"));
+    m_editorCommandEdit->setAccessibleName(tr("Editor command"));
     m_unrarPathEdit->setAccessibleName(tr("UnRAR executable"));
     m_viewerCacheSpin->setAccessibleName(tr("Image viewer cache size"));
     m_slideshowIntervalSpin->setAccessibleName(tr("Slideshow interval"));
@@ -1543,9 +1594,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_confirmDeleteCheck, QLatin1String(settingsKey::behaviorConfirmPermanentDelete));
     connectCheck(m_indexFilesCheck, QLatin1String(settingsKey::behaviorIndexFiles));
     connectCheck(m_countFolderSizesCheck, QLatin1String(settingsKey::behaviorCountFolderSizes));
+    connectCheck(m_exactFileSizesCheck, QLatin1String(settingsKey::behaviorExactFileSizes));
+    connectCheck(m_showNavButtonsCheck, QLatin1String(settingsKey::behaviorShowNavButtons));
+    connectCheck(m_showRefreshButtonCheck, QLatin1String(settingsKey::behaviorShowRefreshButton));
+    connectCheck(m_showTreeButtonCheck, QLatin1String(settingsKey::behaviorShowTreeButton));
     connectCheck(m_smartWorkspaceCheck, QStringLiteral("behavior/smartWorkspaceRestore"));
     connectCheck(m_thumbnailsCheck, QStringLiteral("behavior/thumbnails"));
-    connectCheck(m_previewPaneCheck, QStringLiteral("behavior/previewPane"));
     connectCheck(m_showCommandLineCheck, QStringLiteral("behavior/showCommandLine"));
     connectCheck(m_verifySftpHostKeysCheck, QStringLiteral("sftp/verifyHostKeys"));
     connectCheck(m_singleInstanceCheck, QStringLiteral("behavior/singleInstance"));
@@ -1565,6 +1619,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_searchUseIndexCheck, QStringLiteral("search/useIndex"));
     connect(m_previewCommandEdit, &QLineEdit::editingFinished, this, [this] {
         previewSetValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
+    });
+    connect(m_editorCommandEdit, &QLineEdit::editingFinished, this, [this] {
+        previewSetValue(QLatin1String(settingsKey::editorCommand), m_editorCommandEdit->text().trimmed());
     });
     connect(m_unrarPathEdit, &QLineEdit::editingFinished, this, [this] {
         previewSetValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
@@ -1635,7 +1692,7 @@ void SettingsDialog::refreshActionIconList()
                                                      : label,
                                          m_actionIconList);
         const QIcon icon = hasOverride ? win::loadLibraryIcon(overrideIt.value().path, overrideIt.value().index, 32)
-                                       : actionIcons::iconForActionId(id);
+                                       : actionIcons::resolvedActionIcon(id);
         if (!icon.isNull())
         {
             item->setIcon(icon);
@@ -1963,14 +2020,19 @@ void SettingsDialog::load()
         QLatin1String(settingsKey::behaviorConfirmPermanentDelete),
         QLatin1String(settingsKey::behaviorIndexFiles),
         QLatin1String(settingsKey::behaviorCountFolderSizes),
+        QLatin1String(settingsKey::behaviorExactFileSizes),
+        QLatin1String(settingsKey::behaviorShowNavButtons),
+        QLatin1String(settingsKey::behaviorShowRefreshButton),
+        QLatin1String(settingsKey::behaviorShowTreeButton),
         QStringLiteral("behavior/smartWorkspaceRestore"), QStringLiteral("behavior/thumbnails"),
-        QStringLiteral("behavior/previewPane"), QStringLiteral("behavior/showCommandLine"),
+        QStringLiteral("behavior/showCommandLine"),
         QStringLiteral("sftp/verifyHostKeys"), QStringLiteral("behavior/singleInstance"),
         QStringLiteral("behavior/minimizeToTray"),
         QStringLiteral("view/iconSizePx"),
         QStringLiteral("view/modeV2"), QStringLiteral("layout/orientation"),
         QStringLiteral("layout/paneCount"), QStringLiteral("search/useIndex"),
-        QLatin1String(settingsKey::previewCommand), QStringLiteral("archives/unrarPath"),
+        QLatin1String(settingsKey::previewCommand), QLatin1String(settingsKey::editorCommand),
+        QStringLiteral("archives/unrarPath"),
         QStringLiteral("operations/maxParallel"), QStringLiteral("operations/retryCount"),
         QStringLiteral("operations/retryDelayMs"), QStringLiteral("operations/defaultConflictPolicy"),
         QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
@@ -2026,7 +2088,15 @@ void SettingsDialog::load()
         settings.value(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), true).toBool());
     m_indexFilesCheck->setChecked(settings.value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool());
     m_countFolderSizesCheck->setChecked(
-        settings.value(QLatin1String(settingsKey::behaviorCountFolderSizes), true).toBool());
+        settings.value(QLatin1String(settingsKey::behaviorCountFolderSizes), false).toBool());
+    m_exactFileSizesCheck->setChecked(
+        settings.value(QLatin1String(settingsKey::behaviorExactFileSizes), true).toBool());
+    m_showNavButtonsCheck->setChecked(
+        settings.value(QLatin1String(settingsKey::behaviorShowNavButtons), true).toBool());
+    m_showRefreshButtonCheck->setChecked(
+        settings.value(QLatin1String(settingsKey::behaviorShowRefreshButton), true).toBool());
+    m_showTreeButtonCheck->setChecked(
+        settings.value(QLatin1String(settingsKey::behaviorShowTreeButton), true).toBool());
     const QVariant savedViewMode = settings.value(QStringLiteral("view/modeV2"));
     const int viewMode =
         savedViewMode.isValid() ? savedViewMode.toInt() : settings.value(QStringLiteral("view/mode"), 0).toInt();
@@ -2035,7 +2105,6 @@ void SettingsDialog::load()
     m_smartWorkspaceCheck->setChecked(
         settings.value(QStringLiteral("behavior/smartWorkspaceRestore"), true).toBool());
     m_thumbnailsCheck->setChecked(settings.value(QStringLiteral("behavior/thumbnails"), true).toBool());
-    m_previewPaneCheck->setChecked(settings.value(QStringLiteral("behavior/previewPane"), true).toBool());
     m_showCommandLineCheck->setChecked(settings.value(QStringLiteral("behavior/showCommandLine"), true).toBool());
     m_verifySftpHostKeysCheck->setChecked(settings.value(QStringLiteral("sftp/verifyHostKeys"), true).toBool());
     m_singleInstanceCheck->setChecked(settings.value(QStringLiteral("behavior/singleInstance"), false).toBool());
@@ -2047,7 +2116,7 @@ void SettingsDialog::load()
     setComboBoxData(m_paneCountCombo,
                     settings.value(QStringLiteral("layout/paneCount"), 2).toInt());
     m_highlightNewItemsCheck->setChecked(
-        settings.value(QStringLiteral("view/highlightNewItems"), false).toBool());
+        settings.value(QStringLiteral("view/highlightNewItems"), true).toBool());
     m_highlightNewMaxAgeSpin->setValue(
         std::clamp(settings.value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760));
     m_highlightNewMaxAgeSpin->setEnabled(m_highlightNewItemsCheck->isChecked());
@@ -2062,6 +2131,10 @@ void SettingsDialog::load()
                     settings.value(QStringLiteral("contextMenu/customPosition"), QStringLiteral("top")).toString());
 
     m_previewCommandEdit->setText(settings.value(QLatin1String(settingsKey::previewCommand)).toString());
+    m_editorCommandEdit->setText(
+        settings.value(QLatin1String(settingsKey::editorCommand)).isValid()
+            ? settings.value(QLatin1String(settingsKey::editorCommand)).toString()
+            : QStringLiteral("notepad.exe %f"));
     m_unrarPathEdit->setText(settings.value(QStringLiteral("archives/unrarPath")).toString());
     m_viewerCacheSpin->setValue(
         std::clamp(settings.value(QStringLiteral("viewer/cacheMb"), 256).toInt(), 16, 2048));
@@ -2071,7 +2144,7 @@ void SettingsDialog::load()
                     settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
-    m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), false).toBool());
+    m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
     m_vaultEnabledCheck->setChecked(settings.value(QStringLiteral("vault/enabled"), false).toBool());
     refreshVaultUi();
 
@@ -2603,7 +2676,7 @@ void SettingsDialog::refreshSettingsButtonList()
             }
             if (icon.isNull() && def.type == ToolbarButtonType::Action)
             {
-                icon = actionIcons::iconForActionId(def.id);
+                icon = actionIcons::resolvedActionIcon(def.id);
             }
             if (!icon.isNull())
             {
@@ -2947,10 +3020,13 @@ void SettingsDialog::save()
     settings.setValue(QLatin1String(settingsKey::behaviorConfirmPermanentDelete), m_confirmDeleteCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorIndexFiles), m_indexFilesCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorCountFolderSizes), m_countFolderSizesCheck->isChecked());
+    settings.setValue(QLatin1String(settingsKey::behaviorExactFileSizes), m_exactFileSizesCheck->isChecked());
+    settings.setValue(QLatin1String(settingsKey::behaviorShowNavButtons), m_showNavButtonsCheck->isChecked());
+    settings.setValue(QLatin1String(settingsKey::behaviorShowRefreshButton), m_showRefreshButtonCheck->isChecked());
+    settings.setValue(QLatin1String(settingsKey::behaviorShowTreeButton), m_showTreeButtonCheck->isChecked());
     settings.setValue(QStringLiteral("view/modeV2"), m_viewModeCombo->currentData().toInt());
     settings.setValue(QStringLiteral("behavior/smartWorkspaceRestore"), m_smartWorkspaceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/thumbnails"), m_thumbnailsCheck->isChecked());
-    settings.setValue(QStringLiteral("behavior/previewPane"), m_previewPaneCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/showCommandLine"), m_showCommandLineCheck->isChecked());
     settings.setValue(QStringLiteral("sftp/verifyHostKeys"), m_verifySftpHostKeysCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/singleInstance"), m_singleInstanceCheck->isChecked());
@@ -2979,6 +3055,7 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());
     settings.setValue(QStringLiteral("search/useIndex"), m_searchUseIndexCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::previewCommand), m_previewCommandEdit->text().trimmed());
+    settings.setValue(QLatin1String(settingsKey::editorCommand), m_editorCommandEdit->text().trimmed());
     settings.setValue(QStringLiteral("viewer/cacheMb"), m_viewerCacheSpin->value());
     settings.setValue(QStringLiteral("viewer/slideshowIntervalSec"), m_slideshowIntervalSpin->value());
     settings.setValue(QStringLiteral("operations/maxParallel"), m_maxParallelSpin->value());

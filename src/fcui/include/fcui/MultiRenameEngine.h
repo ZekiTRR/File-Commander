@@ -49,12 +49,12 @@ struct MultiRenamePreset
     QString replace;
     bool replaceExtension = true;
     bool regExp = false;
-    bool useSubstitutions = true;
+    bool useSubstitutions = false;
     bool caseSensitive = false;
     bool onlyFirst = false;
     qint64 counterStart = 1;
     qint64 counterInterval = 1;
-    int counterWidth = 0; // zero-pad width for [C]; 0 = no padding
+    int counterWidth = 1; // zero-pad width for [C]; 0 = no padding
     bool logEnabled = false;
     QString logFile;
     bool logAppend = false;

@@ -70,9 +70,11 @@ public:
     // Returns defs with a generated "Middle Bar" (position "middle") appended
     // when legacyToggleOn (the former behavior/showMiddleBar toggle) is set
     // and no middle-position def exists yet; otherwise returns defs unchanged.
-    // The generated bar holds one goToPath Action button per bookmark, a
-    // space separator, then one per drive root. Materialization happens once;
-    // afterwards the def is a normal user-editable toolbar.
+    // The generated bar holds the TC vertical-bar actions (View/Edit/
+    // Copy/Move, separator, Pack, New Folder; bookmarks/driveRoots
+    // parameters are retained for signature compatibility and unused).
+    // Materialization happens once; afterwards the def is a normal
+    // user-editable toolbar.
     [[nodiscard]] static QList<ToolbarDef> materializeMiddleBar(const QList<ToolbarDef>& defs,
                                                                  bool legacyToggleOn,
                                                                  const QStringList& bookmarks,
@@ -86,6 +88,7 @@ signals:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
@@ -168,10 +171,22 @@ private:
     [[nodiscard]] bool ensureLocalPanel();
 
     void copySelected();
+    void editSelected();
+    // TC Unpack button: extract selected archive file(s) to the other panel.
+    void unpackSelectedArchive();
+    // TC FTP Connect/New buttons: network server dialog, then navigate.
+    void openNetworkConnect();
+    // Launches the configured external editor for one file (F4). False
+    // when launching failed (message already shown); the caller may fall
+    // back to the built-in viewer.
+    bool launchExternalEditor(const QString& path, const QString& commandTemplate);
     void copyToMultipleTargets();
     void moveSelected();
     void viewSelected();
     void toggleViewer();
+    void showQuickView(const QString& path);
+    void closeQuickView();
+    void restoreQuickViewLayout();
     void deleteSelected(bool permanent);
     void createFolder();
     void createFile();
@@ -279,6 +294,8 @@ private:
     IconService* m_icons = nullptr;
     OperationQueue* m_queue = nullptr;
     QSplitter* m_outerSplitter = nullptr;
+    QWidget* m_topRule = nullptr; // 1px separator under the top toolbars (fcTopRule)
+    void updateTopRuleStyle();
     // Container holding the left column plus the middle strip at its
     // trailing edge (right edge side-by-side, bottom edge stacked), so
     // the pane "+" button can sit over the strip column instead of in
@@ -287,7 +304,7 @@ private:
     QBoxLayout* m_leftContainerLayout = nullptr; // NOLINT: Qt-parented layout
     QSplitter* m_leftColumn = nullptr;
     QSplitter* m_rightColumn = nullptr;
-    static constexpr int kMiddleBarThickness = 40; // fixed strip thickness along the panels axis
+    static constexpr int kMiddleBarThickness = 32; // TC vertical-bar width
     QWidget* m_middleHost = nullptr;     // between-panels toolbar host (inside m_leftContainer)
     QBoxLayout* m_middleLayout = nullptr; // NOLINT: Qt-parented layout
     bool m_hasUserMiddleBar = false;      // last rebuild had a visible user "middle" bar
@@ -297,8 +314,18 @@ private:
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
     QPointer<ViewerWindow> m_quickView; // Ctrl+Q toggle target
+    QPointer<ViewerWindow> m_viewViewer; // F3 floating viewer (toggle target)
+    QPointer<ViewerWindow> m_editViewer; // F4 floating viewer (toggle target)
+    // Quick view replaces the opposite column's pane(s): in 4-pane mode both
+    // panes of that column are hidden and one viewer spans the column. The
+    // saved widgets/sizes are restored when the viewer is toggled off.
+    bool m_quickViewActive = false;
+    QSplitter* m_quickViewColumn = nullptr;
+    QList<PanelTabs*> m_quickViewHiddenPanes;
+    QList<int> m_quickViewColumnSizes;
     QAction* m_fourPanesAction = nullptr;
     QDockWidget* m_operationsDock = nullptr;
+    QDockWidget* m_quickAccessDock = nullptr;
     QDockWidget* m_terminalDock = nullptr;
     TerminalWidget* m_terminalWidget = nullptr;
     QDockWidget* m_stagingDock = nullptr;

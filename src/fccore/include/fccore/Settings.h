@@ -22,10 +22,15 @@ inline constexpr char behaviorShowHidden[] = "behavior/showHidden";
 inline constexpr char behaviorConfirmPermanentDelete[] = "behavior/confirmPermanentDelete";
 inline constexpr char behaviorIndexFiles[] = "behavior/indexFiles";
 inline constexpr char behaviorCountFolderSizes[] = "behavior/countFolderSizes";
+inline constexpr char behaviorExactFileSizes[] = "behavior/exactFileSizes";
+inline constexpr char behaviorShowNavButtons[] = "behavior/showNavButtons";
+inline constexpr char behaviorShowRefreshButton[] = "behavior/showRefreshButton";
+inline constexpr char behaviorShowTreeButton[] = "behavior/showTreeButton";
 inline constexpr char navigationBookmarks[] = "navigation/bookmarks";
 inline constexpr char navigationPinned[] = "navigation/pinned";
 inline constexpr char navigationRecent[] = "navigation/recent";
 inline constexpr char previewCommand[] = "preview/command";
+inline constexpr char editorCommand[] = "editor/command";
 } // namespace settingsKey
 
 // Application settings in INI format.

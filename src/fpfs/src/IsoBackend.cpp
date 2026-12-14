@@ -10,6 +10,7 @@
 #include <QTime>
 #include <QTimeZone>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -26,6 +27,11 @@ constexpr qint64 isoFirstDescriptorSector = 16;
 constexpr qint64 isoMaxDescriptorSectors = 64;
 constexpr int isoMaxDirectoryDepth = 64;
 constexpr int isoMaxCeDepth = 8;
+// A crafted image can reference the same directory from many records
+// (exponential walk) or claim a multi-gigabyte directory (huge allocation).
+constexpr std::size_t isoMaxEntries = 250000; // matches RecursiveReadOptions
+constexpr std::uint64_t isoMaxDirectoryBytes = 64ull * 1024 * 1024;
+constexpr std::uint64_t isoMaxTotalDirectoryBytes = 1ull << 30; // GZ precedent
 
 constexpr unsigned char isoFlagDirectory = 0x02;
 constexpr unsigned char isoFlagMultiExtent = 0x80;
@@ -247,6 +253,8 @@ public:
 
         m_file = &file;
         m_warnings = warnings;
+        m_visitedDirectories.clear();
+        m_directoryBytesRead = 0;
         const std::expected<void, QString> result = walkDirectory(chosen->mid(156, 34), QString(), 0, entries);
         m_file = nullptr;
         m_warnings = nullptr;
@@ -415,6 +423,31 @@ private:
         if (depth > isoMaxDirectoryDepth) {
             return std::unexpected(QStringLiteral("ISO directory tree is too deep: %1").arg(m_path));
         }
+        // Identity of a directory = its normalized extent list. A crafted
+        // record that points back to an ancestor (or fans out to the same
+        // extent) is walked once instead of exponentially.
+        {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> keyExtents;
+            for (const auto& extent : directoryExtents) {
+                if (extent.second != 0) {
+                    keyExtents.push_back(extent);
+                }
+            }
+            std::sort(keyExtents.begin(), keyExtents.end());
+            keyExtents.erase(std::unique(keyExtents.begin(), keyExtents.end()), keyExtents.end());
+            QString key;
+            for (const auto& [offset, length] : keyExtents) {
+                key += QString::number(offset) + u':' + QString::number(length) + u'|';
+            }
+            if (m_visitedDirectories.contains(key)) {
+                if (m_warnings != nullptr) {
+                    m_warnings->push_back(
+                        {parentPath, QStringLiteral("ISO directory referenced more than once; subtree skipped")});
+                }
+                return {};
+            }
+            m_visitedDirectories.insert(key);
+        }
         std::uint64_t totalLength = 0;
         for (const auto& extent : directoryExtents) {
             if (extent.second > std::numeric_limits<std::uint64_t>::max() - totalLength ||
@@ -427,6 +460,14 @@ private:
         if (totalLength == 0) {
             return {};
         }
+        if (totalLength > isoMaxDirectoryBytes) {
+            return std::unexpected(QStringLiteral("ISO limit: directory is too large (%1 bytes): %2")
+                                       .arg(totalLength).arg(m_path));
+        }
+        if (m_directoryBytesRead > isoMaxTotalDirectoryBytes - totalLength) {
+            return std::unexpected(QStringLiteral("ISO limit: directory data exceeds the total limit: %1").arg(m_path));
+        }
+        m_directoryBytesRead += totalLength;
         if (m_file == nullptr || m_fileSize < 0) {
             return std::unexpected(QStringLiteral("Cannot seek in archive file: %1").arg(m_path));
         }
@@ -463,6 +504,11 @@ private:
             }
             const QByteArray record = directoryData.mid(position, recordLength);
             position += recordLength;
+
+            if (entries.size() >= isoMaxEntries) {
+                return std::unexpected(QStringLiteral("ISO limit: image has too many entries (limit %1): %2")
+                                           .arg(isoMaxEntries).arg(m_path));
+            }
 
             const std::uint32_t recordExtent = readLe32(record, 2);
             const std::uint32_t recordSize = readLe32(record, 10);
@@ -787,6 +833,8 @@ private:
     int m_suspOffset = 0;     // bytes to skip before SUSP entries (from SP, usually 0)
     QFile* m_file = nullptr;  // only valid during init()
     std::vector<ArchiveWarning>* m_warnings = nullptr; // only valid during init()
+    QSet<QString> m_visitedDirectories; // normalized extent lists, per walk
+    std::uint64_t m_directoryBytesRead = 0;
 };
 
 }  // namespace

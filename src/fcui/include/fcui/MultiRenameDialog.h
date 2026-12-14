@@ -3,6 +3,7 @@
 #include "fcui/MultiRenameEngine.h"
 
 #include <QAbstractTableModel>
+#include <QDateTime>
 #include <QDialog>
 #include <QFutureWatcher>
 #include <QHash>
@@ -36,10 +37,15 @@ namespace fc {
 struct MultiRenamePreviewRow
 {
     QString oldName;
+    QString oldExt;
     QString newName;
     QString targetPath;
     QString conflict;
     bool changed = false;
+    quint64 size = 0;
+    bool isDirectory = false;
+    QDateTime date;
+    QString location;
 };
 
 // Small read-only model backing the preview table. The New Name column is
@@ -53,7 +59,11 @@ public:
     enum Column : int
     {
         OldNameColumn = 0,
+        ExtColumn,
         NewNameColumn,
+        SizeColumn,
+        DateColumn,
+        LocationColumn,
         ColumnCount
     };
 
@@ -127,6 +137,8 @@ private:
     bool confirmDiscardIfModified(); // Save / Discard / Cancel guard for preset switches
     void savePresetNamed(const QString& name);
     void onPresetSelected(int index);
+    bool loadPresetAt(int index);
+    void showResultList();
     void onControlsChanged();
 
     void loadNamesFromLines(const QStringList& lines, const QString& sourceDescription);
@@ -172,9 +184,8 @@ private:
     QComboBox* m_nameMaskEdit = nullptr;
     QComboBox* m_nameStyleCombo = nullptr;
     QComboBox* m_extMaskEdit = nullptr;
-    QComboBox* m_extStyleCombo = nullptr;
-    QLineEdit* m_findEdit = nullptr;
-    QLineEdit* m_replaceEdit = nullptr;
+    QComboBox* m_findEdit = nullptr;
+    QComboBox* m_replaceEdit = nullptr;
     QCheckBox* m_repExtCheck = nullptr;
     QCheckBox* m_regexCheck = nullptr;
     QCheckBox* m_subsCheck = nullptr;
@@ -191,6 +202,8 @@ private:
     QProgressBar* m_progress = nullptr;
     QDialogButtonBox* m_buttons = nullptr;
     QPushButton* m_undoButton = nullptr;
+    QPushButton* m_resultButton = nullptr;
+    bool m_hasRun = false; // a rename/undo run finished at least once
     QTimer* m_previewTimer = nullptr;
     QTimer* m_chunkTimer = nullptr;
     QList<QWidget*> m_controlWidgets;

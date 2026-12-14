@@ -253,10 +253,27 @@ void removeFiles(const QStringList& paths)
     }
 }
 
-// Quotes a value for a cmd.exe command line when it contains spaces/quotes
-// (escaping embedded quotes as \"). Percent signs are doubled inside .bat
-// file lines, where %% collapses back to a literal %.
+// Quotes a value for a cmd.exe command line. cmd has no reliable escape for
+// a quote inside a quoted argument, but "" is parsed back to one quote by the
+// CRT, and doubling % is required in batch files. Newlines cannot be
+// represented at all and are dropped.
 QString quoteForCommandLine(const QString& arg, bool inBatchFile)
+{
+    QString value = arg;
+    value.remove(u'\r');
+    value.remove(u'\n');
+    if (inBatchFile)
+    {
+        value.replace(QStringLiteral("%"), QStringLiteral("%%"));
+    }
+    value.replace(QStringLiteral("\""), QStringLiteral("\"\""));
+    return QStringLiteral("\"%1\"").arg(value);
+}
+
+// The command itself may be a cmd builtin ("echo", "start"), which must not
+// be quoted, so it keeps the old conditional quoting. Arguments are always
+// quoted: an unquoted "a&calc&b.txt" would execute calc.
+QString quoteCommandForCommandLine(const QString& arg, bool inBatchFile)
 {
     QString value = arg;
     if (inBatchFile)
@@ -269,13 +286,16 @@ QString quoteForCommandLine(const QString& arg, bool inBatchFile)
     {
         return value;
     }
-    return QStringLiteral("\"%1\"").arg(value.replace(QStringLiteral("\""), QStringLiteral("\\\"")));
+    value.remove(u'\r');
+    value.remove(u'\n');
+    value.replace(QStringLiteral("\""), QStringLiteral("\"\""));
+    return QStringLiteral("\"%1\"").arg(value);
 }
 
 QString buildCommandLine(const QString& command, const QStringList& args, bool inBatchFile)
 {
     QStringList parts;
-    parts.append(quoteForCommandLine(command, inBatchFile));
+    parts.append(quoteCommandForCommandLine(command, inBatchFile));
     for (const QString& arg : args)
     {
         parts.append(quoteForCommandLine(arg, inBatchFile));
@@ -1658,7 +1678,7 @@ QString createBatchFile(const QList<ExpandedInvocation>& invocations, QString& e
             const QString quotedDirectory =
                 QStringLiteral("\"%1\"")
                     .arg(QString(invocation.workingDirectory).replace(QStringLiteral("%"), QStringLiteral("%%"))
-                             .replace(QStringLiteral("\""), QStringLiteral("\\\"")));
+                             .replace(QStringLiteral("\""), QStringLiteral("\"\"")));
             lines.append(QStringLiteral("@pushd %1 || exit /b 1").arg(quotedDirectory));
         }
         lines.append(QStringLiteral("call %1").arg(buildCommandLine(invocation.command, invocation.arguments, true)));

@@ -586,11 +586,17 @@ bool tryGetFileTimeTicks(IPortableDeviceValues* values, const PROPERTYKEY& key, 
             current.clear();
             return;
         }
-        if (current == QStringLiteral(".."))
+        // Win32 strips trailing dots/spaces, so ".. " would become "..".
+        QString comparable = current;
+        while (!comparable.isEmpty() && (comparable.endsWith(u'.') || comparable.endsWith(u' ')))
+        {
+            comparable.chop(1);
+        }
+        if (comparable == QStringLiteral(".."))
         {
             error = QStringLiteral("MTP path must not contain '..'");
         }
-        else if (current != QStringLiteral("."))
+        else if (comparable != QStringLiteral("."))
         {
             segments.append(current);
         }

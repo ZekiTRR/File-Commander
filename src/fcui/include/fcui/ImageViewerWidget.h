@@ -66,6 +66,11 @@ public:
     [[nodiscard]] QImage transformedImage() const;
     [[nodiscard]] bool isModified() const;
 
+    // Gates the R/H/V keyboard transforms (view-only hosts disable them;
+    // toolbar actions are gated by the owner separately).
+    void setTransformsEnabled(bool enabled) { m_transformsEnabled = enabled; }
+    [[nodiscard]] bool transformsEnabled() const { return m_transformsEnabled; }
+
     void resetTransform();
     void rotateClockwise();
     void rotateCounterClockwise();
@@ -122,6 +127,7 @@ private:
     quint64 m_generation = 0; // bumped on image/transform/frame change
     QString m_statusText;     // loading/error text when there is no image
 
+    bool m_transformsEnabled = true;
     ZoomMode m_zoomMode = ZoomMode::Fit;
     double m_customZoom = 1.0;
     int m_quarterTurns = 0; // clockwise quarter turns (preview transform)

@@ -11,7 +11,6 @@ class QColor;
 class QEvent;
 class QLayout;
 class QResizeEvent;
-class QSpacerItem;
 class QTabWidget;
 class QToolButton;
 
@@ -45,6 +44,9 @@ struct TabSessionState
     QString group;
     QString id;
     QString prefix;
+    // PanelWidget::ViewMode 0..10, or -1 when absent (legacy states):
+    // -1 must stay distinct from explicit Details (0).
+    int viewMode = -1;
     bool operator==(const TabSessionState&) const = default;
 };
 
@@ -172,6 +174,14 @@ public:
     // strip button starts below "+". Pass parent=nullptr to restore
     // the internal reserved column.
     void setNewTabButtonExternal(QWidget* parent, int rightColumnWidth, QLayout* stripLayout = nullptr);
+    // Deferred "+" repositioning (also driven by the tab bar's layout
+    // changes when tabs are added/removed/renamed).
+    void scheduleNewTabButtonPosition();
+    // Marks this pane active/inactive for tab painting: inactive-pane
+    // tabs are painted gray (TC), active-pane tabs keep the blue blend.
+    // Driven by MainWindow from focus changes, like PanelWidget's
+    // setPanelActive.
+    void setPaneActive(bool active);
 
     // Cross-panel tab dragging support.
     void adoptTab(const QString& path, int index);
@@ -223,13 +233,18 @@ private:
     void closeTabInternal(int index, bool recordClosed);
     void updateTabTitle(PanelWidget* panel);
     void positionNewTabButton();
-    void scheduleNewTabButtonPosition();
 
     void resizeEvent(QResizeEvent* event) override;
+    // TC tab colors derived from the current palette (recomputed on
+    // theme change): active tab lighter/less saturated than inactive.
+    void refreshTabStyle();
     bool event(QEvent* event) override;
 
     IconService* m_icons = nullptr;
     QTabWidget* m_tabs = nullptr;
+    bool m_paneActive = true;
+    bool m_paneActiveKnown = false;
+
     // Closed-tab undo stack (most recent last, capped in closeTabInternal),
     // as full snapshots so reopenClosedTab() restores the decoration too.
     QList<TabSessionState> m_closedTabs;
@@ -239,7 +254,6 @@ private:
     bool m_newTabButtonExternal = false;
     int m_newTabButtonColumnWidth = 0; // external "+" column width (0 = flush right)
     QLayout* m_externalStripLayout = nullptr; // strip layout under the external column (borrowed)
-    QSpacerItem* m_newTabSpacer = nullptr; // internal reserved column item (layout-owned)
 };
 
 } // namespace fc

@@ -91,7 +91,7 @@ public:
     // returns false (early stop is not an error). chunkSize == 0 is
     // treated as 64 KiB. The default implementation is built on
     // readRange(), so provider overrides are picked up automatically.
-    [[nodiscard]] std::expected<void, QString> forEachChunk(
+    [[nodiscard]] virtual std::expected<void, QString> forEachChunk(
         const QString& path, std::uint64_t offset, std::uint64_t chunkSize,
         const std::function<bool(const QByteArray&)>& sink);
     [[nodiscard]] virtual std::expected<void, QString> writeFile(const QString& path, const QByteArray& data) = 0;
@@ -118,6 +118,11 @@ protected:
 [[nodiscard]] std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
     const QString& vfsPath,
     const std::function<std::optional<VfsCredentials>(const QString& authority)>& credentialsProvider);
+
+// Wraps `inner` so every public operation is serialized by an internal mutex.
+// openVfsProvider() already returns a serialized provider; the factory is
+// exposed for tests and for providers created outside it.
+[[nodiscard]] std::unique_ptr<VfsProvider> makeSerializedVfsProvider(std::unique_ptr<VfsProvider> inner);
 
 // In-memory (per-process) credential cache: consulted by openVfsProvider
 // between the persistent store and the interactive callback, so a login the

@@ -85,6 +85,9 @@ public:
     [[nodiscard]] DirectorySnapshotPtr snapshot() const noexcept;
     void setDirectory(const QString& directory);
     [[nodiscard]] QString directory() const;
+    // Display row for an absolute path, or -1. O(1): the model maintains a
+    // path -> row index for async service results and selection restore.
+    [[nodiscard]] int rowForPath(const QString& path) const;
     void setDirectorySizeService(class DirectorySizeService* service);
     // True when the directory size service reported sizeUnavailable() for
     // path (traversal limit hit, nothing cached): the Size cell shows a
@@ -125,6 +128,16 @@ public:
     // below the cut-to-clipboard gray, above the file color rules and
     // tags (see data() ForegroundRole precedence).
     void setHighlightNewItems(bool enabled, int maxAgeHours);
+    // Paths that appeared in this session (created/copied into a watched
+    // folder): painted red like creation-age items, ALWAYS (independent
+    // of setHighlightNewItems), and a folder row is red too when any
+    // appeared (or creation-age-new) path lives under it. Normalized
+    // internally to cleaned lowercased absolute paths.
+    void setAppearedPaths(const QSet<QString>& paths);
+    // Exact byte counts in the Size column ("3072 B") instead of the
+    // lossy human format ("3.0 KB"); folders use it too (behavior/exactFileSizes).
+    void setExactFileSizes(bool exact);
+    [[nodiscard]] bool exactFileSizes() const { return m_exactFileSizes; }
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
     void setShowHidden(bool show);
@@ -157,7 +170,6 @@ private:
     // Called by buildDisplayRows() (snapshot/filter/sort changes) and by
     // setDirectory(), so async-result lookups never use a stale index.
     void rebuildRowIndex();
-    [[nodiscard]] int rowForPath(const QString& path) const;
     void scheduleChangeFlush();
     void flushPendingChanges();
     [[nodiscard]] QString groupTitleFor(std::uint32_t entryIndex) const;
@@ -205,6 +217,9 @@ private:
     };
     QList<CompiledColorRule> m_compiledColorRules;
     bool m_highlightNewItems = false;
+    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
+    [[nodiscard]] bool hasNewDescendant(const QString& dirPathLower) const;
+    bool m_exactFileSizes = false;
     std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
     bool m_showUpEntry = false;
 };

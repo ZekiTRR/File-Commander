@@ -68,6 +68,13 @@ void MultiRenameEngineTest::dcRanges()
     preset.nameMask = QStringLiteral("[N-100,2]");
     QCOMPARE(compute(makeItem(QStringLiteral("abcdef.txt")), preset), QStringLiteral(".txt"));
 
+    // TC hyphen ranges: [N2-5] bcde, [N2-] bcdef, [N-3-] def (3rd-last..
+    // end), [N2--2] bcde (2nd..2nd-last), [N-5-] bcdef (5th-last..end).
+    preset.nameMask = QStringLiteral("[N2-5]_[N2-]_[N-3-]_[N2--2]_[N-5-]");
+    preset.extMask = QStringLiteral("[E1-2]");
+    QCOMPARE(compute(makeItem(QStringLiteral("abcdef.txt")), preset),
+             QStringLiteral("bcde_bcdef_def_bcde_bcdef.tx"));
+
     // [A] is the full path with bad characters replaced by '.' (DC default).
     preset.nameMask = QStringLiteral("[A]");
     preset.extMask.clear();

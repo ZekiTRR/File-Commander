@@ -30,6 +30,13 @@ public:
     Operation* enqueue(OperationRequest request);
     [[nodiscard]] const QList<Operation*>& operations() const noexcept;
 
+    // Registers an already-finished operation carrying an undo journal
+    // collected outside the queue (e.g. the UI's direct archive extraction).
+    // It never runs and is immediately Succeeded, so lastUndoable()/Ctrl+Z
+    // can consume it; it is pruned like any other finished operation.
+    Operation* adoptUndoRecord(OperationRequest request, const QStringList& createdTargets,
+                               const QStringList& createdDirectories, const QList<UndoBackupRecord>& backups);
+
     // Most recent finished operation whose undo journal is not empty.
     [[nodiscard]] Operation* lastUndoable() const;
 
@@ -99,9 +106,10 @@ private:
     std::atomic<qint64> m_nextSequence{1};
     mutable std::mutex m_snapshotMutex;
     mutable std::atomic<bool> m_savingSnapshot{false};
-    // Last throttled snapshot save triggered by a completed tree element
-    // (epoch ms); see the elementCompleted connection in enqueueInternal.
-    mutable std::atomic<qint64> m_lastElementSnapshotMs{0};
+    // Set while restoreQueueSnapshot() is replaying entries: enqueueInternal
+    // must not rewrite the snapshot after every restored operation (that is
+    // quadratic and a crash would keep only the entries restored so far).
+    bool m_suppressSnapshotSaves = false;
     mutable std::mutex m_overrideMutex;
     QString m_snapshotPathOverride;
     bool m_snapshotPathOverrideSet = false;
