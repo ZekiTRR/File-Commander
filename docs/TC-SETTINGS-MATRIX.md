@@ -41,7 +41,6 @@ Legend:
 | Configuration | ShowCentury | `panels/showCentury` |
 | Configuration | SpaceMovesDown | `panels/spaceMovesDown` |
 | Configuration | Viewer | `preview/command` |
-| Layout | DriveBar1 | `toolbars/driveBar` |
 | Layout | KeyButtons | `toolbars/fKeyBar` |
 | Lister | CenterBitmap | `viewer/centerImage` |
 | Lister | ShrinkBitmap | `viewer/shrinkToFit` |
@@ -69,8 +68,10 @@ Legend:
 - `[AllResolutions] FontName/FontSize` is TC's fallback panel font for displays
   without a resolution-specific section; those sections are skipped, so the
   fallback is the only stable font source. Sizes are clamped to FC's 6..24 pt range.
-- `[Layout] CmdLine`, `KeyButtons`, `DriveBar1`, `StatusBar` and `TabHeader` map
-  directly to the command line, F-key bar, drive bar, status bar and tab header toggles.
+- `[Layout] CmdLine`, `KeyButtons`, `StatusBar` and `TabHeader` map
+  directly to the command line, F-key bar, status bar and tab header toggles.
+  `DriveBar1` is no longer imported: the drive bar is a toolbar definition now,
+  edited in the toolbar dialogs.
 - `UseTrash`, `SpaceMovesDown`, `DirBrackets`, `ShowCentury` and `HistoryLen` map to
   `operations/useRecycleBin`, `panels/spaceMovesDown`, `panels/dirBrackets`,
   `panels/showCentury` and `panels/historyLen` (clamped to FC's 5..500 range).
@@ -1231,7 +1232,7 @@ Legend:
 | CurDir | NEW-SETTING | layout/currentDirectoryField |
 | DarkListBorders | NEW-SETTING | appearance/darkListBorders |
 | DirectoryTabs | NEW-SETTING | tabs/directoryTabs |
-| DriveBar1 | MAPPED | toolbars/driveBar |
+| DriveBar1 | SKIPPED | already covered by a different FC mechanism: drive bar is a toolbar definition now (edited in the toolbar dialogs) |
 | DriveBar2 | NEW-SETTING | toolbars/secondDriveBar |
 | DriveBarFlat | NEW-SETTING | toolbars/driveBarFlat |
 | DriveCombo | NEW-SETTING | toolbars/driveCombo |
@@ -2267,12 +2268,12 @@ Legend:
 
 | Category | Keys |
 | --- | --- |
-| MAPPED | 25 |
+| MAPPED | 24 |
 | IMPLEMENTED | 6 |
 | SKIPPED - TC internal | 803 |
 | SKIPPED - history/session data | 493 |
 | SKIPPED - TC plugin | 182 |
-| SKIPPED - already covered by a different FC mechanism | 92 |
+| SKIPPED - already covered by a different FC mechanism | 93 |
 | SKIPPED - path into TC install | 20 |
 | SKIPPED - obsolete | 15 |
 | SKIPPED - needs unsupported subsystem | 5 |

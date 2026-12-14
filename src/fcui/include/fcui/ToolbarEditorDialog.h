@@ -53,6 +53,7 @@ signals:
 private:
     void buildUi();
     [[nodiscard]] int currentToolbarIndex() const;
+    [[nodiscard]] bool currentToolbarIsDynamic() const;
     void commitSettings();
     void loadSettingsForCurrent();
     void refreshToolbarList();
@@ -105,6 +106,7 @@ private:
     QPushButton* m_duplicateButtonButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_moveUpButton = nullptr;            // NOLINT: Qt-parented widget
     QPushButton* m_moveDownButton = nullptr;          // NOLINT: Qt-parented widget
+    QPushButton* m_searchReplaceButton = nullptr;     // NOLINT: Qt-parented widget
 };
 
 }  // namespace fc

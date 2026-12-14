@@ -265,11 +265,11 @@ private:
     QPushButton* m_moveSettingsDownButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_pickSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_clearSettingsIconButton = nullptr; // NOLINT: Qt-parented widget
+    QPushButton* m_searchReplaceButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_applyIconPackButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_clearToolbarIconsButton = nullptr; // NOLINT: Qt-parented widget
     QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
-    QComboBox* m_driveBarCombo = nullptr;           // NOLINT: Qt-parented widget
-    QComboBox* m_driveBarIconSizeCombo = nullptr;   // NOLINT: Qt-parented widget
-    QComboBox* m_driveBarTextModeCombo = nullptr;   // NOLINT: Qt-parented widget
     QComboBox* m_hotPathsBarCombo = nullptr;        // NOLINT: Qt-parented widget
     QCheckBox* m_fKeyBarCheck = nullptr;            // NOLINT: Qt-parented widget
 

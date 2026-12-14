@@ -76,7 +76,6 @@ void TcSettingsImportTest::mapsCoreSettings()
                                                          "[Layout]\n"
                                                          "CmdLine=0\n"
                                                          "KeyButtons=1\n"
-                                                         "DriveBar1=1\n"
                                                          "[Confirmation]\n"
                                                          "OverwriteFiles=0\n"
                                                          "[AllResolutions]\n"
@@ -86,7 +85,7 @@ void TcSettingsImportTest::mapsCoreSettings()
 
     const fc::TcImportScanResult result = fc::TcSettingsImport::scan(ini);
     QVERIFY2(result.warnings.isEmpty(), qPrintable(result.warnings.join(QStringLiteral(" | "))));
-    QCOMPARE(result.changes.size(), 14);
+    QCOMPARE(result.changes.size(), 13);
 
     const fc::TcSettingChange* orientation = findChange(result.changes, QStringLiteral("layout/orientation"));
     QVERIFY(orientation != nullptr);
@@ -117,10 +116,6 @@ void TcSettingsImportTest::mapsCoreSettings()
     const fc::TcSettingChange* fKeyBar = findChange(result.changes, QStringLiteral("toolbars/fKeyBar"));
     QVERIFY(fKeyBar != nullptr);
     QCOMPARE(fKeyBar->newValue.toBool(), true);
-
-    const fc::TcSettingChange* driveBar = findChange(result.changes, QStringLiteral("toolbars/driveBar"));
-    QVERIFY(driveBar != nullptr);
-    QCOMPARE(driveBar->newValue.toString(), QStringLiteral("top"));
 
     const fc::TcSettingChange* policy = findChange(result.changes, QStringLiteral("operations/defaultConflictPolicy"));
     QVERIFY(policy != nullptr);

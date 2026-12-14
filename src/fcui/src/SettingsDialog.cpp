@@ -50,7 +50,6 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
-#include <QStyle>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -850,6 +849,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_toolbarVisibleCheck = new QCheckBox(tr("Visible"), this);
 
     auto* addToolbarButton = new QPushButton(tr("Add Toolbar"), this);
+    auto* addDriveBarButton = new QPushButton(tr("Add Drive Bar"), this);
     m_deleteToolbarButton = new QPushButton(tr("Delete Toolbar"), this);
     m_renameToolbarButton = new QPushButton(tr("Rename..."), this);
     m_duplicateToolbarButton = new QPushButton(tr("Duplicate"), this);
@@ -857,6 +857,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     toolbarLeftLayout->addWidget(new QLabel(tr("Toolbars:"), this));
     toolbarLeftLayout->addWidget(m_settingsToolbarList, 1);
     toolbarLeftLayout->addWidget(addToolbarButton);
+    toolbarLeftLayout->addWidget(addDriveBarButton);
     toolbarLeftLayout->addWidget(m_deleteToolbarButton);
     toolbarLeftLayout->addWidget(m_renameToolbarButton);
     toolbarLeftLayout->addWidget(m_duplicateToolbarButton);
@@ -917,11 +918,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* settingsButtonRow3 = new QHBoxLayout();
     settingsButtonRow3->addWidget(m_moveSettingsUpButton);
     settingsButtonRow3->addWidget(m_moveSettingsDownButton);
-    auto* searchReplaceSettingsButton = new QPushButton(tr("Search & Replace..."), this);
-    settingsButtonRow3->addWidget(searchReplaceSettingsButton);
-    connect(searchReplaceSettingsButton, &QPushButton::clicked, this, [this] {
+    m_searchReplaceButton = new QPushButton(tr("Search & Replace..."), this);
+    settingsButtonRow3->addWidget(m_searchReplaceButton);
+    connect(m_searchReplaceButton, &QPushButton::clicked, this, [this] {
         const int index = m_currentSettingsToolbar;
-        if (index < 0 || index >= m_toolbars.size())
+        if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
         {
             return;
         }
@@ -946,14 +947,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_iconPackEdit->setPlaceholderText(tr("Icon pack file (.icl/.dll/.exe/.ico) or a single image"));
     auto* browsePackButton = new QPushButton(tr("Browse..."), this);
     m_iconPackCountLabel = new QLabel(this);
-    auto* applyPackButton = new QPushButton(tr("Apply Pack to Toolbar"), this);
-    auto* clearPackButton = new QPushButton(tr("Clear Custom Icons in Toolbar"), this);
+    m_applyIconPackButton = new QPushButton(tr("Apply Pack to Toolbar"), this);
+    m_clearToolbarIconsButton = new QPushButton(tr("Clear Custom Icons in Toolbar"), this);
     auto* packRow = new QHBoxLayout();
     packRow->addWidget(m_iconPackEdit, 1);
     packRow->addWidget(browsePackButton);
     auto* packButtonsRow = new QHBoxLayout();
-    packButtonsRow->addWidget(applyPackButton);
-    packButtonsRow->addWidget(clearPackButton);
+    packButtonsRow->addWidget(m_applyIconPackButton);
+    packButtonsRow->addWidget(m_clearToolbarIconsButton);
     packButtonsRow->addWidget(m_iconPackCountLabel, 1);
     auto* packBox = new QGroupBox(tr("Icon Pack"), this);
     auto* packLayout = new QVBoxLayout(packBox);
@@ -1001,33 +1002,6 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     tcBarButtonsRow->addWidget(resetToolbarsButton);
     tcBarButtonsRow->addStretch(1);
     toolbarsLayout->addLayout(tcBarButtonsRow);
-    // The drive bar is a separate, dynamically built bar (one button per
-    // mounted drive) rather than an entry of the editable toolbar list, so
-    // it gets its own explicit controls here.
-    m_driveBarCombo = new QComboBox(this);
-    m_driveBarCombo->addItem(tr("Off"), QStringLiteral("off"));
-    m_driveBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
-    m_driveBarCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
-    m_driveBarIconSizeCombo = new QComboBox(this);
-    m_driveBarIconSizeCombo->addItem(tr("Auto"), 0);
-    for (const int size : {16, 20, 24, 28, 32, 40, 48})
-    {
-        m_driveBarIconSizeCombo->addItem(QString::number(size), size);
-    }
-    m_driveBarTextModeCombo = new QComboBox(this);
-    m_driveBarTextModeCombo->addItem(tr("Icon only"), 0);
-    m_driveBarTextModeCombo->addItem(tr("Beside icon"), 1);
-    m_driveBarTextModeCombo->addItem(tr("Under icon"), 2);
-    auto* driveBarBox = new QGroupBox(tr("Drive bar"), this);
-    auto* driveBarForm = new QFormLayout(driveBarBox);
-    driveBarForm->addRow(tr("Position:"), m_driveBarCombo);
-    driveBarForm->addRow(tr("Icon size:"), m_driveBarIconSizeCombo);
-    driveBarForm->addRow(tr("Text:"), m_driveBarTextModeCombo);
-    auto* driveBarHint =
-        new QLabel(tr("The drive bar lists the mounted disks; it is separate from the toolbars above."), this);
-    driveBarHint->setWordWrap(true);
-    driveBarForm->addRow(driveBarHint);
-    toolbarsLayout->addWidget(driveBarBox);
     m_hotPathsBarCombo = new QComboBox(this);
     m_hotPathsBarCombo->addItem(tr("Off"), QStringLiteral("off"));
     m_hotPathsBarCombo->addItem(tr("Top (below toolbars)"), QStringLiteral("top"));
@@ -1199,6 +1173,28 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         m_currentSettingsToolbar = m_toolbars.size() - 1;
         refreshSettingsToolbarList();
     });
+    connect(addDriveBarButton, &QPushButton::clicked, this, [this] {
+        for (const ToolbarDef& existing : m_toolbars)
+        {
+            if (existing.dynamicDrives)
+            {
+                QMessageBox::information(this, tr("Add Drive Bar"),
+                                         tr("A drive bar already exists in the toolbar list."));
+                return;
+            }
+        }
+        commitToolbarSettings();
+        ToolbarDef driveBar;
+        driveBar.name = uniqueSettingsToolbarName(tr("Drives"));
+        driveBar.dynamicDrives = true;
+        driveBar.position = QStringLiteral("top");
+        driveBar.textMode = 1;
+        driveBar.breakBefore = true;
+        driveBar.visible = true;
+        m_toolbars.append(driveBar);
+        m_currentSettingsToolbar = m_toolbars.size() - 1;
+        refreshSettingsToolbarList();
+    });
     connect(m_deleteToolbarButton, &QPushButton::clicked, this, [this] {
         const int index = m_currentSettingsToolbar;
         if (index < 0 || index >= m_toolbars.size())
@@ -1244,6 +1240,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         const int index = m_currentSettingsToolbar;
         if (index < 0 || index >= m_toolbars.size())
         {
+            return;
+        }
+        if (m_toolbars.at(index).dynamicDrives)
+        {
+            // A second drive generator would duplicate every drive button.
             return;
         }
         commitToolbarSettings();
@@ -1306,8 +1307,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_moveSettingsDownButton, &QPushButton::clicked, this, [this] { moveSelectedSettingsButton(1); });
     connect(m_pickSettingsIconButton, &QPushButton::clicked, this, &SettingsDialog::pickIconForSelectedSettingsButton);
     connect(m_clearSettingsIconButton, &QPushButton::clicked, this, &SettingsDialog::clearIconForSelectedSettingsButton);
-    connect(applyPackButton, &QPushButton::clicked, this, &SettingsDialog::applyIconPackToSelectedToolbar);
-    connect(clearPackButton, &QPushButton::clicked, this, &SettingsDialog::clearIconsInSelectedToolbar);
+    connect(m_applyIconPackButton, &QPushButton::clicked, this, &SettingsDialog::applyIconPackToSelectedToolbar);
+    connect(m_clearToolbarIconsButton, &QPushButton::clicked, this, &SettingsDialog::clearIconsInSelectedToolbar);
 
     connect(browsePackButton, &QPushButton::clicked, this, [this] {
         QString startDir = QFileInfo(m_iconPackEdit->text()).absolutePath();
@@ -1560,9 +1561,6 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_toolbarPositionCombo->setAccessibleName(tr("Toolbar position"));
     m_iconPackEdit->setAccessibleName(tr("Icon pack file"));
     m_actionIconList->setAccessibleName(tr("Action icons"));
-    m_driveBarCombo->setAccessibleName(tr("Drive bar position"));
-    m_driveBarIconSizeCombo->setAccessibleName(tr("Drive bar icon size"));
-    m_driveBarTextModeCombo->setAccessibleName(tr("Drive bar text mode"));
     m_hotPathsBarCombo->setAccessibleName(tr("Hot paths bar"));
     m_contextMenuList->setAccessibleName(tr("Custom context menu items"));
     m_contextMenuPositionCombo->setAccessibleName(tr("Insert custom items at"));
@@ -2031,9 +2029,6 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_resumeCopiesCheck, QStringLiteral("operations/resumeCopies"));
     connectCheck(m_copyAclCheck, QStringLiteral("operations/copyAcl"));
     connectCheck(m_useRecycleBinCheck, QStringLiteral("operations/useRecycleBin"));
-    connectCombo(m_driveBarCombo, QStringLiteral("toolbars/driveBar"));
-    connectCombo(m_driveBarIconSizeCombo, QStringLiteral("toolbars/driveBarIconSize"));
-    connectCombo(m_driveBarTextModeCombo, QStringLiteral("toolbars/driveBarTextMode"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
     for (const ShortcutRow& row : m_shortcutRows)
@@ -2440,8 +2435,6 @@ void SettingsDialog::load()
         QStringLiteral("operations/verifyAfterCopy"), QStringLiteral("operations/speedLimitBytesPerSecond"),
         QStringLiteral("operations/resumeCopies"), QStringLiteral("operations/copyAcl"),
         QStringLiteral("operations/useRecycleBin"),
-        QStringLiteral("toolbars/driveBar"), QStringLiteral("toolbars/driveBarIconSize"),
-        QStringLiteral("toolbars/driveBarTextMode"),
         QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("toolbars/fKeyBar"),
         QStringLiteral("toolbar/iconPackPath"), QStringLiteral("actions/iconOverridesV1"),
         QStringLiteral("contextMenu/customItemsV1"), QStringLiteral("contextMenu/customPosition"),
@@ -2570,12 +2563,6 @@ void SettingsDialog::load()
     m_viewerCenterCheck->setChecked(settings.value(QStringLiteral("viewer/centerImage"), true).toBool());
     m_viewerMarginSpin->setValue(
         std::clamp(settings.value(QStringLiteral("viewer/marginsPx"), 0).toInt(), 0, 200));
-    setComboBoxData(m_driveBarCombo,
-                    settings.value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString());
-    setComboBoxData(m_driveBarIconSizeCombo,
-                    settings.value(QStringLiteral("toolbars/driveBarIconSize"), 0).toInt());
-    setComboBoxData(m_driveBarTextModeCombo,
-                    settings.value(QStringLiteral("toolbars/driveBarTextMode"), 1).toInt());
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
     m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
@@ -3036,11 +3023,7 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     m_loadingSettingsToolbar = true;
     const int index = m_currentSettingsToolbar;
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
-    // The Drive bar entry (row m_toolbars.size()) has no toolbar
-    // definition of its own: the toolbar controls are disabled and its
-    // settings are edited in the Drive bar group further down the page,
-    // which is always enabled.
-    const bool isDriveBar = index >= 0 && index == m_toolbars.size();
+    const bool dynamicDrives = hasToolbar && m_toolbars.at(index).dynamicDrives;
     m_toolbarPositionCombo->setEnabled(hasToolbar);
     m_toolbarIconSizeCombo->setEnabled(hasToolbar);
     m_toolbarButtonSizeCombo->setEnabled(hasToolbar);
@@ -3053,7 +3036,8 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     m_toolbarFloatableCheck->setEnabled(hasToolbar);
     m_deleteToolbarButton->setEnabled(hasToolbar);
     m_renameToolbarButton->setEnabled(hasToolbar);
-    m_duplicateToolbarButton->setEnabled(hasToolbar);
+    // A duplicate of the drive bar would be a second drive generator.
+    m_duplicateToolbarButton->setEnabled(hasToolbar && !dynamicDrives);
     if (hasToolbar)
     {
         const ToolbarDef& def = m_toolbars.at(index);
@@ -3070,18 +3054,6 @@ void SettingsDialog::loadToolbarSettingsForCurrent()
     }
     m_loadingSettingsToolbar = false;
     refreshSettingsButtonList();
-    if (isDriveBar && m_settingsToolbarList->hasFocus())
-    {
-        // The Drive bar controls live further down the scrollable page:
-        // bring them into view when the entry is picked in the list.
-        if (auto* scroll = m_pagesStack != nullptr
-                ? qobject_cast<QScrollArea*>(m_pagesStack->currentWidget())
-                : nullptr)
-        {
-            scroll->ensureWidgetVisible(m_driveBarCombo, 0, 20);
-        }
-        m_driveBarCombo->setFocus();
-    }
 }
 
 void SettingsDialog::refreshSettingsToolbarList()
@@ -3092,26 +3064,7 @@ void SettingsDialog::refreshSettingsToolbarList()
     {
         m_settingsToolbarList->addItem(def.name.isEmpty() ? tr("(unnamed)") : def.name);
     }
-    // The drive bar is not part of toolbars.xml (it is built from the
-    // mounted drives at run time), but it is listed here as one extra
-    // entry so its settings are reachable from the same list. Its row is
-    // always m_toolbars.size().
-    auto* driveItem = new QListWidgetItem(style()->standardIcon(QStyle::SP_DriveHDIcon),
-                                         tr("Drive bar (disks)"), m_settingsToolbarList);
-    driveItem->setToolTip(tr("Separate dynamic bar, configured below"));
-    int row = m_currentSettingsToolbar;
-    if (row == m_toolbars.size())
-    {
-        // Drive bar entry selected: keep it (it is the last row).
-    }
-    else if (!m_toolbars.isEmpty())
-    {
-        row = qBound(0, row, m_toolbars.size() - 1);
-    }
-    else
-    {
-        row = -1;
-    }
+    const int row = m_toolbars.isEmpty() ? -1 : qBound(0, m_currentSettingsToolbar, m_toolbars.size() - 1);
     m_settingsToolbarList->setCurrentRow(row);
     m_currentSettingsToolbar = row;
     m_loadingSettingsToolbar = false;
@@ -3123,7 +3076,10 @@ void SettingsDialog::refreshSettingsButtonList()
     m_settingsButtonList->clear();
     const int index = m_currentSettingsToolbar;
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
-    if (hasToolbar)
+    const bool dynamicDrives = hasToolbar && m_toolbars.at(index).dynamicDrives;
+    // The drive bar generates its buttons from the mounted drives: there
+    // is nothing to edit here, only the toolbar-level settings apply.
+    if (hasToolbar && !dynamicDrives)
     {
         const QList<ToolbarButtonDef>& buttons = m_toolbars.at(index).buttons;
         for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex)
@@ -3148,19 +3104,25 @@ void SettingsDialog::refreshSettingsButtonList()
         }
     }
     emitToolbarsPreview();
-    m_addActionButton->setEnabled(hasToolbar);
-    m_addProgramButton->setEnabled(hasToolbar);
-    m_addScriptButton->setEnabled(hasToolbar);
-    m_addSeparatorButton->setEnabled(hasToolbar);
-    m_addSubmenuButton->setEnabled(hasToolbar);
+    const bool canEditButtons = hasToolbar && !dynamicDrives;
+    m_addActionButton->setEnabled(canEditButtons);
+    m_addProgramButton->setEnabled(canEditButtons);
+    m_addScriptButton->setEnabled(canEditButtons);
+    m_addSeparatorButton->setEnabled(canEditButtons);
+    m_addSubmenuButton->setEnabled(canEditButtons);
+    m_searchReplaceButton->setEnabled(canEditButtons);
+    m_applyIconPackButton->setEnabled(canEditButtons);
+    m_clearToolbarIconsButton->setEnabled(canEditButtons);
     updateSettingsButtonActions();
 }
 
 void SettingsDialog::updateSettingsButtonActions()
 {
     const int index = m_currentSettingsToolbar;
+    const bool hasToolbar = index >= 0 && index < m_toolbars.size();
+    const bool dynamicDrives = hasToolbar && m_toolbars.at(index).dynamicDrives;
     const int row = m_settingsButtonList->currentRow();
-    const int count = (index >= 0 && index < m_toolbars.size()) ? m_toolbars.at(index).buttons.size() : 0;
+    const int count = (hasToolbar && !dynamicDrives) ? m_toolbars.at(index).buttons.size() : 0;
     const bool hasSelection = row >= 0 && row < count;
     const bool canEditIcon =
         hasSelection && m_toolbars.at(index).buttons.at(row).type != ToolbarButtonType::Separator;
@@ -3201,7 +3163,7 @@ QString SettingsDialog::uniqueSettingsToolbarName(const QString& wanted) const
 void SettingsDialog::insertSettingsButton(const ToolbarButtonDef& def)
 {
     const int index = m_currentSettingsToolbar;
-    if (index < 0 || index >= m_toolbars.size())
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
         return;
     }
@@ -3415,7 +3377,7 @@ void SettingsDialog::applyIconPackToSelectedToolbar()
         return;
     }
     const int index = m_currentSettingsToolbar;
-    if (index < 0 || index >= m_toolbars.size())
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
         return;
     }
@@ -3444,7 +3406,7 @@ void SettingsDialog::applyIconPackToSelectedToolbar()
 void SettingsDialog::clearIconsInSelectedToolbar()
 {
     const int index = m_currentSettingsToolbar;
-    if (index < 0 || index >= m_toolbars.size())
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
         return;
     }
@@ -3516,9 +3478,6 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("view/highlightNewMaxAgeHours"), m_highlightNewMaxAgeSpin->value());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
-    settings.setValue(QStringLiteral("toolbars/driveBar"), m_driveBarCombo->currentData().toString());
-    settings.setValue(QStringLiteral("toolbars/driveBarIconSize"), m_driveBarIconSizeCombo->currentData().toInt());
-    settings.setValue(QStringLiteral("toolbars/driveBarTextMode"), m_driveBarTextModeCombo->currentData().toInt());
     settings.setValue(QStringLiteral("toolbars/hotPathsBar"), m_hotPathsBarCombo->currentData().toString());
     settings.setValue(QStringLiteral("toolbars/fKeyBar"), m_fKeyBarCheck->isChecked());
     saveContextMenuCustomItems(m_contextMenuItems);

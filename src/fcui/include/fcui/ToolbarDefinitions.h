@@ -50,6 +50,9 @@ struct ToolbarDef
     bool reportErrors = false;  // Report launch/command failures to the user
     bool movable = false;       // Allow dragging the bar to another position
     bool floatable = false;     // Allow detaching the bar as a floating palette
+    // Buttons are generated from the mounted drives when the bar is built;
+    // def.buttons is not edited for this bar.
+    bool dynamicDrives = false;
     QList<ToolbarButtonDef> buttons;
 };
 
@@ -60,7 +63,8 @@ struct ToolbarDef
 //   <toolbars version="2">
 //     <toolbar name="Main Toolbar" position="top" iconSize="0" buttonSize="0"
 //              textMode="0" visible="true" breakBefore="false" flat="false"
-//              reportErrors="false" movable="false" floatable="false">
+//              reportErrors="false" movable="false" floatable="false"
+//              dynamicDrives="false">
 //       <button type="action" id="copy" label=".." icon=".." tooltip=".."/>
 //       <button type="program" command=".." label=".." icon=".." tooltip="..">
 //         <args><arg>..</arg></args>
@@ -73,6 +77,8 @@ struct ToolbarDef
 //   </toolbars>
 // Multiple toolbars on one edge stack as separate rows when breakBefore
 // is set (new bars created in the editors default to breakBefore).
+// A toolbar with dynamicDrives="true" shows one button per mounted drive
+// instead of its stored <button> children.
 class ToolbarDefinitions final
 {
 public:

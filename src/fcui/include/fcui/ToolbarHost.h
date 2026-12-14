@@ -133,15 +133,15 @@ private:
     [[nodiscard]] QMenu* makeSubmenu(const ToolbarButtonDef& def, QObject* parent);
     void applyMiddleThickness();
     void populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDef>& buttons, bool reportErrors = false);
+    // Fills a dynamic-drives toolbar with one button per mounted drive
+    // (navigation + drag&drop). Buttons are rebuilt from the live volume
+    // list on every rebuild; the def stores no buttons for such bars.
+    void populateDriveButtons(QToolBar* toolbar);
     void populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& buttons);
     void showBarButtonMenu(QToolBar* toolbar, const QPoint& position);
     bool persistAndRebuild();
     bool eventFilter(QObject* watched, QEvent* event) override;
-    // Generated bars from settings. Drive bar keys: toolbars/driveBar
-    // ("off"/"top"/"bottom"), toolbars/driveBarIconSize (0 = auto,
-    // otherwise clamped to 16..64) and toolbars/driveBarTextMode
-    // (0 icon only, 1 text beside icon, 2 text under icon).
-    void addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
+    // Generated bars from settings.
     void addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
     void addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
 

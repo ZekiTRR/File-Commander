@@ -195,18 +195,9 @@ ConversionResult convertPanelOrientation(const QString& rawValue, const QString&
                                                         : QStringLiteral("Horizontal (side by side)")));
 }
 
-// TC DriveBar1/DriveBar2 are independent toggles for the two panels; FC has
-// one drive bar with an "off"/"top" placement.
-ConversionResult convertDriveBar(const QString& rawValue, const QString&)
-{
-    const std::optional<int> shown = parseInteger(rawValue);
-    if (!shown.has_value() || (*shown != 0 && *shown != 1)) {
-        return failure(QStringLiteral("Unsupported DriveBar value '%1'.").arg(rawValue));
-    }
-    const QString placement = *shown == 1 ? QStringLiteral("top") : QStringLiteral("off");
-    return success(QVariant(placement),
-                   QStringLiteral("TC DriveBar1 %1 -> toolbars/driveBar '%2'").arg(*shown).arg(placement));
-}
+// TC DriveBar1/DriveBar2 are independent toggles for the two panels; FC's
+// drive bar is a regular toolbar definition now (edited in the toolbar
+// dialogs), so these keys are not imported.
 
 ConversionResult convertFontFamily(const QString& rawValue, const QString&)
 {
@@ -349,7 +340,6 @@ const TcKeyMapping kMappings[] = {
     // Layout toggles with a direct FC counterpart.
     {"Layout", "CmdLine", "behavior/showCommandLine", convertFlag},
     {"Layout", "KeyButtons", "toolbars/fKeyBar", convertFlag},
-    {"Layout", "DriveBar1", "toolbars/driveBar", convertDriveBar},
     // TC's overwrite confirmation maps to FC's conflict policy.
     {"Confirmation", "OverwriteFiles", "operations/defaultConflictPolicy", convertOverwritePolicy},
     // UseTrash: 1 = delete to the Recycle Bin (FC default), 0 = permanent.

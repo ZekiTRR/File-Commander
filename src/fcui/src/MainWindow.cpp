@@ -6367,6 +6367,91 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
     return it != standardIcons.constEnd() ? style()->standardIcon(it.value()) : QIcon{};
 }
 
+namespace {
+
+// Legacy generated drive bar: it used to be drawn from these settings keys
+// instead of a ToolbarDef. Fold them into toolbars.xml once and drop the
+// keys, so deleting the def later cannot be undone by stale settings.
+QList<ToolbarDef> migrateLegacyDriveBar(const QList<ToolbarDef>& defs)
+{
+    Settings& settings = Settings::instance();
+    const QString positionKey = QStringLiteral("toolbars/driveBar");
+    const QString iconSizeKey = QStringLiteral("toolbars/driveBarIconSize");
+    const QString textModeKey = QStringLiteral("toolbars/driveBarTextMode");
+    const QStringList toolbarKeys = settings.keys(QStringLiteral("toolbars"));
+    if (!toolbarKeys.contains(QStringLiteral("driveBar"))
+        && !toolbarKeys.contains(QStringLiteral("driveBarIconSize"))
+        && !toolbarKeys.contains(QStringLiteral("driveBarTextMode")))
+    {
+        return defs;
+    }
+
+    QList<ToolbarDef> result = defs;
+    const bool hasDynamicDrives = std::any_of(result.cbegin(), result.cend(), [](const ToolbarDef& def) {
+        return def.dynamicDrives;
+    });
+    bool changed = false;
+    if (!hasDynamicDrives)
+    {
+        ToolbarDef drives;
+        drives.name = QStringLiteral("Drives");
+        const auto nameTaken = [&result](const QString& candidate) {
+            return std::any_of(result.cbegin(), result.cend(), [&candidate](const ToolbarDef& def) {
+                return def.name.compare(candidate, Qt::CaseInsensitive) == 0;
+            });
+        };
+        int suffix = 2;
+        while (nameTaken(drives.name))
+        {
+            drives.name = QStringLiteral("Drives (%1)").arg(suffix++);
+        }
+        drives.dynamicDrives = true;
+        const QString legacyPosition = settings.value(positionKey).toString();
+        drives.position = legacyPosition == QStringLiteral("bottom") ? QStringLiteral("bottom")
+                                                                     : QStringLiteral("top");
+        // The bar used to be drawn only for top/bottom; "off" (or a missing
+        // position key) keeps it hidden but the def is still materialized so
+        // it can be enabled later from the toolbar editor.
+        drives.visible = legacyPosition == QStringLiteral("top")
+                         || legacyPosition == QStringLiteral("bottom");
+        // ToolbarDefinitions::load() only accepts these icon sizes; snap
+        // anything else (e.g. the old 16..64 clamp) to the nearest one so
+        // the saved def survives a reload unchanged. 0 stays Auto.
+        const int legacyIconSize = settings.value(iconSizeKey, 0).toInt();
+        const auto nearestIconSize = [](int value) {
+            if (value <= 0) {
+                return 0;
+            }
+            constexpr int sizes[] = {16, 24, 32, 48};
+            int best = sizes[0];
+            for (const int size : sizes) {
+                const int distance = qAbs(size - value);
+                const int bestDistance = qAbs(best - value);
+                if (distance < bestDistance || (distance == bestDistance && size > best)) {
+                    best = size;
+                }
+            }
+            return best;
+        };
+        drives.iconSize = nearestIconSize(legacyIconSize);
+        drives.textMode = qBound(0, settings.value(textModeKey, 1).toInt(), 2);
+        drives.breakBefore = true;
+        result.append(drives);
+        changed = true;
+    }
+
+    if (changed && !ToolbarDefinitions::save(result))
+    {
+        return result; // Retry on the next start (legacy keys kept).
+    }
+    settings.remove(positionKey);
+    settings.remove(iconSizeKey);
+    settings.remove(textModeKey);
+    return result;
+}
+
+} // namespace
+
 void MainWindow::rebuildToolbar()
 {
     if (m_toolbarHost == nullptr)
@@ -6377,7 +6462,8 @@ void MainWindow::rebuildToolbar()
     {
         ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
     }
-    const QList<ToolbarDef> defs = migrateLegacyMiddleBar(ToolbarDefinitions::load());
+    QList<ToolbarDef> defs = migrateLegacyMiddleBar(ToolbarDefinitions::load());
+    defs = migrateLegacyDriveBar(defs);
     m_toolbarHost->rebuild(this, defs);
     refreshMiddleBar(defs);
     fixMiddleSplitter();

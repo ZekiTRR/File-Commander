@@ -88,10 +88,12 @@ void ToolbarEditorDialog::buildUi()
     leftLayout->addWidget(m_toolbarList, 1);
 
     auto* addToolbarButton = new QPushButton(tr("Add Toolbar"), this);
+    auto* addDriveBarButton = new QPushButton(tr("Add Drive Bar"), this);
     m_deleteToolbarButton = new QPushButton(tr("Delete Toolbar"), this);
     m_renameToolbarButton = new QPushButton(tr("Rename..."), this);
     m_duplicateToolbarButton = new QPushButton(tr("Duplicate"), this);
     leftLayout->addWidget(addToolbarButton);
+    leftLayout->addWidget(addDriveBarButton);
     leftLayout->addWidget(m_deleteToolbarButton);
     leftLayout->addWidget(m_renameToolbarButton);
     leftLayout->addWidget(m_duplicateToolbarButton);
@@ -133,6 +135,7 @@ void ToolbarEditorDialog::buildUi()
     buttonRow2->addWidget(m_duplicateButtonButton);
     buttonRow2->addStretch(1);
     auto* searchReplaceButton = new QPushButton(tr("Search & Replace..."), this);
+    m_searchReplaceButton = searchReplaceButton;
     auto* buttonRow3 = new QHBoxLayout();
     buttonRow3->addWidget(m_moveUpButton);
     buttonRow3->addWidget(m_moveDownButton);
@@ -140,7 +143,7 @@ void ToolbarEditorDialog::buildUi()
     buttonRow3->addStretch(1);
     connect(searchReplaceButton, &QPushButton::clicked, this, [this] {
         const int index = currentToolbarIndex();
-        if (index < 0 || index >= m_toolbars.size())
+        if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
         {
             return;
         }
@@ -368,6 +371,28 @@ void ToolbarEditorDialog::buildUi()
         m_currentIndex = m_toolbars.size() - 1;
         refreshToolbarList();
     });
+    connect(addDriveBarButton, &QPushButton::clicked, this, [this] {
+        commitSettings();
+        for (const ToolbarDef& def : m_toolbars)
+        {
+            if (def.dynamicDrives)
+            {
+                QMessageBox::information(this, tr("Add Drive Bar"),
+                                         tr("A drive bar toolbar already exists."));
+                return;
+            }
+        }
+        ToolbarDef def;
+        def.name = uniqueToolbarName(tr("Drives"));
+        def.dynamicDrives = true;
+        def.position = QStringLiteral("top");
+        def.textMode = 1;
+        def.breakBefore = true;
+        def.visible = true;
+        m_toolbars.append(def);
+        m_currentIndex = m_toolbars.size() - 1;
+        refreshToolbarList();
+    });
     connect(m_deleteToolbarButton, &QPushButton::clicked, this, [this] {
         const int index = currentToolbarIndex();
         if (index < 0) {
@@ -408,6 +433,9 @@ void ToolbarEditorDialog::buildUi()
         if (index < 0) {
             return;
         }
+        if (m_toolbars.at(index).dynamicDrives) {
+            return; // a drive bar is unique; do not duplicate it
+        }
         commitSettings();
         ToolbarDef copy = m_toolbars.at(index);
         copy.name = uniqueToolbarName(QStringLiteral("%1 %2").arg(copy.name, tr("Copy")));
@@ -447,6 +475,12 @@ void ToolbarEditorDialog::buildUi()
 int ToolbarEditorDialog::currentToolbarIndex() const
 {
     return m_currentIndex;
+}
+
+bool ToolbarEditorDialog::currentToolbarIsDynamic() const
+{
+    const int index = currentToolbarIndex();
+    return index >= 0 && index < m_toolbars.size() && m_toolbars.at(index).dynamicDrives;
 }
 
 void ToolbarEditorDialog::commitSettings()
@@ -495,7 +529,7 @@ void ToolbarEditorDialog::loadSettingsForCurrent()
     m_floatableCheck->setEnabled(hasToolbar);
     m_deleteToolbarButton->setEnabled(hasToolbar);
     m_renameToolbarButton->setEnabled(hasToolbar);
-    m_duplicateToolbarButton->setEnabled(hasToolbar);
+    m_duplicateToolbarButton->setEnabled(hasToolbar && !currentToolbarIsDynamic());
     if (hasToolbar) {
         const ToolbarDef& def = m_toolbars.at(index);
         setComboData(m_positionCombo, def.position);
@@ -537,18 +571,26 @@ void ToolbarEditorDialog::refreshButtonList()
     m_buttonList->clear();
     const int index = currentToolbarIndex();
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
-    if (hasToolbar) {
+    const bool isDynamic = hasToolbar && m_toolbars.at(index).dynamicDrives;
+    // A drive bar's buttons are generated from the mounted drives by
+    // ToolbarHost; they are not stored in the definition and must not be
+    // edited here.
+    if (hasToolbar && !isDynamic) {
         const QList<ToolbarButtonDef>& buttons = m_toolbars.at(index).buttons;
         for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex) {
             auto* item = new QListWidgetItem(buttonDisplayText(buttons.at(buttonIndex)), m_buttonList);
             item->setData(Qt::UserRole, buttonIndex);
         }
     }
-    m_addActionButton->setEnabled(hasToolbar);
-    m_addProgramButton->setEnabled(hasToolbar);
-    m_addScriptButton->setEnabled(hasToolbar);
-    m_addSeparatorButton->setEnabled(hasToolbar);
-    m_addSubmenuButton->setEnabled(hasToolbar);
+    const bool canEditButtons = hasToolbar && !isDynamic;
+    m_addActionButton->setEnabled(canEditButtons);
+    m_addProgramButton->setEnabled(canEditButtons);
+    m_addScriptButton->setEnabled(canEditButtons);
+    m_addSeparatorButton->setEnabled(canEditButtons);
+    m_addSubmenuButton->setEnabled(canEditButtons);
+    m_searchReplaceButton->setEnabled(canEditButtons);
+    m_buttonList->setDragDropMode(canEditButtons ? QAbstractItemView::InternalMove
+                                                : QAbstractItemView::NoDragDrop);
     m_editButtonButton->setEnabled(false);
     m_deleteButtonButton->setEnabled(false);
     m_duplicateButtonButton->setEnabled(false);
@@ -614,7 +656,7 @@ QString ToolbarEditorDialog::uniqueToolbarName(const QString& wanted) const
 void ToolbarEditorDialog::insertButton(const ToolbarButtonDef& def)
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size()) {
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
     commitSettings();
@@ -1533,7 +1575,7 @@ void ToolbarEditorDialog::addSubmenuButton()
 void ToolbarEditorDialog::editSelectedButton()
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size()) {
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
     const int row = m_buttonList->currentRow();
@@ -1566,7 +1608,7 @@ void ToolbarEditorDialog::editSelectedButton()
 void ToolbarEditorDialog::deleteSelectedButton()
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size()) {
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
     const int row = m_buttonList->currentRow();
@@ -1584,7 +1626,7 @@ void ToolbarEditorDialog::deleteSelectedButton()
 void ToolbarEditorDialog::duplicateSelectedButton()
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size())
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
         return;
     }
@@ -1604,7 +1646,7 @@ void ToolbarEditorDialog::duplicateSelectedButton()
 void ToolbarEditorDialog::reorderButtonsFromList(int destRow)
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size())
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
         return;
     }
@@ -1645,7 +1687,7 @@ void ToolbarEditorDialog::reorderButtonsFromList(int destRow)
 void ToolbarEditorDialog::moveSelectedButton(int direction)
 {
     const int index = currentToolbarIndex();
-    if (index < 0 || index >= m_toolbars.size()) {
+    if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
     const int row = m_buttonList->currentRow();

@@ -219,6 +219,7 @@ std::optional<ToolbarDef> parseToolbar(QXmlStreamReader& reader)
     const QString visible = attribute(reader, "visible");
     def.visible = visible != QStringLiteral("false") && visible != QStringLiteral("0");
     def.breakBefore = parseBoolAttribute(reader, "breakBefore");
+    def.dynamicDrives = parseBoolAttribute(reader, "dynamicDrives");
     def.flat = parseBoolAttribute(reader, "flat");
     def.reportErrors = parseBoolAttribute(reader, "reportErrors");
     def.movable = parseBoolAttribute(reader, "movable");
@@ -438,6 +439,7 @@ bool ToolbarDefinitions::save(const QList<ToolbarDef>& defs)
         writer.writeAttribute(QStringLiteral("textMode"), QString::number(def.textMode));
         writer.writeAttribute(QStringLiteral("visible"), boolText(def.visible));
         writer.writeAttribute(QStringLiteral("breakBefore"), boolText(def.breakBefore));
+        writer.writeAttribute(QStringLiteral("dynamicDrives"), boolText(def.dynamicDrives));
         writer.writeAttribute(QStringLiteral("flat"), boolText(def.flat));
         writer.writeAttribute(QStringLiteral("reportErrors"), boolText(def.reportErrors));
         writer.writeAttribute(QStringLiteral("movable"), boolText(def.movable));

@@ -265,38 +265,8 @@ bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
     return QObject::eventFilter(watched, event);
 }
 
-void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
+void ToolbarHost::populateDriveButtons(QToolBar* toolbar)
 {
-    const QString position =
-        Settings::instance().value(QStringLiteral("toolbars/driveBar"), QStringLiteral("off")).toString();
-    if (position != QStringLiteral("top") && position != QStringLiteral("bottom"))
-    {
-        return;
-    }
-    const Qt::ToolBarArea area = dockAreaFor(position);
-    QString objectName = QStringLiteral("userToolbar_drives");
-    const QString uniqueBase = objectName;
-    int suffix = 2;
-    while (usedObjectNames.contains(objectName))
-    {
-        objectName = QStringLiteral("%1_%2").arg(uniqueBase).arg(suffix++);
-    }
-    usedObjectNames.insert(objectName);
-
-    auto* driveBar = new QToolBar(tr("Drives"), window);
-    driveBar->setObjectName(objectName);
-    driveBar->setMovable(false);
-    driveBar->setFloatable(false);
-    driveBar->setAllowedAreas(area);
-    const int configuredIconSize =
-        Settings::instance().value(QStringLiteral("toolbars/driveBarIconSize"), 0).toInt();
-    const int pixels =
-        configuredIconSize > 0 ? qBound(16, configuredIconSize, 64) : qMax(m_baseIconSize, 16);
-    driveBar->setIconSize(QSize(pixels, pixels));
-    const int textMode =
-        qBound(0, Settings::instance().value(QStringLiteral("toolbars/driveBarTextMode"), 1).toInt(), 2);
-    driveBar->setToolButtonStyle(toolButtonStyleFor(textMode));
-
     const QString activeDirectory = placeholderContext().activeDirectory;
     const QString currentRoot = QStorageInfo(activeDirectory).rootPath();
     const QFileIconProvider iconProvider;
@@ -307,7 +277,7 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
             continue;
         }
         const QString root = QDir::toNativeSeparators(storage.rootPath());
-        auto* action = new QAction(driveBar);
+        auto* action = new QAction(toolbar);
         action->setCheckable(true);
         action->setChecked(root.compare(currentRoot, Qt::CaseInsensitive) == 0);
         QString label = storage.name().isEmpty() ? root.left(2) : storage.name();
@@ -320,7 +290,7 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
         QIcon icon = iconProvider.icon(QFileInfo(root));
         if (icon.isNull())
         {
-            icon = fallbackIcon(driveBar, QStyle::SP_DriveHDIcon);
+            icon = fallbackIcon(toolbar, QStyle::SP_DriveHDIcon);
         }
         action->setIcon(icon);
         connect(action, &QAction::triggered, this, [this, root] {
@@ -329,25 +299,14 @@ void ToolbarHost::addDriveBar(QMainWindow* window, QSet<QString>& usedObjectName
                 m_driveNavigator(root);
             }
         });
-        driveBar->addAction(action);
-        if (QWidget* widget = driveBar->widgetForAction(action))
+        toolbar->addAction(action);
+        if (QWidget* widget = toolbar->widgetForAction(action))
         {
             widget->setProperty("driveRoot", root);
             widget->setAcceptDrops(true);
             widget->installEventFilter(this);
         }
     }
-
-    if (edgesWithBars.contains(static_cast<int>(area)))
-    {
-        window->addToolBarBreak(area);
-    }
-    window->addToolBar(area, driveBar);
-    edgesWithBars.insert(static_cast<int>(area));
-    m_toolbars.append(driveBar);
-    driveBar->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(driveBar, &QWidget::customContextMenuRequested, this,
-            [this, driveBar](const QPoint& position) { showBarButtonMenu(driveBar, position); });
 }
 
 void ToolbarHost::setBaseIconSize(int pixels)
@@ -705,19 +664,24 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         // Split the button list into rows at line-break separators; each
         // row becomes its own QToolBar stacked below the previous one.
         // Segments keep indexes into def.buttons for the bar-button
-        // context menu mapping.
+        // context menu mapping. A dynamic drives bar has no editable
+        // buttons: it always builds exactly one toolbar.
         QList<QList<int>> segmentIndexes;
-        QList<int> currentIndexes;
-        for (int buttonIndex = 0; buttonIndex < def.buttons.size(); ++buttonIndex) {
-            const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
-            if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 2) {
-                segmentIndexes.append(currentIndexes);
-                currentIndexes.clear();
-            } else {
-                currentIndexes.append(buttonIndex);
+        if (def.dynamicDrives) {
+            segmentIndexes.append(QList<int>{});
+        } else {
+            QList<int> currentIndexes;
+            for (int buttonIndex = 0; buttonIndex < def.buttons.size(); ++buttonIndex) {
+                const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
+                if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 2) {
+                    segmentIndexes.append(currentIndexes);
+                    currentIndexes.clear();
+                } else {
+                    currentIndexes.append(buttonIndex);
+                }
             }
+            segmentIndexes.append(currentIndexes);
         }
-        segmentIndexes.append(currentIndexes);
 
         for (int segmentIndex = 0; segmentIndex < segmentIndexes.size(); ++segmentIndex) {
             const QList<int>& segmentButtonIndexes = segmentIndexes.at(segmentIndex);
@@ -726,7 +690,7 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             for (const int buttonIndex : segmentButtonIndexes) {
                 segment.append(def.buttons.at(buttonIndex));
             }
-            if (segment.isEmpty()) {
+            if (segment.isEmpty() && !def.dynamicDrives) {
                 continue;
             }
 
@@ -773,7 +737,11 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
                     QStringLiteral("QToolButton { border: none; background: transparent; }"
                                    "QToolButton:pressed { background: rgba(128,128,128,55); }"));
             }
-            populateToolbar(toolbar, segment, def.reportErrors);
+            if (def.dynamicDrives) {
+                populateDriveButtons(toolbar);
+            } else {
+                populateToolbar(toolbar, segment, def.reportErrors);
+            }
             if (def.buttonSize > 0 && def.textMode == 0) {
                 // Middle-strip buttons may not exceed the fixed strip
                 // thickness either (see the icon-size clamp above).
@@ -805,21 +773,24 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             m_toolbars.append(toolbar);
 
             // Map actions back to button indexes for the right-click menu.
-            BarMapping mapping;
-            mapping.toolbar = toolbar;
-            mapping.defIndex = index;
-            const QList<QAction*> actions = toolbar->actions();
-            qsizetype actionPos = 0;
-            for (const int buttonIndex : segmentButtonIndexes) {
-                const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
-                if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 1) {
-                    continue; // space separators are widgets, not actions
+            // Dynamic drives bars have no def buttons to map to.
+            if (!def.dynamicDrives) {
+                BarMapping mapping;
+                mapping.toolbar = toolbar;
+                mapping.defIndex = index;
+                const QList<QAction*> actions = toolbar->actions();
+                qsizetype actionPos = 0;
+                for (const int buttonIndex : segmentButtonIndexes) {
+                    const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
+                    if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 1) {
+                        continue; // space separators are widgets, not actions
+                    }
+                    if (actionPos < actions.size()) {
+                        mapping.actionToButton.insert(actions.at(actionPos++), buttonIndex);
+                    }
                 }
-                if (actionPos < actions.size()) {
-                    mapping.actionToButton.insert(actions.at(actionPos++), buttonIndex);
-                }
+                m_barMappings.append(mapping);
             }
-            m_barMappings.append(mapping);
 
             toolbar->setContextMenuPolicy(Qt::CustomContextMenu);
             connect(toolbar, &QWidget::customContextMenuRequested, this,
@@ -827,7 +798,6 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         }
     }
     applyMiddleThickness();
-    addDriveBar(window, usedObjectNames, edgesWithBars);
     addHotPathsBar(window, usedObjectNames, edgesWithBars);
     addFKeyBar(window, usedObjectNames, edgesWithBars);
 }
