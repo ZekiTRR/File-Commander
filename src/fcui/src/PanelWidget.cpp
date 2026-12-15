@@ -13,7 +13,6 @@
 #include "fcui/DirectorySizeService.h"
 #include "fcui/DirectoryTree.h"
 #include "fcui/DirectoryTreeListModel.h"
-#include "fcui/DirectoryTreeModel.h"
 #include "fcui/EntryInfoService.h"
 #include "fcui/GitStatusService.h"
 #include "fcui/ExternalPreviewer.h"
@@ -63,6 +62,7 @@
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QSet>
 #include <QShowEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -1575,16 +1575,6 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
     });
 
-    // Session-appeared items stay red for a while, then expire (the
-    // creation-age highlight rule, when enabled, still covers them).
-    m_appearedExpiryTimer = new QTimer(this);
-    m_appearedExpiryTimer->setSingleShot(true);
-    m_appearedExpiryTimer->setInterval(30 * 60 * 1000);
-    connect(m_appearedExpiryTimer, &QTimer::timeout, this, [this] {
-        m_appearedPaths.clear();
-        applyAppearedPaths();
-    });
-
     m_iconSizeUserSet = Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
     m_iconPixelSize =
         std::clamp(Settings::instance().value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
@@ -2796,7 +2786,6 @@ void PanelWidget::rollbackFailedNavigation()
     m_navInFlight = false;
     m_pendingToggleAfterLoad = false; // navigation failed: drop deferred Space
     m_pendingSelectPath.clear();
-    m_pendingSelectCreated = false;
     m_history = m_navPreviousHistory;
     m_historyPos = m_navPreviousHistoryPos;
     // Undo a Flat exit that navigate() already applied optimistically.
@@ -3676,7 +3665,6 @@ void PanelWidget::setViewMode(int mode)
             else
             {
                 m_pendingSelectPath = flatCursorPath;
-                m_pendingSelectCreated = false;
                 navigateTo(info.absolutePath());
             }
         }
@@ -3835,7 +3823,6 @@ void PanelWidget::placeCursorOnFirstEntry(bool clearSelection)
 void PanelWidget::queueSelectPath(const QString& path)
 {
     m_pendingSelectPath = QDir::cleanPath(path);
-    m_pendingSelectCreated = true;
 }
 
 void PanelWidget::selectPathsExact(const QStringList& paths)
@@ -3949,27 +3936,6 @@ void PanelWidget::exitFlatListing()
     m_flatRoot.clear();
 }
 
-void PanelWidget::applyAppearedPaths()
-{
-    if (m_model != nullptr)
-    {
-        // m_appearedPaths is kept normalized (cleaned lowercased absolute
-        // paths), so the model skips its re-normalization pass.
-        m_model->setAppearedPathsNormalized(m_appearedPaths);
-    }
-    if (m_tree != nullptr)
-    {
-        if (auto* treeModel = qobject_cast<DirectoryTreeModel*>(m_tree->model()))
-        {
-            treeModel->setAppearedPaths(m_appearedPaths);
-        }
-    }
-    if (m_treeListModel != nullptr)
-    {
-        m_treeListModel->setAppearedPaths(m_appearedPaths);
-    }
-}
-
 void PanelWidget::syncTreeListRoot()
 {
     if (m_treeListModel == nullptr)
@@ -3996,7 +3962,7 @@ void PanelWidget::syncTreeListRoot()
         {
             continue; // group header row
         }
-        entries.append({m_model->nameView(index).toString(), entry->isDirectory(), entry->times.creation});
+        entries.append({m_model->nameView(index).toString(), entry->isDirectory(), entry->times.modified});
     }
     m_treeListModel->setRoot(m_currentPath, entries);
 }
@@ -4555,61 +4521,6 @@ void PanelWidget::loadDirectory(const QString& path)
         const DirectoryResult result = watcher->result();
         if (result)
         {
-            // Session-appeared tracking: on a same-folder reload (watcher
-            // refresh, post-operation refresh), names that only exist in
-            // the new snapshot appeared since the last load - paint them
-            // (and folders containing them) red, like creation-age items.
-            // Runs BEFORE m_loadedPath is overwritten below.
-            {
-                QSet<QString> appearedNow;
-                const auto appearedKey = [](const QString& p) { return QDir::cleanPath(p).toLower(); };
-                if (m_model != nullptr && m_model->snapshot() != nullptr && !m_loadedPath.isEmpty()
-                    && path == m_loadedPath && flat == m_loadedFlat && !isArchivePath() && !win::isVfsPath(path)
-                    && !isVirtualFolderPath())
-                {
-                    // Name diff without per-entry QString/QSet nodes: two
-                    // sorted vectors of views into the snapshots' arenas.
-                    const DirectorySnapshotPtr oldSnapshot = m_model->snapshot();
-                    const DirectorySnapshotPtr newSnapshot = *result;
-                    std::vector<QStringView> oldNames;
-                    oldNames.reserve(oldSnapshot->size());
-                    for (std::size_t i = 0; i < oldSnapshot->size(); ++i)
-                    {
-                        oldNames.push_back(oldSnapshot->nameAt(i));
-                    }
-                    std::sort(oldNames.begin(), oldNames.end());
-                    for (std::size_t i = 0; i < newSnapshot->size(); ++i)
-                    {
-                        const QStringView name = newSnapshot->nameAt(i);
-                        if (!name.isEmpty()
-                            && !std::binary_search(oldNames.begin(), oldNames.end(), name))
-                        {
-                            appearedNow.insert(appearedKey(joinPath(path, name.toString())));
-                        }
-                    }
-                }
-                if (m_pendingSelectCreated && !m_pendingSelectPath.isEmpty())
-                {
-                    appearedNow.insert(appearedKey(m_pendingSelectPath));
-                }
-                bool changed = false;
-                for (const QString& appearedPath : appearedNow)
-                {
-                    if (!m_appearedPaths.contains(appearedPath))
-                    {
-                        m_appearedPaths.insert(appearedPath);
-                        changed = true;
-                    }
-                }
-                if (changed)
-                {
-                    if (m_appearedExpiryTimer != nullptr)
-                    {
-                        m_appearedExpiryTimer->start();
-                    }
-                    applyAppearedPaths();
-                }
-            }
             m_loadedPath = path;
             m_loadedFlat = flat;
             m_navInFlight = false;
@@ -4665,7 +4576,6 @@ void PanelWidget::loadDirectory(const QString& path)
             {
                 const QString target = m_pendingSelectPath;
                 m_pendingSelectPath.clear();
-                m_pendingSelectCreated = false;
                 selectPathRow(target);
             }
             else if (!previouslySelected.isEmpty())

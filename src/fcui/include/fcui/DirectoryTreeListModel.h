@@ -6,9 +6,9 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QList>
-#include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
 #include <cstdint>
 #include <expected>
@@ -20,7 +20,7 @@ struct TreeListRootEntry
 {
     QString name;
     bool isDirectory = false;
-    std::int64_t creation = 0; // FILETIME ticks; 0 = unknown
+    std::int64_t modified = 0; // FILETIME ticks; 0 = unknown
 };
 
 // Tree model for the "tree in list" panel view. The top level is provided
@@ -41,9 +41,6 @@ public:
     // panel snapshot (name + kind), subdirectories load lazily on expand.
     void setRoot(const QString& rootPath, const QList<TreeListRootEntry>& topLevel);
     [[nodiscard]] QString rootPath() const;
-    // Paths that appeared this session (cleaned lowercased absolute):
-    // the node itself and every ancestor folder paint red.
-    void setAppearedPaths(const QSet<QString>& paths);
     [[nodiscard]] QString pathForIndex(const QModelIndex& index) const;
     [[nodiscard]] bool isDirectoryIndex(const QModelIndex& index) const;
 
@@ -73,9 +70,10 @@ private:
     QHash<Node*, DirectoryWatcher*> m_watchers;
     quint64 m_generation = 0;
     bool m_highlightNewItems = false;
-    std::int64_t m_highlightThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
-    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
+    int m_highlightMaxAgeHours = 24;
+    QTimer m_highlightTimer;
     void reloadHighlightSettings();
+    void refreshHighlights();
 };
 
 } // namespace fc

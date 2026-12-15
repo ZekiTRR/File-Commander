@@ -142,7 +142,8 @@ inline QList<Role> specialRoles(const QString &region)
     using P = QPalette;
     if (region == QStringLiteral("panels")) {
         return {
-            {QStringLiteral("NewFile"), QCoreApplication::translate("AppearanceRoles", "New file text"), P::NoRole, P::All},
+            {QStringLiteral("NewFile"), QCoreApplication::translate("AppearanceRoles", "Recently modified text (under 1 hour)"), P::NoRole, P::All},
+            {QStringLiteral("RecentFile"), QCoreApplication::translate("AppearanceRoles", "Recently modified text (1 hour or more)"), P::NoRole, P::All},
             {QStringLiteral("CutFile"), QCoreApplication::translate("AppearanceRoles", "Cut file text"), P::NoRole, P::All},
             {QStringLiteral("MarkedFile"), QCoreApplication::translate("AppearanceRoles", "Marked file text"), P::NoRole, P::All},
             {QStringLiteral("MarkedBackground"), QCoreApplication::translate("AppearanceRoles", "Marked file background"), P::NoRole, P::All},

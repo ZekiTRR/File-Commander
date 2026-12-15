@@ -1,6 +1,7 @@
 #include "fcui/FileTableModel.h"
 
 #include "AppearanceRuntime.h"
+#include "RecentHighlight.h"
 #include "fccore/NameUtils.h"
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
@@ -148,19 +149,22 @@ QString rowIndexKey(const QString& path)
     return QDir::cleanPath(QDir::fromNativeSeparators(path));
 }
 
-// Per-entry paint flags (see rebuildEntryPaintFlags()).
-enum EntryPaintFlag : std::uint8_t
+recent::Age recentAge(const Entry& entry, QStringView name, quint64 now, int maxAgeHours)
 {
-    EntryPaintCut = 0x1,      // path is cut to the clipboard: gray
-    EntryPaintNew = 0x2,      // appeared this session or created within the window: red
-    EntryPaintNewChild = 0x4  // directory containing a new item: red
-};
+    if (maxAgeHours == 0 || entry.times.modified <= 0 || name == u"..")
+    {
+        return recent::Age::Normal;
+    }
+    return recent::classify(static_cast<quint64>(entry.times.modified), now, maxAgeHours);
+}
 
 } // namespace
 
 FileTableModel::FileTableModel(QObject* parent)
     : QAbstractTableModel(parent)
 {
+    m_recentTimer.setInterval(60'000);
+    connect(&m_recentTimer, &QTimer::timeout, this, [this] { refreshRecentHighlights(recent::nowTicks()); });
 }
 
 void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
@@ -171,7 +175,8 @@ void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
     rebuildEntryKeys();
     rebuildUnsafe();
     rebuildEntryStyles();
-    rebuildEntryPaintFlags();
+    rebuildCutFlags();
+    m_recentNow = recent::nowTicks();
     endResetModel();
 }
 
@@ -190,7 +195,8 @@ void FileTableModel::setListing(const QString& directory, const DirectorySnapsho
     rebuildEntryKeys();
     rebuildUnsafe(); // one filter pass, one sort, one display-row/row-index build
     rebuildEntryStyles();
-    rebuildEntryPaintFlags();
+    rebuildCutFlags();
+    m_recentNow = recent::nowTicks();
     endResetModel();
 }
 
@@ -210,7 +216,7 @@ void FileTableModel::setDirectory(const QString& directory)
     // snapshot yet) would leave them pointing at the old directory.
     rebuildEntryKeys();
     rebuildEntryStyles(); // tag lookup keys off the full path
-    rebuildEntryPaintFlags();
+    rebuildCutFlags();
     rebuildRowIndex();
 }
 
@@ -283,7 +289,7 @@ void FileTableModel::setCutPaths(const QStringList& paths)
         return;
     }
     m_cutPaths = std::move(next);
-    rebuildEntryPaintFlags();
+    rebuildCutFlags();
     if (rowCount() > 0)
     {
         emit dataChanged(index(0, 0), index(rowCount() - 1, ColumnCount - 1));
@@ -501,46 +507,60 @@ void FileTableModel::setFileColorRules(const QList<FileColorRule>& rules)
 
 void FileTableModel::setHighlightNewItems(bool enabled, int maxAgeHours)
 {
-    const int hours = std::clamp(maxAgeHours, 1, 8760);
-    const std::int64_t threshold =
-        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
-    if (enabled == m_highlightNewItems && threshold == m_newItemThresholdTicks)
+    if (enabled && !m_recentTimer.isActive())
+    {
+        m_recentTimer.start();
+    }
+    else if (!enabled)
+    {
+        m_recentTimer.stop();
+    }
+    updateRecentHighlights(recent::nowTicks(), enabled ? std::clamp(maxAgeHours, 1, 8760) : 0);
+}
+
+void FileTableModel::refreshRecentHighlights(quint64 now)
+{
+    updateRecentHighlights(now, m_recentMaxAgeHours);
+}
+
+void FileTableModel::updateRecentHighlights(quint64 now, int maxAgeHours)
+{
+    const quint64 previousNow = m_recentNow;
+    const int previousHours = m_recentMaxAgeHours;
+    m_recentNow = now;
+    m_recentMaxAgeHours = maxAgeHours;
+    if (!m_snapshot || (previousHours == 0 && maxAgeHours == 0))
     {
         return;
     }
-    m_highlightNewItems = enabled;
-    m_newItemThresholdTicks = threshold;
-    rebuildEntryPaintFlags();
-    if (!m_displayRows.isEmpty())
-    {
-        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
-    }
-}
 
-void FileTableModel::setAppearedPaths(const QSet<QString>& paths)
-{
-    QSet<QString> normalized;
-    normalized.reserve(paths.size());
-    for (const QString& path : paths)
+    int first = -1;
+    const int count = rowCount();
+    for (int row = 0; row < count; ++row)
     {
-        normalized.insert(QDir::cleanPath(path).toLower());
+        const DisplayRow& display = m_displayRows.at(row);
+        if (!display.isGroup && !display.isUp && !m_cutFlags[display.entryIndex])
+        {
+            const Entry& entry = entryForRow(row);
+            const QStringView name = m_snapshot->name(entry);
+            if (recentAge(entry, name, previousNow, previousHours) != recentAge(entry, name, now, maxAgeHours))
+            {
+                if (first < 0)
+                {
+                    first = row;
+                }
+                continue;
+            }
+        }
+        if (first >= 0)
+        {
+            emit dataChanged(index(first, 0), index(row - 1, ColumnCount - 1), {Qt::ForegroundRole});
+            first = -1;
+        }
     }
-    setAppearedPathsNormalized(normalized);
-}
-
-void FileTableModel::setAppearedPathsNormalized(const QSet<QString>& paths)
-{
-    // Same set: nothing to repaint (the panel hands the accumulated set on
-    // every change, already normalized).
-    if (paths == m_appearedPaths)
+    if (first >= 0)
     {
-        return;
-    }
-    m_appearedPaths = paths;
-    rebuildEntryPaintFlags();
-    if (!m_displayRows.isEmpty())
-    {
-        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
+        emit dataChanged(index(first, 0), index(count - 1, ColumnCount - 1), {Qt::ForegroundRole});
     }
 }
 
@@ -1124,101 +1144,16 @@ void FileTableModel::rebuildEntryStyles()
     }
 }
 
-void FileTableModel::rebuildEntryPaintFlags()
+void FileTableModel::rebuildCutFlags()
 {
-    m_entryPaintFlags.assign(m_entryKeys.size(), 0);
-    if (m_snapshot == nullptr)
+    m_cutFlags.assign(m_entryKeys.size(), 0);
+    if (m_cutPaths.isEmpty())
     {
         return;
     }
-    const std::span<const Entry> entries = m_snapshot->entries();
-    const bool checkPaths = !m_appearedPaths.isEmpty() || !m_cutPaths.isEmpty();
-    const bool needDescendants = !m_appearedPaths.isEmpty() || m_highlightNewItems;
-
-    // A directory is "new-containing" when a new item path is a proper
-    // descendant. Instead of scanning the snapshot once per directory (the
-    // old hasNewDescendant()), walk each new path's ancestors through this
-    // hash: O(new paths * depth). Keys are lowercase; only directories pay
-    // the fold, and only while the highlight can actually apply.
-    QHash<QString, std::uint32_t> dirByLowerPath;
-    if (needDescendants)
+    for (std::size_t i = 0; i < m_entryKeys.size(); ++i)
     {
-        dirByLowerPath.reserve(static_cast<int>(entries.size() / 8) + 16);
-        for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
-        {
-            if (!entries[i].isDirectory())
-            {
-                continue;
-            }
-            dirByLowerPath.insert(m_entryKeys[i].toLower(), static_cast<std::uint32_t>(i));
-        }
-    }
-
-    for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
-    {
-        const Entry& entry = entries[i];
-        std::uint8_t flags = 0;
-        const bool creationNew = m_highlightNewItems && entry.times.creation > 0
-            && entry.times.creation >= m_newItemThresholdTicks;
-        if (creationNew)
-        {
-            flags = static_cast<std::uint8_t>(flags | EntryPaintNew);
-        }
-        if (checkPaths)
-        {
-            // The appeared/cut sets are lowercase absolute paths; fold this
-            // entry's path once per rebuild, never while painting.
-            const QString lowered = m_entryKeys[i].toLower();
-            if (!m_cutPaths.isEmpty() && m_cutPaths.contains(lowered))
-            {
-                flags = static_cast<std::uint8_t>(flags | EntryPaintCut);
-            }
-            if (!m_appearedPaths.isEmpty() && m_appearedPaths.contains(lowered))
-            {
-                flags = static_cast<std::uint8_t>(flags | EntryPaintNew);
-            }
-        }
-        m_entryPaintFlags[i] = flags;
-    }
-
-    if (!needDescendants)
-    {
-        return;
-    }
-    // Marks every directory ancestor of a new path. Stops climbing as soon as
-    // an ancestor is already marked: everything above it was marked then too.
-    const auto markAncestors = [this, &dirByLowerPath](QString path) {
-        qsizetype slash = path.lastIndexOf(u'/');
-        while (slash > 0)
-        {
-            path.truncate(slash);
-            const auto it = dirByLowerPath.constFind(path);
-            if (it != dirByLowerPath.cend())
-            {
-                std::uint8_t& flags = m_entryPaintFlags[*it];
-                if ((flags & EntryPaintNewChild) != 0)
-                {
-                    return;
-                }
-                flags = static_cast<std::uint8_t>(flags | EntryPaintNewChild);
-            }
-            slash = path.lastIndexOf(u'/');
-        }
-    };
-    for (const QString& appeared : m_appearedPaths)
-    {
-        markAncestors(appeared);
-    }
-    if (m_highlightNewItems)
-    {
-        for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
-        {
-            const Entry& entry = entries[i];
-            if (entry.times.creation > 0 && entry.times.creation >= m_newItemThresholdTicks)
-            {
-                markAncestors(m_entryKeys[i].toLower());
-            }
-        }
+        m_cutFlags[i] = m_cutPaths.contains(m_entryKeys[i].toLower());
     }
 }
 
@@ -1704,26 +1639,22 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         }
     case Qt::ForegroundRole:
     {
-        // Everything is precomputed per entry (rebuildEntryPaintFlags /
-        // rebuildEntryStyles): no path joining, case folding or snapshot
-        // scan happens while painting.
+        // Cut flags and styles are cached. Age uses the same clock sample
+        // across columns and rows until the next refresh.
         const std::uint32_t entryIndex = entryIndexForRow(index.row());
-        if (entryIndex >= m_entryPaintFlags.size() || entryIndex >= m_entryStyleIndex.size())
+        if (entryIndex >= m_cutFlags.size() || entryIndex >= m_entryStyleIndex.size())
         {
             return {};
         }
-        const std::uint8_t flags = m_entryPaintFlags[entryIndex];
-        if ((flags & EntryPaintCut) != 0)
+        if (m_cutFlags[entryIndex])
         {
             return QBrush(fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("CutFile"),
                                                     QColor(128, 128, 128)));
         }
-        // New = created within the highlight window, or appeared this
-        // session; a folder is new-red too when a new item lives in it.
-        if ((flags & (EntryPaintNew | EntryPaintNewChild)) != 0)
+        const recent::Age age = recentAge(entry, name, m_recentNow, m_recentMaxAgeHours);
+        if (age != recent::Age::Normal)
         {
-            return QBrush(fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("NewFile"),
-                                                    QColor(255, 0, 0)));
+            return QBrush(recent::color(age));
         }
         const std::uint16_t style = m_entryStyleIndex[entryIndex];
         if (style != 0 && style <= m_entryStyles.size())

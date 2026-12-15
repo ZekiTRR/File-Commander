@@ -2,10 +2,9 @@
 
 #include <QAbstractItemModel>
 #include <QIcon>
-#include <QSet>
 #include <QString>
+#include <QTimer>
 
-#include <cstdint>
 #include <memory>
 
 namespace fc {
@@ -31,9 +30,6 @@ public:
     // First drive root added to the tree, or empty when there is none.
     [[nodiscard]] QString rootPath() const;
     [[nodiscard]] QModelIndex indexForPath(const QString& path);
-    // Paths that appeared this session (cleaned lowercased absolute):
-    // the node itself and every ancestor folder paint red.
-    void setAppearedPaths(const QSet<QString>& paths);
 
     [[nodiscard]] QModelIndex index(int row, int column, const QModelIndex& parent = {}) const override;
     [[nodiscard]] QModelIndex parent(const QModelIndex& child) const override;
@@ -59,9 +55,9 @@ private:
     mutable bool m_folderIconLoaded = false;
 
     bool m_highlightNewItems = false;
-    std::int64_t m_highlightThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
-    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
-    void emitAllNodesChanged();
+    int m_highlightMaxAgeHours = 24;
+    QTimer m_highlightTimer;
+    void refreshHighlights();
 
     // Deepest prefix resolved by the last indexForPath() walk. Nodes are
     // never removed individually and roots are only appended, so the cached

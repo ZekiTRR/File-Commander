@@ -3,7 +3,6 @@
 #include "fccore/CancelToken.h"
 
 #include <QElapsedTimer>
-#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -214,9 +213,6 @@ private:
     void exitFlatListing();
     void syncTreeListRoot();
     void refreshTreeListIfVisible();
-    // Pushes m_appearedPaths (session-new items, painted red) to the file
-    // list model and both tree models.
-    void applyAppearedPaths();
     void navigate(const QString& path, bool recordHistory);
     // Common navigation body. historyPos >= 0 moves the history cursor to
     // that position instead of recording a new entry; the previous
@@ -319,12 +315,9 @@ private:
     bool m_flatCursorToTopPending = false;
     bool m_flatAtTop = false;
     QString m_pendingSelectPath;
-    bool m_pendingSelectCreated = false;
     // Path whose hash is awaited before copying it to the clipboard (Hash
     // column activation); cleared on algorithm changes.
     QString m_pendingHashPath;
-    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session (painted red)
-    QTimer* m_appearedExpiryTimer = nullptr;
     int m_iconPixelSize = 48;
     bool m_iconSizeUserSet = false;
     int m_fontZoom = 100;

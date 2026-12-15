@@ -429,14 +429,14 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_paneCountCombo->addItem(tr("4 panels"), 4);
 
     m_highlightNewItemsCheck =
-        new QCheckBox(tr("Highlight new items in red (panels and Places tree)"), this);
+        new QCheckBox(tr("Highlight recently modified items (panels and Places tree)"), this);
     m_highlightNewItemsCheck->setToolTip(
-        tr("Items created within the period below are drawn in red"));
+        tr("Use one text color for the first hour after modification and another for the rest of the period."));
     m_highlightNewMaxAgeSpin = new QSpinBox(this);
     m_highlightNewMaxAgeSpin->setRange(1, 8760);
     m_highlightNewMaxAgeSpin->setSuffix(tr(" h"));
     m_highlightNewMaxAgeSpin->setToolTip(
-        tr("Items created within this many hours are highlighted as new"));
+        tr("Stop highlighting items this many hours after their last modification."));
     connect(m_highlightNewItemsCheck, &QCheckBox::toggled, this, [this](bool checked) {
         m_highlightNewMaxAgeSpin->setEnabled(checked);
     });
@@ -468,7 +468,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
     panelsForm->addRow(tr("Panel count:"), m_paneCountCombo);
     panelsForm->addRow(m_highlightNewItemsCheck);
-    panelsForm->addRow(tr("New items max age:"), m_highlightNewMaxAgeSpin);
+    panelsForm->addRow(tr("Highlight duration:"), m_highlightNewMaxAgeSpin);
 
     m_searchUseIndexCheck = new QCheckBox(tr("Use file index by default"), this);
     auto* searchPage = new QWidget(this);
@@ -1573,7 +1573,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_iconSizeSpin->setAccessibleName(tr("Panel icon size"));
     m_orientationCombo->setAccessibleName(tr("Panel arrangement"));
     m_paneCountCombo->setAccessibleName(tr("Panel count"));
-    m_highlightNewMaxAgeSpin->setAccessibleName(tr("New items max age"));
+    m_highlightNewMaxAgeSpin->setAccessibleName(tr("Highlight duration after modification"));
     m_previewCommandEdit->setAccessibleName(tr("Previewer command"));
     m_editorCommandEdit->setAccessibleName(tr("Editor command"));
     m_unrarPathEdit->setAccessibleName(tr("UnRAR executable"));

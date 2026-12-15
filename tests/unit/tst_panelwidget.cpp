@@ -1,5 +1,6 @@
 #include "fccore/Settings.h"
 #include "fccore/TimeUtils.h"
+#include "../../src/fcui/src/RecentHighlight.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/CommandLineBar.h"
 #include "fcui/ContextMenuItems.h"
@@ -209,7 +210,8 @@ private slots:
     void minimizeToTrayHidesInsteadOfClosing();
     void fileTagsRoundtrip();
     void highlightNewItemsColorsRecentEntries();
-    void appearedItemsAndContainingFolderAreRed();
+    void recentHighlightBoundaries();
+    void oldFolderDoesNotInheritChildHighlight();
     void upRowHasTcIcon();
     void directoryTreeKeepsRootsAndHighlightsNew();
     void quickAccessModeSwitchDoesNotRebuild();
@@ -400,6 +402,9 @@ void PanelWidgetTest::refreshAppearanceRecomputesMetricsWithoutChangingZoom()
 void PanelWidgetTest::flatTransitionsDoNotMarkExistingItemsAsNew()
 {
     withTemporaryPanelProfile([] {
+        // An empty setting loads the default *.txt color in Details mode.
+        // Use an explicit empty rule list to isolate recent-item highlighting.
+        fc::Settings::instance().setValue(QStringLiteral("view/fileColorsV1"), QStringLiteral("[]"));
         fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -421,28 +426,46 @@ void PanelWidgetTest::flatTransitionsDoNotMarkExistingItemsAsNew()
         const auto indexFor = [model](const QString& path) {
             return model->index(model->rowForPath(path), fc::FileTableModel::NameColumn);
         };
-        const auto isRed = [&indexFor](const QString& path) {
-            return indexFor(path).data(Qt::ForegroundRole).value<QBrush>().color() == QColor(255, 0, 0);
+        const auto hasForeground = [&indexFor](const QString& path) {
+            return indexFor(path).data(Qt::ForegroundRole).value<QBrush>().style() != Qt::NoBrush;
         };
         panel.navigateTo(dir.path());
         QTRY_VERIFY(indexFor(sub).isValid());
+        const QBrush folderBrush = indexFor(sub).data(Qt::ForegroundRole).value<QBrush>();
         panel.toggleFlatView();
         QTRY_VERIFY(indexFor(inner).isValid());
+        QCOMPARE(panel.currentViewMode(), int(fc::PanelWidget::FlatMode));
         QVERIFY(indexFor(sub).isValid());
-        QVERIFY(!isRed(sub));
-        QVERIFY(!isRed(inner));
+        QCOMPARE(indexFor(sub).data(Qt::ForegroundRole).value<QBrush>(), folderBrush);
+        QVERIFY(!hasForeground(inner));
         table->setCurrentIndex(indexFor(inner));
         panel.restoreViewMode(fc::PanelWidget::DetailsMode);
         QTRY_COMPARE(model->rowCount(), 3);
         QCOMPARE(QDir::cleanPath(panel.currentPath()), sub);
         QTRY_COMPARE(QDir::cleanPath(panel.currentItemPath()), inner);
+        QCOMPARE(panel.currentViewMode(), int(fc::PanelWidget::DetailsMode));
         QVERIFY(indexFor(inner).isValid());
-        QVERIFY(!isRed(inner));
+        QVERIFY(!hasForeground(inner));
         QVERIFY(QFile(created).open(QIODevice::WriteOnly));
         panel.refresh();
         QTRY_VERIFY(indexFor(created).isValid());
-        QTRY_VERIFY(isRed(created));
-        QVERIFY(!isRed(inner));
+        QVERIFY(indexFor(inner).isValid());
+        QVERIFY(!hasForeground(created));
+        QVERIFY(!hasForeground(inner));
+
+        // A newly arrived file with an old mtime stays uncolored even when enabled.
+        fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), true);
+        QTRY_COMPARE(indexFor(created).data(Qt::ForegroundRole).value<QBrush>(),
+                     QBrush(::fc::recent::color(::fc::recent::Age::Hour)));
+        QFile incoming(dir.filePath(QStringLiteral("incoming.txt")));
+        QVERIFY(incoming.open(QIODevice::WriteOnly));
+        QVERIFY(incoming.setFileTime(QDateTime::currentDateTimeUtc().addDays(-3), QFileDevice::FileModificationTime));
+        incoming.close();
+        const QString arrived = dir.filePath(QStringLiteral("sub/incoming.txt"));
+        QVERIFY(incoming.rename(arrived));
+        panel.refresh();
+        QTRY_VERIFY(indexFor(arrived).isValid());
+        QVERIFY(!hasForeground(arrived));
     });
 }
 
@@ -1579,11 +1602,9 @@ void PanelWidgetTest::fileTagsRoundtrip()
 
 void PanelWidgetTest::highlightNewItemsColorsRecentEntries()
 {
-    // Snapshot with controlled creation times: a fresh folder (30 min
-    // old), a 2h file, a 48h file and a file without creation time.
-    const std::int64_t nowTicks =
-        fc::dateTimeToFileTime(QDateTime::currentDateTimeUtc());
-    const auto ticksAgo = [nowTicks](qint64 seconds) {
+    // Deliberately disagree on creation and modification time.
+    constexpr std::int64_t nowTicks = 133485408000000000LL; // 2024-01-01 00:00 UTC
+    const auto ticksAgo = [](qint64 seconds) {
         return nowTicks - seconds * 10000000LL;
     };
     struct ItemSpec
@@ -1591,12 +1612,14 @@ void PanelWidgetTest::highlightNewItemsColorsRecentEntries()
         const char* name;
         bool isDirectory;
         std::int64_t creation;
+        std::int64_t modified;
     };
     const QList<ItemSpec> specs = {
-        {"fresh-dir", true, ticksAgo(30 * 60)},
-        {"recent2h.txt", false, ticksAgo(2 * 3600)},
-        {"old-file.txt", false, ticksAgo(48 * 3600)},
-        {"no-time.txt", false, 0},
+        {"fresh-dir", true, ticksAgo(48 * 3600), ticksAgo(30 * 60)},
+        {"recent2h.txt", false, ticksAgo(60), ticksAgo(2 * 3600)},
+        {"old-file.txt", false, ticksAgo(60), ticksAgo(48 * 3600)},
+        {"no-time.txt", false, ticksAgo(60), 0},
+        {"future.txt", false, ticksAgo(60), ticksAgo(-3600)},
     };
     std::vector<fc::Entry> entries;
     std::vector<char16_t> arena;
@@ -1605,7 +1628,7 @@ void PanelWidgetTest::highlightNewItemsColorsRecentEntries()
         fc::Entry entry;
         entry.kind = spec.isDirectory ? fc::EntryKind::Directory : fc::EntryKind::File;
         entry.times.creation = spec.creation;
-        entry.times.modified = spec.creation;
+        entry.times.modified = spec.modified;
         const QString name = QString::fromLatin1(spec.name);
         entry.nameOffset = static_cast<std::uint32_t>(arena.size());
         entry.nameLength = static_cast<std::uint16_t>(name.size());
@@ -1646,122 +1669,105 @@ void PanelWidgetTest::highlightNewItemsColorsRecentEntries()
             : QColor();
     };
 
-    // Off by default: nothing is red.
-    QVERIFY(!foregroundOf(QStringLiteral("fresh-dir")).isValid()
-            || foregroundOf(QStringLiteral("fresh-dir")) != QColor(255, 0, 0));
+    for (const ItemSpec& spec : specs)
+    {
+        QVERIFY(rowOf(QString::fromLatin1(spec.name)) >= 0);
+    }
+    const QColor hour = ::fc::recent::color(::fc::recent::Age::Hour);
+    const QColor day = ::fc::recent::color(::fc::recent::Age::Day);
+    const QString folder = QStringLiteral("fresh-dir");
+    const QColor normalFolder = foregroundOf(folder);
 
-    // 24h window: fresh + 2h items are red, older/no-time are not.
     model.setHighlightNewItems(true, 24);
-    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
-    QCOMPARE(foregroundOf(QStringLiteral("recent2h.txt")), QColor(255, 0, 0));
+    model.refreshRecentHighlights(nowTicks);
+    QCOMPARE(foregroundOf(folder), hour);
+    QCOMPARE(foregroundOf(QStringLiteral("recent2h.txt")), day);
     QVERIFY(!foregroundOf(QStringLiteral("old-file.txt")).isValid());
     QVERIFY(!foregroundOf(QStringLiteral("no-time.txt")).isValid());
+    QVERIFY(!foregroundOf(QStringLiteral("future.txt")).isValid());
 
-    // 1h window: only the fresh folder stays red.
+    // Simulate timer ticks at exactly one and 24 hours since the folder changed.
+    QSignalSpy changes(&model, &QAbstractItemModel::dataChanged);
+    QSignalSpy resets(&model, &QAbstractItemModel::modelReset);
+    constexpr quint64 hourTicks = 3600ULL * 10000000;
+    const auto modified = static_cast<quint64>(specs.first().modified);
+    model.refreshRecentHighlights(modified + hourTicks);
+    QVERIFY(!changes.isEmpty());
+    QCOMPARE(foregroundOf(folder), day);
+    changes.clear();
+    model.refreshRecentHighlights(modified + 24 * hourTicks);
+    QVERIFY(!changes.isEmpty());
+    QCOMPARE(foregroundOf(folder), normalFolder);
+    QVERIFY(resets.isEmpty());
+    QVERIFY(model.snapshot() == snapshot);
+
     model.setHighlightNewItems(true, 1);
-    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
+    model.refreshRecentHighlights(nowTicks);
+    QCOMPARE(foregroundOf(folder), hour);
     QVERIFY(!foregroundOf(QStringLiteral("recent2h.txt")).isValid());
 
-    // Precedence: new-red wins over a matching file color rule, but
-    // the cut-to-clipboard gray wins over new-red.
+    // Cut takes precedence over recent colors, then file color rules.
     model.setHighlightNewItems(true, 24);
     model.setFileColorRules({{QStringLiteral("*"), QColor(0, 0, 255)}});
-    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(255, 0, 0));
+    model.refreshRecentHighlights(nowTicks);
+    QCOMPARE(foregroundOf(folder), hour);
+    QCOMPARE(foregroundOf(QStringLiteral("recent2h.txt")), day);
     model.setCutPaths({QDir::cleanPath(QDir::tempPath() + QStringLiteral("/fresh-dir"))});
-    QCOMPARE(foregroundOf(QStringLiteral("fresh-dir")), QColor(128, 128, 128));
+    QCOMPARE(foregroundOf(folder), fcappearance::customColor(QStringLiteral("panels"), QStringLiteral("CutFile"),
+                                                            QColor(128, 128, 128)));
 
-    // Disabled again: no red anywhere (cut gray cleared first).
     model.setCutPaths({});
     model.setFileColorRules({});
     model.setHighlightNewItems(false, 24);
-    QVERIFY(!foregroundOf(QStringLiteral("fresh-dir")).isValid());
+    model.refreshRecentHighlights(nowTicks);
+    QCOMPARE(foregroundOf(folder), normalFolder);
+    QVERIFY(!foregroundOf(QStringLiteral("recent2h.txt")).isValid());
 }
 
-void PanelWidgetTest::appearedItemsAndContainingFolderAreRed()
+void PanelWidgetTest::recentHighlightBoundaries()
 {
-    // Session-appeared paths paint red regardless of the creation-age
-    // highlight setting, and a folder containing an appeared descendant
-    // is red too (the file list + tree-in-list share this rule).
-    const auto ticksAgo = [](qint64 secsAgo) {
-        return fc::dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-secsAgo));
-    };
-    struct ItemSpec
-    {
-        const char* name;
-        bool isDirectory;
-        std::int64_t creation;
-    };
-    const QList<ItemSpec> specs = {
-        {"sub-dir", true, ticksAgo(72 * 3600)},
-        {"old.txt", false, ticksAgo(72 * 3600)},
-        {"top-new.txt", false, ticksAgo(72 * 3600)},
-    };
-    std::vector<fc::Entry> entries;
-    std::vector<char16_t> arena;
-    for (const ItemSpec& spec : specs)
-    {
-        fc::Entry entry;
-        entry.kind = spec.isDirectory ? fc::EntryKind::Directory : fc::EntryKind::File;
-        entry.times.creation = spec.creation;
-        entry.times.modified = spec.creation;
-        const QString name = QString::fromLatin1(spec.name);
-        entry.nameOffset = static_cast<std::uint32_t>(arena.size());
-        entry.nameLength = static_cast<std::uint16_t>(name.size());
-        for (int i = 0; i < name.size(); ++i)
-        {
-            arena.push_back(name.at(i).unicode());
-        }
-        entries.push_back(entry);
-    }
-    auto snapshot = std::make_shared<const fc::DirectorySnapshot>(std::move(entries), std::move(arena));
+    using fc::recent::Age;
+    using fc::recent::classify;
+    constexpr quint64 hour = 3600ULL * 10000000;
+    constexpr quint64 now = 100 * hour;
+    QCOMPARE(classify(0, now, 24), Age::Normal);
+    QCOMPARE(classify(now + 1, now, 24), Age::Normal);
+    QCOMPARE(classify(now, now, 24), Age::Hour);
+    QCOMPARE(classify(now - hour + 1, now, 24), Age::Hour);
+    QCOMPARE(classify(now - hour, now, 24), Age::Day);
+    QCOMPARE(classify(now - 24 * hour + 1, now, 24), Age::Day);
+    QCOMPARE(classify(now - 24 * hour, now, 24), Age::Normal);
+    QCOMPARE(classify(now - hour, now, 1), Age::Normal);
+    QCOMPARE(classify(now - 3 * hour + 1, now, 3), Age::Day);
+    QCOMPARE(classify(now - 3 * hour, now, 3), Age::Normal);
+}
 
-    fc::FileTableModel model;
-    model.setDirectory(QDir::tempPath());
-    model.setSnapshot(snapshot);
-    model.setHighlightNewItems(false, 24); // creation-age rule OFF: appeared must still redden
+void PanelWidgetTest::oldFolderDoesNotInheritChildHighlight()
+{
+    withTemporaryPanelProfile([] {
+        auto& settings = fc::Settings::instance();
+        settings.setValue(QStringLiteral("view/highlightNewItems"), true);
+        settings.setValue(QStringLiteral("view/highlightNewMaxAgeHours"), 24);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("sub-dir"))));
+        QVERIFY(QFile(dir.filePath(QStringLiteral("sub-dir/fresh.txt"))).open(QIODevice::WriteOnly));
 
-    const auto foregroundOf = [&model](const QString& name) {
-        for (int row = 0; row < model.rowCount(); ++row)
-        {
-            const QModelIndex index = model.index(row, fc::FileTableModel::NameColumn);
-            if (model.data(index, Qt::DisplayRole).toString() == name)
-            {
-                const QVariant foreground = model.data(index, Qt::ForegroundRole);
-                return foreground.isValid() && foreground.value<QBrush>().style() != Qt::NoBrush
-                    ? foreground.value<QBrush>().color()
-                    : QColor();
-            }
-        }
-        return QColor();
-    };
-
-    QVERIFY(!foregroundOf(QStringLiteral("sub-dir")).isValid());
-    QVERIFY(!foregroundOf(QStringLiteral("top-new.txt")).isValid());
-
-    const QString base = QDir::cleanPath(QDir::tempPath());
-    model.setAppearedPaths({base + QStringLiteral("/top-new.txt"),
-                            base + QStringLiteral("/sub-dir/deep-new.txt")});
-    QCOMPARE(foregroundOf(QStringLiteral("top-new.txt")), QColor(255, 0, 0));
-    QCOMPARE(foregroundOf(QStringLiteral("sub-dir")), QColor(255, 0, 0)); // contains a new item
-    QVERIFY(!foregroundOf(QStringLiteral("old.txt")).isValid());
-
-    // Cut-to-clipboard gray still wins over appeared-red.
-    model.setCutPaths({base + QStringLiteral("/top-new.txt")});
-    QCOMPARE(foregroundOf(QStringLiteral("top-new.txt")), QColor(128, 128, 128));
-
-    // Tree-in-list shares the rule (creation plumbing + appeared set).
-    fc::DirectoryTreeListModel treeModel;
-    fc::Settings::instance().initialize();
-    fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), true);
-    treeModel.setRoot(base,
-                      {{QStringLiteral("sub-dir"), true, 0},
-                       {QStringLiteral("fresh.txt"), false, ticksAgo(60)}});
-    treeModel.setAppearedPaths({base + QStringLiteral("/sub-dir/deep-new.txt")});
-    const QColor subColor = treeModel.data(treeModel.index(0, 0), Qt::ForegroundRole).value<QBrush>().color();
-    QCOMPARE(subColor, QColor(255, 0, 0)); // ancestor of an appeared path
-    const QColor freshColor = treeModel.data(treeModel.index(1, 0), Qt::ForegroundRole).value<QBrush>().color();
-    QCOMPARE(freshColor, QColor(255, 0, 0)); // creation-age rule in tree-in-list
-    fc::Settings::instance().setValue(QStringLiteral("view/highlightNewItems"), false);
+        // Supply an old directory mtime independently of the filesystem's update on child creation.
+        const auto old = fc::dateTimeToFileTime(QDateTime::fromSecsSinceEpoch(946684800)); // 2000-01-01 UTC
+        fc::DirectoryTreeListModel tree;
+        tree.setRoot(dir.path(), {{QStringLiteral("sub-dir"), true, old}});
+        const QModelIndex folder = tree.index(0, 0);
+        QVERIFY(folder.isValid());
+        QVERIFY(tree.canFetchMore(folder));
+        tree.fetchMore(folder);
+        QTRY_COMPARE(tree.rowCount(folder), 1);
+        const QModelIndex child = tree.index(0, 0, folder);
+        QCOMPARE(child.data(Qt::ForegroundRole).value<QBrush>(), QBrush(::fc::recent::color(::fc::recent::Age::Hour)));
+        QCOMPARE(folder.data(Qt::ForegroundRole).value<QBrush>().style(), Qt::NoBrush);
+        settings.setValue(QStringLiteral("view/highlightNewItems"), false);
+        QCOMPARE(child.data(Qt::ForegroundRole).value<QBrush>().style(), Qt::NoBrush);
+    });
 }
 
 void PanelWidgetTest::upRowHasTcIcon()
@@ -1835,8 +1841,9 @@ void PanelWidgetTest::directoryTreeKeepsRootsAndHighlightsNew()
     QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(model.data(indexA, Qt::UserRole).toString())),
              QDir::cleanPath(QDir::fromNativeSeparators(deepA)));
 
-    // The just-created folder is highlighted red while the setting is on.
-    QCOMPARE(model.data(indexA, Qt::ForegroundRole).value<QBrush>().color(), QColor(255, 0, 0));
+    // The folder was just modified and falls in the first hour.
+    QCOMPARE(model.data(indexA, Qt::ForegroundRole).value<QBrush>(),
+             QBrush(::fc::recent::color(::fc::recent::Age::Hour)));
 
     // Switching to the other drive adds its root without resetting the
     // model: the first drive's subtree stays resolved from cache.

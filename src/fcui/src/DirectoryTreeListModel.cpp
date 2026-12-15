@@ -1,14 +1,12 @@
 #include "fcui/DirectoryTreeListModel.h"
 
+#include "RecentHighlight.h"
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
-#include "fccore/TimeUtils.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QApplication>
 #include <QBrush>
-#include <QColor>
-#include <QDateTime>
 #include <QDir>
 #include <QIcon>
 #include <QMimeData>
@@ -16,6 +14,7 @@
 #include <QUrl>
 #include <QtConcurrentRun>
 
+#include <algorithm>
 #include <expected>
 #include <memory>
 #include <utility>
@@ -33,7 +32,7 @@ struct DirectoryTreeListModel::Node
     bool isDirectory = false;
     bool loaded = false;
     bool loading = false;
-    std::int64_t creation = 0; // FILETIME ticks; 0 = unknown
+    std::int64_t modified = 0; // FILETIME ticks; 0 = unknown
 };
 
 namespace {
@@ -71,6 +70,7 @@ DirectoryTreeListModel::DirectoryTreeListModel(QObject* parent)
 {
     m_root->isDirectory = true;
     m_root->loaded = true;
+    connect(&m_highlightTimer, &QTimer::timeout, this, &DirectoryTreeListModel::refreshHighlights);
     reloadHighlightSettings();
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QStringLiteral("view/highlightNewItems")
@@ -86,72 +86,46 @@ void DirectoryTreeListModel::reloadHighlightSettings()
     const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), true).toBool();
     const int hours = std::clamp(
         Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760);
-    const std::int64_t threshold =
-        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
-    if (enabled == m_highlightNewItems && threshold == m_highlightThresholdTicks)
+    if (enabled == m_highlightNewItems && hours == m_highlightMaxAgeHours)
     {
         return;
     }
     m_highlightNewItems = enabled;
-    m_highlightThresholdTicks = threshold;
-    std::vector<Node*> stack{m_root.get()};
-    while (!stack.empty())
+    m_highlightMaxAgeHours = hours;
+    if (enabled)
     {
-        Node* node = stack.back();
-        stack.pop_back();
-        if (node == nullptr)
-        {
-            continue;
-        }
-        if (node != m_root.get())
-        {
-            const QModelIndex nodeIndex = indexForNode(node);
-            if (nodeIndex.isValid())
-            {
-                emit dataChanged(nodeIndex, nodeIndex);
-            }
-        }
-        for (const auto& child : node->children)
-        {
-            stack.push_back(child.get());
-        }
+        m_highlightTimer.start(60000);
     }
+    else
+    {
+        m_highlightTimer.stop();
+    }
+    refreshHighlights();
 }
 
-void DirectoryTreeListModel::setAppearedPaths(const QSet<QString>& paths)
+void DirectoryTreeListModel::refreshHighlights()
 {
-    QSet<QString> normalized;
-    normalized.reserve(paths.size());
-    for (const QString& path : paths)
-    {
-        normalized.insert(QDir::cleanPath(path).toLower());
-    }
-    if (normalized == m_appearedPaths)
-    {
-        return;
-    }
-    m_appearedPaths = std::move(normalized);
+    // One range per loaded branch, without fetching any children.
+    const quint64 generation = m_generation;
     std::vector<Node*> stack{m_root.get()};
-    while (!stack.empty())
+    while (!stack.empty() && generation == m_generation)
     {
         Node* node = stack.back();
         stack.pop_back();
-        if (node == nullptr)
+        const auto& children = node->children;
+        if (children.empty())
         {
             continue;
         }
-        if (node != m_root.get())
+        for (const auto& child : children)
         {
-            const QModelIndex nodeIndex = indexForNode(node);
-            if (nodeIndex.isValid())
+            if (!child->children.empty())
             {
-                emit dataChanged(nodeIndex, nodeIndex);
+                stack.push_back(child.get());
             }
         }
-        for (const auto& child : node->children)
-        {
-            stack.push_back(child.get());
-        }
+        emit dataChanged(indexForNode(children.front().get()), indexForNode(children.back().get()),
+                         {Qt::ForegroundRole});
     }
 }
 
@@ -195,7 +169,7 @@ void DirectoryTreeListModel::setRoot(const QString& rootPath, const QList<TreeLi
         child->path = joinPath(rootPath, entry.name);
         child->parent = m_root.get();
         child->isDirectory = entry.isDirectory;
-        child->creation = entry.creation;
+        child->modified = entry.modified;
         child->loaded = !entry.isDirectory; // files are never fetched
         child->row = m_root->children.size();
         m_root->children.push_back(std::move(child));
@@ -304,20 +278,13 @@ QVariant DirectoryTreeListModel::data(const QModelIndex& index, int role) const
         return node->isDirectory ? folderIcon() : fileIcon();
     case Qt::ForegroundRole:
     {
-        if (m_highlightNewItems && node->creation > 0 && node->creation >= m_highlightThresholdTicks)
+        if (m_highlightNewItems && node->modified > 0)
         {
-            return QBrush(QColor(255, 0, 0));
-        }
-        if (!m_appearedPaths.isEmpty() && !node->path.isEmpty())
-        {
-            const QString nodePath = QDir::cleanPath(node->path).toLower();
-            const QString prefix = nodePath + u'/';
-            for (const QString& appeared : m_appearedPaths)
+            const auto age = recent::classify(static_cast<quint64>(node->modified), recent::nowTicks(),
+                                              m_highlightMaxAgeHours);
+            if (age != recent::Age::Normal)
             {
-                if (appeared == nodePath || appeared.startsWith(prefix))
-                {
-                    return QBrush(QColor(255, 0, 0));
-                }
+                return QBrush(recent::color(age));
             }
         }
         return {};
@@ -411,7 +378,7 @@ void DirectoryTreeListModel::fetchMore(const QModelIndex& parent)
             child->path = joinPath(node->path, child->name);
             child->parent = node;
             child->isDirectory = entry.isDirectory();
-            child->creation = entry.times.creation;
+            child->modified = entry.times.modified;
             child->loaded = !child->isDirectory; // files are never fetched
             child->row = children.size();
             children.push_back(std::move(child));

@@ -1,15 +1,13 @@
 #include "fcui/DirectoryTreeModel.h"
 
+#include "RecentHighlight.h"
 #include "fccore/NaturalCompare.h"
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
-#include "fccore/TimeUtils.h"
 #include "fcwin/DirectoryReader.h"
 
 #include <QApplication>
 #include <QBrush>
-#include <QColor>
-#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -31,7 +29,7 @@ struct DirectoryTreeModel::Node
     std::vector<std::unique_ptr<Node>> children;
     bool populated = false;
     bool loading = false;
-    std::int64_t creation = 0; // FILETIME ticks; 0 = unknown (drive roots)
+    std::int64_t modified = 0; // FILETIME ticks; 0 = unknown (drive roots)
 };
 
 namespace {
@@ -44,6 +42,7 @@ DirectoryTreeModel::DirectoryTreeModel(QObject* parent)
     : QAbstractItemModel(parent)
     , m_root(std::make_unique<Node>())
 {
+    connect(&m_highlightTimer, &QTimer::timeout, this, &DirectoryTreeModel::refreshHighlights);
     reloadHighlightSettings();
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QStringLiteral("view/highlightNewItems")
@@ -59,59 +58,47 @@ void DirectoryTreeModel::reloadHighlightSettings()
     const bool enabled = Settings::instance().value(QStringLiteral("view/highlightNewItems"), true).toBool();
     const int hours = std::clamp(
         Settings::instance().value(QStringLiteral("view/highlightNewMaxAgeHours"), 24).toInt(), 1, 8760);
-    const std::int64_t threshold =
-        dateTimeToFileTime(QDateTime::currentDateTimeUtc().addSecs(-static_cast<qint64>(hours) * 3600));
-    if (enabled == m_highlightNewItems && threshold == m_highlightThresholdTicks)
+    if (enabled == m_highlightNewItems && hours == m_highlightMaxAgeHours)
     {
         return;
     }
     m_highlightNewItems = enabled;
-    m_highlightThresholdTicks = threshold;
-    emitAllNodesChanged();
+    m_highlightMaxAgeHours = hours;
+    if (enabled)
+    {
+        m_highlightTimer.start(60000);
+    }
+    else
+    {
+        m_highlightTimer.stop();
+    }
+    refreshHighlights();
 }
 
-void DirectoryTreeModel::emitAllNodesChanged()
+void DirectoryTreeModel::refreshHighlights()
 {
-    // Rare user action: repaint every node so ForegroundRole picks the new
-    // setting up immediately.
+    // One range per loaded branch, without fetching any children.
     std::vector<Node*> stack{m_root.get()};
     while (!stack.empty())
     {
         Node* node = stack.back();
         stack.pop_back();
-        if (node == nullptr)
+        const auto& children = node->children;
+        if (children.empty())
         {
             continue;
         }
-        if (node != m_root.get())
+        for (const auto& child : children)
         {
-            const QModelIndex nodeIndex = indexForNode(node);
-            if (nodeIndex.isValid())
+            if (!child->children.empty())
             {
-                emit dataChanged(nodeIndex, nodeIndex);
+                stack.push_back(child.get());
             }
         }
-        for (const auto& child : node->children)
-        {
-            stack.push_back(child.get());
-        }
+        emit dataChanged(createIndex(0, 0, children.front().get()),
+                         createIndex(static_cast<int>(children.size()) - 1, 0, children.back().get()),
+                         {Qt::ForegroundRole});
     }
-}
-
-void DirectoryTreeModel::setAppearedPaths(const QSet<QString>& paths)
-{
-    QSet<QString> normalized;
-    normalized.reserve(paths.size());
-    for (const QString& path : paths)
-    {
-        normalized.insert(QDir::cleanPath(path).toLower());
-    }
-    if (normalized == m_appearedPaths)
-    {
-        return;
-    }
-    m_appearedPaths = std::move(normalized);
-    emitAllNodesChanged();
 }
 
 DirectoryTreeModel::~DirectoryTreeModel()
@@ -144,7 +131,6 @@ void DirectoryTreeModel::ensureRootForPath(const QString& path)
         child->name = QDir::toNativeSeparators(rootPath);
     }
     child->parent = m_root.get();
-    child->creation = 0;
 
     const int row = static_cast<int>(m_root->children.size());
     beginInsertRows({}, row, row);
@@ -244,21 +230,13 @@ QVariant DirectoryTreeModel::data(const QModelIndex& index, int role) const
         return m_folderIcon;
     case Qt::ForegroundRole:
     {
-        if (m_highlightNewItems && node->creation > 0 && node->creation >= m_highlightThresholdTicks)
+        if (m_highlightNewItems && node->modified > 0)
         {
-            return QBrush(QColor(255, 0, 0));
-        }
-        // Appeared this session: the node itself and every ancestor folder.
-        if (!m_appearedPaths.isEmpty() && !node->path.isEmpty())
-        {
-            const QString nodePath = QDir::cleanPath(node->path).toLower();
-            const QString prefix = nodePath + u'/';
-            for (const QString& appeared : m_appearedPaths)
+            const auto age = recent::classify(static_cast<quint64>(node->modified), recent::nowTicks(),
+                                              m_highlightMaxAgeHours);
+            if (age != recent::Age::Normal)
             {
-                if (appeared == nodePath || appeared.startsWith(prefix))
-                {
-                    return QBrush(QColor(255, 0, 0));
-                }
+                return QBrush(recent::color(age));
             }
         }
         return {};
@@ -346,7 +324,7 @@ void DirectoryTreeModel::fetchMore(const QModelIndex& parent)
             child->name = (*result)->name(entry).toString();
             child->path = joinPath(target->path, child->name);
             child->parent = target;
-            child->creation = entry.times.creation;
+            child->modified = entry.times.modified;
             children.push_back(std::move(child));
         }
         std::ranges::sort(children, [](const auto& lhs, const auto& rhs) {

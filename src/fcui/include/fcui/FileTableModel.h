@@ -128,21 +128,10 @@ public:
 
     void setFileColorRules(const QList<FileColorRule>& rules);
 
-    // Highlight items created within the last maxAgeHours hours in red
-    // (view/highlightNewItems + view/highlightNewMaxAgeHours). Drawn
-    // below the cut-to-clipboard gray, above the file color rules and
-    // tags (see data() ForegroundRole precedence).
+    // Highlight each entry's own modification time, below cut-to-clipboard
+    // gray and above file color rules and tags. now is UTC FILETIME.
     void setHighlightNewItems(bool enabled, int maxAgeHours);
-    // Paths that appeared in this session (created/copied into a watched
-    // folder): painted red like creation-age items, ALWAYS (independent
-    // of setHighlightNewItems), and a folder row is red too when any
-    // appeared (or creation-age-new) path lives under it. Normalized
-    // internally to cleaned lowercased absolute paths.
-    void setAppearedPaths(const QSet<QString>& paths);
-    // setAppearedPaths() for callers that already keep their set normalized
-    // (cleaned lowercased absolute paths, as PanelWidget does): skips the
-    // re-normalization pass over the whole accumulated set.
-    void setAppearedPathsNormalized(const QSet<QString>& paths);
+    void refreshRecentHighlights(quint64 now);
     // Exact byte counts in the Size column ("3072 B") instead of the
     // lossy human format ("3.0 KB"); folders use it too (behavior/exactFileSizes).
     void setExactFileSizes(bool exact);
@@ -199,15 +188,14 @@ private:
     [[nodiscard]] bool matchesFilter(std::uint32_t entryIndex) const;
     void buildNameKeys();
     // Per-entry full path key (rowIndexKey of directory/name), rebuilt once
-    // per snapshot/directory change; rowIndex, the appeared/cut highlighting
+    // per snapshot/directory change; rowIndex, cut highlighting
     // and tag lookup all reuse it instead of re-joining paths per row.
     void rebuildEntryKeys();
     // First matching file-color rule / tag color per entry (index into
     // m_entryStyles), rebuilt on snapshot or rule changes.
     void rebuildEntryStyles();
-    // Cut / appeared-or-creation-new / contains-new-descendant flags per
-    // entry, rebuilt on snapshot, appeared-set, highlight or cut changes.
-    void rebuildEntryPaintFlags();
+    void rebuildCutFlags();
+    void updateRecentHighlights(quint64 now, int maxAgeHours);
     void fillOrder();
     void sortOrder();
     void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
@@ -262,18 +250,18 @@ private:
         QBrush brush;
     };
     QList<CompiledColorRule> m_compiledColorRules;
-    bool m_highlightNewItems = false;
-    QSet<QString> m_appearedPaths; // cleaned lowercased absolute paths that appeared this session
+    QTimer m_recentTimer;
+    int m_recentMaxAgeHours = 0; // zero disables highlighting
+    quint64 m_recentNow = 0;
     bool m_exactFileSizes = false;
     bool m_showCentury = true;
     bool m_dirBrackets = false;
-    std::int64_t m_newItemThresholdTicks = 0; // FILETIME ticks; creation >= threshold is "new"
     bool m_showUpEntry = false;
     // Per-entry caches, all indexed by snapshot entry index (so sorting the
     // display order never invalidates them). Rebuilt only on the events that
     // can change them, never from data().
     std::vector<QString> m_entryKeys;         // rowIndexKey(joinPath(dir, name)), exact case
-    std::vector<std::uint8_t> m_entryPaintFlags; // cut/new/new-descendant, see the .cpp
+    std::vector<std::uint8_t> m_cutFlags;
     std::vector<std::uint16_t> m_entryStyleIndex; // 0 = none, else 1 + index into m_entryStyles
     QList<QBrush> m_entryStyles;                 // brushes for color rules/tag colors
     ListingTotals m_listingTotals;
