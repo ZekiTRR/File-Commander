@@ -26,6 +26,7 @@
 #include <QPen>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QScopeGuard>
 #include <QStyle>
 #include <QStyleOptionTab>
 #include <QSet>
@@ -610,6 +611,10 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
             activatePanel(panel);
             emit currentPanelChanged(panel);
         }
+        if (m_tabsChangeDepth == 0)
+        {
+            emit tabsChanged();
+        }
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &PanelTabs::closeTab);
     // Per-tab close buttons are named in updateTabTitle() (tabLayoutChange
@@ -994,8 +999,19 @@ QString PanelTabs::tabPathAt(int index) const
     return {};
 }
 
+QString PanelTabs::tabTitleAt(int index) const
+{
+    if (m_tabs == nullptr || index < 0 || index >= m_tabs->count())
+    {
+        return {};
+    }
+    return m_tabs->tabText(index);
+}
+
 PanelWidget* PanelTabs::createTab(const QString& path, int index, bool loadContent)
 {
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     auto* panel = new PanelWidget(m_icons, m_tabs);
     // Every tab gets its stable identity up front (before panelAdded, so
     // handlers can read it); session restore may later replace it with
@@ -1045,6 +1061,8 @@ void PanelTabs::removeTabByPath(const QString& path)
 
 void PanelTabs::restoreTabs(const QStringList& paths, int activeIndex)
 {
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     // Lazily: only the active tab reads its directory now; the others load
     // when first activated. Restoring a session of many tabs on slow paths
     // otherwise blocks startup for one directory read per tab.
@@ -1082,6 +1100,8 @@ void PanelTabs::restoreTabs(const QStringList& paths, int activeIndex)
 
 void PanelTabs::resetTabs(const QStringList& paths, int activeIndex)
 {
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     m_stalePanels.clear();
     m_restoringTabs = true; // removals promote the next tab; do not load it
     while (m_tabs->count() > 0)
@@ -1415,6 +1435,12 @@ void PanelTabs::applyTabSessionStates(const QList<TabSessionState>& states)
             return;
         }
     }
+    if (states.isEmpty())
+    {
+        return; // nothing to apply (also avoids a spurious tabsChanged)
+    }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     // Property-only restore: the tabs already sit on their restored paths
     // and locked tabs must not be navigated anywhere.
     for (int index = 0; index < states.size(); ++index)
@@ -1555,6 +1581,8 @@ QString PanelTabs::detachTab(int index)
     {
         return {};
     }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     // Snapshot before removal so the WithState signal carries the tab's
     // full decoration; detach is a move, so nothing goes on the
     // closed-tab stack and the pinned guard does not apply.
@@ -1575,6 +1603,8 @@ PanelWidget* PanelTabs::duplicateTab(int index)
     {
         return nullptr;
     }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     const TabSessionState source = tabSessionStates().at(index);
     // createTab navigates the fresh (unlocked) panel to the source path;
     // applying the snapshot afterwards re-locks/re-pins/re-colors the
@@ -1605,6 +1635,8 @@ int PanelTabs::closeAllTabsExcept(int index)
     {
         return 0;
     }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     int closed = 0;
     // Descending order: closing a tab never shifts the indices still to
     // visit, and recording in this order means repeated reopenClosedTab()
@@ -1646,6 +1678,8 @@ void PanelTabs::closeTabInternal(int index, bool recordClosed)
     {
         return; // pinned tabs survive closing (unlock by unpinning first)
     }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     QWidget* widget = m_tabs->widget(index);
     if (recordClosed)
     {
@@ -1673,6 +1707,8 @@ bool PanelTabs::reopenClosedTab()
     {
         return false;
     }
+    beginTabsMutation();
+    const auto tabsMutation = qScopeGuard([this] { finishTabsMutation(); });
     PanelWidget* panel = addTab(state.path);
     const int index = m_tabs->indexOf(panel);
     if (index >= 0)
@@ -1689,6 +1725,10 @@ bool PanelTabs::hasClosedTabs() const
 
 void PanelTabs::updateTabTitle(PanelWidget* panel)
 {
+    if (m_tabs == nullptr || panel == nullptr)
+    {
+        return;
+    }
     const int index = m_tabs->indexOf(panel);
     if (index < 0)
     {
@@ -1709,7 +1749,11 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     {
         title = prefix + u' ' + title;
     }
-    m_tabs->setTabText(index, title);
+    const bool titleChanged = m_tabs->tabText(index) != title;
+    if (titleChanged)
+    {
+        m_tabs->setTabText(index, title);
+    }
     if (QWidget* closeButton = m_tabs->tabBar()->tabButton(index, QTabBar::RightSide))
     {
         closeButton->setAccessibleName(tr("Close tab %1").arg(title));
@@ -1722,6 +1766,35 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     const QColor groupColor = groupName.isEmpty() ? QColor() : colorOfGroup(groupName);
     m_tabs->tabBar()->setTabTextColor(
         index, groupColor.isValid() ? groupColor : QColor(panel->property("fcTabColor").toString()));
+    if (titleChanged)
+    {
+        notifyTabsChanged();
+    }
+}
+
+void PanelTabs::beginTabsMutation()
+{
+    ++m_tabsChangeDepth;
+}
+
+void PanelTabs::finishTabsMutation()
+{
+    if (m_tabsChangeDepth > 0)
+    {
+        --m_tabsChangeDepth;
+    }
+    if (m_tabsChangeDepth == 0 && m_tabs != nullptr)
+    {
+        emit tabsChanged();
+    }
+}
+
+void PanelTabs::notifyTabsChanged()
+{
+    if (m_tabsChangeDepth == 0 && m_tabs != nullptr)
+    {
+        emit tabsChanged();
+    }
 }
 
 } // namespace fc

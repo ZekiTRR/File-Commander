@@ -199,6 +199,8 @@ public:
     void adoptTab(const QString& path, int index);
     void removeTabByPath(const QString& path);
     [[nodiscard]] QString tabPathAt(int index) const;
+    // Visible tab text (QTabWidget tabText); empty string for an invalid index.
+    [[nodiscard]] QString tabTitleAt(int index) const;
 
 signals:
     void currentPanelChanged(PanelWidget* panel);
@@ -234,6 +236,10 @@ signals:
     //   tab's color/prefix/lock.
     void detachTabRequested(const QString& path);
     void detachTabRequestedWithState(const QString& path, const TabSessionState& state);
+    // Emitted after the tab collection, a tab title, or the active tab
+    // changed (including duplicate/detach/session restore); batched so a
+    // multi-step mutation emits once at the end.
+    void tabsChanged();
 
 private:
     // loadContent=false creates the tab lazily: the path is kept pending and
@@ -250,6 +256,12 @@ private:
     void closeTabInternal(int index, bool recordClosed);
     void updateTabTitle(PanelWidget* panel);
     void positionNewTabButton();
+    // tabsChanged() batching: nested mutations bump the depth so a
+    // QTabWidget::currentChanged firing mid-mutation does not emit early;
+    // the outermost mutation emits once when it finishes.
+    void beginTabsMutation();
+    void finishTabsMutation();
+    void notifyTabsChanged();
 
     void resizeEvent(QResizeEvent* event) override;
     // Catches the current tab up when the pane becomes visible again: hidden
@@ -280,6 +292,7 @@ private:
     bool m_newTabButtonExternal = false;
     int m_newTabButtonColumnWidth = 0; // external "+" column width (0 = flush right)
     QLayout* m_externalStripLayout = nullptr; // strip layout under the external column (borrowed)
+    int m_tabsChangeDepth = 0; // >0 while a batched tab mutation is in progress
 };
 
 } // namespace fc

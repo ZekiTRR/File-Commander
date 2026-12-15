@@ -9,6 +9,11 @@ target_link_libraries(filecommander PRIVATE fcui Qt6::Network)
 
 fc_set_project_options(filecommander)
 
+add_custom_command(TARGET filecommander POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:filecommander>/licenses"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/scintilla/License.txt"
+            "$<TARGET_FILE_DIR:filecommander>/licenses/Lexilla-Scintilla.txt" VERBATIM)
+
 # Deploy the Qt runtime next to the executable so the installed app
 # launches from its shortcut without Qt being on PATH.
 if(WIN32 AND DEFINED Qt6Core_DIR)

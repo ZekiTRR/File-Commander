@@ -31,6 +31,10 @@ public:
     void setReadOnly(bool readOnly);
     [[nodiscard]] bool isReadOnly() const;
     [[nodiscard]] QString lastError() const;
+    [[nodiscard]] qint64 cursorOffset() const;
+    [[nodiscard]] bool hasSelection() const;
+    [[nodiscard]] qint64 selectionBegin() const;
+    [[nodiscard]] qint64 selectionEnd() const;
 
 public slots:
     // Writes the buffer to filePath (truncate). False when read-only, when
@@ -40,7 +44,7 @@ public slots:
     void undo();
     void redo();
     // Selects the next/previous match, moves the cursor to it and scrolls.
-    void findNext(const QByteArray& needle, bool backwards = false);
+    bool findNext(const QByteArray& needle, bool backwards = false);
     void gotoOffset(qint64 offset);
 
 signals:
@@ -84,7 +88,6 @@ private:
     void setCursorOffset(qsizetype offset, int nibble = 0);
     void clearSelection();
     void updateSelectionFromAnchor();
-    [[nodiscard]] bool hasSelection() const;
     [[nodiscard]] qsizetype clampOffset(qsizetype offset) const;
     [[nodiscard]] bool byteDiffersFromOriginal(qsizetype offset) const;
     [[nodiscard]] qsizetype offsetAtPoint(const QPoint& pos, int* nibble = nullptr) const;

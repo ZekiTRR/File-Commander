@@ -402,6 +402,21 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_singleInstanceCheck = new QCheckBox(tr("Single instance (forward new launches to the first window)"), this);
     m_singleInstanceCheck->setToolTip(tr("Takes effect on the next start"));
     m_minimizeToTrayCheck = new QCheckBox(tr("Minimize to tray instead of closing (Quit from the File menu or tray menu)"), this);
+    m_explorerIntegrationCheck =
+        new QCheckBox(tr("Use FileCommander as default file manager (folders and Win+E)"), this);
+    m_explorerIntegrationCheck->setToolTip(
+        tr("Registers the folder handler and the Win+E shortcut in HKCU without administrator rights; "
+           "also installs a separate low-level hook"));
+    m_dialogTabBarCheck = new QCheckBox(tr("Show FileCommander tab bar in Open/Save dialogs"), this);
+    m_dialogTabBarCheck->setToolTip(
+        tr("Shows an external bottom tab bar under the system Open/Save dialogs"));
+    m_explorerOpenModeCombo = new QComboBox(this);
+    m_explorerOpenModeCombo->addItem(tr("Open in a new tab"), QStringLiteral("tab"));
+    m_explorerOpenModeCombo->addItem(tr("Open in a new window"), QStringLiteral("window"));
+    m_explorerOpenModeCombo->setToolTip(
+        tr("When FileCommander is the default file manager: new tab forwards folder opens to the running window; "
+           "new window opens a separate FileCommander window"));
+    connect(m_explorerIntegrationCheck, &QCheckBox::toggled, m_explorerOpenModeCombo, &QWidget::setEnabled);
     m_iconSizeSpin = new QSpinBox(this);
     m_iconSizeSpin->setRange(16, 256);
     m_iconSizeSpin->setSuffix(tr(" px"));
@@ -463,6 +478,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(m_verifySftpHostKeysCheck);
     panelsForm->addRow(m_singleInstanceCheck);
     panelsForm->addRow(m_minimizeToTrayCheck);
+    panelsForm->addRow(m_explorerIntegrationCheck);
+    panelsForm->addRow(tr("Explorer folder opening:"), m_explorerOpenModeCombo);
+    panelsForm->addRow(m_dialogTabBarCheck);
     panelsForm->addRow(tr("Default view mode:"), m_viewModeCombo);
     panelsForm->addRow(tr("Panel icon size:"), m_iconSizeSpin);
     panelsForm->addRow(tr("Panel arrangement:"), m_orientationCombo);
@@ -2022,6 +2040,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_verifySftpHostKeysCheck, QStringLiteral("sftp/verifyHostKeys"));
     connectCheck(m_singleInstanceCheck, QStringLiteral("behavior/singleInstance"));
     connectCheck(m_minimizeToTrayCheck, QStringLiteral("behavior/minimizeToTray"));
+    connectCheck(m_explorerIntegrationCheck, QStringLiteral("integration/explorerIntegration"));
+    connectCombo(m_explorerOpenModeCombo, QStringLiteral("integration/explorerOpenMode"));
+    connectCheck(m_dialogTabBarCheck, QStringLiteral("integration/dialogTabBar"));
     connectCheck(m_vaultEnabledCheck, QStringLiteral("vault/enabled"));
     connectCombo(m_viewModeCombo, QStringLiteral("view/modeV2"));
     connectSpin(m_iconSizeSpin, QStringLiteral("view/iconSizePx"));
@@ -2528,6 +2549,12 @@ void SettingsDialog::load()
     m_verifySftpHostKeysCheck->setChecked(settings.value(QStringLiteral("sftp/verifyHostKeys"), true).toBool());
     m_singleInstanceCheck->setChecked(settings.value(QStringLiteral("behavior/singleInstance"), false).toBool());
     m_minimizeToTrayCheck->setChecked(settings.value(QStringLiteral("behavior/minimizeToTray"), false).toBool());
+    m_explorerIntegrationCheck->setChecked(
+        settings.value(QStringLiteral("integration/explorerIntegration"), false).toBool());
+    setComboBoxData(m_explorerOpenModeCombo,
+                    settings.value(QStringLiteral("integration/explorerOpenMode"), QStringLiteral("tab")).toString());
+    m_explorerOpenModeCombo->setEnabled(m_explorerIntegrationCheck->isChecked());
+    m_dialogTabBarCheck->setChecked(settings.value(QStringLiteral("integration/dialogTabBar"), false).toBool());
     m_iconSizeSpin->setValue(
         std::clamp(settings.value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256));
     setComboBoxData(m_orientationCombo,
@@ -3557,6 +3584,9 @@ void SettingsDialog::save()
     settings.setValue(QStringLiteral("sftp/verifyHostKeys"), m_verifySftpHostKeysCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/singleInstance"), m_singleInstanceCheck->isChecked());
     settings.setValue(QStringLiteral("behavior/minimizeToTray"), m_minimizeToTrayCheck->isChecked());
+    settings.setValue(QStringLiteral("integration/explorerIntegration"), m_explorerIntegrationCheck->isChecked());
+    settings.setValue(QStringLiteral("integration/explorerOpenMode"), m_explorerOpenModeCombo->currentData().toString());
+    settings.setValue(QStringLiteral("integration/dialogTabBar"), m_dialogTabBarCheck->isChecked());
     settings.setValue(QStringLiteral("vault/enabled"), m_vaultEnabledCheck->isChecked());
     settings.setValue(QStringLiteral("layout/orientation"), m_orientationCombo->currentData().toInt());
     settings.setValue(QStringLiteral("layout/paneCount"), m_paneCountCombo->currentData().toInt());

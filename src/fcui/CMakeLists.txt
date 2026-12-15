@@ -1,3 +1,25 @@
+# Match Lexilla's src/makefile: 139 modules share 125 lexer sources.
+set(lexilla_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../lexilla560/lexilla")
+if(NOT IS_DIRECTORY "${lexilla_dir}")
+    include(FetchContent)
+    FetchContent_Declare(lexilla560
+        URL https://www.scintilla.org/lexilla560.zip
+        URL_HASH SHA256=141F6B226E537205AE42EBBC847D912884AFF7B6DC3A0B2B63A1225348AC2FB9)
+    FetchContent_MakeAvailable(lexilla560)
+    # FetchContent strips the archive's single top-level lexilla/ directory.
+    set(lexilla_dir "${lexilla560_SOURCE_DIR}")
+endif()
+
+file(GLOB lexilla_sources CONFIGURE_DEPENDS
+    "${lexilla_dir}/lexers/Lex*.cxx"
+    "${lexilla_dir}/lexlib/*.cxx")
+add_library(fclexilla STATIC "${lexilla_dir}/src/Lexilla.cxx" ${lexilla_sources})
+set_target_properties(fclexilla PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF UNITY_BUILD OFF)
+target_compile_features(fclexilla PRIVATE cxx_std_20)
+target_include_directories(fclexilla
+    PUBLIC "${lexilla_dir}/include" "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/scintilla/include"
+    PRIVATE "${lexilla_dir}/lexlib")
+
 add_library(fcui STATIC
     include/fcui/DirectoryTree.h
     include/fcui/DirectoryTreeModel.h
@@ -57,6 +79,8 @@ add_library(fcui STATIC
     include/fcui/OperationsPanel.h
     include/fcui/OperationHistoryDialog.h
     include/fcui/PanelTabs.h
+    include/fcui/DialogTabBarOverlay.h
+    include/fcui/DialogTabBarController.h
     include/fcui/CommandLineBar.h
     include/fcui/PanelWidget.h
     include/fcui/PlaceholderExpander.h
@@ -126,6 +150,8 @@ add_library(fcui STATIC
     src/OperationsPanel.cpp
     src/OperationHistoryDialog.cpp
     src/PanelTabs.cpp
+    src/DialogTabBarOverlay.cpp
+    src/DialogTabBarController.cpp
     src/CommandLineBar.cpp
     src/PanelWidget.cpp
     src/PlaceholderExpander.cpp
@@ -138,6 +164,18 @@ add_library(fcui STATIC
     src/NetworkConnectDialog.cpp
     src/VfsCredentialsDialog.cpp
     src/VirtualFolders.cpp
+    src/ViewerLex.h
+    src/ViewerLex.cpp
+    src/ViewerLanguages.h
+    src/ViewerLanguages.cpp
+    src/ViewerSyntax.h
+    src/ViewerSyntax.cpp
+    src/ViewerTextEdit.h
+    src/ViewerTextEdit.cpp
+    src/ViewerFindBar.h
+    src/ViewerFindBar.cpp
+    src/ViewerSymbols.h
+    src/ViewerSymbols.cpp
     src/ViewerWindow.cpp
     src/MainWindow.cpp
     resources.qrc
@@ -148,6 +186,6 @@ target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets 
 
 # Vendored Lua 5.4 (static, project-default MSVC runtime to match Qt).
 add_subdirectory(../../third_party/lua ${CMAKE_CURRENT_BINARY_DIR}/lua-build EXCLUDE_FROM_ALL)
-target_link_libraries(fcui PRIVATE fclua)
+target_link_libraries(fcui PRIVATE fclua fclexilla)
 
 fc_set_project_options(fcui)

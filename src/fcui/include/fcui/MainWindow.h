@@ -30,6 +30,7 @@ class QToolBar;
 namespace fc {
 
 class CommandLineBar;
+class DialogTabBarController;
 class FileIndex;
 class IconService;
 class TerminalWidget;
@@ -55,6 +56,7 @@ namespace win {
 class DirectoryChangeWatcher;
 class MasterPasswordStore;
 class VolumeWatcher;
+class WinKeyHook;
 } // namespace win
 
 class MainWindow final : public QMainWindow
@@ -66,6 +68,14 @@ public:
 
     // Navigates the active panel, or the other panel when inOtherPanel.
     void openPath(const QString& path, bool inOtherPanel = false);
+
+    // Opens path in a new tab of the active panel, or of the other panel
+    // when inOtherPanel (falls back to the active tabs, then the first pane).
+    void openPathInNewTab(const QString& path, bool inOtherPanel = false);
+
+    // Brings this window to the foreground, restoring it when minimized
+    // (Explorer/Win+E integration hand-off).
+    void activateFromIntegration();
 
     // Returns defs with a generated "Middle Bar" (position "middle") appended
     // when legacyToggleOn (the former behavior/showMiddleBar toggle) is set
@@ -286,6 +296,16 @@ private:
                                                                   const QString& cursorOverride = {}) const;
     void saveSmartWorkspace();
     void updateTrayIcon();
+    // Applies/rolls back the Windows Explorer integration and the Win+E hook
+    // from the integration/* settings. Idempotent: live preview and Cancel
+    // rollback from the Settings dialog arrive via Settings::changed.
+    void applyWindowsIntegrationSettings();
+    // Pushes every visible pane's tabs (title, path, active) into the dialog
+    // tab-bar controller; no-op until the controller exists.
+    void refreshDialogTabBar();
+    // Win+E: foreground this window and open a new tab in the active pane
+    // (same path choice as the pane's Ctrl+T shortcut).
+    void onExplorerWinEPressed();
     void updateJumpListFromSettings();
     [[nodiscard]] QMenu* buildFileTagsMenu(const QStringList& paths, int dataOffset);
     void showFileTagsMenu(const QPoint& position, const QStringList& paths, PanelWidget* panel);
@@ -368,6 +388,12 @@ private:
     CommandLineBar* m_commandLineBar = nullptr;
     QSystemTrayIcon* m_trayIcon = nullptr;
     bool m_quitRequested = false; // bypasses minimize-to-tray on close
+    // Primary-only Windows integration services (QObject children of this
+    // window; their destructors release the runtime hooks).
+    DialogTabBarController* m_dialogTabBarController = nullptr;
+    win::WinKeyHook* m_winKeyHook = nullptr;
+    bool m_integrationSettingsApplied = false;
+    bool m_lastExplorerIntegrationApplied = false;
     QStringList m_commandHistory;
     int m_commandHistoryIndex = -1;
 };

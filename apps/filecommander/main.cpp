@@ -1,7 +1,20 @@
+// WIN32_LEAN_AND_MEAN / NOMINMAX must be set before windows.h so its macros
+// cannot clash with the Qt and STL headers included below.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "fcui/MainWindow.h"
 
 #include "fccore/Settings.h"
 #include "fcwin/CrashDump.h"
+#include "fcwin/ExplorerIntegration.h"
 #include "fcwin/JumpList.h"
 #include "fcui/ExternalPreviewer.h"
 #include "fcui/TcSettingsImport.h"
@@ -13,6 +26,7 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QIcon>
 #include <QLocalServer>
@@ -23,7 +37,7 @@
 
 namespace {
 
-// Named-pipe name for the optional single-instance mode, derived from a
+// Named-pipe name for the single-instance service, derived from a
 // deterministic hash of the executable's own directory: copies of the
 // portable build living in different folders get different pipes and never
 // forward launches (or paths) to each other, while relaunching the same
@@ -53,6 +67,28 @@ void openPaths(fc::MainWindow& window, const QStringList& paths)
     {
         window.openPath(paths.at(1), true);
     }
+}
+
+// Cleans positional arguments coming from the Windows shell. A command such
+// as `"<exe>" --from-shell "C:\"` is parsed by CommandLineToArgvW with the
+// trailing backslash escaping the closing quote, yielding `C:"`; the stray
+// quote is chopped here. Unexpanded "%1" placeholders are dropped as well.
+QStringList cleanedLaunchPaths(const QStringList& rawPaths)
+{
+    QStringList cleaned;
+    for (QString path : rawPaths.mid(0, 2))
+    {
+        if (path.endsWith(QLatin1Char('"')))
+        {
+            path.chop(1);
+        }
+        if (path.isEmpty() || path == QStringLiteral("%1"))
+        {
+            continue;
+        }
+        cleaned.append(path);
+    }
+    return cleaned;
 }
 
 } // namespace
@@ -117,6 +153,10 @@ int main(int argc, char* argv[])
         {QStringLiteral("w"), QStringLiteral("new-window")},
         QStringLiteral("Open the paths in a new window (when forwarding to a running instance)"));
     parser.addOption(newWindowOption);
+    const QCommandLineOption fromShellOption(
+        QStringLiteral("from-shell"),
+        QStringLiteral("Launched by the Windows Explorer integration"));
+    parser.addOption(fromShellOption);
     const QCommandLineOption importTcOption(
         QStringLiteral("import-tc"),
         QStringLiteral("Print the Total Commander settings of a Wincmd.ini that can be imported, then exit"),
@@ -136,23 +176,11 @@ int main(int argc, char* argv[])
                                  QStringLiteral("Folder to open in the active panel"),
                                  QStringLiteral("[path1] [path2]"));
     parser.process(app); // exits on --help/--version/parse errors
-    const QStringList paths = parser.positionalArguments().mid(0, 2);
+    QStringList paths = cleanedLaunchPaths(parser.positionalArguments());
     const bool wantNewWindow = parser.isSet(newWindowOption);
-
-    fc::win::installCrashDumpHandler(
-        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("dumps")));
+    const bool fromShell = parser.isSet(fromShellOption);
 
     fc::Settings::instance().initialize();
-    if (fc::Settings::instance().value(QLatin1String(fc::settingsKey::previewCommand)).toString().isEmpty())
-    {
-        const QString detected = fc::ExternalPreviewer::detectCommand();
-        if (!detected.isEmpty())
-        {
-            fc::Settings::instance().setValue(QLatin1String(fc::settingsKey::previewCommand), detected);
-        }
-    }
-    fc::ThemeManager::initialize();
-    fc::ThemeManager::applyFromSettings();
 
     // Headless Total Commander settings import (no window is created):
     //   filecommander.exe --import-tc E:\TCPU\Wincmd.ini [--apply]
@@ -239,98 +267,243 @@ int main(int argc, char* argv[])
         return 0;
     }
 
-    // Optional single-instance mode: a second launch forwards its paths to
-    // the running primary window (optionally in a new secondary window)
-    // and exits, instead of starting an independent process.
-    QLocalServer* singleInstanceServer = nullptr;
-    if (fc::Settings::instance().value(QStringLiteral("behavior/singleInstance"), false).toBool())
+    // Shell-namespace arguments ("::...", "shell:...") are virtual locations,
+    // not file-system paths: hand them to the system Explorer instead of
+    // opening them in a panel. If nothing else was requested, do not start
+    // the GUI at all.
+    QStringList regularPaths;
+    bool hadShellNamespacePath = false;
+    for (const QString& path : paths)
+    {
+        if (fc::win::ExplorerIntegration::isShellNamespacePath(path))
+        {
+            hadShellNamespacePath = true;
+            if (!fc::win::ExplorerIntegration::openInSystemExplorer(path))
+            {
+                qWarning() << "FileCommander: failed to open shell namespace path in explorer:" << path;
+            }
+        }
+        else
+        {
+            regularPaths.append(path);
+        }
+    }
+    paths = regularPaths;
+    if (hadShellNamespacePath && paths.isEmpty())
+    {
+        return 0;
+    }
+
+    const bool singleInstanceEnabled =
+        fc::Settings::instance().value(QStringLiteral("behavior/singleInstance"), false).toBool();
+    const QString openMode =
+        fc::Settings::instance().value(QStringLiteral("integration/explorerOpenMode"),
+                                       QStringLiteral("tab")).toString();
+    const bool openInWindow = openMode == QStringLiteral("window");
+
+    // Payload protocol (UTF-8 lines): the first line is the command
+    // ("new-window", "new-tab" or empty for legacy manual forwarding),
+    // followed by one path per line.
+    QString command;
+    if (fromShell)
+    {
+        command = openInWindow ? QStringLiteral("new-window") : QStringLiteral("new-tab");
+    }
+    else if (wantNewWindow)
+    {
+        command = QStringLiteral("new-window");
+    }
+    QString payload = command + u'\n';
+    for (const QString& path : paths)
+    {
+        payload += path + u'\n';
+    }
+
+    // Probe for a running instance before any heavy initialization (crash
+    // dump handler, previewer detection, theme loading): a forwarding client
+    // exits as fast as possible. The primary instance always hosts the pipe,
+    // even when behavior/singleInstance is off, so shell integration launches
+    // can reach an already running window.
+    bool hostServer = false;
     {
         const QString serverName = singleInstanceServerName();
         QLocalSocket probe;
         probe.connectToServer(serverName);
         if (probe.waitForConnected(250))
         {
-            QString payload = wantNewWindow ? QStringLiteral("new-window\n") : QStringLiteral("\n");
-            for (const QString& path : paths)
+            if (fromShell || singleInstanceEnabled)
             {
-                payload += path + u'\n';
+#ifdef Q_OS_WIN
+                // The shell launched us with foreground rights: hand them to
+                // the running instance so its window can be activated.
+                AllowSetForegroundWindow(ASFW_ANY);
+#endif
+                const QByteArray bytes = payload.toUtf8();
+                const qint64 written = probe.write(bytes);
+                bool forwarded = written == bytes.size();
+                if (forwarded)
+                {
+                    probe.waitForBytesWritten(1000);
+                    forwarded = probe.bytesToWrite() == 0;
+                }
+                if (forwarded)
+                {
+                    probe.flush();
+                    probe.disconnectFromServer();
+                    return 0;
+                }
             }
-            probe.write(payload.toUtf8());
-            probe.waitForBytesWritten(1000);
-            probe.disconnectFromServer();
-            return 0;
+            // An independent manual launch (singleInstance=false) or a failed
+            // write: drop the probe without taking the pipe from the running
+            // instance and continue as a separate primary.
+            probe.abort();
+            hostServer = false;
         }
-        QLocalServer::removeServer(serverName);
-        singleInstanceServer = new QLocalServer(&app);
-        if (!singleInstanceServer->listen(serverName))
+        else
         {
-            delete singleInstanceServer;
-            singleInstanceServer = nullptr;
+            hostServer = true;
         }
     }
+
+    fc::win::installCrashDumpHandler(
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("dumps")));
+    if (fc::Settings::instance().value(QLatin1String(fc::settingsKey::previewCommand)).toString().isEmpty())
+    {
+        const QString detected = fc::ExternalPreviewer::detectCommand();
+        if (!detected.isEmpty())
+        {
+            fc::Settings::instance().setValue(QLatin1String(fc::settingsKey::previewCommand), detected);
+        }
+    }
+    fc::ThemeManager::initialize();
+    fc::ThemeManager::applyFromSettings();
 
     fc::MainWindow window;
     QObject::connect(&window, &fc::MainWindow::primaryWindowClosed, &app, &QCoreApplication::quit);
     window.show();
 
-    if (singleInstanceServer != nullptr)
+    if (hostServer)
     {
-        QObject::connect(singleInstanceServer, &QLocalServer::newConnection, &app,
-                         [singleInstanceServer, &window] {
-                             QLocalSocket* socket = singleInstanceServer->nextPendingConnection();
-                             if (socket == nullptr)
-                             {
-                                 return;
-                             }
-                             // The client writes the payload then disconnects;
-                             // TCP-like pipes have no message boundaries, so
-                             // buffer readyRead chunks and parse on disconnect
-                             // instead of treating the first chunk as complete.
-                             QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket] {
-                                 QByteArray payload = socket->property("fcPayload").toByteArray();
-                                 payload += socket->readAll();
-                                 if (payload.size() <= 1024 * 1024) // refuse unbounded input
-                                 {
-                                     socket->setProperty("fcPayload", payload);
-                                 }
-                                 else
-                                 {
-                                     socket->setProperty("fcPayload", QByteArray{});
-                                 }
-                             });
-                             QObject::connect(socket, &QLocalSocket::disconnected, &window,
-                                              [socket, &window] {
-                                                  const QStringList lines = QString::fromUtf8(
-                                                      socket->property("fcPayload").toByteArray()).split(u'\n');
-                                                  socket->deleteLater();
-                                                  const bool inNewWindow =
-                                                      !lines.isEmpty() && lines.first() == QStringLiteral("new-window");
-                                                  QStringList forwarded;
-                                                  for (const QString& line : lines.mid(1))
-                                                  {
-                                                      if (!line.isEmpty())
-                                                      {
-                                                          forwarded.append(line);
-                                                      }
-                                                  }
-                                                  if (inNewWindow)
-                                                  {
-                                                      auto* secondary = new fc::MainWindow(false, &window);
-                                                      secondary->setAttribute(Qt::WA_DeleteOnClose);
-                                                      secondary->show();
-                                                      openPaths(*secondary, forwarded);
-                                                  }
-                                                  else
-                                                  {
-                                                      openPaths(window, forwarded);
-                                                      window.show();
-                                                      window.raise();
-                                                      window.activateWindow();
-                                                  }
-                                              });
-                         });
+        const QString serverName = singleInstanceServerName();
+        QLocalServer::removeServer(serverName);
+        QLocalServer* singleInstanceServer = new QLocalServer(&app);
+        auto handlePendingConnections = [singleInstanceServer, &window]() {
+            while (singleInstanceServer->hasPendingConnections())
+            {
+                QLocalSocket* socket = singleInstanceServer->nextPendingConnection();
+                if (socket == nullptr)
+                {
+                    break;
+                }
+                // The client writes the payload then disconnects; TCP-like
+                // pipes have no message boundaries, so buffer readyRead
+                // chunks and parse on disconnect instead of treating the
+                // first chunk as complete.
+                QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket] {
+                    QByteArray payload = socket->property("fcPayload").toByteArray();
+                    payload += socket->readAll();
+                    if (payload.size() <= 1024 * 1024) // refuse unbounded input
+                    {
+                        socket->setProperty("fcPayload", payload);
+                    }
+                    else
+                    {
+                        socket->setProperty("fcPayload", QByteArray{});
+                    }
+                });
+                QObject::connect(socket, &QLocalSocket::disconnected, &window,
+                                 [socket, &window] {
+                                     QByteArray rawPayload =
+                                         socket->property("fcPayload").toByteArray();
+                                     // Pick up any bytes that arrived together
+                                     // with the disconnect before readyRead ran.
+                                     rawPayload += socket->readAll();
+                                     socket->deleteLater();
+                                     if (rawPayload.isEmpty() || rawPayload.size() > 1024 * 1024)
+                                     {
+                                         // Empty probe from an independent manual
+                                         // launch: nothing to forward or activate.
+                                         return;
+                                     }
+                                     const QStringList lines =
+                                         QString::fromUtf8(rawPayload).split(u'\n');
+                                     const QString command = lines.value(0);
+                                     QStringList forwarded;
+                                     for (const QString& line : lines.mid(1))
+                                     {
+                                         if (line.isEmpty())
+                                         {
+                                             continue;
+                                         }
+                                         if (fc::win::ExplorerIntegration::isShellNamespacePath(line))
+                                         {
+                                             if (!fc::win::ExplorerIntegration::openInSystemExplorer(line))
+                                             {
+                                                 qWarning() << "FileCommander: failed to open shell namespace path in explorer:" << line;
+                                             }
+                                             continue;
+                                         }
+                                         forwarded.append(line);
+                                     }
+                                     if (command == QStringLiteral("new-tab"))
+                                     {
+                                         if (!forwarded.isEmpty())
+                                         {
+                                             window.openPathInNewTab(forwarded.at(0));
+                                             if (forwarded.size() > 1)
+                                             {
+                                                 window.openPathInNewTab(forwarded.at(1), true);
+                                             }
+                                         }
+                                         window.activateFromIntegration();
+                                     }
+                                     else if (command == QStringLiteral("new-window"))
+                                     {
+                                         auto* secondary = new fc::MainWindow(false, &window);
+                                         secondary->setAttribute(Qt::WA_DeleteOnClose);
+                                         secondary->show();
+                                         openPaths(*secondary, forwarded);
+                                         secondary->raise();
+                                         secondary->activateWindow();
+                                     }
+                                     else
+                                     {
+                                         openPaths(window, forwarded);
+                                         window.activateFromIntegration();
+                                     }
+                                 });
+            }
+        };
+        QObject::connect(singleInstanceServer, &QLocalServer::newConnection, &window,
+                         handlePendingConnections);
+        if (!singleInstanceServer->listen(serverName))
+        {
+            qWarning() << "FileCommander: could not listen on single-instance pipe"
+                       << serverName << singleInstanceServer->errorString();
+            delete singleInstanceServer;
+            singleInstanceServer = nullptr;
+        }
+        else if (singleInstanceServer->hasPendingConnections())
+        {
+            handlePendingConnections();
+        }
     }
 
-    openPaths(window, paths);
+    if (fromShell)
+    {
+        if (!paths.isEmpty())
+        {
+            window.openPathInNewTab(paths.at(0));
+            if (paths.size() > 1)
+            {
+                window.openPathInNewTab(paths.at(1), true);
+            }
+        }
+        window.activateFromIntegration();
+    }
+    else
+    {
+        openPaths(window, paths);
+    }
     return app.exec();
 }

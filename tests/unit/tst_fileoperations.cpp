@@ -37,6 +37,7 @@ private slots:
     void movesFile();
     void deletesRecursively();
     void deleteDoesNotFollowJunction();
+    void deleteTreeDoesNotFollowJunction();
     void deleteHonoursCancel();
     void deleteTreeHonoursCancelFlag();
     void createsDirectory();
@@ -337,6 +338,45 @@ void FileOperationsTest::deleteDoesNotFollowJunction()
     QVERIFY(!QFile::exists(victim));
     // The junction target and its contents must survive untouched.
     QVERIFY(QFile::exists(target + QStringLiteral("/sentinel.txt")));
+}
+
+void FileOperationsTest::deleteTreeDoesNotFollowJunction()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString target = dir.filePath(QStringLiteral("junction-target"));
+    const QString victim = dir.filePath(QStringLiteral("junction-victim"));
+    QVERIFY(QDir().mkpath(target));
+    QVERIFY(QDir().mkpath(victim + QStringLiteral("/sub")));
+    writeFile(target + QStringLiteral("/sentinel.txt"), "keep-me");
+    writeFile(victim + QStringLiteral("/own.txt"), "x");
+    writeFile(victim + QStringLiteral("/sub/nested.txt"), "y");
+
+    const QString junction = victim + QStringLiteral("/sub/link");
+    // mklink /J creates a junction without SeCreateSymbolicLinkPrivilege.
+    if (QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                           QDir::toNativeSeparators(junction), QDir::toNativeSeparators(target)})
+        != 0)
+    {
+        QSKIP("cannot create a junction in this session (mklink /J failed)");
+    }
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Delete;
+    request.sources = {victim};
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QVERIFY(!QFileInfo::exists(victim));
+    // Neither the scan-ahead nor the delete walk may enter the junction: the
+    // target tree is not part of the source, so only the two real files count.
+    QCOMPARE(operation.totalBytes(), std::uint64_t{2});
+    QCOMPARE(operation.processedBytes(), std::uint64_t{2});
+    QFile sentinel(target + QStringLiteral("/sentinel.txt"));
+    QVERIFY(sentinel.open(QIODevice::ReadOnly));
+    QCOMPARE(sentinel.readAll(), QByteArray("keep-me"));
 }
 
 void FileOperationsTest::deleteHonoursCancel()

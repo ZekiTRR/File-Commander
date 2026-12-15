@@ -1,4 +1,7 @@
 #include "fcui/ViewerWindow.h"
+#include "ViewerFindBar.h"
+#include "ViewerSyntax.h"
+#include "ViewerTextEdit.h"
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
@@ -14,6 +17,7 @@
 #include "fcwin/SignatureVerifier.h"
 #include "fcwin/WicImage.h"
 
+#include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
@@ -37,6 +41,8 @@
 #include <QStatusBar>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QTextBlock>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QTimer>
 #include <QToolBar>
@@ -283,6 +289,72 @@ LoadedFile analyzeFile(const QString& path, QByteArray content)
     return loaded;
 }
 
+// Non-overlapping occurrences of query in the text document (bounded so the
+// GUI stays responsive on large files). Search itself never edits the document.
+// *truncated is set when at least one further match exists beyond the limit.
+QList<QTextCursor> collectTextMatches(ViewerTextEdit* editor, const QString& query, bool* truncated = nullptr)
+{
+    if (truncated != nullptr)
+    {
+        *truncated = false;
+    }
+    QList<QTextCursor> matches;
+    if (editor == nullptr || query.isEmpty())
+    {
+        return matches;
+    }
+    QTextDocument* document = editor->document();
+    if (document == nullptr)
+    {
+        return matches;
+    }
+    constexpr qsizetype maxMatches = 1000;
+    const int documentEnd = qMax(0, document->characterCount() - 1);
+    int from = 0;
+    while (from <= documentEnd)
+    {
+        const QTextCursor found = document->find(query, from);
+        if (found.isNull())
+        {
+            break;
+        }
+        const int start = found.selectionStart();
+        const int end = found.selectionEnd();
+        if (end <= start || end <= from)
+        {
+            break;
+        }
+        if (matches.size() >= maxMatches)
+        {
+            if (truncated != nullptr)
+            {
+                *truncated = true;
+            }
+            break;
+        }
+        matches.append(found);
+        from = end;
+    }
+    return matches;
+}
+
+bool cursorRangeVisible(const QTextDocument* document, const QTextCursor& cursor)
+{
+    if (document == nullptr || cursor.isNull() || cursor.document() != document || !cursor.hasSelection())
+    {
+        return false;
+    }
+    const int start = cursor.selectionStart();
+    const int end = cursor.selectionEnd();
+    if (end <= start)
+    {
+        return false;
+    }
+    const QTextBlock first = document->findBlock(start);
+    const QTextBlock last = document->findBlock(qMax(start, end - 1));
+    return first.isValid() && first.isVisible() && last.isValid() && last.isVisible();
+}
+
 } // namespace
 
 bool ViewerWindow::isImagePath(const QString& path)
@@ -366,7 +438,8 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_saveAsImageAction = addViewAction(tr("Save As..."));
     connect(m_saveAsImageAction, &QAction::triggered, this, [this] { saveImageAs(); });
 
-    m_text = new QPlainTextEdit(this);
+    m_text = new ViewerTextEdit(this);
+    m_syntax = new ViewerSyntax(m_text);
     m_text->setReadOnly(true);
     QFont textFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     textFont.setPointSize(10);
@@ -380,11 +453,123 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     auto* textSaveShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), m_text);
     connect(textSaveShortcut, &QShortcut::activated, this, [this] { saveWithConfirmation(); });
     auto* textFindShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), m_text);
-    connect(textFindShortcut, &QShortcut::activated, this, [this] {
-        const QString needle = QInputDialog::getText(this, tr("Find Text"), tr("Find:"));
-        if (!needle.isEmpty())
+    textFindShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(textFindShortcut, &QShortcut::activated, this, [this] { showFindBar(false); });
+
+    // Line-number toggle sits right after Save in the viewer toolbar and is
+    // only meaningful on the Text page.
+    m_lineNumbersAction = new QAction(tr("Line Numbers"), this);
+    m_lineNumbersAction->setObjectName(QStringLiteral("viewerLineNumbersAction"));
+    m_lineNumbersAction->setCheckable(true);
+    m_lineNumbersAction->setChecked(m_text->lineNumbersVisible());
+    connect(m_lineNumbersAction, &QAction::toggled, this, [this](bool checked) {
+        if (m_text != nullptr)
         {
-            m_text->find(needle);
+            m_text->setLineNumbersVisible(checked);
+        }
+    });
+    connect(m_text, &ViewerTextEdit::lineNumbersVisibilityChanged, this, [this](bool visible) {
+        if (m_lineNumbersAction != nullptr && m_lineNumbersAction->isChecked() != visible)
+        {
+            const QSignalBlocker blocker(m_lineNumbersAction);
+            m_lineNumbersAction->setChecked(visible);
+        }
+    });
+    if (!m_imageTransformActions.isEmpty())
+    {
+        toolbar->insertAction(m_imageTransformActions.constFirst(), m_lineNumbersAction);
+    }
+    else
+    {
+        toolbar->addAction(m_lineNumbersAction);
+    }
+
+    // Non-modal find bar, hidden until Ctrl+F is pressed in Text or Hex.
+    m_findBar = new ViewerFindBar(this);
+    m_findBar->setObjectName(QStringLiteral("viewerFindBar"));
+    m_findBarAction = toolbar->addWidget(m_findBar);
+    m_findBarAction->setObjectName(QStringLiteral("viewerFindBarAction"));
+    m_findBarAction->setVisible(false);
+    m_findBar->hideBar();
+
+    m_findDebounce = new QTimer(this);
+    m_findDebounce->setSingleShot(true);
+    m_findDebounce->setInterval(160);
+    connect(m_findDebounce, &QTimer::timeout, this, [this] { updateTextFindHighlights(); });
+
+    connect(m_findBar, &ViewerFindBar::nextRequested, this, [this] {
+        if (m_findBar != nullptr && m_findBar->kind() == ViewerFindBar::Kind::Hex)
+        {
+            findHexNext(false);
+        }
+        else
+        {
+            findTextNext(false);
+        }
+    });
+    connect(m_findBar, &ViewerFindBar::previousRequested, this, [this] {
+        if (m_findBar != nullptr && m_findBar->kind() == ViewerFindBar::Kind::Hex)
+        {
+            findHexNext(true);
+        }
+        else
+        {
+            findTextNext(true);
+        }
+    });
+    connect(m_findBar, &ViewerFindBar::closed, this, [this] { hideFindBar(); });
+    connect(m_findBar, &ViewerFindBar::queryChanged, this, [this] {
+        if (m_findBar == nullptr || m_findDebounce == nullptr)
+        {
+            return;
+        }
+        if (m_findBar->kind() != ViewerFindBar::Kind::Text)
+        {
+            m_findDebounce->stop();
+            return;
+        }
+        if (m_findBar->query().isEmpty())
+        {
+            m_findDebounce->stop();
+            if (m_text != nullptr)
+            {
+                m_text->clearSearchHighlights();
+            }
+            m_findBar->setStatus(QString());
+            return;
+        }
+        if (m_findBar->isVisible())
+        {
+            m_findDebounce->start();
+        }
+    });
+    connect(m_findBar, &ViewerFindBar::modeChanged, this, [this] {
+        if (m_findDebounce != nullptr)
+        {
+            m_findDebounce->stop();
+        }
+        if (m_text != nullptr)
+        {
+            m_text->clearSearchHighlights();
+        }
+        if (m_findBar != nullptr && m_findBar->isVisible()
+            && m_findBar->kind() == ViewerFindBar::Kind::Text
+            && !m_findBar->query().isEmpty() && m_findDebounce != nullptr)
+        {
+            m_findDebounce->start();
+        }
+    });
+    connect(m_text, &ViewerTextEdit::foldChanged, this, [this] {
+        if (m_findNavigation || m_findBar == nullptr || m_findDebounce == nullptr)
+        {
+            return;
+        }
+        if (m_findBar->isVisible() && m_findBar->kind() == ViewerFindBar::Kind::Text)
+        {
+            // Folding changes block visibility immediately; refresh highlights
+            // and status synchronously instead of waiting for the debounce.
+            m_findDebounce->stop();
+            updateTextFindHighlights();
         }
     });
 
@@ -427,6 +612,9 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_hexEditor = new HexEditorView(this);
     connect(m_hexEditor, &HexEditorView::modifiedChanged, this, [this](bool) { refreshSaveState(); });
     connect(m_hexEditor, &HexEditorView::saveRequested, this, [this] { saveWithConfirmation(); });
+    auto* hexFindShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), m_hexEditor);
+    hexFindShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(hexFindShortcut, &QShortcut::activated, this, [this] { showFindBar(true); });
 
     m_imagePage = new QWidget(this);
     auto* imageLayout = new QVBoxLayout(m_imagePage);
@@ -545,6 +733,7 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_stack->addWidget(m_mediaPage);
     m_stack->addWidget(m_pluginPage);
     setCentralWidget(m_stack);
+    applyImageActionVisibility();
 
     // F3 / Ctrl+Q close this viewer itself (closeEvent() still guards any
     // unsaved hex edits). WidgetWithChildrenShortcut so they also fire while
@@ -594,6 +783,7 @@ ViewerWindow::~ViewerWindow()
 
 void ViewerWindow::load()
 {
+    m_syntax->setPath({});
     closePluginViewer(); // previous file's plugin viewer, if any
     const quint64 generation = ++m_loadGeneration;
     m_peAnalysisDone = false;
@@ -820,6 +1010,7 @@ void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool tr
         // page remains available for inspection; Hex is the byte editor).
         m_textEditable = m_editMode && !isPdf && !truncated && content.size() <= maxTextBytes;
         m_text->setReadOnly(!m_textEditable);
+        m_syntax->setPath(m_path);
         refreshSaveState();
         if (switchToMode)
         {
@@ -1169,6 +1360,8 @@ void ViewerWindow::setPath(const QString& path)
     {
         return;
     }
+    hideFindBar();
+    resetFindState();
     m_path = path;
     m_navigationIndex = m_navigationPaths.indexOf(path);
     m_currentFrame = 0;
@@ -1221,6 +1414,8 @@ void ViewerWindow::navigateToIndex(int index)
     {
         return;
     }
+    hideFindBar();
+    resetFindState();
     m_navigationIndex = index;
     m_path = m_navigationPaths.at(index);
     m_currentFrame = 0;
@@ -1310,6 +1505,11 @@ void ViewerWindow::setMode(Mode mode)
         ensurePeAnalysis();
     }
     m_stack->setCurrentIndex(static_cast<int>(mode));
+    applyImageActionVisibility();
+    if (m_lineNumbersAction != nullptr)
+    {
+        m_lineNumbersAction->setVisible(mode == Mode::Text);
+    }
     const int comboIndex = m_modeCombo->findData(static_cast<int>(mode));
     if (comboIndex >= 0 && m_modeCombo->currentIndex() != comboIndex)
     {
@@ -1325,6 +1525,285 @@ void ViewerWindow::setMode(Mode mode)
     {
         setSlideshow(false);
     }
+    hideFindBar();
+    resetFindState();
+}
+
+void ViewerWindow::showFindBar(bool hex)
+{
+    if (m_findBar == nullptr || m_findBarAction == nullptr)
+    {
+        return;
+    }
+    m_findBarAction->setVisible(true);
+    if (hex)
+    {
+        clearFindHighlights();
+        m_findBar->showForMode(ViewerFindBar::Kind::Hex);
+        return;
+    }
+    if (m_text == nullptr)
+    {
+        return;
+    }
+    const QTextCursor cursor = m_text->textCursor();
+    QString initial;
+    if (cursor.hasSelection())
+    {
+        const QString selected = cursor.selectedText();
+        if (!selected.isEmpty() && !selected.contains(QChar(u'\n')) && !selected.contains(QChar(u'\r'))
+            && !selected.contains(QChar(QChar::ParagraphSeparator))
+            && !selected.contains(QChar(QChar::LineSeparator)))
+        {
+            initial = selected;
+        }
+    }
+    if (initial.isNull())
+    {
+        m_findBar->showForMode(ViewerFindBar::Kind::Text);
+    }
+    else
+    {
+        m_findBar->showForMode(ViewerFindBar::Kind::Text, initial);
+    }
+    if (m_findDebounce != nullptr)
+    {
+        m_findDebounce->stop();
+    }
+    updateTextFindHighlights();
+}
+
+void ViewerWindow::hideFindBar()
+{
+    clearFindHighlights();
+    const bool wasActive = (m_findBarAction != nullptr && m_findBarAction->isVisible())
+        || (m_findBar != nullptr && m_findBar->isVisible());
+    if (m_findBar != nullptr)
+    {
+        m_findBar->hideBar();
+    }
+    if (m_findBarAction != nullptr)
+    {
+        m_findBarAction->setVisible(false);
+    }
+    if (!wasActive || m_stack == nullptr)
+    {
+        return;
+    }
+    QWidget* current = m_stack->currentWidget();
+    if (current == m_text && m_text != nullptr)
+    {
+        m_text->setFocus(Qt::OtherFocusReason);
+    }
+    else if (current == m_hexEditor && m_hexEditor != nullptr)
+    {
+        m_hexEditor->setFocus(Qt::OtherFocusReason);
+    }
+    else if (current != nullptr)
+    {
+        current->setFocus(Qt::OtherFocusReason);
+    }
+}
+
+void ViewerWindow::resetFindState()
+{
+    if (m_findDebounce != nullptr)
+    {
+        m_findDebounce->stop();
+    }
+    if (m_text != nullptr)
+    {
+        m_text->clearSearchHighlights();
+        m_text->clearSymbolHighlights();
+    }
+    if (m_findBar != nullptr)
+    {
+        m_findBar->hideBar();
+        m_findBar->setStatus(QString());
+    }
+    if (m_findBarAction != nullptr)
+    {
+        m_findBarAction->setVisible(false);
+    }
+}
+
+void ViewerWindow::clearFindHighlights()
+{
+    if (m_findDebounce != nullptr)
+    {
+        m_findDebounce->stop();
+    }
+    if (m_text != nullptr)
+    {
+        m_text->clearSearchHighlights();
+    }
+}
+
+void ViewerWindow::updateTextFindHighlights()
+{
+    if (m_text == nullptr || m_findBar == nullptr)
+    {
+        return;
+    }
+    if (!m_findBar->isVisible() || m_findBar->kind() != ViewerFindBar::Kind::Text)
+    {
+        return;
+    }
+    const QString query = m_findBar->query();
+    if (query.isEmpty())
+    {
+        m_text->clearSearchHighlights();
+        m_findBar->setStatus(QString());
+        return;
+    }
+    bool truncated = false;
+    const QList<QTextCursor> matches = collectTextMatches(m_text, query, &truncated);
+    const int count = static_cast<int>(matches.size());
+    if (count == 0)
+    {
+        m_text->clearSearchHighlights();
+        m_findBar->setStatus(tr("Not found"), true);
+        return;
+    }
+    const QTextCursor cursor = m_text->textCursor();
+    QTextCursor currentMatch;
+    if (cursor.hasSelection() && cursorRangeVisible(m_text->document(), cursor))
+    {
+        for (const QTextCursor& match : matches)
+        {
+            if (match.selectionStart() == cursor.selectionStart()
+                && match.selectionEnd() == cursor.selectionEnd())
+            {
+                currentMatch = match;
+                break;
+            }
+        }
+    }
+    m_text->setSearchHighlights(matches, currentMatch);
+    m_findBar->setStatus(truncated ? tr("%1+ matches").arg(count) : tr("%1 matches").arg(count));
+}
+
+void ViewerWindow::findTextNext(bool backwards)
+{
+    if (m_text == nullptr || m_findBar == nullptr)
+    {
+        return;
+    }
+    if (m_findBar->kind() != ViewerFindBar::Kind::Text)
+    {
+        return;
+    }
+    const QString query = m_findBar->query();
+    if (query.isEmpty())
+    {
+        m_text->clearSearchHighlights();
+        m_findBar->setStatus(QString());
+        return;
+    }
+    bool truncated = false;
+    const QList<QTextCursor> matches = collectTextMatches(m_text, query, &truncated);
+    const int count = static_cast<int>(matches.size());
+    if (count == 0)
+    {
+        m_text->clearSearchHighlights();
+        m_findBar->setStatus(tr("Not found"), true);
+        return;
+    }
+    const QTextCursor cursor = m_text->textCursor();
+    int currentIndex = -1;
+    if (cursor.hasSelection() && cursorRangeVisible(m_text->document(), cursor))
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const QTextCursor& match = matches.at(i);
+            if (match.selectionStart() == cursor.selectionStart()
+                && match.selectionEnd() == cursor.selectionEnd())
+            {
+                currentIndex = i;
+                break;
+            }
+        }
+    }
+    int target = -1;
+    if (currentIndex >= 0)
+    {
+        target = backwards ? (currentIndex + count - 1) % count : (currentIndex + 1) % count;
+    }
+    else if (!backwards)
+    {
+        const int origin = cursor.hasSelection() ? cursor.selectionEnd() : cursor.position();
+        for (int i = 0; i < count; ++i)
+        {
+            if (matches.at(i).selectionStart() >= origin)
+            {
+                target = i;
+                break;
+            }
+        }
+        if (target < 0)
+        {
+            target = 0;
+        }
+    }
+    else
+    {
+        const int origin = cursor.hasSelection() ? cursor.selectionStart() : cursor.position();
+        for (int i = count - 1; i >= 0; --i)
+        {
+            if (matches.at(i).selectionEnd() <= origin)
+            {
+                target = i;
+                break;
+            }
+        }
+        if (target < 0)
+        {
+            target = count - 1;
+        }
+    }
+    const int start = matches.at(target).selectionStart();
+    const int length = matches.at(target).selectionEnd() - start;
+    m_findNavigation = true;
+    m_text->selectAndReveal(start, length);
+    m_findNavigation = false;
+    m_text->setSearchHighlights(matches, matches.at(target));
+    if (truncated)
+    {
+        m_findBar->setStatus(tr("%1 of %2+ matches").arg(target + 1).arg(count));
+    }
+    else
+    {
+        m_findBar->setStatus(tr("%1 of %2").arg(target + 1).arg(count));
+    }
+}
+
+void ViewerWindow::findHexNext(bool backwards)
+{
+    if (m_findBar == nullptr || m_hexEditor == nullptr)
+    {
+        return;
+    }
+    QByteArray pattern;
+    QString error;
+    if (!m_findBar->encodeHexPattern(&pattern, &error))
+    {
+        m_findBar->setStatus(error, true);
+        return;
+    }
+    if (pattern.isEmpty())
+    {
+        m_findBar->setStatus(tr("Not found"), true);
+        return;
+    }
+    if (!m_hexEditor->findNext(pattern, backwards))
+    {
+        m_findBar->setStatus(tr("Not found"), true);
+        return;
+    }
+    const qint64 offset = m_hexEditor->hasSelection() ? m_hexEditor->selectionBegin()
+                                                       : m_hexEditor->cursorOffset();
+    const QString hex = QString::number(static_cast<qulonglong>(offset), 16).toUpper();
+    m_findBar->setStatus(tr("Found at 0x%1").arg(hex));
 }
 
 bool ViewerWindow::isTextModified() const
@@ -1442,6 +1921,31 @@ void ViewerWindow::refreshImageEditState()
     if (m_saveImageAction != nullptr)
     {
         m_saveImageAction->setEnabled(hasImage && m_imageModified && m_editMode);
+    }
+    applyImageActionVisibility();
+}
+
+void ViewerWindow::applyImageActionVisibility()
+{
+    const bool imageMode = m_stack != nullptr
+        && static_cast<Mode>(m_stack->currentIndex()) == Mode::Image;
+    for (QAction* action : m_imageTransformActions)
+    {
+        if (action != nullptr)
+        {
+            action->setVisible(imageMode);
+        }
+    }
+    for (QAction* action : m_imageViewActions)
+    {
+        if (action != nullptr)
+        {
+            action->setVisible(imageMode);
+        }
+    }
+    if (m_saveImageAction != nullptr)
+    {
+        m_saveImageAction->setVisible(imageMode);
     }
 }
 

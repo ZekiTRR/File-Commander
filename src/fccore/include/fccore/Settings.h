@@ -31,6 +31,9 @@ inline constexpr char navigationPinned[] = "navigation/pinned";
 inline constexpr char navigationRecent[] = "navigation/recent";
 inline constexpr char previewCommand[] = "preview/command";
 inline constexpr char editorCommand[] = "editor/command";
+inline constexpr char explorerIntegration[] = "integration/explorerIntegration";
+inline constexpr char dialogTabBar[] = "integration/dialogTabBar";
+inline constexpr char explorerOpenMode[] = "integration/explorerOpenMode";
 } // namespace settingsKey
 
 // Application settings in INI format.

@@ -27,6 +27,9 @@ namespace fc {
 class HexEditorView;
 class ImageDecodeService;
 class ImageViewerWidget;
+class ViewerFindBar;
+class ViewerSyntax;
+class ViewerTextEdit;
 struct ImageDecodeResult;
 
 // Internal viewer for text, hex, images and PE details (with file info
@@ -167,6 +170,18 @@ private:
     void transformImage(int kind);
     [[nodiscard]] std::optional<QString> saveImageBuffer();
     void refreshImageEditState();
+    // Shows/hides the image-only toolbar actions according to the current
+    // stacked page (Image mode only). Enabled state stays in refreshImageEditState().
+    void applyImageActionVisibility();
+    // Find bar integration (Text and Hex pages). The bar lives in the
+    // viewer toolbar and is shown only on demand (Ctrl+F in the active editor).
+    void showFindBar(bool hex);
+    void hideFindBar();
+    void resetFindState();
+    void clearFindHighlights();
+    void findTextNext(bool backwards);
+    void findHexNext(bool backwards);
+    void updateTextFindHighlights();
     enum class TextEncoding
     {
         Utf8,
@@ -178,8 +193,14 @@ private:
 
     QString m_path;
     QStackedWidget* m_stack = nullptr;
-    QPlainTextEdit* m_text = nullptr;
+    ViewerTextEdit* m_text = nullptr;
+    ViewerSyntax* m_syntax = nullptr;
     HexEditorView* m_hexEditor = nullptr;
+    ViewerFindBar* m_findBar = nullptr;
+    QAction* m_findBarAction = nullptr;
+    QAction* m_lineNumbersAction = nullptr;
+    QTimer* m_findDebounce = nullptr;
+    bool m_findNavigation = false;
     QWidget* m_imagePage = nullptr; // container holding m_imageView + info label
     ImageViewerWidget* m_imageView = nullptr;
     ImageDecodeService* m_imageService = nullptr;

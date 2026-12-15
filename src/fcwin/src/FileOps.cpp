@@ -13,6 +13,7 @@
 #include <QSaveFile>
 #include <QUuid>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -577,11 +578,19 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
     if (FAILED(result))
     {
         DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
-        return std::unexpected(makeFileOpError(result, source));
+        // CopyFile2 reports Win32 failures as HRESULT_FROM_WIN32 codes; unwrap
+        // them so the caller's transient-error retry logic sees the real code.
+        const long code = HRESULT_FACILITY(result) == FACILITY_WIN32 ? HRESULT_CODE(result) : result;
+        return std::unexpected(makeFileOpError(code, source));
     }
+    // The publication is a rename, which is atomic without write-through:
+    // the target is either the complete copy or the old content, never a
+    // truncated file. Durability across a power loss is a separate property
+    // and is not promised here (the resumable path keeps it for journaled
+    // copies).
     if (MoveFileExW(reinterpret_cast<LPCWSTR>(tempPath.utf16()),
                     reinterpret_cast<LPCWSTR>(targetPath.utf16()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
+                    MOVEFILE_REPLACE_EXISTING) == 0)
     {
         const DWORD error = GetLastError();
         DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
@@ -619,6 +628,7 @@ bool acquireRateLimit(std::uint64_t bytes, std::uint64_t ratePerSecond, const Pr
     static bool bucketInitialized = false;
     for (;;)
     {
+        std::uint64_t waitMs = 1;
         {
             const std::lock_guard lock(mutex);
             const auto now = std::chrono::steady_clock::now();
@@ -638,14 +648,26 @@ bool acquireRateLimit(std::uint64_t bytes, std::uint64_t ratePerSecond, const Pr
                 tokens -= static_cast<double>(bytes);
                 return true;
             }
+            // Wait just long enough for the bucket to refill the deficit
+            // instead of polling every few milliseconds.
+            const double deficit = (static_cast<double>(bytes) - tokens) / static_cast<double>(ratePerSecond);
+            waitMs = static_cast<std::uint64_t>(deficit * 1000.0) + 1;
         }
-        Sleep(5);
+        // One bounded sleep: short enough that cancel/pause (delivered through
+        // the progress callback) stay responsive, long enough to stop the
+        // busy polling. Competing copies may take the refilled tokens first,
+        // hence the loop.
+        Sleep(static_cast<DWORD>(std::min<std::uint64_t>(std::max<std::uint64_t>(waitMs, 1), 100)));
         if (!progress(done, total))
         {
             return false;
         }
     }
 }
+
+// Bump when the journal layout or its validation changes: journals written
+// by an older build are then treated as invalid and the copy restarts.
+constexpr int copyJournalVersion = 2;
 
 QString sampleHashOfFile(const QString& path, std::uint64_t maxBytes)
 {
@@ -688,6 +710,25 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
     }
 
+    // Identity of the file the journal would belong to: a resume must never
+    // continue a partial written for a different file (the path may have been
+    // recycled). Journals without it are invalid and the copy starts over.
+    // Only collected when journaling is enabled: the plain path has no journal.
+    FILE_ID_INFO sourceFileId{};
+    const bool haveSourceFileId =
+        options.resume
+        && GetFileInformationByHandleEx(sourceHandle.get(), FileIdInfo, &sourceFileId,
+                                        static_cast<DWORD>(sizeof(sourceFileId))) != 0;
+    QString sourceFileIdHex;
+    QString sourceVolumeId;
+    if (haveSourceFileId)
+    {
+        constexpr qsizetype fileIdSize = 16; // FILE_ID_128 is 16 raw bytes
+        sourceFileIdHex = QString::fromLatin1(
+            QByteArray(reinterpret_cast<const char*>(&sourceFileId.FileId), fileIdSize).toHex());
+        sourceVolumeId = QString::number(sourceFileId.VolumeSerialNumber);
+    }
+
     std::uint64_t done = 0;
     // Resume only from regular files: a pre-planted .fcpartial symlink or
     // junction would otherwise redirect the writes (and the truncation)
@@ -720,7 +761,11 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             };
             const std::uint64_t journalDone = journalUInt("done");
             const bool journalMatches =
-                journal.value(QStringLiteral("source")).toString() == QDir::toNativeSeparators(source)
+                haveSourceFileId
+                && journal.value(QStringLiteral("version")).toInt(0) == copyJournalVersion
+                && journal.value(QStringLiteral("volume")).toString() == sourceVolumeId
+                && journal.value(QStringLiteral("fileId")).toString() == sourceFileIdHex
+                && journal.value(QStringLiteral("source")).toString() == QDir::toNativeSeparators(source)
                 && journalUInt("size") == sourceSize
                 && journalUInt("mtime") == mtimeTicks
                 && journalDone <= sourceSize
@@ -774,6 +819,9 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         }
         FlushFileBuffers(partialHandle.get());
         QJsonObject journal;
+        journal.insert(QStringLiteral("version"), copyJournalVersion);
+        journal.insert(QStringLiteral("volume"), sourceVolumeId);
+        journal.insert(QStringLiteral("fileId"), sourceFileIdHex);
         journal.insert(QStringLiteral("source"), QDir::toNativeSeparators(source));
         journal.insert(QStringLiteral("size"), QString::number(sourceSize));
         journal.insert(QStringLiteral("mtime"), QString::number(mtimeTicks));
@@ -826,7 +874,7 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             writeJournal();
             return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
         }
-        if (done >= nextJournalAt)
+        if (options.resume && done >= nextJournalAt)
         {
             FlushFileBuffers(partialHandle.get());
             writeJournal();
@@ -834,13 +882,19 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         }
     }
 
-    writeJournal();
-    FlushFileBuffers(partialHandle.get());
+    if (options.resume)
+    {
+        // Only a journaled copy promises durability; the plain path publishes
+        // atomically without forcing the data to disk (durability is a
+        // separate property and would cost a flush per file).
+        writeJournal();
+        FlushFileBuffers(partialHandle.get());
+    }
     partialHandle.reset();
     sourceHandle.reset();
 
     if (MoveFileExW(reinterpret_cast<LPCWSTR>(partialWin.utf16()), reinterpret_cast<LPCWSTR>(targetWin.utf16()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                    MOVEFILE_REPLACE_EXISTING | (options.resume ? MOVEFILE_WRITE_THROUGH : 0))
         == 0)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));

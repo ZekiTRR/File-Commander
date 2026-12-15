@@ -11,6 +11,8 @@
 #include "fcui/ConflictDialog.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/CreateShortcutDialog.h"
+#include "fcui/DialogTabBarController.h"
+#include "fcui/DialogTabBarOverlay.h"
 #include "fcui/FindDialog.h"
 #include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/DiskToolsDialog.h"
@@ -55,6 +57,8 @@
 #include "fcui/ViewerWindow.h"
 #include "fcwin/ClipboardFiles.h"
 #include "fcwin/DirectoryChangeWatcher.h"
+#include "fcwin/ExplorerIntegration.h"
+#include "fcwin/FileDialogNavigator.h"
 #include "fcwin/IconLibrary.h"
 #include "fcwin/FileLocks.h"
 #include "fcwin/JumpList.h"
@@ -67,6 +71,7 @@
 #include "fcwin/ShellActions.h"
 #include "fcwin/ShellContextMenu.h"
 #include "fcwin/ShellShortcut.h"
+#include "fcwin/WinKeyHook.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -75,6 +80,8 @@
 #include <QApplication>
 #include <array>
 #include <QClipboard>
+#include <QCoreApplication>
+#include <QDebug>
 #include <QDesktopServices>
 #include <QCloseEvent>
 #include <QDialog>
@@ -675,6 +682,23 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         }
     });
     updateJumpListFromSettings();
+    if (m_primary)
+    {
+        // Primary-only Windows integration: the Win+E low-level hook and the
+        // dialog tab-bar overlay controller, both owned by this window.
+        m_winKeyHook = new win::WinKeyHook(this);
+        connect(m_winKeyHook, &win::WinKeyHook::winEPressed, this, &MainWindow::onExplorerWinEPressed);
+        m_dialogTabBarController = new DialogTabBarController(this);
+        connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+            if (key == QLatin1String(settingsKey::explorerIntegration)
+                || key == QLatin1String(settingsKey::dialogTabBar))
+            {
+                applyWindowsIntegrationSettings();
+            }
+        });
+        applyWindowsIntegrationSettings();
+        refreshDialogTabBar();
+    }
 }
 
 void MainWindow::openPath(const QString& path, bool inOtherPanel)
@@ -1359,6 +1383,12 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 }
                 panel->refresh(); // the menu may have renamed, moved or deleted files
             });
+    // Keep the dialog tab-bar overlay in sync with completed path changes and
+    // tab titles (both are resolved lazily by refreshDialogTabBar()).
+    // Deliberately not navigationStarted: it fires before the load, and a
+    // failed/rolled-back navigation has no inverse signal, so the overlay
+    // would keep a stale path with the old title.
+    connect(panel, &PanelWidget::pathChanged, this, &MainWindow::refreshDialogTabBar);
 }
 
 void MainWindow::createTerminalDock()
@@ -1511,6 +1541,7 @@ void MainWindow::setActivePanel(PanelWidget* panel)
         syncTerminalToPanel(panel);
         updateCommandLineContext();
     }
+    refreshDialogTabBar();
 }
 
 void MainWindow::updateLiveIndexForPath(const QString& path)
@@ -1764,6 +1795,9 @@ void MainWindow::connectPane(PanelTabs* pane)
             });
     connect(pane, &PanelTabs::panelAdded, this, &MainWindow::connectPanel);
     connect(pane, &PanelTabs::switchPanelRequested, this, &MainWindow::switchPanel);
+    // Tab collection/title/active-tab changes refresh the dialog tab bar.
+    // currentPanelChanged is already routed through setActivePanel above.
+    connect(pane, &PanelTabs::tabsChanged, this, &MainWindow::refreshDialogTabBar);
 }
 
 void MainWindow::ensurePane(int index)
@@ -1828,6 +1862,9 @@ void MainWindow::setPaneCount(int count)
             panel->focusView();
         }
     }
+    // The visible pane set changed (m_paneCount was updated after the pane
+    // tabs were added/hidden), so re-sync the overlay list.
+    refreshDialogTabBar();
 }
 
 void MainWindow::refreshAllPanes()
@@ -7883,6 +7920,203 @@ void MainWindow::updateTrayIcon()
     m_trayIcon->show();
 }
 
+void MainWindow::applyWindowsIntegrationSettings()
+{
+    if (!m_primary)
+    {
+        return;
+    }
+    Settings& settings = Settings::instance();
+
+    const bool explorerEnabled =
+        settings.value(QLatin1String(settingsKey::explorerIntegration), false).toBool();
+    bool explorerIntegrationApplied = true;
+    if (!m_integrationSettingsApplied || explorerEnabled != m_lastExplorerIntegrationApplied)
+    {
+        QString error;
+        if (win::ExplorerIntegration::apply(
+                explorerEnabled, QDir::toNativeSeparators(QCoreApplication::applicationFilePath()), &error))
+        {
+            m_lastExplorerIntegrationApplied = explorerEnabled;
+        }
+        else
+        {
+            // Leave the integration marked as not applied so the next call
+            // retries the registry change instead of trusting a failed state.
+            explorerIntegrationApplied = false;
+            qWarning() << "Explorer integration:" << error;
+        }
+    }
+
+    if (m_winKeyHook != nullptr)
+    {
+        if (explorerEnabled)
+        {
+            if (!m_winKeyHook->isActive())
+            {
+                QString error;
+                if (!m_winKeyHook->start(&error))
+                {
+                    qWarning() << "Win+E hook:" << error;
+                }
+            }
+        }
+        else
+        {
+            m_winKeyHook->stop();
+        }
+    }
+
+    const bool tabBarEnabled =
+        settings.value(QLatin1String(settingsKey::dialogTabBar), false).toBool();
+    if (m_dialogTabBarController != nullptr)
+    {
+        m_dialogTabBarController->setEnabled(tabBarEnabled);
+        if (tabBarEnabled)
+        {
+            refreshDialogTabBar();
+        }
+    }
+    m_integrationSettingsApplied = explorerIntegrationApplied;
+}
+
+void MainWindow::refreshDialogTabBar()
+{
+    if (m_dialogTabBarController == nullptr)
+    {
+        return;
+    }
+    // Disabled: do not collect tabs or run the filesystem validator (the
+    // overlay is hidden and setTabs would be discarded anyway).
+    if (!m_dialogTabBarController->isEnabled())
+    {
+        return;
+    }
+    QList<DialogTabEntry> entries;
+    for (int paneIndex = 0; paneIndex < static_cast<int>(m_panes.size()); ++paneIndex)
+    {
+        // Panes beyond the active pane count stay hidden with stale tabs.
+        if (paneIndex >= m_paneCount)
+        {
+            continue;
+        }
+        PanelTabs* tabs = m_panes[static_cast<std::size_t>(paneIndex)];
+        if (tabs == nullptr)
+        {
+            continue;
+        }
+        const QList<PanelWidget*> panels = tabs->panels();
+        for (int index = 0; index < static_cast<int>(panels.size()); ++index)
+        {
+            PanelWidget* panel = panels.at(index);
+            if (panel == nullptr)
+            {
+                continue;
+            }
+            QString path = tabs->tabPathAt(index);
+            if (path.isEmpty())
+            {
+                path = panel->currentPath();
+            }
+            if (path.isEmpty())
+            {
+                continue;
+            }
+            // Only local existing folders can be navigated by the native file
+            // dialog; archives, VFS schemes, virtual folders, in-flight/stale
+            // or otherwise non-local paths (also "::", "shell:", "\\?\" and
+            // relative forms) would corrupt the dialog's input. The explicit
+            // scheme checks are kept as defense-in-depth alongside the
+            // navigator's validator.
+            if (path.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive) || win::isVfsPath(path)
+                || isVirtualFolderPath(path) || path.contains(QStringLiteral("://"))
+                || !win::FileDialogNavigator::isNavigableFolderPath(path))
+            {
+                continue;
+            }
+            QString title = tabs->tabTitleAt(index);
+            if (title.isEmpty())
+            {
+                title = QFileInfo(path).fileName();
+                if (title.isEmpty())
+                {
+                    title = path;
+                }
+            }
+            entries.append(DialogTabEntry{title, path, panel == m_activePanel.data()});
+        }
+    }
+    m_dialogTabBarController->setTabs(entries);
+}
+
+void MainWindow::openPathInNewTab(const QString& path, bool inOtherPanel)
+{
+    if (path.isEmpty())
+    {
+        return;
+    }
+    PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
+    if (target == nullptr)
+    {
+        target = m_activePanel.data();
+    }
+    PanelTabs* tabs = tabsForPanel(target);
+    if (tabs == nullptr)
+    {
+        tabs = m_activeTabs;
+    }
+    if (tabs == nullptr)
+    {
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                tabs = pane;
+                break;
+            }
+        }
+    }
+    if (tabs != nullptr)
+    {
+        // addTab() makes the new tab current and starts navigating to path;
+        // a locked active tab does not block a brand-new tab.
+        tabs->addTab(path);
+    }
+    refreshDialogTabBar();
+}
+
+void MainWindow::activateFromIntegration()
+{
+    if (isMinimized())
+    {
+        showNormal();
+    }
+    else
+    {
+        show();
+    }
+    raise();
+    activateWindow();
+}
+
+void MainWindow::onExplorerWinEPressed()
+{
+    if (!m_primary)
+    {
+        return;
+    }
+    activateFromIntegration();
+
+    // Same path choice as the pane's Ctrl+T shortcut (PanelTabs.cpp): open a
+    // new tab on the current panel's folder, falling back to the home path.
+    QString path = m_activePanel != nullptr ? m_activePanel->currentPath() : QString();
+    if (path.isEmpty())
+    {
+        path = QDir::homePath();
+    }
+    openPathInNewTab(path);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
     if (settingsDialog && settingsDialog->parentWidget() == this)
@@ -7932,6 +8166,18 @@ void MainWindow::closeEvent(QCloseEvent* event)
         m_activePanel->saveViewState();
     }
     settings.sync();
+
+    // Real exit (not minimize-to-tray): release the runtime hooks. The
+    // Explorer registry integration is deliberately left as configured; it
+    // is rolled back only when the setting is turned off.
+    if (m_winKeyHook != nullptr)
+    {
+        m_winKeyHook->stop();
+    }
+    if (m_dialogTabBarController != nullptr)
+    {
+        m_dialogTabBarController->setEnabled(false);
+    }
 
     QMainWindow::closeEvent(event);
     emit primaryWindowClosed();

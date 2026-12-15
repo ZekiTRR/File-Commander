@@ -3,6 +3,7 @@
 #include "fccore/Settings.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -10,8 +11,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPointer>
 #include <QSaveFile>
+#include <QThread>
 #include <QTimeZone>
+#include <QTimer>
+#include <QtConcurrentRun>
 
 #include <algorithm>
 #include <exception>
@@ -356,13 +361,35 @@ QList<OperationErrorInfo> errorsFromJson(const QJsonValue& value)
     return result;
 }
 
-QJsonObject journalToJson(const Operation* operation)
+// Plain copy of everything one operation contributes to the queue snapshot.
+// Captured on the queue's thread (the Operation accessors are internally
+// synchronized); the JSON conversion and the file write then run on a
+// background thread, so the UI thread never pays for serializing a large
+// completed/undo journal.
+struct OperationSnapshotRecord
+{
+    OperationRequest request;
+    int priority = 0;
+    OperationStatus status = OperationStatus::Queued;
+    QStringList completedSources;
+    QStringList completedElements;
+    QHash<QString, QString> resolvedTargets;
+    QStringList undoCreatedTargets;
+    QList<QPair<QString, QString>> undoMovedPairs;
+    QStringList undoCreatedDirectories;
+    QList<UndoRecycleRecord> undoRecycleRecords;
+    QList<UndoAttributeRecord> undoAttributeRecords;
+    QList<UndoBackupRecord> undoBackupRecords;
+    QList<OperationErrorInfo> errors;
+};
+
+QJsonObject journalToJson(const OperationSnapshotRecord& record)
 {
     QJsonObject journal;
-    journal.insert(QStringLiteral("createdTargets"), jsonStringArray(operation->undoCreatedTargets()));
+    journal.insert(QStringLiteral("createdTargets"), jsonStringArray(record.undoCreatedTargets));
 
     QJsonArray movedPairs;
-    for (const auto& [source, target] : operation->undoMovedPairs())
+    for (const auto& [source, target] : record.undoMovedPairs)
     {
         QJsonObject pair;
         pair.insert(QStringLiteral("source"), source);
@@ -370,39 +397,127 @@ QJsonObject journalToJson(const Operation* operation)
         movedPairs.append(pair);
     }
     journal.insert(QStringLiteral("movedPairs"), movedPairs);
-    journal.insert(QStringLiteral("createdDirectories"), jsonStringArray(operation->undoCreatedDirectories()));
+    journal.insert(QStringLiteral("createdDirectories"), jsonStringArray(record.undoCreatedDirectories));
 
     QJsonArray recycleRecords;
-    for (const UndoRecycleRecord& record : operation->undoRecycleRecords())
+    for (const UndoRecycleRecord& recycle : record.undoRecycleRecords)
     {
         QJsonObject object;
-        object.insert(QStringLiteral("originalPath"), record.originalPath);
-        object.insert(QStringLiteral("parsingName"), record.parsingName);
+        object.insert(QStringLiteral("originalPath"), recycle.originalPath);
+        object.insert(QStringLiteral("parsingName"), recycle.parsingName);
         recycleRecords.append(object);
     }
     journal.insert(QStringLiteral("recycleRecords"), recycleRecords);
 
     QJsonArray attributeRecords;
-    for (const UndoAttributeRecord& record : operation->undoAttributeRecords())
+    for (const UndoAttributeRecord& attribute : record.undoAttributeRecords)
     {
         QJsonObject object;
-        object.insert(QStringLiteral("path"), record.path);
-        object.insert(QStringLiteral("attributes"), static_cast<qint64>(record.attributes));
-        object.insert(QStringLiteral("times"), timesToJson(record.times));
+        object.insert(QStringLiteral("path"), attribute.path);
+        object.insert(QStringLiteral("attributes"), static_cast<qint64>(attribute.attributes));
+        object.insert(QStringLiteral("times"), timesToJson(attribute.times));
         attributeRecords.append(object);
     }
     journal.insert(QStringLiteral("attributeRecords"), attributeRecords);
 
     QJsonArray backupRecords;
-    for (const UndoBackupRecord& record : operation->undoBackupRecords())
+    for (const UndoBackupRecord& backup : record.undoBackupRecords)
     {
         QJsonObject object;
-        object.insert(QStringLiteral("originalPath"), record.originalPath);
-        object.insert(QStringLiteral("backupPath"), record.backupPath);
+        object.insert(QStringLiteral("originalPath"), backup.originalPath);
+        object.insert(QStringLiteral("backupPath"), backup.backupPath);
         backupRecords.append(object);
     }
     journal.insert(QStringLiteral("backupRecords"), backupRecords);
     return journal;
+}
+
+QJsonObject snapshotRecordToJson(const OperationSnapshotRecord& record)
+{
+    QJsonObject entry;
+    QJsonObject requestJson = requestToJson(record.request);
+    requestJson.insert(QStringLiteral("priority"), record.priority);
+    entry.insert(QStringLiteral("request"), requestJson);
+    entry.insert(QStringLiteral("status"), operationStatusName(record.status));
+    entry.insert(QStringLiteral("completedSources"), jsonStringArray(record.completedSources));
+    // Element-level journal (new key; old snapshots lack it and restore
+    // with an empty list. Readers that predates this key ignore it.)
+    entry.insert(QStringLiteral("completedElements"), jsonStringArray(record.completedElements));
+    QJsonArray resolvedTargets;
+    for (auto it = record.resolvedTargets.cbegin(); it != record.resolvedTargets.cend(); ++it)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("key"), it.key());
+        object.insert(QStringLiteral("target"), it.value());
+        resolvedTargets.append(object);
+    }
+    entry.insert(QStringLiteral("resolvedTargets"), resolvedTargets);
+    entry.insert(QStringLiteral("journal"), journalToJson(record));
+    entry.insert(QStringLiteral("errors"), errorsToJson(record.errors));
+    return entry;
+}
+
+// Captures the persisted state of every unfinished operation. Must run on the
+// queue's thread (it walks m_operations); the Operation accessors themselves
+// are internally synchronized.
+QList<OperationSnapshotRecord> captureSnapshotRecords(const QList<Operation*>& operations)
+{
+    QList<OperationSnapshotRecord> records;
+    for (const Operation* operation : operations)
+    {
+        if (isFinishedStatus(operation->status()))
+        {
+            continue;
+        }
+        OperationSnapshotRecord record;
+        record.request = operation->request();
+        record.priority = operation->priority();
+        record.status = operation->status();
+        record.completedSources = operation->completedSources();
+        record.completedElements = operation->completedElements();
+        record.resolvedTargets = operation->resolvedTargets();
+        record.undoCreatedTargets = operation->undoCreatedTargets();
+        record.undoMovedPairs = operation->undoMovedPairs();
+        record.undoCreatedDirectories = operation->undoCreatedDirectories();
+        record.undoRecycleRecords = operation->undoRecycleRecords();
+        record.undoAttributeRecords = operation->undoAttributeRecords();
+        record.undoBackupRecords = operation->undoBackupRecords();
+        record.errors = operation->structuredErrors();
+        if (isFinishedStatus(record.status))
+        {
+            continue; // finished between the two reads: nothing to resume
+        }
+        records.append(std::move(record));
+    }
+    return records;
+}
+
+// Serializes and writes the snapshot. Runs on a background thread; returns
+// an empty string on success, otherwise a user-readable error.
+QString writeQueueSnapshotFile(const QString& path, const QList<OperationSnapshotRecord>& records)
+{
+    QJsonArray array;
+    for (const OperationSnapshotRecord& record : records)
+    {
+        array.append(snapshotRecordToJson(record));
+    }
+
+    const QString directory = QFileInfo(path).absolutePath();
+    if (!directory.isEmpty())
+    {
+        QDir().mkpath(directory);
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+    {
+        return QStringLiteral("Queue snapshot: cannot open %1: %2").arg(path, file.errorString());
+    }
+    file.write(QJsonDocument(array).toJson(QJsonDocument::Compact));
+    if (!file.commit())
+    {
+        return QStringLiteral("Queue snapshot: cannot write %1: %2").arg(path, file.errorString());
+    }
+    return {};
 }
 
 QList<QPair<QString, QString>> movedPairsFromJson(const QJsonValue& value)
@@ -525,16 +640,6 @@ QHash<QString, QString> resolvedTargetsFromJson(const QJsonValue& value)
     }
     return result;
 }
-
-// RAII reset for the snapshot reentrancy flag (see saveQueueSnapshot).
-struct SnapshotGuard
-{
-    std::atomic<bool>& flag;
-    explicit SnapshotGuard(std::atomic<bool>& value) : flag(value) {}
-    ~SnapshotGuard() { flag.store(false, std::memory_order_release); }
-    SnapshotGuard(const SnapshotGuard&) = delete;
-    SnapshotGuard& operator=(const SnapshotGuard&) = delete;
-};
 
 // Serializes history writes: operations can finish on several worker threads.
 std::mutex& historyMutex()
@@ -660,6 +765,13 @@ OperationQueue::OperationQueue(QObject* parent)
     const int maxParallel = maxParallelFromSettings();
     m_maxParallel.store(maxParallel, std::memory_order_relaxed);
     m_pool.setMaxThreadCount(maxParallel);
+
+    // Debounces snapshot writes: a burst of status/journal changes from a
+    // running operation still serializes only once.
+    m_snapshotTimer = new QTimer(this);
+    m_snapshotTimer->setSingleShot(true);
+    m_snapshotTimer->setInterval(500);
+    connect(m_snapshotTimer, &QTimer::timeout, this, &OperationQueue::startQueueSnapshotWrite);
 }
 
 OperationQueue::~OperationQueue()
@@ -670,6 +782,9 @@ OperationQueue::~OperationQueue()
     }
     m_pool.clear();
     m_pool.waitForDone();
+    // Workers are gone: persist the final state (waits for an in-flight
+    // background write first, so the newest state always wins).
+    flushQueueSnapshot();
 }
 
 Operation* OperationQueue::enqueue(OperationRequest request)
@@ -696,18 +811,18 @@ Operation* OperationQueue::enqueueInternal(OperationRequest request,
             Qt::DirectConnection);
     connect(operation, &Operation::progressChanged, this, [this, operation] { emit operationUpdated(operation); });
     // Queued: statusChanged is emitted from worker threads, but the snapshot
-    // must be written from the queue's own thread so m_operations is stable.
+    // must be captured from the queue's own thread so m_operations is stable.
     connect(operation, &Operation::statusChanged, this,
             [this, operation] {
                 emit operationUpdated(operation);
-                saveQueueSnapshot();
+                scheduleQueueSnapshotSave();
             },
             Qt::QueuedConnection);
     connect(operation, &Operation::finished, this, [this, operation] {
         m_dispatched.remove(operation);
         emit operationFinished(operation);
         pruneFinished();
-        saveQueueSnapshot();
+        scheduleQueueSnapshotSave();
         startQueued();
     });
 
@@ -721,7 +836,7 @@ Operation* OperationQueue::enqueueInternal(OperationRequest request,
         operation->setPaused(true);
     }
     emit operationAdded(operation);
-    saveQueueSnapshot();
+    scheduleQueueSnapshotSave();
     startQueued();
     return operation;
 }
@@ -831,7 +946,7 @@ void OperationQueue::setOperationPriority(Operation* operation, int priority)
     operation->setPriority(priority);
     emit operationReordered(operation);
     emit operationUpdated(operation);
-    saveQueueSnapshot();
+    scheduleQueueSnapshotSave();
     startQueued();
 }
 
@@ -910,69 +1025,165 @@ QString OperationQueue::effectiveSnapshotPath() const
 
 void OperationQueue::saveQueueSnapshot() const
 {
+    // Explicit flush keeps its old "file is current on return" contract (tests,
+    // closeEvent). The hot paths use scheduleQueueSnapshotSave() instead.
+    const_cast<OperationQueue*>(this)->flushQueueSnapshot();
+}
+
+void OperationQueue::scheduleQueueSnapshotSave()
+{
+    if (QThread::currentThread() != thread())
+    {
+        // Workers must not touch m_operations: hand the request to the queue
+        // thread, where the debounce timer lives.
+        QMetaObject::invokeMethod(this, [this] { scheduleQueueSnapshotSave(); }, Qt::QueuedConnection);
+        return;
+    }
     if (m_suppressSnapshotSaves)
     {
         return; // restoring: one save is issued after the whole replay
     }
-    if (m_savingSnapshot.exchange(true, std::memory_order_acq_rel))
+    if (effectiveSnapshotPath().isEmpty())
     {
-        return; // a snapshot write is already in progress on another stack
+        return; // persistence disabled for this queue instance
     }
-    const SnapshotGuard guard(m_savingSnapshot);
-    const std::lock_guard lock(m_snapshotMutex);
+    {
+        const std::lock_guard lock(m_snapshotMutex);
+        m_snapshotDirty = true;
+    }
+    m_snapshotTimer->start(); // restart: coalesce a burst into one write
+}
+
+void OperationQueue::startQueueSnapshotWrite()
+{
+    if (QThread::currentThread() != thread())
+    {
+        return; // the debounce timer only fires on the queue thread
+    }
+    quint64 epoch = 0;
+    {
+        const std::lock_guard lock(m_snapshotMutex);
+        if (m_snapshotWriting || !m_snapshotDirty)
+        {
+            return; // a write is in flight; it reschedules when it finishes
+        }
+        m_snapshotWriting = true;
+        m_snapshotDirty = false;
+        epoch = ++m_snapshotEpoch;
+    }
 
     const QString path = effectiveSnapshotPath();
     if (path.isEmpty())
     {
-        return; // persistence disabled for this queue instance
+        const std::lock_guard lock(m_snapshotMutex);
+        m_snapshotWriting = false;
+        m_snapshotDirty = true; // keep the change for when persistence returns
+        return;
     }
 
-    QJsonArray array;
-    for (const Operation* operation : m_operations)
+    // Capture the operation state here (Operation's getters are internally
+    // synchronized); serialization and the file write run in the background.
+    QList<OperationSnapshotRecord> records = captureSnapshotRecords(m_operations);
+
+    QPointer<OperationQueue> self(this);
+    const QFuture<void> future = QtConcurrent::run([path, records = std::move(records), self, epoch] {
+        const QString error = writeQueueSnapshotFile(path, records);
+        if (!error.isEmpty())
+        {
+            qWarning().noquote() << error;
+        }
+        // The queue may already be gone (shutdown waits for this task before
+        // destroying itself, so data() is only null afterwards).
+        if (OperationQueue* queue = self.data())
+        {
+            QMetaObject::invokeMethod(
+                queue,
+                [queue, epoch, error] { queue->onQueueSnapshotWriteFinished(epoch, error.isEmpty(), error); },
+                Qt::QueuedConnection);
+        }
+    });
     {
-        const OperationStatus status = operation->status();
-        if (isFinishedStatus(status))
+        const std::lock_guard lock(m_snapshotMutex);
+        m_snapshotWrite = future;
+    }
+}
+
+void OperationQueue::onQueueSnapshotWriteFinished(quint64 epoch, bool success, const QString& error)
+{
+    bool dirty = false;
+    {
+        const std::lock_guard lock(m_snapshotMutex);
+        if (epoch != m_snapshotEpoch)
         {
-            continue;
+            return; // superseded by a newer write or by flushQueueSnapshot()
         }
-        QJsonObject entry;
-        QJsonObject requestJson = requestToJson(operation->request());
-        requestJson.insert(QStringLiteral("priority"), operation->priority());
-        entry.insert(QStringLiteral("request"), requestJson);
-        entry.insert(QStringLiteral("status"), operationStatusName(status));
-        entry.insert(QStringLiteral("completedSources"), jsonStringArray(operation->completedSources()));
-        // Element-level journal (new key; old snapshots lack it and restore
-        // with an empty list. Readers that predates this key ignore it.)
-        entry.insert(QStringLiteral("completedElements"), jsonStringArray(operation->completedElements()));
-        QJsonArray resolvedTargets;
-        {
-            const QHash<QString, QString> targets = operation->resolvedTargets();
-            for (auto it = targets.cbegin(); it != targets.cend(); ++it)
-            {
-                QJsonObject object;
-                object.insert(QStringLiteral("key"), it.key());
-                object.insert(QStringLiteral("target"), it.value());
-                resolvedTargets.append(object);
-            }
-        }
-        entry.insert(QStringLiteral("resolvedTargets"), resolvedTargets);
-        entry.insert(QStringLiteral("journal"), journalToJson(operation));
-        entry.insert(QStringLiteral("errors"), errorsToJson(operation->structuredErrors()));
-        array.append(entry);
+        m_snapshotWriting = false;
+        dirty = m_snapshotDirty;
+    }
+    if (!success)
+    {
+        emit queueSnapshotSaveFailed(error);
+    }
+    if (dirty)
+    {
+        m_snapshotTimer->start(); // state changed while writing: save again
+    }
+}
+
+void OperationQueue::flushQueueSnapshot()
+{
+    if (QThread::currentThread() != thread())
+    {
+        // Cannot capture m_operations from a foreign thread; a blocking call
+        // could also deadlock with a queue thread waiting for this worker.
+        QMetaObject::invokeMethod(this, [this] { flushQueueSnapshot(); }, Qt::QueuedConnection);
+        return;
+    }
+    if (m_snapshotTimer != nullptr)
+    {
+        m_snapshotTimer->stop();
+    }
+    QFuture<void> pending;
+    {
+        const std::lock_guard lock(m_snapshotMutex);
+        pending = m_snapshotWrite;
+        // Invalidate the completion callback of `pending`: the state below is
+        // written synchronously by us, and a late callback must not revive
+        // the writer or report an outdated result.
+        ++m_snapshotEpoch;
+    }
+    if (pending.isValid())
+    {
+        // Never wait while holding the mutex: the background task does not
+        // touch the queue, but a stuck writer must not block its own state.
+        pending.waitForFinished();
     }
 
-    const QString directory = QFileInfo(path).absolutePath();
-    if (!directory.isEmpty())
+    bool dirty = false;
     {
-        QDir().mkpath(directory);
+        const std::lock_guard lock(m_snapshotMutex);
+        m_snapshotWrite = {};
+        m_snapshotWriting = false;
+        dirty = m_snapshotDirty;
+        m_snapshotDirty = false;
     }
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly))
+    if (!dirty)
     {
         return;
     }
-    file.write(QJsonDocument(array).toJson(QJsonDocument::Compact));
-    file.commit();
+    const QString path = effectiveSnapshotPath();
+    if (path.isEmpty())
+    {
+        const std::lock_guard lock(m_snapshotMutex);
+        m_snapshotDirty = true; // keep the change for when persistence returns
+        return;
+    }
+    const QString error = writeQueueSnapshotFile(path, captureSnapshotRecords(m_operations));
+    if (!error.isEmpty())
+    {
+        qWarning().noquote() << error;
+        emit queueSnapshotSaveFailed(error);
+    }
 }
 
 int OperationQueue::restoreQueueSnapshot()
@@ -1052,7 +1263,10 @@ int OperationQueue::restoreQueueSnapshot()
         ++restored;
     }
     m_suppressSnapshotSaves = false;
-    saveQueueSnapshot(); // one write for the whole replay
+    // One write for the whole replay: mark dirty (all the per-entry saves were
+    // suppressed) and flush synchronously.
+    scheduleQueueSnapshotSave();
+    saveQueueSnapshot();
     return restored;
 }
 

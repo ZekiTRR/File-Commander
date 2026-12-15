@@ -2,6 +2,7 @@
 
 #include "fcops/Operation.h"
 
+#include <QFuture>
 #include <QList>
 #include <QObject>
 #include <QSet>
@@ -10,6 +11,8 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+
+class QTimer;
 
 namespace fc {
 
@@ -64,6 +67,12 @@ public:
     // Overrides the snapshot location for this queue. An empty path disables
     // persistence for this instance (secondary windows must not own it).
     void setQueueSnapshotPath(QString path);
+    // Explicit flush: waits for a debounced/background write and then writes
+    // the current state synchronously, so the file is up to date on return.
+    // Hot paths (enqueue/status/finish) use the debounced background writer
+    // instead; call this on shutdown and when a caller needs the file now.
+    // From a foreign thread it only schedules a save (m_operations cannot be
+    // captured safely there) unless it can hand the flush to the queue thread.
     void saveQueueSnapshot() const;
     // Restores unfinished operations from the snapshot, paused, and returns
     // how many were restored. A missing or corrupt file restores nothing.
@@ -84,6 +93,9 @@ signals:
     // clear or automatic pruning); holders must drop their Operation pointers.
     void operationsCleared();
     void redoStackChanged();
+    // Emitted on the queue's thread when the debounced snapshot write failed
+    // (the error is also logged); the file on disk may then be stale.
+    void queueSnapshotSaveFailed(const QString& error);
 
 private:
     Operation* enqueueInternal(OperationRequest request,
@@ -91,6 +103,17 @@ private:
                                bool pausedBeforeStart = false);
     void startQueued();
     void pruneFinished();
+    // Marks the snapshot dirty and (re)starts the debounce timer. Cheap and
+    // safe from any thread: foreign threads only post the request to the
+    // queue's thread, they never touch m_operations.
+    void scheduleQueueSnapshotSave();
+    // Captures the operation state on the queue thread and hands the JSON
+    // serialization + file write to a background thread (single writer).
+    void startQueueSnapshotWrite();
+    void onQueueSnapshotWriteFinished(quint64 epoch, bool success, const QString& error);
+    // Writes the current state synchronously on the queue thread, first
+    // waiting for an in-flight background write so the newest state wins.
+    void flushQueueSnapshot();
     [[nodiscard]] QString effectiveSnapshotPath() const;
     [[nodiscard]] QString effectiveHistoryFilePath() const;
 
@@ -104,8 +127,18 @@ private:
     QSet<Operation*> m_dispatched;
     std::atomic<int> m_maxParallel{2};
     std::atomic<qint64> m_nextSequence{1};
+    // Snapshot writer state. All accesses happen on the queue's thread (or
+    // under the mutex from the destructor); the serialized payload itself is
+    // owned by the background task, never by this object.
     mutable std::mutex m_snapshotMutex;
-    mutable std::atomic<bool> m_savingSnapshot{false};
+    mutable bool m_snapshotDirty = false;
+    mutable bool m_snapshotWriting = false;
+    // Generation of the newest write request: a completion callback from an
+    // older write must not touch the writer state (its snapshot is stale and
+    // could otherwise start a second writer next to the current one).
+    mutable quint64 m_snapshotEpoch = 0;
+    mutable QFuture<void> m_snapshotWrite;
+    QTimer* m_snapshotTimer = nullptr; // debounces snapshot writes, queue thread
     // Set while restoreQueueSnapshot() is replaying entries: enqueueInternal
     // must not rewrite the snapshot after every restored operation (that is
     // quadratic and a crash would keep only the entries restored so far).

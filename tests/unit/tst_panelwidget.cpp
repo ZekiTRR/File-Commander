@@ -2269,9 +2269,11 @@ void PanelWidgetTest::viewerOpensPdfAsRawBytes()
     QVERIFY(combo != nullptr);
     QCOMPARE(combo->count(), 6);
     // No WLX plugin is configured in tests: raw bytes land read-only on Text.
-    QVERIFY(QTest::qWaitFor([stack] { return stack->currentIndex() == 0; }, 5000));
     auto* textEdit = qobject_cast<QPlainTextEdit*>(stack->widget(0));
     QVERIFY(textEdit != nullptr);
+    QVERIFY(QTest::qWaitFor([stack, textEdit] {
+        return stack->currentIndex() == 0 && textEdit->toPlainText().contains(QStringLiteral("%PDF-"));
+    }, 5000));
     QVERIFY(textEdit->isReadOnly());
     QVERIFY(textEdit->toPlainText().contains(QStringLiteral("%PDF-")));
 }

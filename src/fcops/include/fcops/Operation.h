@@ -223,9 +223,9 @@ signals:
     void progressChanged();
     void statusChanged();
     void finished();
-    // A top-level source or an individual tree element was completed and
-    // journaled; the queue persists a (throttled) snapshot so a restart can
-    // resume after exactly those elements.
+    // A top-level source was completed and journaled. Tree elements are
+    // journaled too, but without a per-element signal: the queue persists
+    // them with its snapshots (taken on status changes and at finish).
     void elementCompleted();
 
 private:
@@ -245,7 +245,6 @@ private:
     void beginPauseInterval();
     void endPauseInterval();
 
-    std::uint64_t computeTotalSize() const;
     // Scan-ahead pass over the sources before work starts: walks the trees
     // (cancellable, pause-aware) accumulating the byte total and publishing
     // it progressively. nullopt when cancelled mid-scan.
@@ -253,8 +252,10 @@ private:
     QString resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
     QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
                                       const QString& fallbackDirectory) const;
-    void copyOneFile(const QString& source, const QString& target, bool topLevel = true);
-    void copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements = true);
+    void copyOneFile(const QString& source, const QString& target, bool topLevel = true,
+                     std::optional<std::uint64_t> knownSourceSize = std::nullopt, bool throttleMove = false);
+    void copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements = true,
+                  bool throttleNestedMoves = false);
     // Hashes source and target (SHA-256). On mismatch/unreadable target the
     // bad target is removed (renamed to "<target>.fcbad" when removal fails)
     // and a structured error is recorded; returns false then, and also when
@@ -266,16 +267,17 @@ private:
     // Split/Combine), so the configured total cap holds for them too and
     // parallel operations share it. Returns false when cancelled.
     bool waitForSpeedLimit(std::uint64_t bytes);
-    // Deletes a local tree element by element (post-order), checking
-    // pause/cancel before every entry and journaling each removed element.
-    // Individual leaves still go through win::deletePath. `doneBytes` is
-    // advanced per removed file and reported on top of `base` when
-    // `accountProgress` is set (not set when the bytes were already counted,
-    // e.g. after a copy-then-delete move). True only when the whole tree -
-    // including the root - was removed.
+    // Deletes a local tree element by element (post-order) in one pass,
+    // checking pause/cancel before every entry and journaling each removed
+    // element when `honorCompletedElements` is set. Individual leaves still
+    // go through win::deletePath. `doneBytes` is advanced per removed file and
+    // reported on top of `base` when `accountProgress` is set (not set when
+    // the bytes were already counted, e.g. after a copy-then-delete move).
+    // True only when the whole tree - including the root - was removed.
     // `honorCompletedElements` is false for the delete phase of a
     // copy-then-delete move, whose copy phase already journaled the same
-    // source paths as elements - those must not skip the remaining dirs.
+    // source paths as elements - those must not skip the remaining dirs, and
+    // there is nothing left to resume, so nothing new is journaled either.
     bool deleteTreeChecked(const QString& source, std::uint64_t base, std::uint64_t& doneBytes,
                            bool accountProgress = true, bool honorCompletedElements = true);
     void recordCreatedTarget(const QString& path);
@@ -357,6 +359,7 @@ private:
     std::chrono::steady_clock::time_point m_finishTime{};
     std::chrono::steady_clock::time_point m_pauseStarted{};
     std::chrono::steady_clock::time_point m_lastProgressEmit{}; // worker thread only
+    std::chrono::steady_clock::time_point m_lastCurrentFileEmit{}; // worker thread only
     bool m_started = false;
     bool m_finished = false;
     bool m_pauseIntervalActive = false;

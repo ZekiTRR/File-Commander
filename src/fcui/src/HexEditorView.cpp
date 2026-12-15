@@ -276,18 +276,17 @@ void HexEditorView::redo()
     viewport()->update();
 }
 
-void HexEditorView::findNext(const QByteArray& needle, bool backwards)
+bool HexEditorView::findNext(const QByteArray& needle, bool backwards)
 {
     if (needle.isEmpty())
     {
-        return;
+        return false;
     }
-    prepareForCursorMove();
 
     const qsizetype maxStart = m_data.size() >= needle.size() ? m_data.size() - needle.size() : -1;
     if (maxStart < 0)
     {
-        return;
+        return false;
     }
 
     qsizetype found = -1;
@@ -324,15 +323,17 @@ void HexEditorView::findNext(const QByteArray& needle, bool backwards)
     }
     if (found < 0)
     {
-        return;
+        return false;
     }
 
+    prepareForCursorMove();
     m_selectionBegin = found;
     m_selectionEnd = found + needle.size();
     m_selectionAnchor = found;
     setCursorOffset(found, 0);
     ensureCursorVisible();
     viewport()->update();
+    return true;
 }
 
 void HexEditorView::gotoOffset(qint64 offset)
@@ -454,6 +455,21 @@ qsizetype HexEditorView::clampOffset(qsizetype offset) const
 bool HexEditorView::hasSelection() const
 {
     return m_selectionBegin >= 0 && m_selectionEnd > m_selectionBegin;
+}
+
+qint64 HexEditorView::cursorOffset() const
+{
+    return static_cast<qint64>(m_cursor);
+}
+
+qint64 HexEditorView::selectionBegin() const
+{
+    return hasSelection() ? static_cast<qint64>(m_selectionBegin) : -1;
+}
+
+qint64 HexEditorView::selectionEnd() const
+{
+    return hasSelection() ? static_cast<qint64>(m_selectionEnd) : -1;
 }
 
 void HexEditorView::clearSelection()

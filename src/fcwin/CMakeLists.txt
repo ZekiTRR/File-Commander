@@ -2,6 +2,9 @@ add_library(fcwin STATIC
     include/fcwin/ClipboardFiles.h
     include/fcwin/CrashDump.h
     include/fcwin/DirectoryChangeWatcher.h
+    include/fcwin/ExplorerIntegration.h
+    include/fcwin/FileDialogMonitor.h
+    include/fcwin/FileDialogNavigator.h
     include/fcwin/JumpList.h
     include/fcwin/LanTransfer.h
     include/fcwin/FileLocks.h
@@ -28,12 +31,16 @@ add_library(fcwin STATIC
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
     include/fcwin/WdxHost.h
+    include/fcwin/WinKeyHook.h
     include/fcwin/WlxHost.h
     include/fcwin/WslProvider.h
     include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
     src/DirectoryChangeWatcher.cpp
+    src/ExplorerIntegration.cpp
+    src/FileDialogMonitor.cpp
+    src/FileDialogNavigator.cpp
     src/JumpList.cpp
     src/LanTransfer.cpp
     src/LibrariesProvider.cpp
@@ -64,6 +71,7 @@ add_library(fcwin STATIC
     src/WicImage.cpp
     src/WebDavProvider.cpp
     src/WdxHost.cpp
+    src/WinKeyHook.cpp
     src/WlxHost.cpp
     src/WslProvider.cpp)
 
@@ -88,7 +96,7 @@ add_subdirectory(../../third_party/libssh2 ${CMAKE_CURRENT_BINARY_DIR}/libssh2-b
 target_include_directories(fcwin PUBLIC include)
 target_link_libraries(fcwin
     PUBLIC fccore Qt6::Core Qt6::Gui
-    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs rstrtmgr dbghelp)
+    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs rstrtmgr dbghelp dwmapi)
 
 # NetShareEnum (SmbProvider server-root share listing) lives in netapi32.
 target_link_libraries(fcwin PRIVATE netapi32)

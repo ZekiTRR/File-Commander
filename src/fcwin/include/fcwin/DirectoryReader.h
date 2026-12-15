@@ -20,6 +20,15 @@ struct WinError
 // Callers on the UI thread must run it through the task scheduler / worker pool.
 [[nodiscard]] std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& directory);
 
+// Same as readDirectory(), but polls `cancel` while enumerating (at least
+// every 256 FindNextFile records), so a superseded navigation abandons the
+// loop within a few hundred entries instead of finishing the whole listing.
+// A separate entry point rather than a defaulted parameter: existing callers
+// take the ADDRESS of readDirectory (QtConcurrent::run(&win::readDirectory,
+// path)), and any readDirectory overload set would make that ill-formed.
+[[nodiscard]] std::expected<DirectorySnapshotPtr, WinError> readDirectoryWithCancel(
+    const QString& directory, const CancelToken& cancel);
+
 // Explicit policy for readDirectoryRecursiveDetailed(). The defaults preserve
 // the historical behaviour of readDirectoryRecursive().
 struct RecursiveReadOptions

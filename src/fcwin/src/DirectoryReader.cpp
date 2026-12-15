@@ -117,6 +117,12 @@ QString directoryIdentity(const QString& path)
 
 std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& directory)
 {
+    return readDirectoryWithCancel(directory, CancelToken{});
+}
+
+std::expected<DirectorySnapshotPtr, WinError> readDirectoryWithCancel(const QString& directory,
+                                                                       const CancelToken& cancel)
+{
     const QString pattern = toWin32Path(joinPath(directory, QStringLiteral("*")));
 
     WIN32_FIND_DATAW data{};
@@ -134,9 +140,20 @@ std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& direc
 
     std::vector<Entry> entries;
     std::vector<char16_t> names;
+    // Rough initial reserve (typical folder); both vectors grow as needed.
+    entries.reserve(256);
+    names.reserve(256 * 16);
 
+    std::size_t scanned = 0;
     do
     {
+        // Check at most every 256 records: cheap enough not to slow the
+        // enumeration down, responsive enough to abandon a huge listing.
+        if ((scanned & 0xFFu) == 0 && cancel.isCancelled())
+        {
+            return std::unexpected(makeWinError(ERROR_REQUEST_ABORTED));
+        }
+        ++scanned;
         if (isDotEntry(data.cFileName))
         {
             continue;
@@ -203,7 +220,7 @@ std::expected<RecursiveReadResult, WinError> readDirectoryRecursiveDetailed(cons
         auto [currentPath, prefix] = std::move(pending.back());
         pending.pop_back();
 
-        std::expected<DirectorySnapshotPtr, WinError> level = readDirectory(currentPath);
+        std::expected<DirectorySnapshotPtr, WinError> level = readDirectoryWithCancel(currentPath, cancel);
         if (!level)
         {
             if (isRoot)

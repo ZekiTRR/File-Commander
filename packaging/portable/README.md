@@ -6,6 +6,15 @@ deploys next to the executable at build time (POST_BUILD step in
 `apps/filecommander/CMakeLists.txt`). No installer and no Qt on `PATH` are
 required - just copy the whole folder somewhere writable and run the exe.
 
+Syntax highlighting in Ctrl+Q and F3 uses statically linked Lexilla 5.6.0
+built with Scintilla 5.6.0 headers. The portable distribution includes
+their shared license in `licenses/Lexilla-Scintilla.txt`.
+Right-click the text and open **Syntax highlighting** to select **Auto**,
+a language, or **Plain Text** to turn highlighting off. Opening another file
+resets the choice to **Auto**. The highlighter uses limited context around
+the visible text and skips lines longer than 131,072 UTF-16 code units
+and any highlighting ranges beyond its limit.
+
 ## Portable mode
 
 Place a `FileCommander.ini` next to `filecommander.exe` (an empty file is

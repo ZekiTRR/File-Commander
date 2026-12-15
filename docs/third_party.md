@@ -33,6 +33,13 @@
 | Ninja, MSVC STL | Сборка и рантайм компилятора | Apache-2.0; MIT-подобная (Microsoft) |
 | Системные DLL Windows | `cabinet.dll` (FDI/CAB), `shell32`, `bcrypt`, `winhttp` и др. (линковка `fcwin`/`fpfs`) | Системные компоненты Windows |
 
+## Подсветка синтаксиса (Ctrl+Q и F3)
+
+Проект статически связывает Lexilla 5.6.0, собранную с заголовками Scintilla 5.6.0.
+Ссылки на [официальные архивы и их SHA-256](../third_party/scintilla/README.md).
+Оба компонента распространяются по [общей лицензии](../third_party/scintilla/License.txt)
+(© 1998–2021 Neil Hodgson). В portable-сборке её текст находится в `licenses/Lexilla-Scintilla.txt`.
+
 ## Заимствования из кода
 
 Зафиксировано по комментариям в самом коде (место указано в комментарии):
