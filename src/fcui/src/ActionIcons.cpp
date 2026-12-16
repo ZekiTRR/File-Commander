@@ -663,6 +663,304 @@ QIcon iconForActionId(const QString& id)
             p.restore();
         });
     }
+    // Default main-toolbar and F-key-bar actions (view modes, archive,
+    // network, search, sync, copy names, user menu, keyboard shortcuts).
+    if (id == QStringLiteral("briefView"))
+    {
+        // Compact list: four rows with accent bullet markers on the left.
+        return makeIcon([](QPainter& p) {
+            for (int row = 0; row < 4; ++row)
+            {
+                const qreal y = 12.0 + row * 8.0;
+                p.save();
+                p.setBrush(accentColor());
+                p.setPen(Qt::NoPen);
+                p.drawEllipse(QPointF(11, y), 2.3, 2.3);
+                p.restore();
+                p.save();
+                p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                p.drawLine(QPointF(17.5, y), QPointF(38, y));
+                p.restore();
+            }
+        });
+    }
+    if (id == QStringLiteral("detailsView"))
+    {
+        // Details table: framed grid with a header row and column dividers.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(7, 10, 34, 28), 2.5, 2.5);
+            p.drawLine(QPointF(7, 18), QPointF(41, 18));
+            p.drawLine(QPointF(19, 18), QPointF(19, 38));
+            p.drawLine(QPointF(31, 18), QPointF(31, 38));
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(13, 14), QPointF(35, 14));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("thumbsView"))
+    {
+        // Thumbnail grid: 2x2 frames, each with a tiny accent photo peak.
+        return makeIcon([](QPainter& p) {
+            const qreal origins[2] = {8.0, 25.0};
+            for (const qreal x : origins)
+            {
+                for (const qreal y : origins)
+                {
+                    p.save();
+                    p.setPen(QPen(inkColor(), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRoundedRect(QRectF(x, y, 15, 15), 2.5, 2.5);
+                    p.restore();
+                    p.save();
+                    p.setPen(QPen(accentColor(), 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    QPainterPath peak;
+                    peak.moveTo(x + 3.5, y + 11.8);
+                    peak.lineTo(x + 7.2, y + 7.0);
+                    peak.lineTo(x + 11.8, y + 11.8);
+                    p.drawPath(peak);
+                    p.restore();
+                }
+            }
+        });
+    }
+    if (id == QStringLiteral("separateTree"))
+    {
+        // Directory tree: a folder root linked to two indented child nodes.
+        return makeIcon([](QPainter& p) {
+            drawFolder(p, QRectF(11, 7, 17, 13));
+            p.save();
+            p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath branches;
+            branches.moveTo(15, 20);
+            branches.lineTo(15, 36);
+            branches.moveTo(15, 25.5);
+            branches.lineTo(24, 25.5);
+            branches.moveTo(15, 34.5);
+            branches.lineTo(24, 34.5);
+            p.drawPath(branches);
+            p.restore();
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(24, 21.5, 13, 8), 2, 2);
+            p.drawRoundedRect(QRectF(24, 30.5, 13, 8), 2, 2);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("flatView"))
+    {
+        // Flat list: stacked rounded bars without hierarchy, middle one accent.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(8, 9.5, 32, 7.5), 3.0, 3.0);
+            p.drawRoundedRect(QRectF(8, 31, 32, 7.5), 3.0, 3.0);
+            p.restore();
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(8, 20.25, 32, 7.5), 3.0, 3.0);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("invertSelection"))
+    {
+        // Invert selection: circle split into an empty and an accent-filled half.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(Qt::NoPen);
+            p.setBrush(accentColor());
+            QPainterPath half;
+            half.moveTo(24, 11);
+            half.arcTo(QRectF(11, 11, 26, 26), 90, -180);
+            half.closeSubpath();
+            p.drawPath(half);
+            p.restore();
+            p.save();
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(24, 24), 13, 13);
+            p.drawLine(QPointF(24, 11), QPointF(24, 37));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("createArchive"))
+    {
+        // Archive box with a lid seam and an accent zipper pull and teeth.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(9, 9, 30, 30), 3, 3);
+            p.drawLine(QPointF(9, 17.5), QPointF(39, 17.5));
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(24, 17.5), QPointF(24, 39));
+            p.drawLine(QPointF(21, 31.5), QPointF(27, 31.5));
+            p.drawLine(QPointF(21, 35.5), QPointF(27, 35.5));
+            p.restore();
+            p.save();
+            p.setBrush(accentColor());
+            p.setPen(Qt::NoPen);
+            p.drawRoundedRect(QRectF(20.8, 18.5, 6.4, 9), 1.6, 1.6);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("unpackArchive"))
+    {
+        // Archive box with a bold accent arrow lifting the contents out.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(10, 22, 28, 17), 2.5, 2.5);
+            p.drawLine(QPointF(10, 28), QPointF(38, 28));
+            p.restore();
+            drawAccentArrow(p, QPointF(24, 34), QPointF(24, 7.5), QPointF(17, 14.5), QPointF(31, 14.5), 3.4);
+        });
+    }
+    if (id == QStringLiteral("networkConnect"))
+    {
+        // Globe (meridians and equator) with a bold accent arrow joining it.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(21, 21), 11.5, 11.5);
+            p.drawEllipse(QPointF(21, 21), 5, 11.5);
+            p.drawLine(QPointF(9.5, 21), QPointF(32.5, 21));
+            p.restore();
+            drawAccentArrow(p, QPointF(41, 41), QPointF(31, 31), QPointF(33.12, 39.48),
+                            QPointF(39.48, 33.12), 3.4);
+        });
+    }
+    if (id == QStringLiteral("networkConnectNew"))
+    {
+        // Globe with a circled-plus badge in the lower-right corner.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawEllipse(QPointF(20, 20), 11.5, 11.5);
+            p.drawEllipse(QPointF(20, 20), 5, 11.5);
+            p.drawLine(QPointF(8.5, 20), QPointF(31.5, 20));
+            p.restore();
+            drawPlusBadge(p, QPointF(34, 34), 8);
+        });
+    }
+    if (id == QStringLiteral("find"))
+    {
+        // Standalone magnifying glass (lens and handle, no zoom glyph).
+        return makeIcon([](QPainter& p) { drawMagnifierLens(p); });
+    }
+    if (id == QStringLiteral("multiRename"))
+    {
+        // Old-name text lines, accent replace arrow down to the new name line.
+        return makeIcon([](QPainter& p) {
+            p.drawLine(QPointF(9, 11), QPointF(39, 11));
+            p.drawLine(QPointF(9, 18), QPointF(27, 18));
+            drawAccentArrow(p, QPointF(24, 22), QPointF(24, 30.5), QPointF(18, 25), QPointF(30, 25), 3.0);
+            p.save();
+            p.setPen(QPen(accentColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(9, 36), QPointF(39, 36));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("sync"))
+    {
+        // Two circular arrows chasing each other around the circle.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawArc(QRectF(11, 11, 26, 26), 160 * 16, -140 * 16);
+            p.drawArc(QRectF(11, 11, 26, 26), 340 * 16, -140 * 16);
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            drawArrowHead(p, QPointF(36.22, 19.55), QPointF(29.42, 14.04), QPointF(37.88, 10.96));
+            drawArrowHead(p, QPointF(11.78, 28.45), QPointF(18.58, 33.96), QPointF(10.12, 37.04));
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("copyFullNames"))
+    {
+        // Document with path lines and an accent chain-link badge.
+        return makeIcon([](QPainter& p) {
+            drawDoc(p, QRectF(8, 6, 22, 30), false);
+            p.drawLine(QPointF(13, 17), QPointF(25, 17));
+            p.drawLine(QPointF(13, 23), QPointF(21, 23));
+            p.drawLine(QPointF(13, 29), QPointF(25, 29));
+            p.save();
+            p.translate(35, 35);
+            p.rotate(-45);
+            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(QRectF(-8, -3.2, 9, 6.4), 3.2, 3.2);
+            p.setBrush(baseColor());
+            p.drawRoundedRect(QRectF(-1, -3.2, 9, 6.4), 3.2, 3.2);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("userMenu"))
+    {
+        // Menu lines with an accent star badge (custom user menu).
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(8, 11), QPointF(38, 11));
+            p.drawLine(QPointF(8, 20), QPointF(38, 20));
+            p.drawLine(QPointF(8, 29), QPointF(38, 29));
+            p.restore();
+            const QPointF center(36, 35);
+            p.save();
+            p.setBrush(baseColor());
+            p.setPen(Qt::NoPen);
+            p.drawEllipse(center, 8.8, 8.8);
+            p.setBrush(accentColor());
+            p.setPen(QPen(accentColor(), 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath star;
+            const qreal pi = 3.14159265358979323846;
+            for (int i = 0; i < 10; ++i)
+            {
+                const qreal radius = (i % 2 == 0) ? 7.2 : 3.1;
+                const qreal angle = -pi / 2.0 + i * pi / 5.0;
+                const QPointF point(center.x() + radius * std::cos(angle),
+                                    center.y() + radius * std::sin(angle));
+                if (i == 0)
+                {
+                    star.moveTo(point);
+                }
+                else
+                {
+                    star.lineTo(point);
+                }
+            }
+            star.closeSubpath();
+            p.drawPath(star);
+            p.restore();
+        });
+    }
+    if (id == QStringLiteral("keyboardShortcuts"))
+    {
+        // Keyboard: rounded body with rows of keys and an accent space bar.
+        return makeIcon([](QPainter& p) {
+            p.save();
+            p.setPen(QPen(inkColor(), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(5, 10, 38, 28), 4, 4);
+            const qreal keyXs[] = {11, 19.5, 28, 36.5};
+            for (const qreal x : keyXs)
+            {
+                p.drawLine(QPointF(x, 17.5), QPointF(x + 3.5, 17.5));
+                p.drawLine(QPointF(x, 24.5), QPointF(x + 3.5, 24.5));
+            }
+            p.restore();
+            p.save();
+            p.setPen(QPen(accentColor(), 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(16, 31.5), QPointF(32, 31.5));
+            p.restore();
+        });
+    }
     return {};
 }
 

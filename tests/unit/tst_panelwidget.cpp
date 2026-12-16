@@ -964,12 +964,13 @@ void PanelWidgetTest::selectedSizeShownInStatus()
     const QModelIndex first = panel.model()->index(1, fc::FileTableModel::NameColumn);
     table->selectionModel()->select(first, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
-    // TC status format: selected KB (5 B -> 0 k) / total KB (2053 B -> 2 k),
-    // selected/total files, dirs.
+    // Status format: selected / total size (5 B / 2053 B -> 2.0 KB), then
+    // selected/total files and folders with proper plural forms.
     const auto statusShowsSize = [&panel] {
         for (const QLabel* label : panel.findChildren<QLabel*>())
         {
-            if (label->text() == QStringLiteral("0 k / 2 k in 1 / 2 file(s), 0 / 0 dir(s)"))
+            if (label->text()
+                == QStringLiteral("5 B / 2.0 KB selected · 1 / 2 files · 0 / 0 folders"))
             {
                 return true;
             }

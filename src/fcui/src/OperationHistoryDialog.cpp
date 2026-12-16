@@ -7,9 +7,11 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
@@ -339,23 +341,28 @@ OperationHistoryDialog::OperationHistoryDialog(QWidget* parent)
 
     m_model = new OperationHistoryModel(this);
 
-    auto* table = new QTableView(this);
-    table->setModel(m_model);
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setAlternatingRowColors(true);
-    table->setWordWrap(false);
-    table->verticalHeader()->setVisible(false);
-    table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::TimeColumn, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::OperationColumn, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::StatusColumn, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::ItemsColumn, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::ErrorsColumn, QHeaderView::ResizeToContents);
+    m_table = new QTableView(this);
+    m_table->setModel(m_model);
+    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setAlternatingRowColors(true);
+    m_table->setWordWrap(false);
+    m_table->verticalHeader()->setVisible(false);
+    m_table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::TimeColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::OperationColumn, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::StatusColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::ItemsColumn, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(OperationHistoryModel::ErrorsColumn, QHeaderView::ResizeToContents);
+
+    m_emptyLabel = new QLabel(tr("No operation history yet."), this);
+    m_emptyLabel->setAlignment(Qt::AlignCenter);
+    m_emptyLabel->setWordWrap(true);
+    m_emptyLabel->setVisible(false);
 
     auto* refreshButton = new QPushButton(tr("Refresh"), this);
-    auto* retryButton = new QPushButton(tr("Retry Selected"), this);
-    connect(retryButton, &QPushButton::clicked, this, [this, table] {
-        const OperationHistoryEntry* entry = m_model->entryAt(table->currentIndex().row());
+    m_retryButton = new QPushButton(tr("Retry Selected"), this);
+    connect(m_retryButton, &QPushButton::clicked, this, [this] {
+        const OperationHistoryEntry* entry = m_model->entryAt(m_table->currentIndex().row());
         if (entry == nullptr)
         {
             return;
@@ -371,9 +378,9 @@ OperationHistoryDialog::OperationHistoryDialog(QWidget* parent)
                                      tr("This history entry does not contain a full request to retry."));
         }
     });
-    auto* openFolderButton = new QPushButton(tr("Open Folder"), this);
-    connect(openFolderButton, &QPushButton::clicked, this, [this, table] {
-        const OperationHistoryEntry* entry = m_model->entryAt(table->currentIndex().row());
+    m_openFolderButton = new QPushButton(tr("Open Folder"), this);
+    connect(m_openFolderButton, &QPushButton::clicked, this, [this] {
+        const OperationHistoryEntry* entry = m_model->entryAt(m_table->currentIndex().row());
         if (entry == nullptr)
         {
             return;
@@ -388,22 +395,29 @@ OperationHistoryDialog::OperationHistoryDialog(QWidget* parent)
             QDesktopServices::openUrl(QUrl::fromLocalFile(directory));
         }
     });
-    auto* clearButton = new QPushButton(tr("Clear History"), this);
+    m_clearButton = new QPushButton(tr("Clear History"), this);
     auto* closeButton = new QPushButton(tr("Close"), this);
     connect(refreshButton, &QPushButton::clicked, this, &OperationHistoryDialog::reload);
-    connect(clearButton, &QPushButton::clicked, this, &OperationHistoryDialog::clearHistory);
+    connect(m_clearButton, &QPushButton::clicked, this, &OperationHistoryDialog::clearHistory);
     connect(closeButton, &QPushButton::clicked, this, &QDialog::accept);
+    connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            &OperationHistoryDialog::updateActions);
+    connect(m_model, &QAbstractItemModel::modelReset, this, &OperationHistoryDialog::updateActions);
+    connect(m_model, &QAbstractItemModel::rowsInserted, this, &OperationHistoryDialog::updateActions);
+    connect(m_model, &QAbstractItemModel::rowsRemoved, this, &OperationHistoryDialog::updateActions);
+    connect(m_model, &QAbstractItemModel::layoutChanged, this, &OperationHistoryDialog::updateActions);
 
     auto* buttonLayout = new QHBoxLayout;
     buttonLayout->addWidget(refreshButton);
-    buttonLayout->addWidget(retryButton);
-    buttonLayout->addWidget(openFolderButton);
-    buttonLayout->addWidget(clearButton);
+    buttonLayout->addWidget(m_retryButton);
+    buttonLayout->addWidget(m_openFolderButton);
+    buttonLayout->addWidget(m_clearButton);
     buttonLayout->addStretch(1);
     buttonLayout->addWidget(closeButton);
 
     auto* layout = new QVBoxLayout(this);
-    layout->addWidget(table, 1);
+    layout->addWidget(m_emptyLabel, 1);
+    layout->addWidget(m_table, 1);
     layout->addLayout(buttonLayout);
 
     reload();
@@ -412,6 +426,38 @@ OperationHistoryDialog::OperationHistoryDialog(QWidget* parent)
 void OperationHistoryDialog::reload()
 {
     m_model->setEntries(readHistory());
+    updateActions();
+}
+
+void OperationHistoryDialog::updateActions()
+{
+    if (m_model == nullptr)
+    {
+        return;
+    }
+    const bool empty = m_model->rowCount() == 0;
+    if (m_emptyLabel != nullptr)
+    {
+        m_emptyLabel->setVisible(empty);
+    }
+    if (m_table != nullptr)
+    {
+        m_table->setVisible(!empty);
+    }
+    const bool hasSelection = m_table != nullptr && m_table->selectionModel() != nullptr
+        && m_table->selectionModel()->hasSelection();
+    if (m_retryButton != nullptr)
+    {
+        m_retryButton->setEnabled(hasSelection);
+    }
+    if (m_openFolderButton != nullptr)
+    {
+        m_openFolderButton->setEnabled(hasSelection);
+    }
+    if (m_clearButton != nullptr)
+    {
+        m_clearButton->setEnabled(!empty);
+    }
 }
 
 void OperationHistoryDialog::clearHistory()

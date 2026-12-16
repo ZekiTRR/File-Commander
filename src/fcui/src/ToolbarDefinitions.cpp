@@ -1250,11 +1250,12 @@ ToolbarButtonDef makeActionButton(const char* id)
     return def;
 }
 
-ToolbarButtonDef makeSeparatorButton()
+ToolbarButtonDef makeSeparatorButton(int separatorStyle = 0)
 {
     ToolbarButtonDef def;
     def.uid = newUid();
     def.type = ToolbarButtonType::Separator;
+    def.separatorStyle = separatorStyle;
     return def;
 }
 
@@ -1483,19 +1484,21 @@ QList<ToolbarDef> ToolbarDefinitions::defaultMainToolbar()
     main.iconSize = 0;
     main.textMode = 0;
     main.visible = true;
-    main.buttons = {makeActionButton("refresh"),          makeSeparatorButton(),
+    // Separators use style 1 (space): the 12 px gap divides button groups
+    // visibly on dark and light themes, where a 1 px line is nearly invisible.
+    main.buttons = {makeActionButton("refresh"),          makeSeparatorButton(1),
                     makeActionButton("briefView"),       makeActionButton("detailsView"),
                     makeActionButton("thumbsView"),      makeActionButton("separateTree"),
-                    makeSeparatorButton(),                makeActionButton("flatView"),
-                    makeSeparatorButton(),                makeActionButton("invertSelection"),
-                    makeSeparatorButton(),                makeActionButton("back"),
-                    makeActionButton("forward"),          makeSeparatorButton(),
-                    makeActionButton("createArchive"),    makeActionButton("unpackArchive"),
-                    makeSeparatorButton(),                makeActionButton("networkConnect"),
-                    makeActionButton("networkConnectNew"), makeSeparatorButton(),
-                    makeActionButton("find"),             makeActionButton("multiRename"),
-                    makeActionButton("sync"),             makeActionButton("copyFullNames"),
-                    makeSeparatorButton(),                makeProgramButton("notepad.exe", "Notepad")};
+                    makeSeparatorButton(1),              makeActionButton("flatView"),
+                    makeSeparatorButton(1),              makeActionButton("invertSelection"),
+                    makeSeparatorButton(1),              makeActionButton("back"),
+                    makeActionButton("forward"),         makeSeparatorButton(1),
+                    makeActionButton("createArchive"),   makeActionButton("unpackArchive"),
+                    makeSeparatorButton(1),              makeActionButton("networkConnect"),
+                    makeActionButton("networkConnectNew"), makeSeparatorButton(1),
+                    makeActionButton("find"),            makeActionButton("multiRename"),
+                    makeActionButton("sync"),            makeActionButton("copyFullNames"),
+                    makeSeparatorButton(1),              makeProgramButton("notepad.exe", "Notepad")};
     return {main};
 }
 

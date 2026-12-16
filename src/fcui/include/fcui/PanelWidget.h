@@ -199,6 +199,9 @@ private:
     void applyColumnProfile(const QString& profileName, bool applyWidths = false);
     void showFilterDialog();
     void updateStatusSelection();
+    // Shows/hides the empty-state hint over the file view (empty folder or
+    // filter without matches) and keeps it aligned with the view stack.
+    void updateEmptyState();
     // Moves the current index of the visible view by delta rows (used to
     // return keyboard focus from the quick filter into the file list).
     void moveCurrentIndex(int delta);
@@ -306,8 +309,9 @@ private:
     QSplitter* m_contentSplitter = nullptr;
     FileTableModel* m_model = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QLabel* m_emptyStateLabel = nullptr;
     QComboBox* m_driveCombo = nullptr;
-    QLabel* m_volumeLabel = nullptr; // "[label]  NN k of NN k free" (TC drive bar)
+    QLabel* m_volumeLabel = nullptr; // "C: 42.99 GB free" (drive bar)
     DirectorySizeService* m_directorySizes = nullptr;
     EntryInfoService* m_entryInfos = nullptr;
     GitStatusService* m_gitStatuses = nullptr;

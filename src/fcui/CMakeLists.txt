@@ -57,6 +57,7 @@ add_library(fcui STATIC
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
     include/fcui/FileTags.h
+    include/fcui/Formatting.h
     include/fcui/GitStatusService.h
     include/fcui/FileColorsDialog.h
     include/fcui/FilterDialog.h
@@ -129,6 +130,7 @@ add_library(fcui STATIC
     src/FileCompareDialog.cpp
     src/FileTableModel.cpp
     src/FileTags.cpp
+    src/Formatting.cpp
     src/GitStatusService.cpp
     src/FileColorsDialog.cpp
     src/FilterDialog.cpp

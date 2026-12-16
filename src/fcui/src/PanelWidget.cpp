@@ -20,6 +20,7 @@
 #include "fcui/FileItemDelegate.h"
 #include "fcui/FileTableModel.h"
 #include "fcui/FilterDialog.h"
+#include "fcui/Formatting.h"
 #include "fcui/IconService.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/VfsCredentialsDialog.h"
@@ -45,7 +46,6 @@
 #include <QHBoxLayout>
 #include <QFontMetrics>
 #include <QHeaderView>
-#include <QLocale>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -653,30 +653,6 @@ int defaultColumnWidthFor(int logical)
     }
 }
 
-// TC-style thousands grouping with non-breaking spaces (TCClone util.cpp),
-// used by the volume label and the TC-format status line (whole KB).
-QString formatThousandsNBSP(std::uint64_t value)
-{
-    const QString digits = QString::number(value);
-    QString out;
-    int count = 0;
-    for (int i = digits.size() - 1; i >= 0; --i)
-    {
-        if (count > 0 && count % 3 == 0)
-        {
-            out.prepend(QChar(0x00A0));
-        }
-        out.prepend(digits.at(i));
-        ++count;
-    }
-    return out;
-}
-
-QString formatKb(std::uint64_t bytes)
-{
-    return formatThousandsNBSP(bytes / 1024);
-}
-
 // Named column layout profiles (visibility + widths per logical column).
 struct ColumnProfile
 {
@@ -894,7 +870,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_pathEdit = new QLineEdit(this);
     m_pathEdit->setProperty("fcAppearanceId", QStringLiteral("pathEdit"));
     m_pathEdit->setPlaceholderText(tr("Path"));
-    m_pathEdit->setToolTip(tr("Address bar (Alt+D)"));
+    m_pathEdit->setToolTip(tr("Address bar (Ctrl+L / Alt+D)"));
     m_pathEdit->setAccessibleName(tr("Address bar"));
     m_pathEdit->hide();
 
@@ -928,17 +904,18 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_viewModeCombo->setFixedHeight(headerControlHeight);
 
     m_filterButton = new QToolButton(this);
-    m_filterButton->setText(tr("Filter"));
+    m_filterButton->setText(tr("Filters..."));
     m_filterButton->setCheckable(true);
     m_filterButton->setAutoRaise(true);
     m_filterButton->setFixedHeight(headerControlHeight);
-    m_filterButton->setToolTip(tr("Filter by extension / attributes"));
-    m_filterButton->setAccessibleName(accessibleNameFromToolTip(tr("Filter by extension / attributes")));
+    m_filterButton->setToolTip(tr("Filter files by extension and attributes"));
+    m_filterButton->setAccessibleName(accessibleNameFromToolTip(tr("Filter files by extension and attributes")));
     connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
     m_filterEdit = new QLineEdit(this);
     m_filterEdit->setProperty("fcAppearanceId", QStringLiteral("filterEdit"));
-    m_filterEdit->setPlaceholderText(tr("Filter (Ctrl+F, Enter/Down to browse, Esc to clear)"));
+    m_filterEdit->setPlaceholderText(tr("Filter by name..."));
+    m_filterEdit->setToolTip(tr("Quick name filter (Ctrl+F): Enter/Down to browse, Esc to clear"));
     m_filterEdit->setAccessibleName(tr("Quick filter"));
     m_filterEdit->setClearButtonEnabled(true);
     m_filterEdit->hide();
@@ -1333,6 +1310,22 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_viewStack->addWidget(m_listView);
     m_viewStack->addWidget(m_treeListView);
 
+    // Non-interactive hint painted over the current view when the listing
+    // has no real entries (empty folder or filter with no matches).
+    m_emptyStateLabel = new QLabel(m_viewStack);
+    m_emptyStateLabel->setObjectName(QStringLiteral("fcEmptyStateLabel"));
+    m_emptyStateLabel->setAlignment(Qt::AlignCenter);
+    m_emptyStateLabel->setWordWrap(true);
+    m_emptyStateLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_emptyStateLabel->setFocusPolicy(Qt::NoFocus);
+    {
+        QPalette hintPalette = m_emptyStateLabel->palette();
+        hintPalette.setColor(QPalette::WindowText, hintPalette.color(QPalette::PlaceholderText));
+        m_emptyStateLabel->setPalette(hintPalette);
+    }
+    m_emptyStateLabel->hide();
+    m_viewStack->installEventFilter(this); // keep the hint aligned with the view
+
     m_previewPane = new PreviewPane(this);
     m_previewPane->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_previewPane->hide();
@@ -1507,6 +1500,7 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     });
     connect(filterDebounce, &QTimer::timeout, this, [this, filterDebounce] {
         m_model->setFilter(filterDebounce->property("pendingText").toString());
+        updateEmptyState();
     });
     connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { focusView(); });
     m_filterEdit->installEventFilter(this);
@@ -1864,12 +1858,13 @@ void PanelWidget::setPanelActive(bool active)
         }
         else
         {
-            // Subtle tint: mostly the base color with a share of the
-            // highlight, so header text stays readable in both themes.
+            // Tint: mostly the base color with a share of the highlight, so
+            // header text stays readable in both themes while the active
+            // panel reads clearly against the inactive one.
             const QPalette colors = fcappearance::effectivePalette(QStringLiteral("path"));
             const QColor highlight = colors.color(QPalette::Highlight);
             const QColor base = colors.color(QPalette::Base);
-            const auto blend = [](int hi, int ba) { return (hi * 30 + ba * 70) / 100; };
+            const auto blend = [](int hi, int ba) { return (hi * 45 + ba * 55) / 100; };
             m_headerBar->setStyleSheet(
                 QStringLiteral("QWidget#fcHeaderBar { background-color: rgb(%1, %2, %3); }")
                     .arg(blend(highlight.red(), base.red()))
@@ -2186,6 +2181,7 @@ void PanelWidget::showEvent(QShowEvent* event)
         m_tree->setCurrentPath(m_currentPath);
     }
     scheduleBreadcrumbUpdate();
+    updateEmptyState();
 }
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
@@ -2193,6 +2189,10 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
     if (watched == m_breadcrumbBar && event->type() == QEvent::Resize)
     {
         scheduleBreadcrumbUpdate();
+    }
+    if (watched == m_viewStack && event->type() == QEvent::Resize)
+    {
+        updateEmptyState();
     }
     // Quick filter: Up/Down return keyboard focus to the file list (and
     // step the cursor), keeping the filter active. Enter does the same
@@ -2829,6 +2829,7 @@ void PanelWidget::rollbackFailedNavigation()
         m_filterEdit->show();
     }
     updateNavigationButtons();
+    updateEmptyState();
 }
 
 void PanelWidget::goBack()
@@ -3309,6 +3310,7 @@ void PanelWidget::showQuickFilter()
     m_filterEdit->show();
     m_filterEdit->setFocus(Qt::ShortcutFocusReason);
     m_filterEdit->selectAll();
+    updateEmptyState();
 }
 
 void PanelWidget::hideQuickFilter()
@@ -3316,6 +3318,7 @@ void PanelWidget::hideQuickFilter()
     m_filterEdit->clear();
     m_filterEdit->hide();
     focusView();
+    updateEmptyState();
 }
 
 void PanelWidget::setTreeVisible(bool visible)
@@ -3743,6 +3746,7 @@ void PanelWidget::setViewMode(int mode)
                                             : QString{}));
     }
     updateStatusSelection();
+    updateEmptyState(); // re-raise/re-align the hint over the new view page
 
     Settings::instance().setValue(QStringLiteral("view/modeV2"), requested);
     Settings::instance().setValue(QStringLiteral("view/mode"), requested); // legacy key mirror
@@ -4228,21 +4232,45 @@ void PanelWidget::updateStatusSelection()
     const QString flatPrefix =
         m_flatActive ? tr("Flat ▸ %1 — ").arg(QDir::toNativeSeparators(m_flatRoot)) : QString{};
     QString text = flatPrefix
-        + tr("%1 k / %2 k in %3 / %4 file(s), %5 / %6 dir(s)")
-              .arg(formatKb(total), formatKb(totalAllBytes))
-              .arg(selFiles)
-              .arg(totalFiles)
-              .arg(selDirs)
-              .arg(totalDirs);
+        + tr("%1 / %2 selected · %3 · %4")
+              .arg(fc::formatFileSize(total, false, 1),
+                   fc::formatFileSize(totalAllBytes, false, 1),
+                   fc::formatRatioCount(selFiles, totalFiles, tr("file"), tr("files")),
+                   fc::formatRatioCount(selDirs, totalDirs, tr("folder"), tr("folders")));
     if (pendingFolders > 0)
     {
-        text += tr(" (computing folders...)");
+        text += tr(" (computing folder sizes...)");
     }
     else if (unavailableFolders > 0)
     {
         text += tr(" (some folder sizes unavailable)");
     }
     m_statusLabel->setText(text);
+}
+
+void PanelWidget::updateEmptyState()
+{
+    if (m_emptyStateLabel == nullptr || m_viewStack == nullptr || m_model == nullptr)
+    {
+        return;
+    }
+    m_emptyStateLabel->setGeometry(m_viewStack->rect());
+    const FileTableModel::ListingTotals totals = m_model->listingTotals();
+    if (totals.fileCount + totals.dirCount > 0)
+    {
+        m_emptyStateLabel->hide();
+        return;
+    }
+    const bool filterActive = (m_filterEdit != nullptr && !m_filterEdit->text().isEmpty())
+                              || (m_filterButton != nullptr && m_filterButton->isChecked())
+                              || !m_model->filter().isEmpty()
+                              || !m_model->extensionFilter().isEmpty()
+                              || m_model->attributeRequired() != 0
+                              || m_model->attributeForbidden() != 0;
+    m_emptyStateLabel->setText(filterActive ? tr("No items match the current filter")
+                                            : tr("This folder is empty"));
+    m_emptyStateLabel->show();
+    m_emptyStateLabel->raise(); // keep above the active view-stack page
 }
 
 void PanelWidget::showFilterDialog()
@@ -4253,6 +4281,10 @@ void PanelWidget::showFilterDialog()
     dialog.setAttributeRequired(m_model->attributeRequired());
     if (dialog.exec() != QDialog::Accepted)
     {
+        // The button is checkable and toggles on click; keep its state in
+        // sync with the filters actually applied when the dialog is cancelled.
+        m_filterButton->setChecked(!m_model->extensionFilter().isEmpty()
+                                   || m_model->attributeRequired() != 0);
         return;
     }
     QStringList parsed;
@@ -4266,6 +4298,7 @@ void PanelWidget::showFilterDialog()
     Settings::instance().setValue(QStringLiteral("view/attrFilterRequired"),
                                   static_cast<int>(dialog.attributeRequired()));
     m_filterButton->setChecked(!parsed.isEmpty() || dialog.attributeRequired() != 0);
+    updateEmptyState();
 }
 
 void PanelWidget::previewCurrent()
@@ -4452,9 +4485,10 @@ void PanelWidget::updateVolumeLabel()
             return QString{};
         }
         const QString driveText =
-            root.size() >= 2 && root.at(1) == u':' ? root.left(2).toLower() : QDir::toNativeSeparators(root);
-        return QCoreApplication::translate("PanelWidget", "%1  %2 free")
-            .arg(driveText, QLocale().formattedDataSize(storage.bytesAvailable()));
+            root.size() >= 2 && root.at(1) == u':' ? root.left(2).toUpper() : QDir::toNativeSeparators(root);
+        return QCoreApplication::translate("PanelWidget", "%1 %2 free")
+            .arg(driveText,
+                 fc::formatFileSize(static_cast<quint64>(storage.bytesAvailable()), false, 2));
     }));
 }
 
@@ -4675,8 +4709,10 @@ void PanelWidget::loadDirectory(const QString& path)
             scheduleAutoFitColumns(!m_autoFitApplied);
             refreshTreeListIfVisible();
             updateStatusSelection();
+            updateEmptyState();
             updateVolumeLabel(); // free space may have changed on this drive
-            emit pathChanged(m_currentPath, m_model->rowCount());
+            const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
+            emit pathChanged(m_currentPath, itemTotals.fileCount + itemTotals.dirCount);
 
             if (m_tree != nullptr && m_tree->isVisible())
             {
@@ -4847,7 +4883,9 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         scheduleAutoFitColumns(!m_autoFitApplied);
         refreshTreeListIfVisible();
         updateStatusSelection();
-        emit pathChanged(path, m_model->rowCount());
+        updateEmptyState();
+        const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
+        emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
         selectFirstEntryRow(); // TC initial cursor state (see local finish)
         if (property("fcPanelActive").toBool())
         {
@@ -4945,7 +4983,9 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                 scheduleAutoFitColumns(!m_autoFitApplied);
                 refreshTreeListIfVisible();
                 updateStatusSelection();
-                emit pathChanged(path, m_model->rowCount());
+                updateEmptyState();
+                const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
+                emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
                 selectFirstEntryRow(); // TC initial cursor state (see local finish)
                 if (property("fcPanelActive").toBool())
                 {
@@ -5054,7 +5094,9 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         scheduleAutoFitColumns(!m_autoFitApplied);
         refreshTreeListIfVisible();
         updateStatusSelection();
-        emit pathChanged(path, m_model->rowCount());
+        updateEmptyState();
+        const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
+        emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
         selectFirstEntryRow(); // TC initial cursor state (see local finish)
         if (property("fcPanelActive").toBool())
         {

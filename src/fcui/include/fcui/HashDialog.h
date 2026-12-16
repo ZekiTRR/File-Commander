@@ -103,7 +103,6 @@ private:
     QLabel* m_statusLabel = nullptr;       // NOLINT: Qt-parented widget
     QPushButton* m_copyButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_saveButton = nullptr;   // NOLINT: Qt-parented widget
-    QPushButton* m_cancelButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_closeButton = nullptr;  // NOLINT: Qt-parented widget
     QString m_algorithm;
     quint64 m_generation = 0;

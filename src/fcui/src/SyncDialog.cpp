@@ -29,6 +29,7 @@
 #include <QMessageBox>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QPalette>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSet>
@@ -477,13 +478,27 @@ QString stateText(RowState state)
     return {};
 }
 
-QColor stateColor(RowState state)
+// Light-theme colors keep at least 4.5:1 contrast on a white Base; the dark
+// variants stay readable against a dark Base.
+QColor stateColor(RowState state, bool darkTheme)
 {
+    if (darkTheme) {
+        switch (state) {
+        case RowState::Identical:
+            return QColor(111, 207, 124); // #6FCF7C
+        case RowState::Different:
+            return QColor(255, 180, 84); // #FFB454
+        case RowState::OnlyLeft:
+            return QColor(110, 168, 255); // #6EA8FF
+        case RowState::OnlyRight:
+            return QColor(197, 138, 249); // #C58AF9
+        }
+    }
     switch (state) {
     case RowState::Identical:
         return QColor(46, 125, 50);
     case RowState::Different:
-        return QColor(198, 110, 0);
+        return QColor(160, 88, 0); // darkened from (198, 110, 0) for >= 4.5:1 on white
     case RowState::OnlyLeft:
         return QColor(37, 99, 214);
     case RowState::OnlyRight:
@@ -526,7 +541,7 @@ struct SyncDialog::Impl
 
     void buildUi(const QString& leftDirectory, const QString& rightDirectory)
     {
-        q->setWindowTitle(SyncDialog::tr("Synchronize directories"));
+        q->setWindowTitle(SyncDialog::tr("Synchronize Directories"));
         q->setWindowFlag(Qt::WindowContextHelpButtonHint, false);
         q->resize(1120, 680);
 
@@ -763,7 +778,7 @@ struct SyncDialog::Impl
         QString leftRoot;
         QString rightRoot;
         if (!normalizedRoots(leftRoot, rightRoot)) {
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"),
                                  SyncDialog::tr("Select both directories first."));
             return;
         }
@@ -827,12 +842,12 @@ struct SyncDialog::Impl
         QString leftRoot;
         QString rightRoot;
         if (!normalizedRoots(leftRoot, rightRoot)) {
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"),
                                  SyncDialog::tr("Select both directories first."));
             return;
         }
         if (leftRoot.compare(rightRoot, Qt::CaseInsensitive) == 0) {
-            QMessageBox::information(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::information(q, SyncDialog::tr("Synchronize Directories"),
                                      SyncDialog::tr("The two directories are the same."));
             return;
         }
@@ -883,7 +898,7 @@ struct SyncDialog::Impl
         if (!outcome.error.isEmpty()) {
             invalidateResults();
             m_statusLabel->setText(outcome.error);
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"), outcome.error);
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"), outcome.error);
             updateControls();
             return;
         }
@@ -925,6 +940,7 @@ struct SyncDialog::Impl
 
     void fillTable()
     {
+        const bool darkTheme = q->palette().color(QPalette::Base).lightness() < 128;
         m_table->setRowCount(static_cast<int>(m_rows.size()));
         for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
             const SyncRow& row = m_rows[static_cast<std::size_t>(i)];
@@ -942,7 +958,7 @@ struct SyncDialog::Impl
             m_table->setItem(i, 2, rightItem);
 
             auto* stateItem = new QTableWidgetItem(stateText(row.state));
-            stateItem->setForeground(stateColor(row.state));
+            stateItem->setForeground(stateColor(row.state, darkTheme));
             m_table->setItem(i, 3, stateItem);
         }
     }
@@ -955,18 +971,18 @@ struct SyncDialog::Impl
         QString leftRoot;
         QString rightRoot;
         if (!normalizedRoots(leftRoot, rightRoot)) {
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"),
                                  SyncDialog::tr("Select both directories first."));
             return;
         }
         if (isSameOrNested(leftRoot, rightRoot)) {
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"),
                                  SyncDialog::tr("One directory is inside the other. Synchronization is not allowed "
                                                 "for nested directories."));
             return;
         }
         if (m_rows.empty()) {
-            QMessageBox::information(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::information(q, SyncDialog::tr("Synchronize Directories"),
                                      SyncDialog::tr("Run a comparison first."));
             return;
         }
@@ -1018,7 +1034,7 @@ struct SyncDialog::Impl
         const int deleteFilesCount = static_cast<int>(plan.deleteFiles.size());
         const int deleteFoldersCount = static_cast<int>(plan.deleteFolders.size());
         if (copiesCount == 0 && deleteFilesCount == 0 && deleteFoldersCount == 0) {
-            QMessageBox::information(q, SyncDialog::tr("Synchronize directories"),
+            QMessageBox::information(q, SyncDialog::tr("Synchronize Directories"),
                                      mirror ? SyncDialog::tr("Nothing to mirror: both directories already match.")
                                             : SyncDialog::tr("Nothing to copy: there are no differing or "
                                                              "one-sided files on the source side."));
@@ -1109,7 +1125,7 @@ struct SyncDialog::Impl
                 lines.append(SyncDialog::tr("... and %1 more.")
                                  .arg(static_cast<int>(outcome.failures.size()) - maxShownFailures));
             }
-            QMessageBox::warning(q, SyncDialog::tr("Synchronize directories"), lines.join(u'\n'));
+            QMessageBox::warning(q, SyncDialog::tr("Synchronize Directories"), lines.join(u'\n'));
         }
 
         if (outcome.copied > 0 || outcome.deletedFiles > 0 || outcome.deletedFolders > 0) {

@@ -10,6 +10,7 @@
 #include "fcui/DirectorySizeService.h"
 #include "fcui/EntryInfoService.h"
 #include "fcui/FileTags.h"
+#include "fcui/Formatting.h"
 #include "fcui/GitStatusService.h"
 
 #include <QApplication>
@@ -22,7 +23,6 @@
 #include <QUrl>
 
 #include <algorithm>
-#include <array>
 #include <execution>
 #include <limits>
 #include <numeric>
@@ -46,45 +46,6 @@ constexpr std::uint32_t attributeOffline = 0x00001000;
 constexpr std::uint32_t attributeEncrypted = 0x00004000;
 
 constexpr std::size_t parallelSortThreshold = 10000;
-
-// TC-style thousands grouping with non-breaking spaces (TCClone util.cpp).
-QString formatThousands(std::uint64_t value)
-{
-    QString digits = QString::number(value);
-    QString out;
-    int count = 0;
-    for (int i = digits.size() - 1; i >= 0; --i)
-    {
-        if (count > 0 && count % 3 == 0)
-        {
-            out.prepend(QChar(0x00A0));
-        }
-        out.prepend(digits.at(i));
-        ++count;
-    }
-    return out;
-}
-
-QString formatSize(std::uint64_t bytes, bool exact = false)
-{
-    if (exact)
-    {
-        return formatThousands(bytes);
-    }
-    constexpr std::array<const char*, 5> unitNames{"B", "KB", "MB", "GB", "TB"};
-    if (bytes < 1024)
-    {
-        return QString::number(bytes) + QStringLiteral(" B");
-    }
-    double value = static_cast<double>(bytes);
-    int unit = 0;
-    while (value >= 1024.0 && unit + 1 < static_cast<int>(unitNames.size()))
-    {
-        value /= 1024.0;
-        ++unit;
-    }
-    return QString::number(value, 'f', 1) + u' ' + QLatin1String(unitNames[static_cast<std::size_t>(unit)]);
-}
 
 QString typeText(const Entry& entry, QStringView name)
 {
@@ -1406,13 +1367,13 @@ QString FileTableModel::widthSampleText(int row, int column) const
     case SizeColumn:
         if (!entry.isDirectory())
         {
-            return formatSize(entry.size, m_exactFileSizes);
+            return formatFileSize(entry.size, m_exactFileSizes);
         }
         if (m_directorySizes != nullptr)
         {
             if (const auto size = m_directorySizes->cachedSize(exactPath()))
             {
-                return formatSize(*size, m_exactFileSizes);
+                return formatFileSize(*size, m_exactFileSizes);
             }
         }
         return QStringLiteral("<DIR>");
@@ -1546,7 +1507,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         {
             if (!entry.isDirectory())
             {
-                return formatSize(entry.size, m_exactFileSizes);
+                return formatFileSize(entry.size, m_exactFileSizes);
             }
             // Folders show their computed total size here too, not a separate
             // column. While the size is still being computed (or no size
@@ -1559,7 +1520,7 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
             const QString path = joinPath(m_directory, name.toString());
             if (const auto size = m_directorySizes->cachedSize(path))
             {
-                return formatSize(*size, m_exactFileSizes);
+                return formatFileSize(*size, m_exactFileSizes);
             }
             if (m_unavailableSizePaths.contains(rowIndexKey(path)))
             {

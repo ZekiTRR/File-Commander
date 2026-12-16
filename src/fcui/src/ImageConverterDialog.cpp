@@ -2,7 +2,6 @@
 
 #include "fcwin/WicImage.h"
 
-#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
@@ -10,6 +9,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QImageIOHandler>
@@ -19,9 +19,17 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTimer>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
+
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <utility>
 
 namespace fc {
 namespace {
@@ -60,12 +68,12 @@ bool samePathCaseInsensitive(const QString& left, const QString& right)
 
 // Mirrors ImageDecodeService's decode order (scaled hint aside): Qt
 // reader first, WIC fallback for formats Qt has no plugin for in this
-// build. Runs on the GUI thread; batch sizes are expected to be small.
+// build. Runs on the conversion worker thread; each call creates its own
+// reader/WIC instance and touches no shared state.
 QImage decodeImage(const QString& path, QString* errorOut)
 {
     QImageReader reader(path);
     reader.setAutoTransform(true);
-    QImageReader::setAllocationLimit(256); // API takes megabytes (256 MB)
     QImage image = reader.read();
     if (!image.isNull())
     {
@@ -87,6 +95,25 @@ QImage decodeImage(const QString& path, QString* errorOut)
 
 } // namespace
 
+struct ImageConverterDialog::ConversionJob
+{
+    QString sourcePath;
+    QString outputPath;
+};
+
+struct ImageConverterDialog::ConversionOutcome
+{
+    bool cancelled = false;
+    int converted = 0;
+    QStringList errors;
+};
+
+struct ImageConverterDialog::ConversionState
+{
+    std::atomic_bool cancel{false};
+    std::atomic_int done{0};
+};
+
 ImageConverterDialog::ImageConverterDialog(const QStringList& files, QWidget* parent)
     : QDialog(parent)
 {
@@ -98,6 +125,11 @@ ImageConverterDialog::ImageConverterDialog(const QStringList& files, QWidget* pa
         }
     }
     buildUi();
+}
+
+ImageConverterDialog::~ImageConverterDialog()
+{
+    cancelAndWait();
 }
 
 bool ImageConverterDialog::convertImages(const QStringList& files, QWidget* parent)
@@ -147,7 +179,7 @@ void ImageConverterDialog::buildUi()
     m_maxDimensionSpin->setSuffix(tr(" px"));
     m_maxDimensionSpin->setEnabled(false);
     connect(m_resizeCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        m_maxDimensionSpin->setEnabled(checked);
+        m_maxDimensionSpin->setEnabled(checked && !m_running);
     });
     auto* resizeLayout = new QHBoxLayout();
     resizeLayout->addWidget(m_resizeCheck);
@@ -160,11 +192,11 @@ void ImageConverterDialog::buildUi()
         defaultFolder = QFileInfo(m_files.first()).absolutePath();
     }
     m_outputFolderEdit = new QLineEdit(QDir::toNativeSeparators(defaultFolder), this);
-    auto* browseButton = new QPushButton(tr("Browse..."), this);
-    connect(browseButton, &QPushButton::clicked, this, [this] { browseOutputFolder(); });
+    m_browseButton = new QPushButton(tr("Browse..."), this);
+    connect(m_browseButton, &QPushButton::clicked, this, [this] { browseOutputFolder(); });
     auto* outputLayout = new QHBoxLayout();
     outputLayout->addWidget(m_outputFolderEdit, 1);
-    outputLayout->addWidget(browseButton);
+    outputLayout->addWidget(m_browseButton);
 
     m_suffixEdit = new QLineEdit(QStringLiteral("_converted"), this);
 
@@ -183,20 +215,47 @@ void ImageConverterDialog::buildUi()
     m_convertButton = new QPushButton(tr("Convert"), this);
     m_convertButton->setDefault(true);
     m_convertButton->setEnabled(!m_files.isEmpty() && m_formatCombo->count() > 0);
-    auto* cancelButton = new QPushButton(tr("Cancel"), this);
-    connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
+    m_cancelButton = new QPushButton(tr("Cancel"), this);
+    connect(m_cancelButton, &QPushButton::clicked, this, [this] {
+        if (m_running)
+        {
+            requestCancel();
+        }
+        else
+        {
+            reject();
+        }
+    });
     connect(m_convertButton, &QPushButton::clicked, this, [this] { runConversion(); });
+
+    m_statusLabel = new QLabel(this);
+    m_statusLabel->setTextFormat(Qt::PlainText);
+    m_statusLabel->setWordWrap(true);
+    m_progressBar = new QProgressBar(this);
+    m_progressBar->setRange(0, 1);
+    m_progressBar->setValue(0);
+    m_progressBar->setVisible(false);
+
+    m_progressTimer = new QTimer(this);
+    m_progressTimer->setInterval(100);
+    connect(m_progressTimer, &QTimer::timeout, this, &ImageConverterDialog::pollProgress);
+
+    m_watcher = new QFutureWatcher<ConversionOutcome>(this);
+    connect(m_watcher, &QFutureWatcher<ConversionOutcome>::finished, this,
+            &ImageConverterDialog::handleConversionFinished);
 
     auto* buttons = new QHBoxLayout();
     buttons->addStretch(1);
     buttons->addWidget(m_convertButton);
-    buttons->addWidget(cancelButton);
+    buttons->addWidget(m_cancelButton);
 
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(new QLabel(tr("Files to convert:"), this));
     layout->addWidget(m_fileList);
     layout->addLayout(form);
     layout->addWidget(note);
+    layout->addWidget(m_statusLabel);
+    layout->addWidget(m_progressBar);
     layout->addLayout(buttons);
 
     refreshQualityState();
@@ -226,7 +285,7 @@ void ImageConverterDialog::refreshQualityState()
     }
     if (m_qualitySpin != nullptr)
     {
-        m_qualitySpin->setEnabled(enabled);
+        m_qualitySpin->setEnabled(enabled && !m_running);
     }
 }
 
@@ -244,7 +303,15 @@ QString ImageConverterDialog::outputPathFor(const QString& sourcePath, const QSt
 
 void ImageConverterDialog::runConversion()
 {
+    if (m_running)
+    {
+        return;
+    }
     if (m_formatCombo->currentIndex() < 0)
+    {
+        return;
+    }
+    if (m_files.isEmpty())
     {
         return;
     }
@@ -261,82 +328,256 @@ void ImageConverterDialog::runConversion()
         return;
     }
 
-    QStringList errors;
-    int converted = 0;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QList<ConversionJob> jobs;
+    jobs.reserve(m_files.size());
     for (const QString& sourcePath : m_files)
     {
-        const QString outputPath = outputPathFor(sourcePath, extension);
-        const QString nativeSource = QDir::toNativeSeparators(sourcePath);
-        if (samePathCaseInsensitive(outputPath, sourcePath))
-        {
-            errors.append(tr("%1: output would overwrite the source file.").arg(nativeSource));
-            continue;
-        }
-        if (QFile::exists(outputPath))
-        {
-            errors.append(tr("%1: %2 already exists and was not overwritten.")
-                              .arg(nativeSource, QDir::toNativeSeparators(outputPath)));
-            continue;
-        }
-
-        QString decodeError;
-        QImage image = decodeImage(sourcePath, &decodeError);
-        if (image.isNull())
-        {
-            errors.append(tr("%1: could not decode the image%2.")
-                              .arg(nativeSource,
-                                   decodeError.isEmpty() ? QString() : tr(" (%1)").arg(decodeError)));
-            continue;
-        }
-        if (resize && (image.width() > maxDimension || image.height() > maxDimension))
-        {
-            image = image.scaled(QSize(maxDimension, maxDimension), Qt::KeepAspectRatio,
-                                 Qt::SmoothTransformation);
-        }
-
-        QImageWriter writer(outputPath);
-        writer.setFormat(format.toLatin1());
-        if (writer.supportsOption(QImageIOHandler::Quality))
-        {
-            writer.setQuality(quality);
-        }
-        if (!writer.write(image))
-        {
-            QFile::remove(outputPath); // drop any partial output
-            errors.append(tr("%1: could not write %2 (%3).")
-                              .arg(nativeSource, QDir::toNativeSeparators(outputPath), writer.errorString()));
-            continue;
-        }
-        ++converted;
+        ConversionJob job;
+        job.sourcePath = sourcePath;
+        job.outputPath = outputPathFor(sourcePath, extension);
+        jobs.append(std::move(job));
     }
-    QApplication::restoreOverrideCursor();
-    m_convertedCount = converted;
 
-    if (!errors.isEmpty())
-    {
-        const int shownCount = qMin(errors.size(), 20);
-        QStringList shown = errors.mid(0, shownCount);
-        if (errors.size() > shownCount)
+    m_running = true;
+    m_activeTotal = static_cast<int>(jobs.size());
+    m_activeOutputFolder = QDir::toNativeSeparators(outputFolder);
+    m_convertedCount = 0;
+    m_state = std::make_shared<ConversionState>();
+    setBusy(true);
+    m_progressBar->setRange(0, m_activeTotal);
+    m_progressBar->setValue(0);
+    m_progressBar->setVisible(true);
+    m_statusLabel->setText(tr("Converting 1 / %1...").arg(m_activeTotal));
+    m_progressTimer->start();
+
+    // API takes megabytes (256 MB); set once on the GUI thread before decoding.
+    QImageReader::setAllocationLimit(256);
+    const std::shared_ptr<ConversionState> state = m_state;
+    m_watcher->setFuture(QtConcurrent::run([jobs = std::move(jobs), format, quality, resize, maxDimension, state] {
+        ConversionOutcome outcome;
+        for (const ConversionJob& job : jobs)
         {
-            shown.append(tr("... and %1 more.").arg(errors.size() - shownCount));
+            if (state->cancel.load(std::memory_order_relaxed))
+            {
+                outcome.cancelled = true;
+                break;
+            }
+            const QString nativeSource = QDir::toNativeSeparators(job.sourcePath);
+            if (samePathCaseInsensitive(job.outputPath, job.sourcePath))
+            {
+                outcome.errors.append(
+                    ImageConverterDialog::tr("%1: output would overwrite the source file.").arg(nativeSource));
+            }
+            else if (QFile::exists(job.outputPath))
+            {
+                outcome.errors.append(ImageConverterDialog::tr("%1: %2 already exists and was not overwritten.")
+                                          .arg(nativeSource, QDir::toNativeSeparators(job.outputPath)));
+            }
+            else
+            {
+                QString decodeError;
+                QImage image = decodeImage(job.sourcePath, &decodeError);
+                if (image.isNull())
+                {
+                    outcome.errors.append(
+                        ImageConverterDialog::tr("%1: could not decode the image%2.")
+                            .arg(nativeSource,
+                                 decodeError.isEmpty() ? QString()
+                                                       : ImageConverterDialog::tr(" (%1)").arg(decodeError)));
+                }
+                else
+                {
+                    if (resize && (image.width() > maxDimension || image.height() > maxDimension))
+                    {
+                        image = image.scaled(QSize(maxDimension, maxDimension), Qt::KeepAspectRatio,
+                                             Qt::SmoothTransformation);
+                    }
+                    QImageWriter writer(job.outputPath);
+                    writer.setFormat(format.toLatin1());
+                    if (writer.supportsOption(QImageIOHandler::Quality))
+                    {
+                        writer.setQuality(quality);
+                    }
+                    if (!writer.write(image))
+                    {
+                        QFile::remove(job.outputPath); // drop any partial output
+                        outcome.errors.append(
+                            ImageConverterDialog::tr("%1: could not write %2 (%3).")
+                                .arg(nativeSource, QDir::toNativeSeparators(job.outputPath), writer.errorString()));
+                    }
+                    else
+                    {
+                        ++outcome.converted;
+                    }
+                }
+            }
+            state->done.fetch_add(1, std::memory_order_relaxed);
+        }
+        return outcome;
+    }));
+}
+
+void ImageConverterDialog::requestCancel()
+{
+    if (!m_running)
+    {
+        return;
+    }
+    if (m_state != nullptr)
+    {
+        m_state->cancel.store(true, std::memory_order_relaxed);
+    }
+    if (m_cancelButton != nullptr)
+    {
+        m_cancelButton->setEnabled(false);
+    }
+    if (m_statusLabel != nullptr)
+    {
+        m_statusLabel->setText(tr("Cancelling..."));
+    }
+}
+
+void ImageConverterDialog::setBusy(bool busy)
+{
+    m_formatCombo->setEnabled(!busy);
+    m_resizeCheck->setEnabled(!busy);
+    m_maxDimensionSpin->setEnabled(!busy && m_resizeCheck->isChecked());
+    m_outputFolderEdit->setEnabled(!busy);
+    if (m_browseButton != nullptr)
+    {
+        m_browseButton->setEnabled(!busy);
+    }
+    m_suffixEdit->setEnabled(!busy);
+    m_convertButton->setEnabled(!busy && !m_files.isEmpty() && m_formatCombo->count() > 0);
+    if (m_cancelButton != nullptr)
+    {
+        m_cancelButton->setEnabled(true);
+    }
+    if (busy)
+    {
+        m_qualitySpin->setEnabled(false);
+    }
+    else
+    {
+        refreshQualityState();
+    }
+}
+
+void ImageConverterDialog::pollProgress()
+{
+    if (!m_running || m_state == nullptr)
+    {
+        return;
+    }
+    const int done = std::min(m_state->done.load(std::memory_order_relaxed), m_activeTotal);
+    if (m_progressBar != nullptr)
+    {
+        m_progressBar->setValue(done);
+    }
+    if (m_statusLabel != nullptr && !m_state->cancel.load(std::memory_order_relaxed))
+    {
+        m_statusLabel->setText(tr("Converting %1 / %2...").arg(std::min(done + 1, m_activeTotal)).arg(m_activeTotal));
+    }
+}
+
+void ImageConverterDialog::handleConversionFinished()
+{
+    if (!m_running)
+    {
+        return;
+    }
+    m_running = false;
+    if (m_progressTimer != nullptr)
+    {
+        m_progressTimer->stop();
+    }
+    const ConversionOutcome outcome = m_watcher->result();
+    const int processed = m_state != nullptr
+        ? std::min(m_state->done.load(std::memory_order_relaxed), m_activeTotal)
+        : m_activeTotal;
+    m_state.reset();
+    m_convertedCount = outcome.converted;
+    if (m_progressBar != nullptr)
+    {
+        m_progressBar->setRange(0, m_activeTotal > 0 ? m_activeTotal : 1);
+        m_progressBar->setValue(outcome.cancelled ? processed : m_activeTotal);
+    }
+    setBusy(false);
+
+    if (outcome.cancelled)
+    {
+        if (m_statusLabel != nullptr)
+        {
+            m_statusLabel->setText(tr("Conversion cancelled."));
+        }
+        return;
+    }
+
+    if (!outcome.errors.isEmpty())
+    {
+        const int shownCount = static_cast<int>(std::min<qsizetype>(outcome.errors.size(), 20));
+        QStringList shown = outcome.errors.mid(0, shownCount);
+        if (outcome.errors.size() > static_cast<qsizetype>(shownCount))
+        {
+            shown.append(tr("... and %1 more.").arg(outcome.errors.size() - shownCount));
         }
         const QString details = shown.join(u'\n');
-        if (converted > 0)
+        const QString outputFolder = QDir::toNativeSeparators(m_activeOutputFolder);
+        if (outcome.converted > 0)
         {
+            if (m_statusLabel != nullptr)
+            {
+                m_statusLabel->setText(tr("Converted %1 file(s). Some files were skipped.").arg(outcome.converted));
+            }
             QMessageBox::warning(this, tr("Convert Images"),
                                  tr("Converted %1 file(s) to %2. Some files were skipped:\n\n%3")
-                                     .arg(converted)
-                                     .arg(QDir::toNativeSeparators(outputFolder), details));
+                                     .arg(outcome.converted)
+                                     .arg(outputFolder, details));
+            accept();
+            return;
         }
-        else
+        if (m_statusLabel != nullptr)
         {
-            QMessageBox::warning(this, tr("Convert Images"),
-                                 tr("No files were converted:\n\n%1").arg(details));
-            return; // stay open so the output folder/suffix can be fixed
+            m_statusLabel->setText(tr("No files were converted."));
         }
+        QMessageBox::warning(this, tr("Convert Images"),
+                             tr("No files were converted:\n\n%1").arg(details));
+        return; // stay open so the output folder/suffix can be fixed
+    }
+
+    if (m_statusLabel != nullptr)
+    {
+        m_statusLabel->setText(tr("Converted %1 file(s).").arg(outcome.converted));
     }
     accept();
+}
+
+void ImageConverterDialog::cancelAndWait()
+{
+    if (m_state != nullptr)
+    {
+        m_state->cancel.store(true, std::memory_order_relaxed);
+    }
+    if (m_progressTimer != nullptr)
+    {
+        m_progressTimer->stop();
+    }
+    if (m_watcher != nullptr && m_watcher->isRunning())
+    {
+        m_watcher->future().waitForFinished();
+        QObject::disconnect(m_watcher, nullptr, this, nullptr);
+    }
+    m_running = false;
+    m_state.reset();
+}
+
+void ImageConverterDialog::done(int result)
+{
+    if (m_running || (m_watcher != nullptr && m_watcher->isRunning()))
+    {
+        cancelAndWait();
+    }
+    QDialog::done(result);
 }
 
 } // namespace fc

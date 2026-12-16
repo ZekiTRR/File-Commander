@@ -38,6 +38,7 @@
 #include "fcui/LanTransferDialog.h"
 #include "fcui/LuaScriptEngine.h"
 #include "fcui/FileColorsDialog.h"
+#include "fcui/Formatting.h"
 #include "fpfs/ArchivePath.h"
 #include "fcui/NetworkConnectDialog.h"
 #include "fpfs/ArchiveProvider.h"
@@ -454,6 +455,35 @@ QLineEdit* focusedLineEdit()
     return qobject_cast<QLineEdit*>(QApplication::focusWidget());
 }
 
+// Menu/action caption without mnemonics ("&&" becomes a literal '&').
+QString paletteDisplayText(const QString& raw)
+{
+    QString text = raw;
+    text.replace(QStringLiteral("&&"), QChar(u'\x01'));
+    text.remove(u'&');
+    text.replace(QChar(u'\x01'), u'&');
+    return text.trimmed();
+}
+
+// All key sequences bound to the action, joined with ", ".
+QString actionShortcutsText(const QAction* action)
+{
+    if (action == nullptr)
+    {
+        return {};
+    }
+    QStringList parts;
+    for (const QKeySequence& sequence : action->shortcuts())
+    {
+        const QString text = sequence.toString(QKeySequence::NativeText);
+        if (!text.isEmpty() && !parts.contains(text))
+        {
+            parts.append(text);
+        }
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
 } // namespace
 
 MainWindow::MainWindow(bool primary, QWidget* parent)
@@ -480,6 +510,33 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         {
             applyStatusBarVisibility();
         }
+    });
+    // Permanent status-bar widgets: temporary showMessage() text occupies the
+    // area to their left, so the item count stays visible during messages.
+    m_itemCountLabel = new QLabel(statusBar());
+    m_itemCountLabel->setObjectName(QStringLiteral("fcItemCountLabel"));
+    m_itemCountLabel->setAccessibleName(tr("Item count"));
+    m_itemCountLabel->setToolTip(tr("Items in the active panel"));
+    m_itemCountLabel->setText(fc::formatCount(0, tr("item"), tr("items")));
+    statusBar()->addPermanentWidget(m_itemCountLabel);
+
+    m_operationStatusButton = new QToolButton(statusBar());
+    m_operationStatusButton->setObjectName(QStringLiteral("fcOperationStatus"));
+    m_operationStatusButton->setAutoRaise(true);
+    m_operationStatusButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_operationStatusButton->setAccessibleName(tr("Operation status"));
+    m_operationStatusButton->setToolTip(tr("Show Operations (Alt+Shift+O)"));
+    statusBar()->addPermanentWidget(m_operationStatusButton);
+    m_operationStatusButton->setVisible(false);
+    connect(m_operationStatusButton, &QToolButton::clicked, this, [this] {
+        if (m_operationsDock != nullptr)
+        {
+            m_operationsDock->show();
+            m_operationsDock->raise();
+        }
+        m_failedOperationNotices = 0;
+        m_lastFailedOperationTitle.clear();
+        updateOperationStatus();
     });
     {
         // Remember the icon size already in effect: applySettings() must
@@ -794,6 +851,114 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     }
 }
 
+void MainWindow::updateOperationStatus()
+{
+    if (m_operationStatusButton == nullptr || m_queue == nullptr)
+    {
+        return;
+    }
+    int activeCount = 0;
+    Operation* singleActive = nullptr;
+    double processedBytes = 0.0;
+    double totalBytes = 0.0;
+    for (Operation* operation : m_queue->operations())
+    {
+        if (operation == nullptr)
+        {
+            continue;
+        }
+        const OperationStatus status = operation->status();
+        if (status != OperationStatus::Queued && status != OperationStatus::Running
+            && status != OperationStatus::Paused)
+        {
+            continue;
+        }
+        ++activeCount;
+        if (singleActive == nullptr)
+        {
+            singleActive = operation;
+        }
+        const std::uint64_t total = operation->totalBytes();
+        const std::uint64_t processed = operation->processedBytes();
+        totalBytes += static_cast<double>(total);
+        processedBytes += static_cast<double>(total > 0 ? std::min(processed, total) : 0);
+    }
+    if (activeCount > 0)
+    {
+        if (m_operationStatusErrorStyle)
+        {
+            m_operationStatusButton->setStyleSheet(QString());
+            m_operationStatusErrorStyle = false;
+        }
+        QString text;
+        if (activeCount == 1 && singleActive != nullptr)
+        {
+            QString title = singleActive->title().trimmed();
+            if (title.isEmpty())
+            {
+                title = tr("Operation");
+            }
+            const std::uint64_t total = singleActive->totalBytes();
+            const std::uint64_t processed = singleActive->processedBytes();
+            if (total > 0)
+            {
+                const int percent =
+                    static_cast<int>(std::min<std::uint64_t>(100, processed * 100 / total));
+                text = tr("%1… %2%").arg(title).arg(percent);
+            }
+            else
+            {
+                text = tr("%1…").arg(title);
+            }
+        }
+        else if (totalBytes > 0.0)
+        {
+            const int percent = qBound(0, qRound(processedBytes * 100.0 / totalBytes), 100);
+            text = tr("%1 operations… %2%").arg(activeCount).arg(percent);
+        }
+        else
+        {
+            text = tr("%1 operations…").arg(activeCount);
+        }
+        m_operationStatusButton->setText(text);
+        m_operationStatusButton->setVisible(true);
+        return;
+    }
+    if (m_failedOperationNotices > 0)
+    {
+        QString text;
+        if (m_failedOperationNotices == 1 && !m_lastFailedOperationTitle.isEmpty())
+        {
+            text = tr("%1 failed — show Operations").arg(m_lastFailedOperationTitle);
+        }
+        else if (m_failedOperationNotices == 1)
+        {
+            text = tr("1 operation failed — show Operations");
+        }
+        else
+        {
+            text = tr("%1 operations failed — show Operations").arg(m_failedOperationNotices);
+        }
+        m_operationStatusButton->setText(text);
+        const QString errorStyle =
+            QStringLiteral("color: %1;").arg(fc::errorTextColor().name());
+        if (!m_operationStatusErrorStyle || m_operationStatusButton->styleSheet() != errorStyle)
+        {
+            m_operationStatusButton->setStyleSheet(errorStyle);
+            m_operationStatusErrorStyle = true;
+        }
+        m_operationStatusButton->setVisible(true);
+        return;
+    }
+    if (m_operationStatusErrorStyle)
+    {
+        m_operationStatusButton->setStyleSheet(QString());
+        m_operationStatusErrorStyle = false;
+    }
+    m_operationStatusButton->setText(QString());
+    m_operationStatusButton->setVisible(false);
+}
+
 void MainWindow::openPath(const QString& path, bool inOtherPanel)
 {
     PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
@@ -822,6 +987,45 @@ void MainWindow::createOperationsDock()
     // saved window state had it open.
     dock->hide();
     m_operationsDock = dock;
+
+    // Status-bar operation feedback lives in its own connections so the
+    // coalesced pane-refresh handler below can keep its early return.
+    connect(m_queue, &OperationQueue::operationAdded, this, [this](Operation*) {
+        m_failedOperationNotices = 0;
+        m_lastFailedOperationTitle.clear();
+        updateOperationStatus();
+    });
+    connect(m_queue, &OperationQueue::operationUpdated, this, [this](Operation*) { updateOperationStatus(); });
+    connect(m_queue, &OperationQueue::operationFinished, this, [this](Operation* operation) {
+        if (operation == nullptr)
+        {
+            return;
+        }
+        const QString title = operation->title().trimmed().isEmpty()
+                                  ? tr("Operation")
+                                  : operation->title().trimmed();
+        const QStringList errors = operation->errors();
+        if (!errors.isEmpty())
+        {
+            ++m_failedOperationNotices;
+            m_lastFailedOperationTitle = title;
+            statusBar()->showMessage(tr("%1 failed: %2").arg(title, errors.first()), 10000);
+        }
+        else if (operation->status() == OperationStatus::Cancelled)
+        {
+            statusBar()->showMessage(tr("%1 cancelled").arg(title), 5000);
+        }
+        else
+        {
+            statusBar()->showMessage(tr("%1 finished").arg(title), 5000);
+        }
+        updateOperationStatus();
+    });
+    connect(m_queue, &OperationQueue::operationsCleared, this, [this] {
+        m_failedOperationNotices = 0;
+        m_lastFailedOperationTitle.clear();
+        updateOperationStatus();
+    });
 
     // A burst of finished operations must not reload the panes once per
     // operation: coalesce them into one deferred refresh. Only the active tab
@@ -1089,10 +1293,11 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 });
     }
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString& path, int count) {
-        statusBar()->showMessage(tr("%n item(s)", nullptr, count));
+        m_panelItemCounts.insert(panel, count);
         updateCommandLineContext();
         if (panel == m_activePanel)
         {
+            updateItemCountLabel();
             updateWindowTitle();
             syncTerminalToPanel(panel);
             updateLiveIndexForPath(path);
@@ -1572,7 +1777,18 @@ void MainWindow::changeEvent(QEvent* event)
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)
     {
         updateTopRuleStyle();
+        updateOperationStatus();
     }
+}
+
+void MainWindow::updateItemCountLabel()
+{
+    if (m_itemCountLabel == nullptr)
+    {
+        return;
+    }
+    const int count = m_activePanel != nullptr ? m_panelItemCounts.value(m_activePanel.data(), 0) : 0;
+    m_itemCountLabel->setText(fc::formatCount(count, tr("item"), tr("items")));
 }
 
 void MainWindow::updateTopRuleStyle()
@@ -1621,6 +1837,7 @@ void MainWindow::setActivePanel(PanelWidget* panel)
         }
     }
     updateWindowTitle();
+    updateItemCountLabel();
     if (m_quickAccess != nullptr && panel != nullptr && m_quickAccess->isVisible())
     {
         m_quickAccess->setActiveDirectory(panel->currentPath());
@@ -2717,9 +2934,34 @@ QString validatedNewItemName(const QString& raw, QString* errorOut)
     return name;
 }
 
+// Length of the basename before the last extension (".gitignore" and names
+// without a dot keep the full length, "a.tar.gz" selects "a.tar").
+int baseNameLength(const QString& fileName)
+{
+    const int dot = fileName.lastIndexOf(u'.');
+    return dot > 0 ? dot : fileName.size();
+}
+
+// Focuses the dialog's line edit once it is shown and selects [start, length).
+void preselectDialogText(QInputDialog* dialog, int start, int length)
+{
+    QTimer::singleShot(0, dialog, [dialog, start, length] {
+        if (dialog == nullptr)
+        {
+            return;
+        }
+        if (QLineEdit* edit = dialog->findChild<QLineEdit*>())
+        {
+            edit->setFocus(Qt::OtherFocusReason);
+            edit->setSelection(start, length);
+        }
+    });
+}
+
 // Asks for a new item name, re-prompting with the reason on invalid
 // input. Returns an empty string when cancelled.
-QString promptNewItemName(QWidget* parent, const QString& title, const QString& defaultName)
+QString promptNewItemName(QWidget* parent, const QString& title, const QString& defaultName,
+                          bool selectBaseName)
 {
     QString entered = defaultName;
     while (true)
@@ -2733,6 +2975,8 @@ QString promptNewItemName(QWidget* parent, const QString& title, const QString& 
         // cramped for long file/folder names.
         dialog.adjustSize();
         dialog.resize(dialog.width() * 2, dialog.height() * 2);
+        const int selectionLength = selectBaseName ? baseNameLength(entered) : entered.size();
+        preselectDialogText(&dialog, 0, selectionLength);
         const bool accepted = dialog.exec() == QDialog::Accepted;
         const QString raw = dialog.textValue();
         if (!accepted)
@@ -2772,7 +3016,7 @@ void MainWindow::createFolderIn(const QString& directory)
             tr("Cannot create a folder inside an archive; use \"Add files to archive\" instead"), 3000);
         return;
     }
-    const QString name = promptNewItemName(this, tr("New Folder"), tr("New folder"));
+    const QString name = promptNewItemName(this, tr("New Folder"), tr("New folder"), false);
     if (name.isEmpty())
     {
         return;
@@ -2809,10 +3053,17 @@ void MainWindow::renameSelected()
         return;
     }
     const QFileInfo info(paths.first());
-    bool accepted = false;
-    const QString newName = QInputDialog::getText(
-        this, tr("Rename"), tr("New name:"), QLineEdit::Normal, info.fileName(), &accepted);
-    if (!accepted || newName.isEmpty() || newName == info.fileName())
+    const QString currentName = info.fileName();
+    QInputDialog dialog(this);
+    dialog.setWindowTitle(tr("Rename"));
+    dialog.setLabelText(tr("New name:"));
+    dialog.setTextEchoMode(QLineEdit::Normal);
+    dialog.setTextValue(currentName);
+    const int selectionLength = info.isDir() ? currentName.size() : baseNameLength(currentName);
+    preselectDialogText(&dialog, 0, selectionLength);
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    const QString newName = dialog.textValue();
+    if (!accepted || newName.isEmpty() || newName == currentName)
     {
         return;
     }
@@ -2882,7 +3133,7 @@ void MainWindow::createFileIn(const QString& directory)
             tr("Cannot create a file inside an archive; use \"Add files to archive\" instead"), 3000);
         return;
     }
-    const QString name = promptNewItemName(this, tr("New File"), tr("New file.txt"));
+    const QString name = promptNewItemName(this, tr("New File"), tr("New file.txt"), true);
     if (name.isEmpty())
     {
         return;
@@ -2957,7 +3208,7 @@ void MainWindow::createTemplatedFileIn(const QString& directory, const QString& 
     {
         defaultName = tr("New text document.txt");
     }
-    const QString name = promptNewItemName(this, tr("New File"), defaultName);
+    const QString name = promptNewItemName(this, tr("New File"), defaultName, true);
     if (name.isEmpty())
     {
         return;
@@ -3666,7 +3917,8 @@ bool MainWindow::prepareCopyOrMoveConflicts(OperationRequest& request)
                     if (static_cast<std::int64_t>(needed) > freeBytes)
                     {
                         text += tr(" Not enough free space; files may fail partway through.");
-                        spaceLabel->setStyleSheet(QStringLiteral("color: #b00020;"));
+                        spaceLabel->setStyleSheet(
+                            QStringLiteral("color: %1;").arg(fc::errorTextColor().name()));
                     }
                 }
                 spaceLabel->setText(text);
@@ -5770,44 +6022,82 @@ void MainWindow::showCommandPalette()
     dialog.resize(520, 420);
     auto* layout = new QVBoxLayout(&dialog);
     auto* edit = new QLineEdit(&dialog);
-    edit->setPlaceholderText(tr("Type a command..."));
+    edit->setPlaceholderText(tr("Search commands..."));
+    edit->setAccessibleName(tr("Search commands"));
+    edit->setClearButtonEnabled(true);
     auto* list = new QListWidget(&dialog);
+    list->setAccessibleName(tr("Matching commands"));
     layout->addWidget(edit);
     layout->addWidget(list, 1);
+    QWidget::setTabOrder(edit, list);
 
     struct PaletteEntry
     {
-        QString text;
-        QString searchText;
-        QString shortcut;
+        QString text;        // display name, including menu/toolbar path
+        QString title;       // leaf action/button caption
+        QString path;        // menu/toolbar path without the leaf caption
+        QString searchText;  // display + details + shortcuts
+        QString shortcut;    // all shortcuts joined with ", "
         QPointer<QAction> action;
         QString toolbarUid;
         bool toolbarButton = false;
         bool enabled = true;
     };
     std::vector<PaletteEntry> commands;
-    const std::function<void(QMenu*)> collect = [&commands, &collect](QMenu* menu) {
-        for (QAction* action : menu->actions())
-        {
-            if (action->isSeparator())
+
+    const std::function<void(QMenu*, const QStringList&)> collect =
+        [&commands, &collect](QMenu* menu, const QStringList& parentPath) {
+            for (QAction* action : menu->actions())
             {
-                continue;
+                if (action->isSeparator())
+                {
+                    continue;
+                }
+                if (QMenu* submenu = action->menu(); submenu != nullptr)
+                {
+                    QStringList nextPath = parentPath;
+                    const QString submenuTitle = paletteDisplayText(action->text());
+                    if (!submenuTitle.isEmpty())
+                    {
+                        nextPath.append(submenuTitle);
+                    }
+                    collect(submenu, nextPath);
+                    continue;
+                }
+                const QString title = paletteDisplayText(action->text());
+                if (title.isEmpty())
+                {
+                    continue;
+                }
+                const QString path = parentPath.join(QStringLiteral(" › "));
+                const QString display = path.isEmpty() ? title : path + QStringLiteral(" › ") + title;
+                const QString shortcut = actionShortcutsText(action);
+                PaletteEntry entry;
+                entry.text = display;
+                entry.title = title;
+                entry.path = path;
+                entry.searchText = display;
+                if (!shortcut.isEmpty())
+                {
+                    entry.searchText += u' ' + shortcut;
+                }
+                entry.shortcut = shortcut;
+                entry.action = action;
+                entry.enabled = action->isEnabled();
+                commands.push_back(std::move(entry));
             }
-            if (action->menu() != nullptr)
-            {
-                collect(action->menu());
-                continue;
-            }
-            const QString text = action->text().remove(u'&');
-            const QString shortcut = action->shortcut().toString(QKeySequence::NativeText);
-            commands.push_back({text, text + u' ' + shortcut, shortcut, action, {}, false, action->isEnabled()});
-        }
-    };
+        };
     for (QAction* menuAction : menuBar()->actions())
     {
-        if (menuAction->menu() != nullptr)
+        if (QMenu* menu = menuAction->menu(); menu != nullptr)
         {
-            collect(menuAction->menu());
+            QStringList path;
+            const QString menuTitle = paletteDisplayText(menuAction->text());
+            if (!menuTitle.isEmpty())
+            {
+                path.append(menuTitle);
+            }
+            collect(menu, path);
         }
     }
 
@@ -5840,7 +6130,12 @@ void MainWindow::showCommandPalette()
                 breadcrumbs.insert(button.uid, breadcrumb.join(QStringLiteral(" › ")));
             }
         };
-        const QList<ToolbarDef> definitions = ToolbarDefinitions::load();
+        QList<ToolbarDef> definitions =
+            m_toolbarHost->currentDefinitions();
+        if (definitions.isEmpty())
+        {
+            definitions = ToolbarDefinitions::defaultMainToolbar();
+        }
         for (const ToolbarDef& toolbar : definitions)
         {
             if (toolbar.dynamicDrives)
@@ -5866,7 +6161,7 @@ void MainWindow::showCommandPalette()
                 action = m_toolbarActions.value(button.id);
                 if (label.isEmpty() && action != nullptr)
                 {
-                    label = action->text().remove(u'&');
+                    label = paletteDisplayText(action->text());
                 }
                 if (label.isEmpty())
                 {
@@ -5900,22 +6195,95 @@ void MainWindow::showCommandPalette()
                               : (button.scriptPath.isEmpty() ? button.command : button.scriptPath);
                 details += u' ' + button.arguments.join(u' ');
             }
-            const QString path = breadcrumbs.value(button.uid);
+            QString path = breadcrumbs.value(button.uid);
+            if (path.isEmpty() && definitions.size() == 1)
+            {
+                // Default toolbars are regenerated with fresh UIDs on each
+                // fallback; keep the toolbar name as the path in that case.
+                const QString barName = paletteDisplayText(definitions.first().name);
+                if (!barName.isEmpty())
+                {
+                    path = barName;
+                }
+            }
             const QString display = path.isEmpty() ? label : path + QStringLiteral(" › ") + label;
-            commands.push_back({display, display + u' ' + details + u' ' + button.shortcut,
-                                button.shortcut, action, button.uid, true, enabled});
+            QStringList shortcutParts;
+            const auto appendShortcut = [&shortcutParts](const QString& text) {
+                if (!text.isEmpty() && !shortcutParts.contains(text))
+                {
+                    shortcutParts.append(text);
+                }
+            };
+            appendShortcut(button.shortcut.trimmed());
+            if (action != nullptr)
+            {
+                for (const QKeySequence& sequence : action->shortcuts())
+                {
+                    appendShortcut(sequence.toString(QKeySequence::NativeText));
+                }
+            }
+            const QString shortcut = shortcutParts.join(QStringLiteral(", "));
+            PaletteEntry entry;
+            entry.text = display;
+            entry.title = label;
+            entry.path = path;
+            entry.searchText = display;
+            if (!details.isEmpty())
+            {
+                entry.searchText += u' ' + details;
+            }
+            if (!shortcut.isEmpty())
+            {
+                entry.searchText += u' ' + shortcut;
+            }
+            entry.shortcut = shortcut;
+            entry.action = action;
+            entry.toolbarUid = button.uid;
+            entry.toolbarButton = true;
+            entry.enabled = enabled;
+            commands.push_back(std::move(entry));
         }
     }
 
     const auto rebuild = [&] {
         const QString needle = edit->text().trimmed();
         list->clear();
-        for (const PaletteEntry& entry : commands)
+        std::vector<std::pair<int, int>> matches; // rank, command index
+        matches.reserve(commands.size());
+        for (int index = 0; index < static_cast<int>(commands.size()); ++index)
         {
-            if (!needle.isEmpty() && !entry.searchText.contains(needle, Qt::CaseInsensitive))
+            const PaletteEntry& entry = commands.at(static_cast<std::size_t>(index));
+            int rank = 0;
+            if (!needle.isEmpty())
             {
-                continue;
+                if (entry.title.startsWith(needle, Qt::CaseInsensitive))
+                {
+                    rank = 0;
+                }
+                else if (entry.title.contains(needle, Qt::CaseInsensitive))
+                {
+                    rank = 1;
+                }
+                else if (entry.path.contains(needle, Qt::CaseInsensitive)
+                         || entry.shortcut.contains(needle, Qt::CaseInsensitive)
+                         || entry.searchText.contains(needle, Qt::CaseInsensitive))
+                {
+                    rank = 2;
+                }
+                else
+                {
+                    continue;
+                }
             }
+            matches.emplace_back(rank, index);
+        }
+        std::stable_sort(matches.begin(), matches.end(),
+                         [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                             return a.first < b.first;
+                         });
+        for (const auto& match : matches)
+        {
+            const PaletteEntry& entry = commands.at(static_cast<std::size_t>(match.second));
             const QString display = entry.shortcut.isEmpty()
                                         ? entry.text
                                         : QStringLiteral("%1    %2").arg(entry.text, entry.shortcut);
@@ -5924,44 +6292,80 @@ void MainWindow::showCommandPalette()
             item->setData(Qt::UserRole + 1,
                           entry.toolbarButton ? QVariant(entry.toolbarUid)
                                               : QVariant::fromValue<QObject*>(entry.action.data()));
+            QStringList tooltipParts;
+            if (!entry.path.isEmpty())
+            {
+                tooltipParts.append(entry.path);
+            }
+            if (!entry.shortcut.isEmpty())
+            {
+                tooltipParts.append(entry.shortcut);
+            }
+            item->setToolTip(tooltipParts.isEmpty() ? entry.title : tooltipParts.join(u'\n'));
             if (!entry.enabled)
             {
                 item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
             }
         }
-        if (list->count() > 0)
+        if (list->count() == 0)
         {
-            list->setCurrentRow(0);
+            auto* placeholder = new QListWidgetItem(tr("No matching commands"), list);
+            placeholder->setFlags(Qt::NoItemFlags);
+            placeholder->setData(Qt::UserRole, 2);
+            list->setCurrentItem(nullptr);
+            return;
         }
+        int firstEnabledRow = -1;
+        for (int row = 0; row < list->count(); ++row)
+        {
+            if ((list->item(row)->flags() & Qt::ItemIsEnabled) != 0)
+            {
+                firstEnabledRow = row;
+                break;
+            }
+        }
+        list->setCurrentRow(firstEnabledRow);
     };
     connect(edit, &QLineEdit::textChanged, &dialog, [&] { rebuild(); });
 
     const auto trigger = [&] {
         QListWidgetItem* item = list->currentItem();
-        if (item == nullptr)
+        if (item == nullptr || item->data(Qt::UserRole).toInt() == 2)
+        {
+            return;
+        }
+        if ((item->flags() & Qt::ItemIsEnabled) == 0 || (item->flags() & Qt::ItemIsSelectable) == 0)
         {
             return;
         }
         const bool toolbarButton = item->data(Qt::UserRole).toInt() == 1;
         const QVariant payload = item->data(Qt::UserRole + 1);
-        dialog.accept();
         if (toolbarButton)
         {
-            if (m_toolbarHost != nullptr)
+            if (m_toolbarHost == nullptr)
             {
-                m_toolbarHost->triggerButton(payload.toString());
+                return;
             }
+            dialog.accept();
+            m_toolbarHost->triggerButton(payload.toString());
+            return;
         }
-        else if (auto* action = qobject_cast<QAction*>(payload.value<QObject*>());
-                 action != nullptr && action->isEnabled())
+        auto* action = qobject_cast<QAction*>(payload.value<QObject*>());
+        if (action == nullptr || !action->isEnabled())
         {
-            action->trigger();
+            return;
         }
+        dialog.accept();
+        action->trigger();
     };
     connect(list, &QListWidget::itemActivated, &dialog, [&](QListWidgetItem*) { trigger(); });
     connect(edit, &QLineEdit::returnPressed, &dialog, trigger);
 
     rebuild();
+    QTimer::singleShot(0, edit, [edit] {
+        edit->setFocus(Qt::OtherFocusReason);
+        edit->selectAll();
+    });
     dialog.exec();
 }
 
@@ -6373,32 +6777,64 @@ void MainWindow::createViewMenu()
         QMenu* toolbarsMenu = viewMenu->addMenu(tr("Toolbars"));
         connect(toolbarsMenu, &QMenu::aboutToShow, this, [this, toolbarsMenu] {
             toolbarsMenu->clear();
-            const QList<ToolbarDef> defs = ToolbarDefinitions::load();
+            const QList<ToolbarDef> defs =
+                m_toolbarHost != nullptr ? m_toolbarHost->currentDefinitions() : QList<ToolbarDef>{};
             if (defs.isEmpty())
             {
                 QAction* empty = toolbarsMenu->addAction(tr("(none)"));
                 empty->setEnabled(false);
-                return;
             }
             for (qsizetype index = 0; index < defs.size(); ++index)
             {
-                QAction* toggle = toolbarsMenu->addAction(defs.at(static_cast<std::size_t>(index)).name);
+                const ToolbarDef& def = defs.at(static_cast<std::size_t>(index));
+                const QString label = def.name.trimmed().isEmpty()
+                                          ? tr("Toolbar %1").arg(index + 1)
+                                          : def.name;
+                QAction* toggle = toolbarsMenu->addAction(label);
                 toggle->setCheckable(true);
-                toggle->setChecked(defs.at(static_cast<std::size_t>(index)).visible);
+                toggle->setChecked(def.visible);
                 connect(toggle, &QAction::toggled, this, [this, index](bool checked) {
-                    QList<ToolbarDef> current = ToolbarDefinitions::load();
-                    if (index < current.size())
+                    QList<ToolbarDef> current =
+                        m_toolbarHost != nullptr ? m_toolbarHost->currentDefinitions() : QList<ToolbarDef>{};
+                    if (index >= current.size())
                     {
-                        current[static_cast<std::size_t>(index)].visible = checked;
-                        ToolbarDefinitions::save(current);
-                        if (m_toolbarHost != nullptr)
-                        {
-                            m_toolbarHost->rebuild(this, current);
-                            refreshMiddleBar(current);
-                        }
+                        return;
+                    }
+                    current[static_cast<std::size_t>(index)].visible = checked;
+                    if (!ToolbarDefinitions::save(current))
+                    {
+                        statusBar()->showMessage(
+                            tr("Could not save toolbars to \"%1\".").arg(ToolbarDefinitions::filePath()),
+                            5000);
+                        return;
+                    }
+                    if (m_toolbarHost != nullptr)
+                    {
+                        m_toolbarHost->rebuild(this, current);
+                        refreshMiddleBar(current);
                     }
                 });
             }
+            toolbarsMenu->addSeparator();
+            QAction* fKeyToggle = toolbarsMenu->addAction(tr("Function Keys"));
+            fKeyToggle->setCheckable(true);
+            fKeyToggle->setChecked(
+                Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
+            connect(fKeyToggle, &QAction::toggled, this, [this](bool checked) {
+                Settings::instance().setValue(QStringLiteral("toolbars/fKeyBar"), checked);
+                if (m_toolbarHost == nullptr)
+                {
+                    return;
+                }
+                const QList<ToolbarDef> current = m_toolbarHost->currentDefinitions();
+                if (current.isEmpty())
+                {
+                    rebuildToolbar();
+                    return;
+                }
+                m_toolbarHost->rebuild(this, current);
+                refreshMiddleBar(current);
+            });
         });
     }
     viewMenu->addAction(m_operationsDock->toggleViewAction());
@@ -7236,7 +7672,7 @@ void MainWindow::createActions()
         });
         return action;
     };
-    auto* briefViewAction = makeViewModeAction("Brief View", PanelWidget::ListMode);
+    auto* briefViewAction = makeViewModeAction("List View", PanelWidget::ListMode);
     auto* detailsViewAction = makeViewModeAction("Details View", PanelWidget::DetailsMode);
     auto* thumbsViewAction = makeViewModeAction("Thumbnails View", PanelWidget::ThumbnailsMode);
 
@@ -7385,17 +7821,17 @@ void MainWindow::createActions()
 
     auto* createArchiveAction = new QAction(tr("Create Archive from Selected..."), this);
     connect(createArchiveAction, &QAction::triggered, this, &MainWindow::createArchiveFromSelected);
-    auto* testArchiveAction = new QAction(tr("Test Archive"), this);
+    auto* testArchiveAction = new QAction(tr("Test Archive..."), this);
     connect(testArchiveAction, &QAction::triggered, this, &MainWindow::testSelectedArchive);
     auto* archivePropertiesAction = new QAction(tr("Archive Properties..."), this);
     connect(archivePropertiesAction, &QAction::triggered, this, &MainWindow::showArchiveProperties);
     auto* replaceInArchiveAction = new QAction(tr("Replace in Archive..."), this);
     connect(replaceInArchiveAction, &QAction::triggered, this, &MainWindow::replaceInArchiveSelected);
-    auto* addFilesToArchiveAction = new QAction(tr("Add files to archive..."), this);
+    auto* addFilesToArchiveAction = new QAction(tr("Add Files to Archive..."), this);
     connect(addFilesToArchiveAction, &QAction::triggered, this, &MainWindow::addFilesToCurrentArchive);
-    auto* deleteFromArchiveAction = new QAction(tr("Delete from archive"), this);
+    auto* deleteFromArchiveAction = new QAction(tr("Delete from Archive..."), this);
     connect(deleteFromArchiveAction, &QAction::triggered, this, [this] { deleteSelectedFromArchive(); });
-    auto* renameInArchiveAction = new QAction(tr("Rename in archive"), this);
+    auto* renameInArchiveAction = new QAction(tr("Rename in Archive..."), this);
     connect(renameInArchiveAction, &QAction::triggered, this, [this] { renameSelectedInArchive(); });
 
     auto* hashAction = new QAction(tr("Calculate Hashes..."), this);
@@ -7724,6 +8160,7 @@ void MainWindow::createActions()
     toolsMenu->addAction(addFilesToArchiveAction);
     toolsMenu->addAction(deleteFromArchiveAction);
     toolsMenu->addAction(renameInArchiveAction);
+    toolsMenu->addAction(replaceInArchiveAction);
     toolsMenu->addAction(hashAction);
     toolsMenu->addAction(convertImagesAction);
     toolsMenu->addAction(gitBashAction);
@@ -7746,6 +8183,60 @@ void MainWindow::createActions()
     toolsMenu->addAction(splitAction);
     toolsMenu->addAction(combineAction);
     toolsMenu->addAction(streamsAction);
+
+    // Keep archive actions in step with the same applicability checks their
+    // handlers perform (single selected archive file vs open archive panel).
+    connect(toolsMenu, &QMenu::aboutToShow, this,
+            [this, testArchiveAction, archivePropertiesAction, addFilesToArchiveAction,
+             deleteFromArchiveAction, renameInArchiveAction, replaceInArchiveAction] {
+                PanelWidget* panel = m_activePanel;
+                const bool singleArchiveFile = !singleSelectedArchivePath(panel).isEmpty();
+                testArchiveAction->setEnabled(singleArchiveFile);
+                archivePropertiesAction->setEnabled(singleArchiveFile);
+
+                const bool archivePanel = panel != nullptr && panel->isArchivePath();
+                const ArchiveLocation currentLocation =
+                    archivePanel ? parseArchivePath(panel->currentPath()) : ArchiveLocation{};
+                addFilesToArchiveAction->setEnabled(archivePanel && currentLocation.isArchive);
+
+                const QStringList selected =
+                    panel != nullptr ? panel->selectedPaths() : QStringList{};
+                bool canDeleteEntries = archivePanel && !selected.isEmpty();
+                QString archiveFile;
+                if (canDeleteEntries)
+                {
+                    for (const QString& selectedPath : selected)
+                    {
+                        const ArchiveLocation location = parseArchivePath(selectedPath);
+                        if (!location.isArchive || location.inner.isEmpty())
+                        {
+                            canDeleteEntries = false;
+                            break;
+                        }
+                        if (archiveFile.isEmpty())
+                        {
+                            archiveFile = location.archiveFile;
+                        }
+                        else if (QDir::cleanPath(location.archiveFile)
+                                     .compare(QDir::cleanPath(archiveFile), Qt::CaseInsensitive)
+                                 != 0)
+                        {
+                            canDeleteEntries = false;
+                            break;
+                        }
+                    }
+                }
+                deleteFromArchiveAction->setEnabled(canDeleteEntries);
+
+                bool canEditEntry = false;
+                if (archivePanel && selected.size() == 1)
+                {
+                    const ArchiveLocation location = parseArchivePath(selected.first());
+                    canEditEntry = location.isArchive && !location.inner.isEmpty();
+                }
+                renameInArchiveAction->setEnabled(canEditEntry);
+                replaceInArchiveAction->setEnabled(canEditEntry);
+            });
 
     QMenu* navigationMenu = menuBar()->addMenu(tr("&Navigation"));
     navigationMenu->addAction(backAction);
@@ -9330,6 +9821,7 @@ void MainWindow::refreshAppearance()
             panel->refreshAppearance();
         }
     }
+    updateOperationStatus();
 }
 
 void MainWindow::applySettings()

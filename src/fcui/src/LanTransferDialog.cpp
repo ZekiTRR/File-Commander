@@ -8,6 +8,7 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFont>
 #include <QFutureWatcher>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -149,7 +150,19 @@ LanTransferDialog::LanTransferDialog(const QStringList& initialPaths, QWidget* p
     auto* codeRow = new QHBoxLayout;
     codeRow->addWidget(new QLabel(tr("Confirmation code (read it to the sender):"), m_incomingGroup));
     m_incomingCodeLabel = new QLabel(QStringLiteral("------"), m_incomingGroup);
-    m_incomingCodeLabel->setStyleSheet(QStringLiteral("QLabel { font-size: 18pt; font-weight: bold; }"));
+    {
+        QFont codeFont = m_incomingCodeLabel->font();
+        if (codeFont.pointSizeF() > 0.0)
+        {
+            codeFont.setPointSizeF(codeFont.pointSizeF() * 1.7);
+        }
+        else if (codeFont.pixelSize() > 0)
+        {
+            codeFont.setPixelSize(qRound(codeFont.pixelSize() * 1.7));
+        }
+        codeFont.setBold(true);
+        m_incomingCodeLabel->setFont(codeFont);
+    }
     codeRow->addWidget(m_incomingCodeLabel);
     codeRow->addStretch(1);
     incomingLayout->addLayout(codeRow);

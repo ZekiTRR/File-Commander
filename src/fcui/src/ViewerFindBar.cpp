@@ -1,5 +1,7 @@
 #include "ViewerFindBar.h"
 
+#include "fcui/Formatting.h"
+
 #include <QComboBox>
 #include <QEvent>
 #include <QHBoxLayout>
@@ -294,7 +296,7 @@ void ViewerFindBar::setStatus(const QString& text, bool error)
         return;
     }
     m_status->setText(text);
-    m_status->setStyleSheet(error ? QStringLiteral("color: #b00020;") : QString());
+    m_status->setStyleSheet(error ? QStringLiteral("color: %1;").arg(errorTextColor().name()) : QString());
 }
 
 QLineEdit* ViewerFindBar::lineEdit() const

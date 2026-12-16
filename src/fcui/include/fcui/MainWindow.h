@@ -18,6 +18,7 @@ class QAction;
 class QBoxLayout;
 class QDockWidget;
 class QIcon;
+class QLabel;
 class QLineEdit;
 class QMenu;
 class QProgressDialog;
@@ -26,6 +27,7 @@ class QSplitter;
 class QSystemTrayIcon;
 class QTimer;
 class QToolBar;
+class QToolButton;
 
 namespace fc {
 
@@ -155,6 +157,8 @@ private:
     void cyclePanelFocus(int direction);
     void showKeyboardShortcuts();
     void updateWindowTitle();
+    void updateItemCountLabel();
+    void updateOperationStatus();
     // Asks for the master password once at startup and unlocks the
     // shared vault, but only for the primary window, only when the
     // vault/enabled setting is on and a vault file already exists.
@@ -355,6 +359,12 @@ private:
     QList<PanelTabs*> m_quickViewHiddenPanes;
     QList<int> m_quickViewColumnSizes;
     QAction* m_fourPanesAction = nullptr;
+    QLabel* m_itemCountLabel = nullptr;
+    QToolButton* m_operationStatusButton = nullptr;
+    QHash<const PanelWidget*, int> m_panelItemCounts;
+    int m_failedOperationNotices = 0;
+    QString m_lastFailedOperationTitle;
+    bool m_operationStatusErrorStyle = false;
     QDockWidget* m_operationsDock = nullptr;
     QDockWidget* m_quickAccessDock = nullptr;
     QDockWidget* m_terminalDock = nullptr;

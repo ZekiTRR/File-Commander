@@ -1,6 +1,7 @@
 #include "fcui/ConflictDialog.h"
 
 #include "fcui/FileCompareDialog.h"
+#include "fcui/Formatting.h"
 #include "fcwin/Hash.h"
 
 #include <QComboBox>
@@ -151,7 +152,7 @@ ConflictDialog::ConflictDialog(QList<ConflictItem> items, std::uint64_t neededBy
         m_spaceLabel->setText(text);
         if (neededBytes > 0 && static_cast<std::int64_t>(neededBytes) > freeBytes)
         {
-            m_spaceLabel->setStyleSheet(QStringLiteral("color: #b00020;"));
+            m_spaceLabel->setStyleSheet(QStringLiteral("color: %1;").arg(errorTextColor().name()));
         }
     }
 

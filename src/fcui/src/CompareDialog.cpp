@@ -871,7 +871,7 @@ QVariant CompareTableModel::headerData(int section, Qt::Orientation orientation,
 CompareDialog::CompareDialog(const QString& leftPath, const QString& rightPath, QWidget* parent)
     : QDialog(parent)
 {
-    setWindowTitle(tr("Compare directories"));
+    setWindowTitle(tr("Compare Directories"));
     setWindowFlag(Qt::WindowContextHelpButtonHint, false);
     resize(1100, 680);
 
@@ -1102,12 +1102,12 @@ void CompareDialog::startScan()
     const QString rightRoot = QDir::cleanPath(QDir::fromNativeSeparators(m_rightEdit->text().trimmed()));
     if (leftRoot.isEmpty() || rightRoot.isEmpty())
     {
-        QMessageBox::warning(this, tr("Compare directories"), tr("Select both directories first."));
+        QMessageBox::warning(this, tr("Compare Directories"), tr("Select both directories first."));
         return;
     }
     if (leftRoot.compare(rightRoot, Qt::CaseInsensitive) == 0)
     {
-        QMessageBox::information(this, tr("Compare directories"), tr("The two directories are the same."));
+        QMessageBox::information(this, tr("Compare Directories"), tr("The two directories are the same."));
         return;
     }
 

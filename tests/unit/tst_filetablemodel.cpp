@@ -302,13 +302,13 @@ void FileTableModelTest::folderSizesShownInSizeColumn()
     QCOMPARE(nameAt(model, 1), QStringLiteral("smalldir"));
     QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("1.0 KB"));
 
-    // Exact-bytes mode renders TC-style thousands (NBSP-grouped, no suffix).
+    // Exact-bytes mode renders TC-style thousands with a B suffix.
     model.setExactFileSizes(true);
     QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(),
-             QStringLiteral("3") + QChar(0x00A0) + QStringLiteral("072"));
+             QStringLiteral("3") + QChar(0x00A0) + QStringLiteral("072 B"));
     QCOMPARE(model.index(1, fc::FileTableModel::SizeColumn).data().toString(),
-             QStringLiteral("1") + QChar(0x00A0) + QStringLiteral("024"));
-    QCOMPARE(model.index(2, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("10"));
+             QStringLiteral("1") + QChar(0x00A0) + QStringLiteral("024 B"));
+    QCOMPARE(model.index(2, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("10 B"));
     model.setExactFileSizes(false);
     QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("3.0 KB"));
 

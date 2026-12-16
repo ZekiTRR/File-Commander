@@ -84,6 +84,9 @@ public:
     void setToolbarDataDirectory(const QString& directory);
 
     [[nodiscard]] QList<ToolbarButtonDef> searchableButtons() const;
+    // Actual definitions currently built by this host (same UIDs as the
+    // buttons returned by searchableButtons() and passed to triggerButton()).
+    [[nodiscard]] QList<ToolbarDef> currentDefinitions() const { return m_lastDefs; }
     bool triggerButton(const QString& uid);
 
     // Generated drive bar support: navigate the active panel to a drive

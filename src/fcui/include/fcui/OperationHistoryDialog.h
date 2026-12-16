@@ -10,6 +10,10 @@
 #include <QString>
 #include <QStringList>
 
+class QLabel;
+class QPushButton;
+class QTableView;
+
 namespace fc {
 
 // One parsed line of the operations history log.
@@ -74,8 +78,14 @@ signals:
 private:
     void reload();
     void clearHistory();
+    void updateActions();
 
     OperationHistoryModel* m_model = nullptr;
+    QTableView* m_table = nullptr;              // NOLINT: Qt-parented widget
+    QLabel* m_emptyLabel = nullptr;             // NOLINT: Qt-parented widget
+    QPushButton* m_retryButton = nullptr;       // NOLINT: Qt-parented widget
+    QPushButton* m_openFolderButton = nullptr;  // NOLINT: Qt-parented widget
+    QPushButton* m_clearButton = nullptr;       // NOLINT: Qt-parented widget
 };
 
 } // namespace fc

@@ -433,7 +433,7 @@ FindDialog::~FindDialog()
 FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     : QDialog(parent)
 {
-    setWindowTitle(tr("Find files"));
+    setWindowTitle(tr("Find Files"));
 
     m_directoryEdit = new QLineEdit(initialDirectory, this);
     auto* browseButton = new QPushButton(tr("Browse..."), this);
@@ -914,7 +914,7 @@ void FindDialog::startSearch()
     const SearchQuery query = buildQuery();
     if (query.rootPath.isEmpty())
     {
-        QMessageBox::warning(this, tr("Find files"), tr("Select a directory to search."));
+        QMessageBox::warning(this, tr("Find Files"), tr("Select a directory to search."));
         return;
     }
     if (!query.nameRegex.isEmpty())
@@ -922,7 +922,7 @@ void FindDialog::startSearch()
         const QRegularExpression expression(query.nameRegex);
         if (!expression.isValid())
         {
-            QMessageBox::warning(this, tr("Find files"),
+            QMessageBox::warning(this, tr("Find Files"),
                                  tr("The regular expression is not valid: %1").arg(expression.errorString()));
             return;
         }

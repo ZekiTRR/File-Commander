@@ -320,8 +320,8 @@ HashDialog::HashDialog(const QStringList& paths, QWidget* parent)
 
     m_copyButton = new QPushButton(tr("&Copy Hashes"), this);
     m_saveButton = new QPushButton(tr("&Save Checksum..."), this);
-    m_cancelButton = new QPushButton(tr("Ca&ncel"), this);
     m_closeButton = new QPushButton(tr("Close"), this);
+    m_closeButton->setDefault(true);
 
     auto* algorithmLayout = new QHBoxLayout;
     algorithmLayout->addWidget(algorithmLabel);
@@ -332,7 +332,6 @@ HashDialog::HashDialog(const QStringList& paths, QWidget* parent)
     buttonLayout->addWidget(m_copyButton);
     buttonLayout->addWidget(m_saveButton);
     buttonLayout->addStretch();
-    buttonLayout->addWidget(m_cancelButton);
     buttonLayout->addWidget(m_closeButton);
 
     auto* mainLayout = new QVBoxLayout(this);
@@ -345,8 +344,17 @@ HashDialog::HashDialog(const QStringList& paths, QWidget* parent)
     connect(m_algorithmCombo, &QComboBox::currentTextChanged, this, [this] { startRound(); });
     connect(m_copyButton, &QPushButton::clicked, this, &HashDialog::copyHashes);
     connect(m_saveButton, &QPushButton::clicked, this, &HashDialog::saveChecksums);
-    connect(m_cancelButton, &QPushButton::clicked, this, &HashDialog::cancelHashing);
-    connect(m_closeButton, &QPushButton::clicked, this, &QDialog::reject);
+    connect(m_closeButton, &QPushButton::clicked, this, [this] {
+        const bool running = !m_cancelled && (m_activeJobs > 0 || m_nextRow < m_model->count());
+        if (running)
+        {
+            cancelHashing();
+        }
+        else
+        {
+            reject();
+        }
+    });
 
     startRound();
 }
@@ -449,7 +457,7 @@ void HashDialog::updateControls()
     m_saveButton->setEnabled(m_model->doneCount() > 0);
 
     const bool running = !m_cancelled && (m_activeJobs > 0 || m_nextRow < m_model->count());
-    m_cancelButton->setEnabled(running);
+    m_closeButton->setText(running ? tr("Cancel") : tr("Close"));
 }
 
 void HashDialog::updateStatus()

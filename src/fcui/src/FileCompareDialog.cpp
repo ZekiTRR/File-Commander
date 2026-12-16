@@ -1113,7 +1113,7 @@ struct FileCompareDialog::Impl
 
     void buildUi()
     {
-        q->setWindowTitle(FileCompareDialog::tr("Compare files"));
+        q->setWindowTitle(FileCompareDialog::tr("Compare Files"));
         q->setWindowFlag(Qt::WindowContextHelpButtonHint, false);
         q->resize(1200, 800);
 
@@ -1220,7 +1220,6 @@ struct FileCompareDialog::Impl
         m_stack->addWidget(m_imagePane);
 
         auto* closeButton = new QPushButton(FileCompareDialog::tr("Close"), q); // NOLINT: Qt-parented widget
-        closeButton->setDefault(true);
 
         auto* labelsRow = new QHBoxLayout;
         labelsRow->addWidget(m_leftLabel, 1);

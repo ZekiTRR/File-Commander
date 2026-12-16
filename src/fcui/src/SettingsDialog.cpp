@@ -47,6 +47,7 @@
 #include <QShortcut>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -818,6 +819,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             ShortcutRow& target = m_shortcutRows.at(static_cast<std::size_t>(rowIndex));
             if (target.edit != nullptr) {
                 target.edit->setKeySequence(target.defaultSequence);
+                // Programmatic setKeySequence() does not emit editingFinished,
+                // so apply the default through the same live-preview path.
+                previewSetValue(QStringLiteral("shortcuts/%1").arg(target.id),
+                                target.defaultSequence.toString());
             }
         });
         m_shortcutTable->setCellWidget(rowIndex, 2, resetButton);
@@ -829,6 +834,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         for (ShortcutRow& row : m_shortcutRows) {
             if (row.edit != nullptr) {
                 row.edit->setKeySequence(row.defaultSequence);
+                previewSetValue(QStringLiteral("shortcuts/%1").arg(row.id), row.defaultSequence.toString());
             }
         }
     });
@@ -867,10 +873,24 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         }
     });
 
+    auto* hotkeysHint = new QLabel(
+        tr("The Delete key always performs Delete to Recycle Bin in addition to the Delete shortcut in the list above. "
+           "Leaving a shortcut empty clears the binding (except Delete)."),
+        this);
+    hotkeysHint->setWordWrap(true);
+    hotkeysHint->setTextFormat(Qt::PlainText);
+    hotkeysHint->setAccessibleName(tr("Shortcut help"));
+    {
+        QPalette hintPalette = hotkeysHint->palette();
+        hintPalette.setColor(QPalette::WindowText, hintPalette.color(QPalette::PlaceholderText));
+        hotkeysHint->setPalette(hintPalette);
+    }
+
     auto* hotkeysPage = new QWidget(this);
     auto* hotkeysLayout = new QVBoxLayout(hotkeysPage);
     hotkeysLayout->addWidget(shortcutSearch);
     hotkeysLayout->addWidget(m_shortcutTable, 1);
+    hotkeysLayout->addWidget(hotkeysHint);
     hotkeysLayout->addWidget(resetAllShortcutsButton, 0, Qt::AlignRight);
 
     // Config page: export/import the active profile's INI file.
@@ -1243,7 +1263,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     hotPathsRow->addWidget(m_hotPathsBarCombo);
     hotPathsRow->addStretch(1);
     toolbarsLayout->addLayout(hotPathsRow);
-    m_fKeyBarCheck = new QCheckBox(tr("Show bottom function-key bar (F3 View, F5 Copy, F6 Move, F7 New Folder, F8 Delete, F9 User Menu, F10 Exit; Shift+F8 deletes permanently)"), this);
+    m_fKeyBarCheck = new QCheckBox(tr("Show bottom function-key bar (F1 Help, F2 Rename, F3 View, F4 Edit, F5 Copy, F6 Move, F7 New Folder, F8 Delete, F9 User Menu, F10 Exit; Shift+F8 deletes permanently)"), this);
     toolbarsLayout->addWidget(m_fKeyBarCheck);
     connect(resetToolbarsButton, &QPushButton::clicked, this, [this] {
         if (QMessageBox::question(this, tr("Reset Toolbars"),
@@ -1964,6 +1984,18 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_pagesSearch->setClearButtonEnabled(true);
     m_pagesSearch->setAccessibleName(tr("Search settings"));
     m_pagesStack = new QStackedWidget(this);
+    auto* pagesSearchEmpty = new QLabel(this);
+    pagesSearchEmpty->setObjectName(QStringLiteral("fcSettingsSearchEmpty"));
+    pagesSearchEmpty->setTextFormat(Qt::PlainText);
+    pagesSearchEmpty->setWordWrap(true);
+    pagesSearchEmpty->setAlignment(Qt::AlignCenter);
+    pagesSearchEmpty->setAccessibleName(tr("Settings search results"));
+    {
+        QPalette emptyPalette = pagesSearchEmpty->palette();
+        emptyPalette.setColor(QPalette::WindowText, emptyPalette.color(QPalette::PlaceholderText));
+        pagesSearchEmpty->setPalette(emptyPalette);
+    }
+    pagesSearchEmpty->hide();
 
     const struct PageDef
     {
@@ -1977,7 +2009,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         {"Files", operationsPage, "Operations"},
         {"Tools", searchPage, "Search"},
         {"Tools", previewPage, "Preview"},
-        {"Interface", toolbarsPage, "Toolbars && Icons"},
+        {"Interface", toolbarsPage, "Toolbars & Icons"},
         {"Interface", contextMenuPage, "Context Menu"},
         {"Tools", importPage, "Total Commander"},
         {"System", hotkeysPage, "Hotkeys"},
@@ -2083,8 +2115,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         }
         return sequences.join(u' ');
     };
-    connect(m_pagesSearch, &QLineEdit::textChanged, this, [this, liveKeyText](const QString& text) {
+    connect(m_pagesSearch, &QLineEdit::textChanged, this, [this, liveKeyText, pagesSearchEmpty](const QString& text) {
         const QString needle = text.trimmed();
+        QTreeWidgetItem* firstVisible = nullptr;
         for (int groupRow = 0; groupRow < m_pagesTree->topLevelItemCount(); ++groupRow)
         {
             QTreeWidgetItem* groupItem = m_pagesTree->topLevelItem(groupRow);
@@ -2101,12 +2134,43 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
                 }
                 item->setHidden(!matches);
                 visibleChildren += matches ? 1 : 0;
+                if (matches && firstVisible == nullptr)
+                {
+                    firstVisible = item;
+                }
             }
             groupItem->setHidden(visibleChildren == 0);
         }
         if (!needle.isEmpty())
         {
             m_pagesTree->expandAll();
+        }
+        if (!needle.isEmpty() && firstVisible == nullptr)
+        {
+            pagesSearchEmpty->setText(tr("No settings match \"%1\".").arg(needle));
+            pagesSearchEmpty->show();
+            m_pagesTree->hide();
+            return;
+        }
+        pagesSearchEmpty->hide();
+        m_pagesTree->show();
+        if (needle.isEmpty())
+        {
+            return;
+        }
+        // If the selected page was filtered out, open the first visible one
+        // so the stack never shows a page that does not match the query.
+        // Block the currentItemChanged handler while doing so: it moves
+        // focus to a matching control on the page, which must not steal
+        // focus from the search box while the user is typing.
+        QTreeWidgetItem* current = m_pagesTree->currentItem();
+        const bool currentPageVisible = current != nullptr && current->data(0, Qt::UserRole).isValid()
+            && !current->isHidden();
+        if (!currentPageVisible && firstVisible != nullptr)
+        {
+            const QSignalBlocker blocker(m_pagesTree);
+            m_pagesTree->setCurrentItem(firstVisible);
+            m_pagesStack->setCurrentIndex(firstVisible->data(0, Qt::UserRole).toInt());
         }
     });
 
@@ -2115,6 +2179,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     pagesNavLayout->setContentsMargins(0, 0, 0, 0);
     pagesNavLayout->addWidget(m_pagesSearch);
     pagesNavLayout->addWidget(m_pagesTree, 1);
+    pagesNavLayout->addWidget(pagesSearchEmpty, 1);
     // Keep the navigation usable at any interface zoom: the splitter must
     // not squeeze it down to a few truncated characters.
     pagesNav->setMinimumWidth(160);
@@ -2129,12 +2194,32 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     pagesSplitter->setSizes({220, 660});
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, hotkeysPage] {
         // Reject duplicate shortcut assignments instead of silently
         // leaving one of the actions unreachable.
-        QHash<QString, QString> seenShortcuts;
+        struct ShortcutConflict
+        {
+            int rowIndex = -1;
+            QString message;
+        };
+        QList<ShortcutConflict> conflicts;
+        QHash<QString, int> seenShortcuts; // sequence -> first row index
+        const QString deleteKey = QKeySequence(Qt::Key_Delete).toString();
+        QString deleteLabel;
+        bool deleteRowHasDeleteKey = false;
         for (const ShortcutRow& row : m_shortcutRows)
         {
+            if (row.id == QStringLiteral("delete"))
+            {
+                deleteLabel = row.label;
+                deleteRowHasDeleteKey = row.edit != nullptr && !row.edit->keySequence().isEmpty()
+                    && row.edit->keySequence().toString() == deleteKey;
+                break;
+            }
+        }
+        for (int rowIndex = 0; rowIndex < static_cast<int>(m_shortcutRows.size()); ++rowIndex)
+        {
+            const ShortcutRow& row = m_shortcutRows.at(static_cast<std::size_t>(rowIndex));
             if (row.edit == nullptr || row.edit->keySequence().isEmpty())
             {
                 continue;
@@ -2143,13 +2228,115 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             const auto existing = seenShortcuts.constFind(sequence);
             if (existing != seenShortcuts.constEnd())
             {
-                QMessageBox::warning(this, tr("Keyboard shortcuts"),
-                                     tr("Shortcut %1 is assigned to both \"%2\" and \"%3\". "
-                                        "Clear one of them before applying.")
-                                         .arg(sequence, existing.value(), row.label));
-                return;
+                const ShortcutRow& other =
+                    m_shortcutRows.at(static_cast<std::size_t>(existing.value()));
+                conflicts.append({rowIndex,
+                                  tr("Shortcut \"%1\" is assigned to both \"%2\" and \"%3\". "
+                                     "Choose a different shortcut or leave one empty.")
+                                      .arg(sequence, other.label, row.label)});
+                continue;
             }
-            seenShortcuts.insert(sequence, row.label);
+            seenShortcuts.insert(sequence, rowIndex);
+        }
+        // MainWindow::applyHotkeys() always adds the plain Delete key to
+        // "Delete to Recycle Bin" in addition to its configured shortcut.
+        // When the delete row itself is bound to Delete, the duplicate scan
+        // above already reports every conflict with it.
+        if (!deleteRowHasDeleteKey)
+        {
+            const QString fallbackDeleteLabel = tr("Delete to Recycle Bin");
+            for (int rowIndex = 0; rowIndex < static_cast<int>(m_shortcutRows.size()); ++rowIndex)
+            {
+                const ShortcutRow& row = m_shortcutRows.at(static_cast<std::size_t>(rowIndex));
+                if (row.edit == nullptr || row.id == QStringLiteral("delete"))
+                {
+                    continue;
+                }
+                if (row.edit->keySequence().toString() != deleteKey)
+                {
+                    continue;
+                }
+                conflicts.append({rowIndex,
+                                  tr("Shortcut \"%1\" is assigned to both \"%2\" and \"%3\". "
+                                     "Choose a different shortcut or leave one empty.")
+                                      .arg(deleteKey,
+                                           deleteLabel.isEmpty() ? fallbackDeleteLabel : deleteLabel,
+                                           row.label)});
+            }
+        }
+        if (!conflicts.isEmpty())
+        {
+            QStringList messages;
+            messages.reserve(conflicts.size());
+            for (const ShortcutConflict& conflict : conflicts)
+            {
+                messages.append(conflict.message);
+            }
+            QMessageBox::warning(this, tr("Keyboard shortcuts"), messages.join(u'\n'));
+            // Switch to the Hotkeys page before focusing the table so the
+            // focus does not land on a widget hidden on another page.
+            int hotkeysStackIndex = -1;
+            for (int index = 0; index < m_pagesStack->count(); ++index)
+            {
+                const auto* scroll = qobject_cast<QScrollArea*>(m_pagesStack->widget(index));
+                if (scroll != nullptr && scroll->widget() == hotkeysPage)
+                {
+                    hotkeysStackIndex = index;
+                    break;
+                }
+            }
+            if (hotkeysStackIndex >= 0)
+            {
+                QTreeWidgetItem* hotkeysItem = nullptr;
+                for (int groupRow = 0; groupRow < m_pagesTree->topLevelItemCount() && hotkeysItem == nullptr;
+                     ++groupRow)
+                {
+                    QTreeWidgetItem* groupItem = m_pagesTree->topLevelItem(groupRow);
+                    for (int row = 0; row < groupItem->childCount(); ++row)
+                    {
+                        QTreeWidgetItem* item = groupItem->child(row);
+                        if (item->data(0, Qt::UserRole).toInt() == hotkeysStackIndex)
+                        {
+                            hotkeysItem = item;
+                            break;
+                        }
+                    }
+                }
+                if (hotkeysItem != nullptr && hotkeysItem->isHidden() && m_pagesSearch != nullptr)
+                {
+                    // Clear an active page search that hides the Hotkeys page.
+                    m_pagesSearch->clear();
+                }
+                if (hotkeysItem != nullptr)
+                {
+                    const QSignalBlocker blocker(m_pagesTree);
+                    if (QTreeWidgetItem* parentItem = hotkeysItem->parent())
+                    {
+                        parentItem->setExpanded(true);
+                    }
+                    m_pagesTree->setCurrentItem(hotkeysItem);
+                }
+                m_pagesStack->setCurrentIndex(hotkeysStackIndex);
+            }
+            // Put the user directly on the first conflicting row.
+            const int conflictRow = conflicts.first().rowIndex;
+            if (conflictRow >= 0 && conflictRow < m_shortcutTable->rowCount())
+            {
+                m_shortcutTable->setCurrentCell(conflictRow, 1);
+                if (QTableWidgetItem* item = m_shortcutTable->item(conflictRow, 0))
+                {
+                    m_shortcutTable->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+                }
+                if (conflictRow < static_cast<int>(m_shortcutRows.size()))
+                {
+                    ShortcutRow& row = m_shortcutRows.at(static_cast<std::size_t>(conflictRow));
+                    if (row.edit != nullptr)
+                    {
+                        row.edit->setFocus(Qt::OtherFocusReason);
+                    }
+                }
+            }
+            return;
         }
         if (save()) accept();
     });

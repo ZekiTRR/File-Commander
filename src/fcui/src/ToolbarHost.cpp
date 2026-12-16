@@ -75,8 +75,13 @@ void installFlatButtonStyle(QToolBar* toolbar)
         const bool highlight = configured(QStringLiteral("Highlight"))
             || QColor(settings.value(QStringLiteral("appearance/accentColor")).toString()).isValid();
         toolbar->setStyleSheet(
-            QStringLiteral("QToolButton { border: none; background: %1; }"
-                           "QToolButton:pressed { background: %2; }")
+            QStringLiteral("QToolButton { border: 1px solid transparent; border-radius: 3px;"
+                           " background: %1; }"
+                           "QToolButton:hover { background: rgba(128,128,128,45); }"
+                           "QToolButton:pressed, QToolButton:checked { background: %2; }"
+                           "QToolButton:checked:hover { background: %2; }"
+                           "QToolButton:focus { border: 1px solid palette(highlight); }"
+                           "QToolButton:disabled { background: %1; color: palette(mid); }")
                 .arg(button ? QStringLiteral("palette(button); color: palette(button-text)")
                             : QStringLiteral("transparent"),
                      highlight ? QStringLiteral("palette(highlight); color: palette(highlighted-text)")
@@ -1767,6 +1772,7 @@ void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames
         const char* actionId;
     };
     static const FKeyEntry entries[] = {
+        {"F1 Help", "keyboardShortcuts"}, {"F2 Rename", "rename"},
         {"F3 View", "view"},       {"F4 Edit", "edit"},          {"F5 Copy", "copy"},
         {"F6 Move", "move"},       {"F7 New Folder", "newFolder"}, {"F8 Delete", "delete"},
         {"F9 User Menu", "userMenu"}, {"F10 Exit", "quit"},

@@ -601,7 +601,8 @@ void MultiRenameDialog::buildUi()
     m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     if (QPushButton* ok = m_buttons->button(QDialogButtonBox::Ok))
     {
-        ok->setText(tr("Start!"));
+        ok->setText(tr("Start"));
+        ok->setDefault(true);
     }
     if (QPushButton* cancel = m_buttons->button(QDialogButtonBox::Cancel))
     {
@@ -1252,7 +1253,7 @@ void MultiRenameDialog::refreshPreview()
     }
     else if (!m_hasRun)
     {
-        m_statusLabel->setText(tr("Please press 'Start!' to start renaming!"));
+        m_statusLabel->setText(tr("Please press 'Start' to start renaming!"));
     }
     else
     {
