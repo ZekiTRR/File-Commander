@@ -2,6 +2,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <QList>
 
 class QWidget;
 
@@ -61,7 +62,7 @@ namespace fc::placeholders {
 //   two [A-Za-z0-9_] characters with a closing indicator) expands an
 //   environment variable and is recognised before single-letter
 //   variables. Unknown tokens pass through unchanged.
-//   %F/%L/%R create a .lst temp file (names only / full paths /
+//   %F/%L/%R create a temp file (names only / full paths /
 //   relative paths) and are replaced by its path; trailing [UWQ]
 //   characters after the letter select UTF-8, UTF-16LE-with-BOM and
 //   per-line quoting (default encoding is the local 8-bit encoding).
@@ -85,7 +86,11 @@ namespace fc::placeholders {
 //
 // expand() is pure except for creating the %F/%L/%R list files (their
 // paths are returned in ExpansionResult::tempFiles for the caller to
-// remove).
+// remove). expand(..., true) creates no files and uses stable markers instead.
+// Aliases: {filepath}, {file}, {file|noext}, {ext}, {allfilepath},
+// {filelist}, {filelist|name}, {sourcepath}, {destpath}.
+// Launch planning expands list-file tokens to raw paths; each argument
+// template remains one argv value, including empty strings and spaces.
 
 struct Context
 {
@@ -108,9 +113,11 @@ struct ExpansionResult
     QString text;
     QStringList tempFiles;
     bool confirm = false;
+    QString error; // temporary-file creation/write failure; empty on success
 };
 
 [[nodiscard]] ExpansionResult expand(const QString& text, const Context& ctx);
+[[nodiscard]] ExpansionResult expand(const QString& text, const Context& ctx, bool dryRun);
 
 // True when any template varies per file: DC per-file letters
 // f/d/z/o/e/v/a after the indicator, or Salamander per-file variables
@@ -120,26 +127,64 @@ struct ExpansionResult
 // panel/directory/system variables) do not trigger this.
 [[nodiscard]] bool containsPerItemVariables(const QStringList& texts);
 
+enum class LoopMode { Auto, PerFile, Once };
+
 struct LaunchOptions
 {
     QString workingDirectory; // template, may contain placeholders; empty = activeDirectory
     int runMode = 0;          // 0 normal, 1 terminal stay-open, 2 terminal close-after, 3 hidden, 4 elevated (runas)
-    bool waitForExit = false;
+    bool waitForExit = false; // terminal modes bypass wt; waiting overrides stay-open
     bool throughShell = false; // Salamander-style generated .bat, one call per invocation
     bool closeShell = true;    // throughShell: /C close vs /K stay
     QWidget* parent = nullptr; // dialogs (confirm/prompt/message)
+    LoopMode loopMode = LoopMode::Auto;
+    QStringList directives;    // with or without leading '@'; applied before textual directives
 };
+
+struct PreviewInvocation
+{
+    QString command;
+    QStringList arguments;
+    QString workingDirectory;
+};
+
+struct PreviewResult
+{
+    QList<PreviewInvocation> invocations;
+    int invocationCount = 0;
+    bool preserveSelection = false;
+    QString error;
+};
+
+struct LaunchResult
+{
+    bool success = false; // all launches succeeded (and exited zero when waited)
+    bool started = false; // at least one process started, even if it exited nonzero
+    bool cancelled = false;
+    bool preserveSelection = false;
+    int invocationCount = 0;
+    QString error;
+};
+
+[[nodiscard]] PreviewResult previewLaunch(const QString& commandTemplate, const QStringList& argumentTemplates,
+                                          const LaunchOptions& options, const Context& ctx);
+[[nodiscard]] LaunchResult launchDetailed(const QString& commandTemplate, const QStringList& argumentTemplates,
+                                          const LaunchOptions& options, const Context& ctx);
+
+// Call once at application startup; also initialized lazily by real launches.
+void initializeTemporaryFileCleanup();
 
 // Launches commandTemplate with argumentTemplates expanded against ctx.
 // %? asks for confirmation with a preview, %[prompt;default] asks via
 // input dialog (cancel aborts), %[message] shows an information dialog
 // and %<shell command> is replaced by a temp file holding its captured
-// stdout. With per-item variables and a non-empty active effective file
-// list, one invocation is made per file (selectedPaths = {file},
-// cursorPath = file). throughShell builds one generated .bat in the
+// stdout. Auto loops only for single-item macros without batch macros;
+// PerFile loops over the effective selection, Once always plans one call.
+// throughShell builds one generated .bat in the
 // temp directory. Direct modes use QProcess (mode 0), ShellExecuteExW
 // (modes 3/4) or Windows Terminal/cmd.exe (modes 1/2). Temp files from
-// expansion are removed after the launch attempt. On failure *error is
+// expansion remain alive until process completion plus a launcher grace
+// period (or TTL when no process handle is available). On failure *error is
 // set (when given) and false is returned; declining a %? confirmation
 // returns true without launching.
 bool launch(const QString& commandTemplate, const QStringList& argumentTemplates,

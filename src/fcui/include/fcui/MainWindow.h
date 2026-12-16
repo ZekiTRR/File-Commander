@@ -29,6 +29,10 @@ class QToolBar;
 
 namespace fc {
 
+namespace lua {
+struct ScriptContext;
+}
+
 class CommandLineBar;
 class DialogTabBarController;
 class FileIndex;
@@ -41,6 +45,7 @@ struct TabSessionState;
 class PanelWidget;
 class QuickAccessPanel;
 struct ToolbarDef;
+struct ToolbarButtonDef;
 class ToolbarHost;
 class ViewerWindow;
 struct ArchiveProgress;
@@ -117,6 +122,11 @@ private:
     bool dispatchToolbarCommand(const QString& id, const QStringList& parameters);
     bool executeLuaCommand(const QString& command, const QStringList& arguments);
     bool runLuaScript(const QString& scriptPath, const QStringList& arguments, QString* error);
+    [[nodiscard]] lua::ScriptContext makeLuaScriptContext(const placeholders::Context& snapshot,
+                                                         const QStringList& arguments,
+                                                         QList<std::function<void()>>* progressClosers);
+    bool runToolbarScript(const ToolbarButtonDef& definition, const QStringList& arguments,
+                          const placeholders::Context& snapshot, QString* error);
     [[nodiscard]] QIcon toolbarActionIcon(const QString& id) const;
     void rebuildToolbar();
     void setCompactMode(bool compact);

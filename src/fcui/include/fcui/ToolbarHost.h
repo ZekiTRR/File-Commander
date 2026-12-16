@@ -4,6 +4,7 @@
 #include "fcui/ToolbarDefinitions.h"
 
 #include <QHash>
+#include <QByteArray>
 #include <QList>
 #include <QPoint>
 #include <QObject>
@@ -77,6 +78,13 @@ public:
     using ScriptRunner = std::function<bool(const QString& scriptPath, const QStringList& arguments,
                                             QString* error)>;
     void setScriptRunner(ScriptRunner runner);
+    using ScriptButtonRunner = std::function<bool(const ToolbarButtonDef&, const QStringList&,
+                                                   const placeholders::Context&, QString*)>;
+    void setScriptButtonRunner(ScriptButtonRunner runner);
+    void setToolbarDataDirectory(const QString& directory);
+
+    [[nodiscard]] QList<ToolbarButtonDef> searchableButtons() const;
+    bool triggerButton(const QString& uid);
 
     // Generated drive bar support: navigate the active panel to a drive
     // root, and handle files dropped onto a drive button.
@@ -119,13 +127,27 @@ public:
     // program names still resolve via PATH at launch time).
     [[nodiscard]] static QString resolvedToolbarPath(const QString& path);
 
+signals:
+    void definitionsChanged();
+
 private:
     void rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& defs);
     [[nodiscard]] int effectiveIconSize(const ToolbarDef& def) const;
     [[nodiscard]] placeholders::Context placeholderContext() const;
     [[nodiscard]] QString expandPlaceholders(const QString& text) const;
-    void launchProgram(const ToolbarButtonDef& def, bool reportErrors = false);
-    void runScript(const ToolbarButtonDef& def, bool reportErrors = false);
+    void launchProgram(const ToolbarButtonDef& def, bool reportErrors = false,
+                       const placeholders::Context* context = nullptr);
+    void runScript(const ToolbarButtonDef& def, bool reportErrors = false,
+                   const placeholders::Context* context = nullptr);
+    bool executeButton(const ToolbarButtonDef& def, const placeholders::Context& context, bool reportErrors);
+    QString targetPath(const ToolbarButtonDef& def, const placeholders::Context& context) const;
+    bool targetMissing(const ToolbarButtonDef& def, const placeholders::Context& context, QString* path) const;
+    bool recoverMissingTarget(const ToolbarButtonDef& def, const QString& path);
+    void editButton(const QString& uid);
+    void enterSubbar(const QString& uid);
+    void leaveSubbar(QToolBar* toolbar);
+    void scheduleRebuild();
+    QList<ToolbarButtonDef>* buttonsAt(int defIndex, const QStringList& parentPath);
 
     // Creates one QAction for a non-separator button (owned by parent).
     [[nodiscard]] QAction* makeButtonAction(const ToolbarButtonDef& def, QObject* parent,
@@ -150,12 +172,16 @@ private:
         QPointer<QToolBar> toolbar;
         int defIndex = -1;
         QHash<QAction*, int> actionToButton; // action -> index into the def's buttons
+        QStringList parentPath;
+        int insertionEnd = 0;
     };
 
     QHash<QString, QAction*> m_actions;  // borrowed
     ContextProvider m_contextProvider;
     CommandDispatcher m_commandDispatcher;
     ScriptRunner m_scriptRunner;
+    ScriptButtonRunner m_scriptButtonRunner;
+    QString m_toolbarDataDirectory;
     DriveNavigator m_driveNavigator;
     DriveDropHandler m_driveDropHandler;
     QWidget* m_middleHost = nullptr;    // NOLINT: not owned (MainWindow widget)
@@ -165,7 +191,15 @@ private:
     QList<QPointer<QToolBar>> m_toolbars;
     QList<ToolbarDef> m_lastDefs;
     QList<BarMapping> m_barMappings;
-    std::optional<ToolbarButtonDef> m_buttonClipboard;
+    QByteArray m_buttonClipboardJson;
+    QHash<int, QStringList> m_subbarPaths;
+    QPointer<QWidget> m_dragWidget;
+    QPoint m_dragStart;
+    QString m_dragUid;
+    QString m_dragToken;
+    QPointer<QWidget> m_dropIndicator;
+    bool m_dragActive = false;
+    bool m_rebuildPending = false;
     QPointer<QMainWindow> m_window;
     int m_baseIconSize = 24;
 };

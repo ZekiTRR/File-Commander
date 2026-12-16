@@ -38,6 +38,7 @@ add_library(fcui STATIC
     include/fcui/SmartWorkspace.h
     include/fcui/SyncDialog.h
     include/fcui/ActionIcons.h
+    include/fcui/IconResolver.h
     include/fcui/ContextMenuItems.h
     include/fcui/IconPickerDialog.h
     include/fcui/LuaScriptEngine.h
@@ -110,6 +111,7 @@ add_library(fcui STATIC
     src/SmartWorkspace.cpp
     src/SyncDialog.cpp
     src/ActionIcons.cpp
+    src/IconResolver.cpp
     src/ContextMenuItems.cpp
     src/IconPickerDialog.cpp
     src/LuaScriptEngine.cpp

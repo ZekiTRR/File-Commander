@@ -17,6 +17,7 @@
 #include "fcwin/ExplorerIntegration.h"
 #include "fcwin/JumpList.h"
 #include "fcui/ExternalPreviewer.h"
+#include "fcui/PlaceholderExpander.h"
 #include "fcui/TcSettingsImport.h"
 #include "fcui/TcUsercmdImport.h"
 #include "fcui/ThemeManager.h"
@@ -28,6 +29,7 @@
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
 #include <QIcon>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -181,6 +183,7 @@ int main(int argc, char* argv[])
     const bool fromShell = parser.isSet(fromShellOption);
 
     fc::Settings::instance().initialize();
+    fc::placeholders::initializeTemporaryFileCleanup();
 
     // Headless Total Commander settings import (no window is created):
     //   filecommander.exe --import-tc E:\TCPU\Wincmd.ini [--apply]
@@ -241,7 +244,30 @@ int main(int argc, char* argv[])
         const QString backup = fc::TcSettingsImport::backupActiveProfile();
         out << "Backup: " << backup << "\n";
         QList<fc::ToolbarDef> toolbars = fc::ToolbarDefinitions::load();
-        if (toolbars.isEmpty())
+        const QString jsonPath = fc::ToolbarDefinitions::filePath();
+        const QString legacyPath = fc::ToolbarDefinitions::legacyFilePath();
+        const bool hasToolbarConfiguration = QFileInfo::exists(jsonPath)
+            || QFileInfo::exists(jsonPath + QStringLiteral(".bak"))
+            || QFileInfo::exists(legacyPath)
+            || QFileInfo::exists(legacyPath + QStringLiteral(".bak"));
+        if (toolbars.isEmpty() && hasToolbarConfiguration)
+        {
+            QString loadError;
+            if (QFileInfo::exists(jsonPath) || QFileInfo::exists(jsonPath + QStringLiteral(".bak")))
+            {
+                (void)fc::ToolbarDefinitions::loadFromFile(jsonPath, &loadError);
+            }
+            else
+            {
+                (void)fc::ToolbarDefinitions::loadFromFile(legacyPath, &loadError);
+            }
+            if (!loadError.isEmpty())
+            {
+                out << "Could not load toolbar definitions: " << loadError << "\n";
+                return 1;
+            }
+        }
+        else if (!hasToolbarConfiguration)
         {
             toolbars = fc::ToolbarDefinitions::defaultMainToolbar();
         }

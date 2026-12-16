@@ -28,6 +28,8 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QClipboard>
+#include <QApplication>
 #include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -42,6 +44,7 @@
 #include <QAbstractItemModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QShortcut>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -55,7 +58,10 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTreeWidget>
+#include <QUuid>
 #include <QVBoxLayout>
+#include <QSaveFile>
+#include <QTemporaryFile>
 
 #include <algorithm>
 #include <functional>
@@ -238,6 +244,148 @@ bool sameFilePath(const QString& lhs, const QString& rhs)
         return left.compare(right, Qt::CaseInsensitive) == 0;
     }
     return QFileInfo(lhs).absoluteFilePath().compare(QFileInfo(rhs).absoluteFilePath(), Qt::CaseInsensitive) == 0;
+}
+
+bool settingsButtonMatches(const ToolbarButtonDef& def, const QString& filter)
+{
+    if (filter.isEmpty()) return true;
+    const QString haystack = QStringList{def.label, def.command, def.scriptPath, def.shortcut, def.id}.join(u'\n');
+    if (haystack.contains(filter, Qt::CaseInsensitive)) return true;
+    for (const ToolbarButtonDef& child : def.children)
+        if (settingsButtonMatches(child, filter)) return true;
+    return false;
+}
+
+struct ToolbarConfigLoadResult
+{
+    QList<ToolbarDef> definitions;
+    QString error;
+    bool valid = true;
+};
+
+bool validateToolbarPrimaryFile(const QString& path, QString* error)
+{
+    QFile source(path);
+    if (!source.open(QIODevice::ReadOnly))
+    {
+        if (error != nullptr) *error = QObject::tr("Could not open %1").arg(path);
+        return false;
+    }
+    const QByteArray contents = source.readAll();
+    const QString suffix = QFileInfo(path).suffix();
+    QTemporaryFile staged(QDir(QFileInfo(path).absolutePath())
+                              .filePath(QStringLiteral(".fc-toolbar-validate-XXXXXX.%1").arg(suffix)));
+    if (!staged.open() || staged.write(contents) != contents.size() || !staged.flush())
+    {
+        if (error != nullptr) *error = QObject::tr("Could not validate toolbar definition %1").arg(path);
+        return false;
+    }
+    QString validationError;
+    const auto validated = ToolbarDefinitions::loadFromFile(staged.fileName(), &validationError);
+    Q_UNUSED(validated);
+    if (error != nullptr) *error = validationError;
+    return validationError.isEmpty();
+}
+
+ToolbarConfigLoadResult loadToolbarConfig()
+{
+    const QString jsonPath = ToolbarDefinitions::filePath();
+    const QString xmlPath = ToolbarDefinitions::legacyFilePath();
+    const bool hasJson = QFileInfo::exists(jsonPath);
+    const bool hasJsonBackup = QFileInfo::exists(jsonPath + QStringLiteral(".bak"));
+    const bool hasXml = QFileInfo::exists(xmlPath);
+    const bool hasXmlBackup = QFileInfo::exists(xmlPath + QStringLiteral(".bak"));
+    if (!hasJson && !hasJsonBackup && !hasXml && !hasXmlBackup)
+    {
+        return {ToolbarDefinitions::defaultMainToolbar(), {}, true};
+    }
+
+    const bool useJson = hasJson || hasJsonBackup;
+    const bool hasPrimary = useJson ? hasJson : hasXml;
+    const QString path = useJson ? jsonPath : xmlPath;
+    ToolbarConfigLoadResult result;
+    QString primaryError;
+    if (hasPrimary && !validateToolbarPrimaryFile(path, &primaryError))
+    {
+        QString fallbackError;
+        result.definitions = ToolbarDefinitions::loadFromFile(path, &fallbackError);
+        result.valid = false;
+        result.error = QObject::tr("The toolbar definition %1 is invalid: %2. Import a valid definition or reset toolbars explicitly before saving.")
+                           .arg(path, primaryError);
+        return result;
+    }
+
+    QString loadError;
+    result.definitions = ToolbarDefinitions::loadFromFile(path, &loadError);
+    if (!loadError.isEmpty())
+    {
+        result.valid = false;
+        result.error = loadError;
+        return result;
+    }
+    if (!useJson)
+    {
+        // Valid XML migration remains owned by the model's normal loader.
+        result.definitions = ToolbarDefinitions::load();
+    }
+    return result;
+}
+
+bool restoreImportedFile(const QString& destination, const QString& backup, bool existed, QString* error)
+{
+    if (!existed)
+    {
+        if (QFileInfo::exists(destination) && !QFile::remove(destination))
+        {
+            if (error != nullptr) *error = QObject::tr("Could not remove incomplete import %1").arg(destination);
+            return false;
+        }
+        return true;
+    }
+    if (!QFileInfo::exists(backup))
+    {
+        if (error != nullptr) *error = QObject::tr("The recovery backup is missing: %1").arg(backup);
+        return false;
+    }
+    QFile source(backup);
+    if (!source.open(QIODevice::ReadOnly))
+    {
+        if (error != nullptr) *error = QObject::tr("Could not restore %1; recovery data remains at %2").arg(destination, backup);
+        return false;
+    }
+    const QByteArray contents = source.readAll();
+    if (source.error() != QFileDevice::NoError)
+    {
+        if (error != nullptr) *error = QObject::tr("Could not read recovery data at %1").arg(backup);
+        return false;
+    }
+    QSaveFile restored(destination);
+    if (!restored.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        restored.write(contents) != contents.size() || !restored.commit())
+    {
+        if (error != nullptr) *error = QObject::tr("Could not restore %1; recovery data remains at %2").arg(destination, backup);
+        return false;
+    }
+    source.close();
+    if (!QFile::remove(backup))
+    {
+        if (error != nullptr) *error = QObject::tr("Restored %1, but could not remove the recovery copy %2").arg(destination, backup);
+        return false;
+    }
+    return true;
+}
+
+void settingsAssignFreshUids(ToolbarButtonDef& def)
+{
+    def.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    def.shortcut.clear();
+    for (ToolbarButtonDef& child : def.children) settingsAssignFreshUids(child);
+}
+
+void settingsEnsureUids(ToolbarButtonDef& def)
+{
+    if (def.uid.isEmpty()) def.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    for (ToolbarButtonDef& child : def.children) settingsEnsureUids(child);
 }
 
 }  // namespace
@@ -873,10 +1021,12 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     vaultForm->addRow(m_vaultHintLabel);
     configForm->addRow(vaultBox);
 
-    // Toolbars page: full in-memory editing of toolbars.xml (saved on OK),
+    // Toolbars page: full in-memory editing of the toolbar layout (saved on OK),
     // including per-button custom icons from packs or own image files.
     m_settingsToolbarList = new QListWidget(this);
     m_settingsButtonList = new QListWidget(this);
+    m_settingsButtonFilter = new QLineEdit(this);
+    m_settingsButtonFilter->setPlaceholderText(tr("Filter buttons by name, command, script or hotkey..."));
     m_settingsButtonList->setIconSize(QSize(32, 32)); // taller rows: easier to configure
     m_settingsButtonList->setDragDropMode(QAbstractItemView::InternalMove);
     m_settingsButtonList->setDefaultDropAction(Qt::MoveAction);
@@ -884,6 +1034,27 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             [this](const QModelIndex&, int, int, const QModelIndex&, int destRow) {
                 reorderSettingsButtonsFromList(destRow);
             });
+    auto* copyButtonsShortcut = new QShortcut(QKeySequence::Copy, m_settingsButtonList);
+    copyButtonsShortcut->setContext(Qt::WidgetShortcut);
+    connect(copyButtonsShortcut, &QShortcut::activated, this, [this] {
+        const int index = m_currentSettingsToolbar;
+        const int buttonIndex = selectedSettingsButtonIndex();
+        if (index >= 0 && index < m_toolbars.size() && buttonIndex >= 0 && buttonIndex < m_toolbars.at(index).buttons.size())
+            QApplication::clipboard()->setText(QString::fromUtf8(serializeToolbarButton(m_toolbars.at(index).buttons.at(buttonIndex))));
+    });
+    auto* pasteButtonsShortcut = new QShortcut(QKeySequence::Paste, m_settingsButtonList);
+    pasteButtonsShortcut->setContext(Qt::WidgetShortcut);
+    connect(pasteButtonsShortcut, &QShortcut::activated, this, [this] {
+        ToolbarButtonDef pasted;
+        QString error;
+        if (!deserializeToolbarButton(QApplication::clipboard()->text().toUtf8(), &pasted, &error))
+        {
+            QMessageBox::warning(this, tr("Paste Button"), tr("The clipboard does not contain a valid toolbar button."));
+            return;
+        }
+        settingsAssignFreshUids(pasted);
+        insertSettingsButton(pasted);
+    });
     m_toolbarPositionCombo = new QComboBox(this);
     m_toolbarPositionCombo->addItem(tr("Top"), QStringLiteral("top"));
     m_toolbarPositionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
@@ -956,7 +1127,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     auto* toolbarRightLayout = new QVBoxLayout();
     toolbarRightLayout->addWidget(new QLabel(tr("Buttons:"), this));
+    toolbarRightLayout->addWidget(m_settingsButtonFilter);
     toolbarRightLayout->addWidget(m_settingsButtonList, 1);
+    connect(m_settingsButtonFilter, &QLineEdit::textChanged, this, [this](const QString&) {
+        refreshSettingsButtonList();
+    });
     auto* settingsButtonRow1 = new QHBoxLayout();
     settingsButtonRow1->addWidget(m_addActionButton);
     settingsButtonRow1->addWidget(m_addProgramButton);
@@ -1048,12 +1223,16 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     auto* importDcButton = new QPushButton(tr("Import DC .toolbar..."), this);
     auto* exportDcButton = new QPushButton(tr("Export first toolbar to DC .toolbar..."), this);
     auto* resetToolbarsButton = new QPushButton(tr("Reset Toolbars to Default"), this);
+    auto* importNativeToolbarsButton = new QPushButton(tr("Import Toolbar Definition..."), this);
+    auto* exportNativeToolbarsButton = new QPushButton(tr("Export Toolbar Definition..."), this);
     auto* tcBarButtonsRow = new QHBoxLayout();
     tcBarButtonsRow->addWidget(importTcButton);
     tcBarButtonsRow->addWidget(exportTcButton);
     tcBarButtonsRow->addWidget(importDcButton);
     tcBarButtonsRow->addWidget(exportDcButton);
     tcBarButtonsRow->addWidget(resetToolbarsButton);
+    tcBarButtonsRow->addWidget(importNativeToolbarsButton);
+    tcBarButtonsRow->addWidget(exportNativeToolbarsButton);
     tcBarButtonsRow->addStretch(1);
     toolbarsLayout->addLayout(tcBarButtonsRow);
     m_hotPathsBarCombo = new QComboBox(this);
@@ -1072,6 +1251,8 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             == QMessageBox::Yes)
         {
             m_toolbars = ToolbarDefinitions::defaultMainToolbar();
+            m_toolbarConfigValid = true;
+            m_toolbarConfigError.clear();
             m_currentSettingsToolbar = 0;
             refreshSettingsToolbarList();
         }
@@ -1326,7 +1507,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_addProgramButton, &QPushButton::clicked, this, [this] {
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Program;
-        if (ToolbarEditorDialog::editProgramButton(this, def))
+        if (ToolbarEditorDialog::editProgramButton(this, def, m_contextProvider))
         {
             insertSettingsButton(def);
         }
@@ -1334,7 +1515,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_addScriptButton, &QPushButton::clicked, this, [this] {
         ToolbarButtonDef def;
         def.type = ToolbarButtonType::Script;
-        if (ToolbarEditorDialog::editScriptButton(this, def))
+        if (ToolbarEditorDialog::editScriptButton(this, def, m_contextProvider))
         {
             insertSettingsButton(def);
         }
@@ -1349,7 +1530,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         def.type = ToolbarButtonType::Submenu;
         if (ToolbarEditorDialog::editSubmenuButton(
                 this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds,
-                m_toolbarActionCategories))
+                m_toolbarActionCategories, m_contextProvider))
         {
             insertSettingsButton(def);
         }
@@ -1970,8 +2151,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             }
             seenShortcuts.insert(sequence, row.label);
         }
-        save();
-        accept();
+        if (save()) accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
@@ -2100,6 +2280,43 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         {
             applyTcColorScheme();
         }
+    });
+    connect(importNativeToolbarsButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Import Toolbar Definition"), QString(),
+            tr("Toolbar definitions (*.json *.xml);;JSON files (*.json);;XML files (*.xml);;All files (*.*)"));
+        if (path.isEmpty()) return;
+        QString error;
+        const QList<ToolbarDef> imported = ToolbarDefinitions::loadFromFile(path, &error);
+        if (!error.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Import Toolbar Definition"), tr("Could not read toolbar definition:\n%1").arg(error));
+            return;
+        }
+        commitToolbarSettings();
+        m_toolbars = imported;
+        m_toolbarConfigValid = true;
+        m_toolbarConfigError.clear();
+        m_currentSettingsToolbar = m_toolbars.isEmpty() ? -1 : 0;
+        refreshSettingsToolbarList();
+    });
+    connect(exportNativeToolbarsButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export Toolbar Definition"), QStringLiteral("toolbars.json"),
+            tr("Toolbar definitions (*.json *.xml);;JSON files (*.json);;XML files (*.xml)"));
+        if (path.isEmpty()) return;
+        QString destination = path;
+        const QString suffix = QFileInfo(destination).suffix().toLower();
+        if (suffix != QStringLiteral("json") && suffix != QStringLiteral("xml"))
+        {
+            QMessageBox::warning(this, tr("Export Toolbar Definition"), tr("Choose a .json or .xml file."));
+            return;
+        }
+        QString error;
+        if (!ToolbarDefinitions::saveToFile(destination, m_toolbars, &error))
+            QMessageBox::warning(this, tr("Export Toolbar Definition"), tr("Could not write toolbar definition:\n%1").arg(error));
+        else
+            QMessageBox::information(this, tr("Export Toolbar Definition"), tr("Exported to:\n%1").arg(destination));
     });
     refreshPluginList();
     if (!restoreGeometry(Settings::instance().value(QStringLiteral("settingsDialog/geometry")).toByteArray()))
@@ -2674,13 +2891,13 @@ void SettingsDialog::load()
         row.edit->setKeySequence(saved.isValid() ? QKeySequence(saved.toString()) : row.defaultSequence);
     }
 
-    if (QFileInfo::exists(ToolbarDefinitions::filePath()))
+    const ToolbarConfigLoadResult toolbarLoad = loadToolbarConfig();
+    m_toolbars = toolbarLoad.definitions;
+    m_toolbarConfigValid = toolbarLoad.valid;
+    m_toolbarConfigError = toolbarLoad.error;
+    if (!m_toolbarConfigValid)
     {
-        m_toolbars = ToolbarDefinitions::load();
-    }
-    else
-    {
-        m_toolbars = ToolbarDefinitions::defaultMainToolbar();
+        QMessageBox::warning(this, tr("Toolbars"), m_toolbarConfigError);
     }
     m_currentSettingsToolbar = m_toolbars.isEmpty() ? -1 : 0;
     refreshSettingsToolbarList();
@@ -2696,6 +2913,11 @@ void SettingsDialog::setToolbarActionIds(const QStringList& ids)
 void SettingsDialog::setToolbarActionCategories(const QHash<QString, QString>& categories)
 {
     m_toolbarActionCategories = categories;
+}
+
+void SettingsDialog::setContextProvider(std::function<placeholders::Context()> provider)
+{
+    m_contextProvider = std::move(provider);
 }
 
 void SettingsDialog::setMasterPasswordStore(win::MasterPasswordStore* store)
@@ -3033,7 +3255,7 @@ void SettingsDialog::restorePreviewSnapshot(bool notifyUi)
 
 void SettingsDialog::emitToolbarsPreview()
 {
-    if (m_previewEnabled && !m_configImported)
+    if (m_previewEnabled && !m_configImported && m_toolbarConfigValid)
     {
         m_toolbarsPreviewed = true;
         emit toolbarsPreview(m_toolbars);
@@ -3211,6 +3433,7 @@ void SettingsDialog::refreshSettingsButtonList()
         for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex)
         {
             const ToolbarButtonDef& def = buttons.at(buttonIndex);
+            if (!settingsButtonMatches(def, m_settingsButtonFilter->text().trimmed())) continue;
             auto* item = new QListWidgetItem(settingsButtonText(def), m_settingsButtonList);
             item->setSizeHint(QSize(0, 48)); // ~2x default row height for easier editing
             item->setData(Qt::UserRole, buttonIndex);
@@ -3231,6 +3454,9 @@ void SettingsDialog::refreshSettingsButtonList()
     }
     emitToolbarsPreview();
     const bool canEditButtons = hasToolbar && !dynamicDrives;
+    const bool filtered = !m_settingsButtonFilter->text().trimmed().isEmpty();
+    m_settingsButtonList->setDragDropMode(canEditButtons && !filtered ? QAbstractItemView::InternalMove
+                                                                     : QAbstractItemView::NoDragDrop);
     m_addActionButton->setEnabled(canEditButtons);
     m_addProgramButton->setEnabled(canEditButtons);
     m_addScriptButton->setEnabled(canEditButtons);
@@ -3247,7 +3473,7 @@ void SettingsDialog::updateSettingsButtonActions()
     const int index = m_currentSettingsToolbar;
     const bool hasToolbar = index >= 0 && index < m_toolbars.size();
     const bool dynamicDrives = hasToolbar && m_toolbars.at(index).dynamicDrives;
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     const int count = (hasToolbar && !dynamicDrives) ? m_toolbars.at(index).buttons.size() : 0;
     const bool hasSelection = row >= 0 && row < count;
     const bool canEditIcon =
@@ -3255,11 +3481,18 @@ void SettingsDialog::updateSettingsButtonActions()
     m_editSettingsButton->setEnabled(hasSelection);
     m_deleteSettingsButton->setEnabled(hasSelection);
     m_duplicateSettingsButton->setEnabled(hasSelection);
-    m_moveSettingsUpButton->setEnabled(hasSelection && row > 0);
-    m_moveSettingsDownButton->setEnabled(hasSelection && row + 1 < count);
+    const bool canReorder = m_settingsButtonFilter->text().trimmed().isEmpty();
+    m_moveSettingsUpButton->setEnabled(hasSelection && canReorder && row > 0);
+    m_moveSettingsDownButton->setEnabled(hasSelection && canReorder && row + 1 < count);
     m_pickSettingsIconButton->setEnabled(canEditIcon);
     m_clearSettingsIconButton->setEnabled(
         canEditIcon && !m_toolbars.at(index).buttons.at(row).iconPath.isEmpty());
+}
+
+int SettingsDialog::selectedSettingsButtonIndex() const
+{
+    const QListWidgetItem* item = m_settingsButtonList != nullptr ? m_settingsButtonList->currentItem() : nullptr;
+    return item != nullptr ? item->data(Qt::UserRole).toInt() : -1;
 }
 
 QString SettingsDialog::uniqueSettingsToolbarName(const QString& wanted) const
@@ -3295,11 +3528,14 @@ void SettingsDialog::insertSettingsButton(const ToolbarButtonDef& def)
     }
     commitToolbarSettings();
     ToolbarDef& toolbar = m_toolbars[index];
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     const int insertAt = row >= 0 && row < toolbar.buttons.size() ? row + 1 : toolbar.buttons.size();
-    toolbar.buttons.insert(insertAt, def);
+    ToolbarButtonDef inserted = def;
+    settingsEnsureUids(inserted);
+    toolbar.buttons.insert(insertAt, inserted);
     refreshSettingsButtonList();
-    m_settingsButtonList->setCurrentRow(insertAt);
+    for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+        if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == insertAt) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
 void SettingsDialog::editSelectedSettingsButton()
@@ -3309,7 +3545,7 @@ void SettingsDialog::editSelectedSettingsButton()
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
@@ -3324,22 +3560,23 @@ void SettingsDialog::editSelectedSettingsButton()
         break;
     }
     case ToolbarButtonType::Program:
-        ToolbarEditorDialog::editProgramButton(this, def);
+            ToolbarEditorDialog::editProgramButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Script:
-        ToolbarEditorDialog::editScriptButton(this, def);
+            ToolbarEditorDialog::editScriptButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Submenu:
         ToolbarEditorDialog::editSubmenuButton(
             this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds,
-            m_toolbarActionCategories);
+            m_toolbarActionCategories, m_contextProvider);
         break;
     case ToolbarButtonType::Separator:
         ToolbarEditorDialog::editSeparatorButton(this, def);
         break;
     }
     refreshSettingsButtonList();
-    m_settingsButtonList->setCurrentRow(row);
+    for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+        if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == row) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
 void SettingsDialog::deleteSelectedSettingsButton()
@@ -3349,7 +3586,7 @@ void SettingsDialog::deleteSelectedSettingsButton()
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
@@ -3359,7 +3596,8 @@ void SettingsDialog::deleteSelectedSettingsButton()
     refreshSettingsButtonList();
     if (!toolbar.buttons.isEmpty())
     {
-        m_settingsButtonList->setCurrentRow(qMin(row, toolbar.buttons.size() - 1));
+        for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+            if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == qMin(row, toolbar.buttons.size() - 1)) m_settingsButtonList->setCurrentRow(visibleRow);
     }
 }
 
@@ -3370,21 +3608,23 @@ void SettingsDialog::duplicateSelectedSettingsButton()
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
         return;
     }
     ToolbarButtonDef copy = toolbar.buttons.at(row);
-    copy.shortcut.clear();
+    settingsAssignFreshUids(copy);
     toolbar.buttons.insert(row + 1, copy);
     refreshSettingsButtonList();
-    m_settingsButtonList->setCurrentRow(row + 1);
+    for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+        if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == row + 1) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
 void SettingsDialog::reorderSettingsButtonsFromList(int destRow)
 {
+    if (!m_settingsButtonFilter->text().trimmed().isEmpty()) return;
     const int index = m_currentSettingsToolbar;
     if (index < 0 || index >= m_toolbars.size())
     {
@@ -3431,7 +3671,7 @@ void SettingsDialog::moveSelectedSettingsButton(int direction)
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     const int target = row + direction;
     if (row < 0 || row >= toolbar.buttons.size() || target < 0 || target >= toolbar.buttons.size())
@@ -3440,7 +3680,8 @@ void SettingsDialog::moveSelectedSettingsButton(int direction)
     }
     toolbar.buttons.swapItemsAt(row, target);
     refreshSettingsButtonList();
-    m_settingsButtonList->setCurrentRow(target);
+    for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+        if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == target) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
 void SettingsDialog::pickIconForSelectedSettingsButton()
@@ -3450,7 +3691,7 @@ void SettingsDialog::pickIconForSelectedSettingsButton()
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
@@ -3462,14 +3703,19 @@ void SettingsDialog::pickIconForSelectedSettingsButton()
         return;
     }
     IconPickerDialog picker(this);
-    const QString initialPath = !def.iconPath.isEmpty() ? def.iconPath : m_iconPackEdit->text().trimmed();
+    const QString targetPath = def.type == ToolbarButtonType::Script
+                                   ? (def.scriptPath.isEmpty() ? def.command : def.scriptPath)
+                                   : def.command;
+    const QString initialPath = !def.iconPath.isEmpty() ? def.iconPath
+                                                        : (!targetPath.isEmpty() ? targetPath : m_iconPackEdit->text().trimmed());
     picker.setSelection(initialPath, def.iconIndex);
     if (picker.exec() == QDialog::Accepted)
     {
         def.iconPath = picker.iconPath();
         def.iconIndex = picker.iconIndex();
         refreshSettingsButtonList();
-        m_settingsButtonList->setCurrentRow(row);
+        for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+            if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == row) m_settingsButtonList->setCurrentRow(visibleRow);
     }
 }
 
@@ -3480,7 +3726,7 @@ void SettingsDialog::clearIconForSelectedSettingsButton()
     {
         return;
     }
-    const int row = m_settingsButtonList->currentRow();
+    const int row = selectedSettingsButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
@@ -3489,7 +3735,8 @@ void SettingsDialog::clearIconForSelectedSettingsButton()
     toolbar.buttons[row].iconPath.clear();
     toolbar.buttons[row].iconIndex = 0;
     refreshSettingsButtonList();
-    m_settingsButtonList->setCurrentRow(row);
+    for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
+        if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == row) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
 void SettingsDialog::applyIconPackToSelectedToolbar()
@@ -3552,12 +3799,18 @@ void SettingsDialog::clearIconsInSelectedToolbar()
     refreshSettingsButtonList();
 }
 
-void SettingsDialog::save()
+bool SettingsDialog::save()
 {
     // After a config import the on-disk INI must not be overwritten with the
     // stale in-memory values; the imported settings apply after a restart.
     if (m_configImported) {
-        return;
+        return true;
+    }
+    if (!m_toolbarConfigValid)
+    {
+        QMessageBox::warning(this, tr("Settings"),
+                             tr("The existing toolbar definition could not be loaded. Import a valid definition or reset toolbars explicitly before applying settings."));
+        return false;
     }
 
     Settings& settings = Settings::instance();
@@ -3629,6 +3882,7 @@ void SettingsDialog::save()
     {
         QMessageBox::warning(this, tr("Settings"),
                              tr("Could not save toolbars to \"%1\".").arg(ToolbarDefinitions::filePath()));
+        return false;
     }
 
     const QString selectedProfile = m_profileCombo->currentText().trimmed();
@@ -3641,6 +3895,7 @@ void SettingsDialog::save()
 
     ThemeManager::applyFromSettings();
     emit settingsApplied();
+    return true;
 }
 
 void SettingsDialog::updateAccentColorUi()
@@ -3679,26 +3934,38 @@ void SettingsDialog::exportConfig()
     }
     // Flush outstanding preview writes before replacing the profile file.
     Settings::instance().sync();
-    if (QFile::exists(destinationPath) && !QFile::remove(destinationPath)) {
+    QFile sourceIni(sourcePath);
+    if (!sourceIni.open(QIODevice::ReadOnly)) {
         QMessageBox::critical(this, tr("Export Settings"),
-                              tr("Cannot overwrite the selected file:\n%1").arg(destinationPath));
+                              tr("Cannot read settings from:\n%1").arg(sourcePath));
         return;
     }
-    if (!QFile::copy(sourcePath, destinationPath)) {
+    const QByteArray iniData = sourceIni.readAll();
+    if (sourceIni.error() != QFileDevice::NoError)
+    {
+        QMessageBox::critical(this, tr("Export Settings"), tr("Cannot read settings from:\n%1").arg(sourcePath));
+        return;
+    }
+    QSaveFile destinationIni(destinationPath);
+    if (!destinationIni.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        destinationIni.write(iniData) != iniData.size() || !destinationIni.commit()) {
         QMessageBox::critical(this, tr("Export Settings"), tr("Cannot export settings to:\n%1").arg(destinationPath));
         return;
     }
     // Include the toolbar layout (it lives outside the INI profile).
-    const QString toolbarsSource = ToolbarDefinitions::filePath();
-    if (QFileInfo::exists(toolbarsSource))
+    QString toolbarError;
+    const ToolbarConfigLoadResult toolbarLoad = loadToolbarConfig();
+    if (!toolbarLoad.valid)
     {
-        const QString toolbarsDest =
-            QFileInfo(destinationPath).absolutePath() + QStringLiteral("/toolbars.xml");
-        if (!sameFilePath(toolbarsSource, toolbarsDest))
-        {
-            QFile::remove(toolbarsDest);
-            QFile::copy(toolbarsSource, toolbarsDest);
-        }
+        QMessageBox::warning(this, tr("Export Settings"), tr("Could not export toolbar definitions:\n%1").arg(toolbarLoad.error));
+        return;
+    }
+    const QString toolbarsDest = QFileInfo(destinationPath).absolutePath() + QStringLiteral("/toolbars.json");
+    if (!sameFilePath(toolbarsDest, ToolbarDefinitions::filePath()) &&
+        !ToolbarDefinitions::saveToFile(toolbarsDest, toolbarLoad.definitions, &toolbarError))
+    {
+        QMessageBox::warning(this, tr("Export Settings"), tr("Could not export toolbar definitions:\n%1").arg(toolbarError));
+        return;
     }
     QMessageBox::information(this, tr("Export Settings"), tr("Settings exported to:\n%1").arg(destinationPath));
 }
@@ -3716,6 +3983,22 @@ void SettingsDialog::importConfig()
         QMessageBox::warning(this, tr("Import Settings"), tr("The selected file is already the active settings file."));
         return;
     }
+    const QString sourceFolder = QFileInfo(sourcePath).absolutePath();
+    QString importedToolbarPath = sourceFolder + QStringLiteral("/toolbars.json");
+    if (!QFileInfo::exists(importedToolbarPath)) importedToolbarPath = sourceFolder + QStringLiteral("/toolbars.xml");
+    QList<ToolbarDef> importedToolbars;
+    const bool hasImportedToolbars = QFileInfo::exists(importedToolbarPath);
+    if (hasImportedToolbars)
+    {
+        QString validationError;
+        importedToolbars = ToolbarDefinitions::loadFromFile(importedToolbarPath, &validationError);
+        if (!validationError.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Import Settings"),
+                                 tr("The bundled toolbar definition is invalid:\n%1").arg(validationError));
+            return;
+        }
+    }
     const QMessageBox::StandardButton answer = QMessageBox::question(
         this, tr("Import Settings"),
         tr("Replace the active profile's settings file with:\n%1\n\nUnsaved changes in this dialog will not be "
@@ -3724,35 +4007,72 @@ void SettingsDialog::importConfig()
     if (answer != QMessageBox::Yes) {
         return;
     }
+    const QString iniBackup = destinationPath + QStringLiteral(".import-backup-")
+        + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const bool hadIni = QFileInfo::exists(destinationPath);
+    if (hadIni && !QFile::copy(destinationPath, iniBackup)) {
+        QMessageBox::critical(this, tr("Import Settings"), tr("Cannot create a backup of the active settings file."));
+        return;
+    }
     if (QFile::exists(destinationPath) && !QFile::remove(destinationPath)) {
         QMessageBox::critical(this, tr("Import Settings"),
-                              tr("Cannot overwrite the active settings file:\n%1").arg(destinationPath));
+                              tr("Cannot overwrite the active settings file:\n%1\nRecovery copy preserved at:\n%2")
+                                  .arg(destinationPath, iniBackup));
         return;
     }
     if (!QFile::copy(sourcePath, destinationPath)) {
-        QMessageBox::critical(this, tr("Import Settings"), tr("Cannot import settings from:\n%1").arg(sourcePath));
+        QString restoreError;
+        const bool restored = restoreImportedFile(destinationPath, iniBackup, hadIni, &restoreError);
+        QMessageBox::critical(this, tr("Import Settings"),
+                              restored
+                                  ? tr("Cannot import settings from:\n%1").arg(sourcePath)
+                                  : tr("Cannot import settings from:\n%1\n%2\nRecovery copy was preserved where possible.")
+                                        .arg(sourcePath, restoreError));
         return;
     }
-
-    // Restore a bundled toolbars.xml when the import folder contains one
-    // (previous layout kept as toolbars.xml.bak next to the executable).
-    const QString importedToolbars =
-        QFileInfo(sourcePath).absolutePath() + QStringLiteral("/toolbars.xml");
-    if (QFileInfo::exists(importedToolbars))
+    if (hasImportedToolbars)
     {
-        const QString toolbarsDest = ToolbarDefinitions::filePath();
-        if (!sameFilePath(importedToolbars, toolbarsDest))
+        QString toolbarError;
+        const QString toolbarDestination = ToolbarDefinitions::filePath();
+        const QString toolbarBackup = toolbarDestination + QStringLiteral(".import-backup-")
+            + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const bool hadToolbarFile = QFileInfo::exists(toolbarDestination);
+        if (hadToolbarFile && !QFile::copy(toolbarDestination, toolbarBackup))
         {
-            QFile::remove(toolbarsDest + QStringLiteral(".bak"));
-            if (QFileInfo::exists(toolbarsDest))
-            {
-                QFile::rename(toolbarsDest, toolbarsDest + QStringLiteral(".bak"));
-            }
-            QFile::copy(importedToolbars, toolbarsDest);
+            QString restoreError;
+            const bool restored = restoreImportedFile(destinationPath, iniBackup, hadIni, &restoreError);
+            QMessageBox::critical(this, tr("Import Settings"),
+                                  restored
+                                      ? tr("Cannot back up the active toolbar definition.")
+                                      : tr("Cannot back up the active toolbar definition. %1 Recovery copy was preserved where possible.")
+                                            .arg(restoreError));
+            return;
         }
+        if (!ToolbarDefinitions::saveToFile(toolbarDestination, importedToolbars, &toolbarError))
+        {
+            QString iniRestoreError;
+            const bool iniRestored = restoreImportedFile(destinationPath, iniBackup, hadIni, &iniRestoreError);
+            QString toolbarRestoreError;
+            const bool toolbarRestored = restoreImportedFile(toolbarDestination, toolbarBackup, hadToolbarFile,
+                                                              &toolbarRestoreError);
+            QMessageBox::critical(this, tr("Import Settings"),
+                                  (iniRestored && toolbarRestored)
+                                      ? tr("Could not import toolbar definitions:\n%1").arg(toolbarError)
+                                      : tr("Could not import toolbar definitions:\n%1\nSettings recovery: %2\nToolbar recovery: %3. Recovery copies were preserved where possible.")
+                                            .arg(toolbarError, iniRestoreError, toolbarRestoreError));
+            return;
+        }
+        // Import has committed. Retain recovery data even if cleanup fails,
+        // and never let stale dialog values overwrite the imported profile.
+        m_configImported = true;
+        if (hadToolbarFile && !QFile::remove(toolbarBackup))
+            QMessageBox::warning(this, tr("Import Settings"),
+                                 tr("Imported successfully. Recovery copy retained at:\n%1").arg(toolbarBackup));
     }
-
     m_configImported = true;
+    if (hadIni && !QFile::remove(iniBackup))
+        QMessageBox::warning(this, tr("Import Settings"),
+                             tr("Imported successfully. Recovery copy retained at:\n%1").arg(iniBackup));
     QMessageBox::information(this, tr("Import Settings"),
                              tr("Settings imported. Restart FileCommander for the imported settings to take "
                                 "effect."));

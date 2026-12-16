@@ -1,24 +1,30 @@
 #include "fcui/PlaceholderExpander.h"
 
-#include "fccore/Settings.h"
-
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QInputDialog>
+#include <QHash>
 #include <QLineEdit>
 #include <QList>
 #include <QMessageBox>
 #include <QProcess>
 #include <QStandardPaths>
-#include <QTemporaryFile>
+#include <QRegularExpression>
 #include <QTimer>
+#include <QUuid>
 #include <QVector>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <iterator>
 #include <optional>
+#include <string>
 #include <utility>
 
 #ifdef Q_OS_WIN
@@ -27,6 +33,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #endif
 
 namespace fc::placeholders {
@@ -37,13 +44,11 @@ namespace {
 // and in the app are not required to exist on disk).
 // ---------------------------------------------------------------------------
 
-// Exe-local temp template (portable policy: the system temp directory is
-// never used for this application's own files).
-QString exeTempTemplate(const QString& name)
+QString temporaryPath(const QString& suffix = QStringLiteral("tmp"))
 {
-    const QString base = QDir(Settings::dataDirectory()).filePath(QStringLiteral("temp"));
-    QDir().mkpath(base);
-    return QDir(base).filePath(name);
+    return QDir(QDir::tempPath()).filePath(
+        QStringLiteral("fc_list_%1_%2.%3").arg(QCoreApplication::applicationPid())
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces), suffix));
 }
 
 bool isPathSeparator(QChar ch)
@@ -224,7 +229,8 @@ QString applyTrailingMode(const QString& value, TrailingMode mode)
     {
         if (!value.isEmpty() && !isPathSeparator(value.at(value.size() - 1)))
         {
-            return value + u'\\';
+            const QChar separator = value.contains(u'\\') && !value.contains(u'/') ? u'\\' : u'/';
+            return value + separator;
         }
         return value;
     }
@@ -252,6 +258,154 @@ void removeFiles(const QStringList& paths)
         QFile::remove(path);
     }
 }
+
+// All invocations share a lease, so even shared capture files survive the
+// last consumer. A failed handle/wait registration leaves deletion to TTL.
+struct TemporaryFiles
+{
+    QStringList paths;
+    std::atomic_bool ttlOnly{false};
+
+    ~TemporaryFiles()
+    {
+        if (!ttlOnly.load())
+        {
+            removeFiles(paths);
+        }
+    }
+};
+
+using TemporaryLease = std::shared_ptr<TemporaryFiles>;
+
+struct TemporaryRegistry
+{
+    std::mutex mutex;
+    QHash<QString, std::weak_ptr<TemporaryFiles>> active;
+};
+
+TemporaryRegistry& temporaryRegistry()
+{
+    // OS callbacks can outlive application/static QObject teardown.
+    static auto* registry = new TemporaryRegistry;
+    return *registry;
+}
+
+void trackTemporaryFiles(const TemporaryLease& lease)
+{
+    auto& registry = temporaryRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (const QString& path : lease->paths)
+    {
+        registry.active.insert(QDir::fromNativeSeparators(path), lease);
+    }
+}
+
+void sweepTemporaryFiles()
+{
+    const QRegularExpression pattern(
+        QStringLiteral("^fc_list_([0-9]+)_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.(tmp|bat)$"));
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-30 * 60);
+    auto& registry = temporaryRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (auto it = registry.active.begin(); it != registry.active.end();)
+    {
+        it = it.value().expired() ? registry.active.erase(it) : std::next(it);
+    }
+    const QFileInfoList entries = QDir(QDir::tempPath()).entryInfoList(
+        {QStringLiteral("fc_list_*.tmp"), QStringLiteral("fc_list_*.bat")}, QDir::Files | QDir::NoSymLinks);
+    for (const QFileInfo& entry : entries)
+    {
+        const auto match = pattern.match(entry.fileName());
+        if (!match.hasMatch() || entry.lastModified().toUTC() >= cutoff ||
+            registry.active.contains(QDir::fromNativeSeparators(entry.absoluteFilePath())))
+        {
+            continue;
+        }
+#ifdef Q_OS_WIN
+        const DWORD owner = match.captured(1).toUInt();
+        if (owner != 0 && owner != GetCurrentProcessId())
+        {
+            HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, owner);
+            if (process != nullptr)
+            {
+                const bool alive = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+                CloseHandle(process);
+                if (alive)
+                {
+                    continue;
+                }
+            }
+            else if (GetLastError() == ERROR_ACCESS_DENIED)
+            {
+                continue; // Another live owner may be elevated.
+            }
+        }
+#endif
+        QFile::remove(entry.absoluteFilePath());
+    }
+}
+
+#ifdef Q_OS_WIN
+struct ProcessWait
+{
+    std::mutex mutex;
+    HANDLE process = nullptr;
+    HANDLE wait = nullptr;
+    bool grace = false;
+    TemporaryLease lease;
+
+    ~ProcessWait()
+    {
+        if (process != nullptr)
+        {
+            CloseHandle(process);
+        }
+    }
+};
+
+void retainUntilExit(HANDLE process, const TemporaryLease& lease, bool grace = false);
+
+VOID CALLBACK processExited(PVOID context, BOOLEAN)
+{
+    auto* registration = static_cast<ProcessWait*>(context);
+    // Registration holds the gate until RegisterWait has published hWait.
+    std::unique_lock<std::mutex> lock(registration->mutex);
+    UnregisterWaitEx(registration->wait, nullptr);
+    const bool needsGrace = !registration->grace;
+    const TemporaryLease lease = registration->lease;
+    lock.unlock();
+    if (needsGrace)
+    {
+        // A never-signalled event turns the same OS wait pool into a timer.
+        retainUntilExit(CreateEventW(nullptr, TRUE, FALSE, nullptr), lease, true);
+    }
+    delete registration;
+}
+
+void retainUntilExit(HANDLE process, const TemporaryLease& lease, bool grace)
+{
+    if (process == nullptr)
+    {
+        lease->ttlOnly.store(true);
+        return;
+    }
+    auto registration = std::make_unique<ProcessWait>();
+    registration->process = process;
+    registration->grace = grace;
+    registration->lease = lease;
+    std::unique_lock<std::mutex> lock(registration->mutex);
+    if (!RegisterWaitForSingleObject(&registration->wait, process, processExited, registration.get(),
+                                     grace ? 30000 : INFINITE, WT_EXECUTEONLYONCE))
+    {
+        lease->ttlOnly.store(true);
+        lock.unlock();
+        return;
+    }
+    auto* published = registration.release();
+    lock.unlock();
+    Q_UNUSED(published);
+}
+#endif
 
 // Quotes a value for a cmd.exe command line. cmd has no reliable escape for
 // a quote inside a quoted argument, but "" is parsed back to one quote by the
@@ -899,11 +1053,22 @@ struct ExpandState
     bool quoteOn = true;
     TrailingMode trailing = TrailingMode::Default;
     bool confirm = false;
+    bool dryRun = false;
+    bool rawListPaths = false;
+    QString error;
     QStringList tempFiles;
 };
 
 QString createListFile(const QStringList& lines, const TokenSpec& spec, ExpandState& state)
 {
+    if (state.dryRun)
+    {
+        return QStringLiteral("<fc-list-%1%2%3%4>")
+            .arg(spec.letter).arg(spec.utf16 ? QStringLiteral("-utf16") :
+                                 spec.utf8 ? QStringLiteral("-utf8") : QStringLiteral("-local"))
+            .arg(spec.hasSuffix ? QString(spec.suffix) : QString{})
+            .arg(spec.quoteLines ? QStringLiteral("-quoted") : QString{});
+    }
     QByteArray content;
     const auto encodeLine = [&spec](const QString& line) {
         QByteArray encoded;
@@ -942,13 +1107,19 @@ QString createListFile(const QStringList& lines, const TokenSpec& spec, ExpandSt
         content += encodeLine(lines.at(i));
     }
 
-    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-list.XXXXXX.lst")));
-    file.setAutoRemove(false);
-    if (!file.open())
+    QFile file(temporaryPath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     {
+        state.error = QStringLiteral("Failed to create list temp file: %1").arg(file.errorString());
         return {};
     }
-    file.write(content);
+    if (file.write(content) != content.size() || !file.flush())
+    {
+        state.error = QStringLiteral("Failed to write list temp file: %1").arg(file.errorString());
+        file.close();
+        file.remove();
+        return {};
+    }
     file.close();
     const QString nativePath = QDir::toNativeSeparators(file.fileName());
     state.tempFiles.append(nativePath);
@@ -1085,7 +1256,7 @@ QString computeVariable(const TokenSpec& spec, const Context& ctx, ExpandState& 
         {
             return {};
         }
-        return state.quoteOn ? quoteValue(path) : path;
+        return state.quoteOn && !state.rawListPaths ? quoteValue(path) : path;
     }
 
     // %n / %N: whole effective list (or the indexed/cursor file).
@@ -1168,6 +1339,63 @@ QString expandString(const QString& text, const Context& ctx, ExpandState& state
     {
         const QChar ch = text.at(i);
 
+        if (ch == u'{')
+        {
+            const int close = text.indexOf(u'}', i + 1);
+            if (close >= 0)
+            {
+                const QString alias = text.mid(i + 1, close - i - 1).toLower();
+                std::optional<QString> value;
+                const QStringList files = effectivePaths(activePanel(ctx));
+                const QString first = files.isEmpty() ? QString{} : files.first();
+                if (alias == QStringLiteral("filepath")) value = first;
+                else if (alias == QStringLiteral("file")) value = fileNameOf(first);
+                else if (alias == QStringLiteral("file|noext") || alias == QStringLiteral("ext"))
+                {
+                    QString stem, ext;
+                    splitNameAndExtension(fileNameOf(first), stem, ext);
+                    value = alias == QStringLiteral("ext") ? ext : stem;
+                }
+                else if (alias == QStringLiteral("sourcepath") || alias == QStringLiteral("destpath"))
+                {
+                    value = applyTrailingMode(alias == QStringLiteral("sourcepath") ? ctx.activeDirectory :
+                                                                                     ctx.otherDirectory,
+                                              TrailingMode::On);
+                }
+                else if (alias == QStringLiteral("allfilepath") || alias == QStringLiteral("filelist") ||
+                         alias == QStringLiteral("filelist|name"))
+                {
+                    TokenSpec spec;
+                    spec.letter = alias == QStringLiteral("allfilepath") ? u'n' :
+                                  alias == QStringLiteral("filelist|name") ? u'F' : u'L';
+                    spec.utf8 = true;
+                    if (spec.letter == u'n')
+                    {
+                        ExpandState aliasState = state;
+                        aliasState.quoteOn = false;
+                        value = computeVariable(spec, ctx, aliasState);
+                        state.tempFiles = aliasState.tempFiles;
+                        state.error = aliasState.error;
+                    }
+                    else
+                    {
+                        // Alias list paths are scalar argv values, never user quotes.
+                        ExpandState aliasState = state;
+                        aliasState.quoteOn = false;
+                        value = computeVariable(spec, ctx, aliasState);
+                        state.tempFiles = aliasState.tempFiles;
+                        state.error = aliasState.error;
+                    }
+                }
+                if (value.has_value())
+                {
+                    output += *value;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+
         // Salamander $(...) and $[ENV], always active.
         if (ch == u'$' && i + 1 < text.size() && (text.at(i + 1) == u'(' || text.at(i + 1) == u'['))
         {
@@ -1183,7 +1411,8 @@ QString expandString(const QString& text, const Context& ctx, ExpandState& state
             const QString inside = text.mid(i + 2, close - (i + 2));
             if (!isParen)
             {
-                output += environmentValue(inside.trimmed());
+                output += state.dryRun ? QStringLiteral("<env:%1>").arg(inside.trimmed()) :
+                                         environmentValue(inside.trimmed());
             }
             else
             {
@@ -1254,7 +1483,7 @@ QString expandString(const QString& text, const Context& ctx, ExpandState& state
             QString envName;
             if (scanEnvironmentVariable(text, i, state.indicator, closePos, envName))
             {
-                output += environmentValue(envName);
+                output += state.dryRun ? QStringLiteral("<env:%1>").arg(envName) : environmentValue(envName);
                 i = closePos + 1;
                 continue;
             }
@@ -1339,6 +1568,19 @@ QString expandString(const QString& text, const Context& ctx, ExpandState& state
 // launch() helpers.
 // ---------------------------------------------------------------------------
 
+ExpansionResult expandForInvocation(const QString& text, const Context& ctx, bool dryRun)
+{
+    ExpandState state;
+    state.dryRun = dryRun;
+    state.rawListPaths = true;
+    ExpansionResult result;
+    result.text = expandString(text, ctx, state);
+    result.tempFiles = state.tempFiles;
+    result.confirm = state.confirm;
+    result.error = state.error;
+    return result;
+}
+
 struct PreprocessState
 {
     bool confirm = false;
@@ -1347,7 +1589,7 @@ struct PreprocessState
     QStringList tempFiles;
 };
 
-bool runShellCapture(const QString& expandedCommand, PreprocessState& state, QString& quotedPath)
+bool runShellCapture(const QString& expandedCommand, PreprocessState& state, QString& outputPath)
 {
     QProcess process;
     process.setProgram(comspecPath());
@@ -1365,18 +1607,23 @@ bool runShellCapture(const QString& expandedCommand, PreprocessState& state, QSt
     process.waitForFinished(-1);
     const QByteArray captured = process.readAllStandardOutput();
 
-    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-capture.XXXXXX.txt")));
-    file.setAutoRemove(false);
-    if (!file.open())
+    QFile file(temporaryPath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     {
         state.error = QStringLiteral("Failed to create capture temp file");
         return false;
     }
-    file.write(captured);
+    if (file.write(captured) != captured.size() || !file.flush())
+    {
+        file.close();
+        file.remove();
+        state.error = QStringLiteral("Failed to write capture temp file");
+        return false;
+    }
     file.close();
     const QString nativePath = QDir::toNativeSeparators(file.fileName());
     state.tempFiles.append(nativePath);
-    quotedPath = quoteValue(nativePath);
+    outputPath = nativePath;
     return true;
 }
 
@@ -1384,8 +1631,9 @@ bool preprocessTemplate(const QString& input, const Context& ctx, const LaunchOp
                         PreprocessState& state, QString& output)
 {
     const auto expandCollecting = [&ctx, &state](const QString& part) {
-        const ExpansionResult result = expand(part, ctx);
+        const ExpansionResult result = expandForInvocation(part, ctx, false);
         state.tempFiles.append(result.tempFiles);
+        if (!result.error.isEmpty()) state.error = result.error;
         return result.text;
     };
 
@@ -1470,9 +1718,11 @@ bool preprocessTemplate(const QString& input, const Context& ctx, const LaunchOp
             const QString content = input.mid(i + 2, close - (i + 2));
             const int semi = content.indexOf(u';');
             const QString message = expandCollecting(semi >= 0 ? content.left(semi) : content);
+            if (!state.error.isEmpty()) return false;
             if (semi >= 0)
             {
                 const QString defaultValue = expandCollecting(content.mid(semi + 1));
+                if (!state.error.isEmpty()) return false;
                 if (QApplication::instance() == nullptr)
                 {
                     state.aborted = true;
@@ -1508,13 +1758,14 @@ bool preprocessTemplate(const QString& input, const Context& ctx, const LaunchOp
             }
             const QString inner = input.mid(i + 2, close - (i + 2));
             const QString expandedInner = expandCollecting(inner);
-            QString quotedPath;
-            if (!runShellCapture(expandedInner, state, quotedPath))
+            if (!state.error.isEmpty()) return false;
+            QString outputPath;
+            if (!runShellCapture(expandedInner, state, outputPath))
             {
                 state.aborted = true;
                 return false;
             }
-            output += quotedPath;
+            output += outputPath;
             i = close + 1;
             continue;
         }
@@ -1533,22 +1784,320 @@ struct ExpandedInvocation
     QString workingDirectory;
 };
 
-bool runQProcess(const QString& program, const QStringList& arguments, const QString& workingDirectory,
-                 bool waitForExit, QString& errorOut)
+struct EffectiveDirectives
 {
+    LoopMode loopMode = LoopMode::Auto;
+    int runMode = 0;
+    bool preserveSelection = false;
+    bool admin = false;
+    bool hidden = false;
+    bool keep = false;
+    bool textRunMode = false;
+};
+
+QString normalizedDirective(QString value)
+{
+    value = value.trimmed();
+    if (value.startsWith(u'@')) value.remove(0, 1);
+    return value.toLower();
+}
+
+QString quoteWindowsArgument(const QString& argument)
+{
+    QString quoted = QStringLiteral("\"");
+    int backslashes = 0;
+    for (const QChar ch : argument)
+    {
+        if (ch == u'\\')
+        {
+            ++backslashes;
+            continue;
+        }
+        if (ch == u'\"')
+        {
+            quoted += QString(backslashes * 2 + 1, u'\\');
+            quoted += ch;
+        }
+        else
+        {
+            quoted += QString(backslashes, u'\\');
+            quoted += ch;
+        }
+        backslashes = 0;
+    }
+    quoted += QString(backslashes * 2, u'\\');
+    quoted += u'\"';
+    return quoted;
+}
+
+QString buildWindowsCommandLine(const QString& program, const QStringList& arguments)
+{
+    QStringList words;
+    words.append(quoteWindowsArgument(program));
+    for (const QString& argument : arguments) words.append(quoteWindowsArgument(argument));
+    return words.join(u' ');
+}
+
+bool hasSuffixInsensitive(const QString& path, const QString& suffix)
+{
+    return path.endsWith(suffix, Qt::CaseInsensitive);
+}
+
+void applyDirective(EffectiveDirectives& state, const QString& raw)
+{
+    const QString directive = normalizedDirective(raw);
+    if (directive == QStringLiteral("perfile")) state.loopMode = LoopMode::PerFile;
+    else if (directive == QStringLiteral("once")) state.loopMode = LoopMode::Once;
+    else if (directive == QStringLiteral("nodeselect")) state.preserveSelection = true;
+    else if (directive == QStringLiteral("admin")) state.admin = true;
+    else if (directive == QStringLiteral("hidden"))
+    {
+        state.hidden = true;
+        state.keep = false;
+    }
+    else if (directive == QStringLiteral("keep"))
+    {
+        state.keep = true;
+        state.hidden = false;
+    }
+}
+
+int resolvedRunMode(const EffectiveDirectives& directives)
+{
+    if (directives.admin) return 4;
+    if (directives.hidden) return 3;
+    if (directives.keep) return 1;
+    return directives.runMode;
+}
+
+void stripTextDirectives(QString& text, EffectiveDirectives& state)
+{
+    int offset = 0;
+    bool foundDirective = false;
+    while (offset < text.size())
+    {
+        while (offset < text.size() && text.at(offset).isSpace()) ++offset;
+        if (offset >= text.size() || text.at(offset) != u'@') break;
+        int tokenEnd = offset + 1;
+        while (tokenEnd < text.size() && !text.at(tokenEnd).isSpace()) ++tokenEnd;
+        const QString token = text.mid(offset, tokenEnd - offset);
+        const QString name = normalizedDirective(token);
+        if (name != QStringLiteral("perfile") && name != QStringLiteral("once") &&
+            name != QStringLiteral("nodeselect") && name != QStringLiteral("admin") &&
+            name != QStringLiteral("hidden") && name != QStringLiteral("keep")) break;
+        if (name == QStringLiteral("admin") || name == QStringLiteral("hidden") || name == QStringLiteral("keep"))
+        {
+            // Textual execution directives override stored execution options.
+            // Within the text, elevation takes precedence over hiding.
+            if (!state.textRunMode)
+            {
+                state.admin = false;
+                state.hidden = false;
+                state.keep = false;
+                state.runMode = 0;
+            }
+            state.textRunMode = true;
+        }
+        applyDirective(state, name);
+        foundDirective = true;
+        offset = tokenEnd;
+    }
+    if (foundDirective) text.remove(0, offset);
+}
+
+bool containsBatchVariables(const QStringList& texts)
+{
+    for (const QString& text : texts)
+    {
+        QChar indicator = u'%';
+        for (int i = 0; i < text.size();)
+        {
+            const QChar ch = text.at(i);
+            if (ch == u'{')
+            {
+                const int close = text.indexOf(u'}', i + 1);
+                if (close >= 0)
+                {
+                    const QString alias = text.mid(i + 1, close - i - 1).toLower();
+                    if (alias == QStringLiteral("allfilepath") || alias == QStringLiteral("filelist") ||
+                        alias == QStringLiteral("filelist|name")) return true;
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (ch == u'$' && i + 1 < text.size() && (text.at(i + 1) == u'(' || text.at(i + 1) == u'['))
+            {
+                const bool isParen = text.at(i + 1) == u'(';
+                const int close = text.indexOf(isParen ? u')' : u']', i + 2);
+                if (close >= 0)
+                {
+                    const QString name = text.mid(i + 2, close - i - 2).section(u':', 0, 0).trimmed().toLower();
+                    if (isParen && (name == QStringLiteral("listofselectednames") ||
+                                    name == QStringLiteral("listofselectedfullname") ||
+                                    name == QStringLiteral("listofselectedfullnames"))) return true;
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (ch != indicator || i + 1 >= text.size()) { ++i; continue; }
+            const QChar next = text.at(i + 1);
+            if ((indicator == u'%' && next == u'#') || (indicator == u'#' && next == u'%'))
+            {
+                indicator = next;
+                i += 2;
+                continue;
+            }
+            if (next == indicator) { i += 2; continue; }
+            int close = -1;
+            QString name;
+            if (scanEnvironmentVariable(text, i, indicator, close, name)) { i = close + 1; continue; }
+            if (next == u'<')
+            {
+                close = text.indexOf(u'>', i + 2);
+                i = close < 0 ? i + 2 : close + 1;
+                continue;
+            }
+            if (next == u'"' || next == u'/')
+            {
+                i += 2;
+                if (i < text.size() && (text.at(i) == u'0' || text.at(i) == u'1')) ++i;
+                continue;
+            }
+            if (isVariableLetter(next))
+            {
+                if (next == u'n' || next == u'N' || next == u'F' || next == u'L' || next == u'R') return true;
+                i = parseTokenAfterLetter(text, i + 1, next).endPos;
+                continue;
+            }
+            i += next == u'[' ? 2 : 1;
+        }
+    }
+    return false;
+}
+
+QList<Context> planContexts(const QString& command, const QStringList& arguments, const QString& directory,
+                           LoopMode mode, const Context& context)
+{
+    const QStringList files = effectivePaths(activePanel(context));
+    QStringList templates{command};
+    templates.append(arguments);
+    if (!directory.isEmpty()) templates.append(directory);
+    const bool perItem = containsPerItemVariables(templates);
+    const bool batch = containsBatchVariables(templates);
+    const bool loop = mode == LoopMode::PerFile || (mode == LoopMode::Auto && perItem && !batch);
+    QList<Context> result;
+    if (loop)
+    {
+        for (const QString& file : files)
+        {
+            Context one = context;
+            one.selectedPaths = QStringList{file};
+            one.cursorPath = file;
+            result.append(one);
+        }
+    }
+    else result.append(context);
+    return result;
+}
+
+QList<ExpandedInvocation> makePlan(const QString& command, const QStringList& arguments, const QString& directory,
+                                    const EffectiveDirectives& directives, const Context& context, bool dryRun,
+                                    QStringList* tempFiles, bool validateDirectory, QString* error)
+{
+    QList<ExpandedInvocation> result;
+    QString expansionError;
+    if (error != nullptr) error->clear();
+    for (const Context& invocationContext : planContexts(command, arguments, directory, directives.loopMode, context))
+    {
+        ExpandedInvocation invocation;
+        const auto expandPart = [dryRun, tempFiles, &expansionError, &invocationContext](const QString& part) {
+            if (!expansionError.isEmpty()) return QString{};
+            const ExpansionResult expanded = expandForInvocation(part, invocationContext, dryRun);
+            if (tempFiles != nullptr) tempFiles->append(expanded.tempFiles);
+            expansionError = expanded.error;
+            return expanded.text;
+        };
+        invocation.command = expandPart(command).trimmed();
+        for (const QString& argument : arguments) invocation.arguments.append(expandPart(argument));
+        const QString expandedDirectory = directory.isEmpty() ? QString{} : expandPart(directory);
+        if (!expansionError.isEmpty())
+        {
+            if (error != nullptr) *error = expansionError;
+            return {};
+        }
+        if (invocation.command.isEmpty())
+        {
+            if (error != nullptr) *error = QStringLiteral("Empty command after placeholder expansion");
+            return {};
+        }
+        invocation.workingDirectory = expandedDirectory.isEmpty() ? invocationContext.activeDirectory : expandedDirectory;
+        if (validateDirectory && !invocation.workingDirectory.isEmpty() && !QFileInfo(invocation.workingDirectory).isDir())
+            invocation.workingDirectory.clear();
+        result.append(invocation);
+    }
+    return result;
+}
+
+bool runQProcess(const QString& program, const QStringList& arguments, const QString& workingDirectory,
+                 bool waitForExit, QString& errorOut, bool* startedOut = nullptr
+#ifdef Q_OS_WIN
+                 , HANDLE* processHandle = nullptr, const QString& nativeCommandLine = {}
+#endif
+                 )
+{
+    if (startedOut != nullptr) *startedOut = false;
+#ifdef Q_OS_WIN
+    if (processHandle != nullptr) *processHandle = nullptr;
+#endif
     if (program.trimmed().isEmpty())
     {
         errorOut = QStringLiteral("Empty program to launch");
         return false;
     }
-    if (!waitForExit)
+    if (!waitForExit
+#ifdef Q_OS_WIN
+        || processHandle != nullptr || !nativeCommandLine.isEmpty()
+#endif
+        )
     {
+#ifdef Q_OS_WIN
+        const QString commandLine = nativeCommandLine.isEmpty() ? buildWindowsCommandLine(program, arguments)
+                                                                : nativeCommandLine;
+        std::wstring mutableLine = commandLine.toStdWString();
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        const std::wstring cwd = workingDirectory.toStdWString();
+        if (!CreateProcessW(nullptr, mutableLine.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT,
+                            nullptr, cwd.empty() ? nullptr : cwd.c_str(), &startup, &process))
+        {
+            errorOut = QStringLiteral("Failed to start \"%1\" (OS error %2)")
+                           .arg(program).arg(static_cast<qulonglong>(GetLastError()));
+            return false;
+        }
+        CloseHandle(process.hThread);
+        if (startedOut != nullptr) *startedOut = true;
+        bool completedSuccessfully = true;
+        if (waitForExit)
+        {
+            DWORD exitCode = 0;
+            completedSuccessfully = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                                    GetExitCodeProcess(process.hProcess, &exitCode) && exitCode == 0;
+            if (!completedSuccessfully)
+                errorOut = QStringLiteral("\"%1\" failed (exit code %2)").arg(program).arg(exitCode);
+        }
+        if (processHandle != nullptr) *processHandle = process.hProcess;
+        else CloseHandle(process.hProcess);
+        return completedSuccessfully;
+#else
         if (!QProcess::startDetached(program, arguments, workingDirectory))
         {
             errorOut = QStringLiteral("Failed to start \"%1\"").arg(program);
             return false;
         }
+        if (startedOut != nullptr) *startedOut = true;
         return true;
+#endif
     }
     QProcess process;
     process.setProgram(program);
@@ -1563,6 +2112,7 @@ bool runQProcess(const QString& program, const QStringList& arguments, const QSt
         errorOut = QStringLiteral("Failed to start \"%1\": %2").arg(program, process.errorString());
         return false;
     }
+    if (startedOut != nullptr) *startedOut = true;
     process.waitForFinished(-1);
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
     {
@@ -1573,17 +2123,81 @@ bool runQProcess(const QString& program, const QStringList& arguments, const QSt
 }
 
 bool launchViaShellExecute(const ExpandedInvocation& invocation, bool elevated, bool hidden, bool waitForExit,
-                           QString& errorOut)
-{
+                           QString& errorOut, bool* startedOut = nullptr
 #ifdef Q_OS_WIN
-    const std::wstring fileName = invocation.command.toStdWString();
+                           , HANDLE* processHandle = nullptr
+#endif
+                           )
+{
+    if (startedOut != nullptr) *startedOut = false;
+#ifdef Q_OS_WIN
+    if (processHandle != nullptr) *processHandle = nullptr;
+    QString executionFile = invocation.command;
+    const std::wstring shortcutFileName = invocation.command.toStdWString();
     QStringList quotedArgs;
+    QString shortcutArguments;
+    QString shortcutWorkingDirectory;
+    if (hasSuffixInsensitive(invocation.command, QStringLiteral(".lnk")))
+    {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        IShellLinkW* shortcut = nullptr;
+        IPersistFile* persist = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&shortcut))))
+        {
+            if (SUCCEEDED(shortcut->QueryInterface(IID_PPV_ARGS(&persist))) &&
+                SUCCEEDED(persist->Load(shortcutFileName.c_str(), STGM_READ)))
+            {
+                std::wstring buffer(32768, L'\0');
+                WIN32_FIND_DATAW findData{};
+                if (SUCCEEDED(shortcut->GetPath(buffer.data(), static_cast<int>(buffer.size()), &findData, 0)) &&
+                    buffer.front() != L'\0')
+                {
+                    executionFile = QString::fromWCharArray(buffer.data());
+                }
+                if (SUCCEEDED(shortcut->GetArguments(buffer.data(), static_cast<int>(buffer.size()))))
+                {
+                    const size_t length = std::char_traits<wchar_t>::length(buffer.c_str());
+                    if (length > 0) shortcutArguments = QString::fromWCharArray(buffer.data(), static_cast<int>(length));
+                }
+                if (invocation.workingDirectory.isEmpty() &&
+                    SUCCEEDED(shortcut->GetWorkingDirectory(buffer.data(), static_cast<int>(buffer.size()))))
+                {
+                    // Use the shortcut's own working directory if caller did not override it.
+                    const size_t length = std::char_traits<wchar_t>::length(buffer.c_str());
+                    if (length > 0)
+                    {
+                        const std::wstring workingDir(buffer.data(), length);
+                        // lpDirectory points at a local std::wstring below.
+                        const QString shortcutDirectory = QString::fromStdWString(workingDir);
+                        if (!shortcutDirectory.isEmpty())
+                        {
+                            // Preserve lifetime until ShellExecuteExW completes.
+                            shortcutWorkingDirectory = shortcutDirectory;
+                        }
+                    }
+                }
+            }
+            if (persist != nullptr) persist->Release();
+            shortcut->Release();
+        }
+        if (SUCCEEDED(initialized)) CoUninitialize();
+    }
+    const std::wstring fileName = executionFile.toStdWString();
     for (const QString& arg : invocation.arguments)
     {
-        quotedArgs.append(quoteForCommandLine(arg, false));
+        quotedArgs.append(quoteWindowsArgument(arg));
     }
-    const std::wstring parameters = quotedArgs.join(QStringLiteral(" ")).toStdWString();
-    const std::wstring directory = invocation.workingDirectory.toStdWString();
+    QString parametersText = shortcutArguments;
+    if (!quotedArgs.isEmpty())
+    {
+        if (!parametersText.isEmpty()) parametersText += u' ';
+        parametersText += quotedArgs.join(QStringLiteral(" "));
+    }
+    const std::wstring parameters = parametersText.toStdWString();
+    const QString workingDirectory = invocation.workingDirectory.isEmpty() ? shortcutWorkingDirectory
+                                                                            : invocation.workingDirectory;
+    const std::wstring directory = workingDirectory.toStdWString();
 
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
@@ -1592,7 +2206,7 @@ bool launchViaShellExecute(const ExpandedInvocation& invocation, bool elevated, 
     info.lpParameters = parameters.empty() ? nullptr : parameters.c_str();
     info.lpDirectory = directory.empty() ? nullptr : directory.c_str();
     info.nShow = hidden ? SW_HIDE : SW_SHOWNORMAL;
-    if (waitForExit)
+    if (waitForExit || processHandle != nullptr)
     {
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
     }
@@ -1603,14 +2217,15 @@ bool launchViaShellExecute(const ExpandedInvocation& invocation, bool elevated, 
                        .arg(static_cast<qlonglong>(GetLastError()));
         return false;
     }
+    if (startedOut != nullptr) *startedOut = true;
     if (info.hProcess != nullptr)
     {
         bool ok = true;
         if (waitForExit)
         {
-            WaitForSingleObject(info.hProcess, INFINITE);
             DWORD exitCode = 0;
-            if (GetExitCodeProcess(info.hProcess, &exitCode) && exitCode != 0)
+            if (WaitForSingleObject(info.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+                !GetExitCodeProcess(info.hProcess, &exitCode) || exitCode != 0)
             {
                 errorOut = QStringLiteral("\"%1\" failed (exit code %2)")
                                .arg(invocation.command)
@@ -1618,21 +2233,63 @@ bool launchViaShellExecute(const ExpandedInvocation& invocation, bool elevated, 
                 ok = false;
             }
         }
-        CloseHandle(info.hProcess);
+        if (processHandle != nullptr)
+        {
+            *processHandle = info.hProcess;
+        }
+        else CloseHandle(info.hProcess);
         return ok;
     }
     return true;
 #else
     Q_UNUSED(elevated);
     Q_UNUSED(hidden);
-    errorOut = QStringLiteral("ShellExecute launch is only supported on Windows");
-    return runQProcess(invocation.command, invocation.arguments, invocation.workingDirectory, waitForExit, errorOut);
+    return runQProcess(invocation.command, invocation.arguments, invocation.workingDirectory, waitForExit, errorOut,
+                       startedOut);
 #endif
 }
 
-bool launchInTerminal(const ExpandedInvocation& invocation, bool stayOpen, bool waitForExit, QString& errorOut)
+bool launchInTerminal(const ExpandedInvocation& invocation, bool stayOpen, bool waitForExit, QString& errorOut,
+                      bool* startedOut = nullptr
+#ifdef Q_OS_WIN
+                      , HANDLE* processHandle = nullptr
+#endif
+                      )
 {
+    if (startedOut != nullptr) *startedOut = false;
+#ifdef Q_OS_WIN
+    if (processHandle != nullptr) *processHandle = nullptr;
+#endif
     const QString words = buildCommandLine(invocation.command, invocation.arguments, false);
+    if (waitForExit)
+    {
+        // wt is a broker, not the consumer. Wait on the actual executable
+        // (or a terminating cmd /C for scripts), preserving its exit code and
+        // HANDLE for exit-plus-grace cleanup. Waiting takes priority over /K.
+        if (hasSuffixInsensitive(invocation.command, QStringLiteral(".bat")) ||
+            hasSuffixInsensitive(invocation.command, QStringLiteral(".cmd")))
+        {
+#ifdef Q_OS_WIN
+            const QString commandLine = quoteWindowsArgument(comspecPath()) + QStringLiteral(" /D /S /C \"") +
+                                        words + u'"';
+            return runQProcess(comspecPath(),
+                               {QStringLiteral("/D"), QStringLiteral("/S"), QStringLiteral("/C"), words},
+                               invocation.workingDirectory, true, errorOut, startedOut, processHandle,
+                               commandLine);
+#else
+            return runQProcess(comspecPath(),
+                               {QStringLiteral("/D"), QStringLiteral("/S"), QStringLiteral("/C"), words},
+                               invocation.workingDirectory, true, errorOut, startedOut);
+#endif
+        }
+        return runQProcess(invocation.command, invocation.arguments, invocation.workingDirectory, true, errorOut,
+                           startedOut
+#ifdef Q_OS_WIN
+                           , processHandle
+#endif
+                           );
+    }
+
     const QString wtExecutable = QStandardPaths::findExecutable(QStringLiteral("wt"));
     if (!wtExecutable.isEmpty())
     {
@@ -1647,7 +2304,13 @@ bool launchInTerminal(const ExpandedInvocation& invocation, bool stayOpen, bool 
             // Windows Terminal closes its tab when the command exits, so wrap
             // the command in cmd /K to actually stay open (the /K fallback path
             // below does the same without wt).
-            wtArgs << comspecPath() << QStringLiteral("/K") << words;
+            wtArgs << comspecPath() << QStringLiteral("/D") << QStringLiteral("/S") << QStringLiteral("/K") << words;
+        }
+        else if (hasSuffixInsensitive(invocation.command, QStringLiteral(".bat")) ||
+                 hasSuffixInsensitive(invocation.command, QStringLiteral(".cmd")))
+        {
+            wtArgs << comspecPath() << QStringLiteral("/D") << QStringLiteral("/S") << QStringLiteral("/C")
+                   << words;
         }
         else
         {
@@ -1655,17 +2318,33 @@ bool launchInTerminal(const ExpandedInvocation& invocation, bool stayOpen, bool 
             wtArgs << invocation.command;
             wtArgs.append(invocation.arguments);
         }
-        return runQProcess(wtExecutable, wtArgs, {}, waitForExit, errorOut);
+        return runQProcess(wtExecutable, wtArgs, {}, waitForExit, errorOut, startedOut
+#ifdef Q_OS_WIN
+                           // wt may hand off to an existing window and exit before
+                           // the actual consumer. Its handle cannot own list files.
+                           , nullptr
+#endif
+                           );
     }
-    return runQProcess(comspecPath(), {stayOpen ? QStringLiteral("/K") : QStringLiteral("/C"), words}, {},
-                       waitForExit, errorOut);
+    return runQProcess(comspecPath(), {QStringLiteral("/D"), QStringLiteral("/S"),
+                                      stayOpen ? QStringLiteral("/K") : QStringLiteral("/C"), words},
+                       invocation.workingDirectory,
+                       waitForExit, errorOut, startedOut
+#ifdef Q_OS_WIN
+                       , processHandle, quoteWindowsArgument(comspecPath()) + QStringLiteral(" /D /S ") +
+                           (stayOpen ? QStringLiteral("/K") : QStringLiteral("/C")) +
+                           QStringLiteral(" \"") + words + u'"'
+#endif
+                       );
 }
 
 QString createBatchFile(const QList<ExpandedInvocation>& invocations, QString& errorOut)
 {
     QStringList lines;
     lines.append(QStringLiteral("@echo off"));
+    lines.append(QStringLiteral("setlocal DisableDelayedExpansion"));
     lines.append(QStringLiteral("chcp 65001 >nul"));
+    lines.append(QStringLiteral("set \"fc_toolbar_result=0\""));
     for (const ExpandedInvocation& invocation : invocations)
     {
         if (invocation.command.isEmpty())
@@ -1682,52 +2361,145 @@ QString createBatchFile(const QList<ExpandedInvocation>& invocations, QString& e
             lines.append(QStringLiteral("@pushd %1 || exit /b 1").arg(quotedDirectory));
         }
         lines.append(QStringLiteral("call %1").arg(buildCommandLine(invocation.command, invocation.arguments, true)));
+        // popd and later commands must not turn an earlier failure into success.
+        lines.append(QStringLiteral("if not \"%errorlevel%\"==\"0\" set \"fc_toolbar_result=%errorlevel%\""));
         if (hasDirectory)
         {
             lines.append(QStringLiteral("@popd"));
         }
     }
 
-    QTemporaryFile file(exeTempTemplate(QStringLiteral("fc-placeholder-launch.XXXXXX.bat")));
-    file.setAutoRemove(false);
-    if (!file.open())
+    lines.append(QStringLiteral("exit /b %fc_toolbar_result%"));
+
+    QFile file(temporaryPath(QStringLiteral("bat")));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     {
         errorOut = QStringLiteral("Failed to create batch temp file");
         return {};
     }
     const QByteArray content = (lines.join(QStringLiteral("\r\n")) + QStringLiteral("\r\n")).toUtf8();
-    file.write(content);
+    if (file.write(content) != content.size() || !file.flush())
+    {
+        file.close();
+        file.remove();
+        errorOut = QStringLiteral("Failed to write batch temp file");
+        return {};
+    }
     file.close();
     return QDir::toNativeSeparators(file.fileName());
 }
 
-void scheduleFileRemoval(const QString& path, int delayMs)
+bool launchBatchFile(const QString& batchPath, const QString& workingDirectory,
+                    int runMode, bool waitForExit, QString& errorOut, bool* startedOut = nullptr
+#ifdef Q_OS_WIN
+                    , HANDLE* processHandle = nullptr
+#endif
+                    )
 {
-    if (path.isEmpty())
+    if (startedOut != nullptr) *startedOut = false;
+#ifdef Q_OS_WIN
+    if (processHandle != nullptr) *processHandle = nullptr;
+    if (runMode == 1 || runMode == 2)
     {
-        return;
+        ExpandedInvocation terminalInvocation;
+        terminalInvocation.command = batchPath;
+        terminalInvocation.workingDirectory = workingDirectory;
+        return launchInTerminal(terminalInvocation, runMode == 1, waitForExit, errorOut, startedOut, processHandle);
     }
-    if (QCoreApplication::instance() != nullptr)
+    const std::wstring fileName = comspecPath().toStdWString();
+    const QString shellSwitch = runMode == 1 ? QStringLiteral("/K") : QStringLiteral("/C");
+    const std::wstring commandLine =
+        (quoteCommandForCommandLine(comspecPath(), false) + QStringLiteral(" /D /S %1 \"\"%2\"\"")
+             .arg(shellSwitch, batchPath)).toStdWString();
+    const std::wstring directory = workingDirectory.toStdWString();
+    if (runMode == 3 || runMode == 4)
     {
-        // A detached cmd.exe still has to open the .bat; remove it shortly
-        // after start instead of racing the process creation.
-        QTimer::singleShot(delayMs, QCoreApplication::instance(), [path] { QFile::remove(path); });
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = runMode == 4 ? L"runas" : nullptr;
+        info.lpFile = fileName.c_str();
+        const QString parameters = QStringLiteral("/D /S %1 \"\"%2\"\"").arg(shellSwitch, batchPath);
+        const std::wstring nativeParameters = parameters.toStdWString();
+        info.lpParameters = nativeParameters.c_str();
+        info.lpDirectory = directory.empty() ? nullptr : directory.c_str();
+        info.nShow = runMode == 3 ? SW_HIDE : SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&info))
+        {
+            errorOut = QStringLiteral("Failed to launch batch file (OS error %1)")
+                           .arg(static_cast<qulonglong>(GetLastError()));
+            return false;
+        }
+        if (startedOut != nullptr) *startedOut = true;
+        if (info.hProcess == nullptr) return true;
+        if (waitForExit)
+        {
+            DWORD exitCode = 0;
+            const bool ok = WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                            GetExitCodeProcess(info.hProcess, &exitCode) && exitCode == 0;
+            if (!ok) errorOut = QStringLiteral("Batch command failed (exit code %1)").arg(exitCode);
+            if (processHandle != nullptr) *processHandle = info.hProcess;
+            else CloseHandle(info.hProcess);
+            return ok;
+        }
+        if (processHandle != nullptr) *processHandle = info.hProcess;
+        else CloseHandle(info.hProcess);
+        return true;
     }
-    else
+
+    std::wstring mutableCommandLine = commandLine;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(fileName.c_str(), mutableCommandLine.data(), nullptr, nullptr, FALSE,
+                        CREATE_UNICODE_ENVIRONMENT, nullptr, directory.empty() ? nullptr : directory.c_str(),
+                        &startup, &process))
     {
-        QFile::remove(path);
+        errorOut = QStringLiteral("Failed to start batch command (OS error %1)")
+                       .arg(static_cast<qulonglong>(GetLastError()));
+        return false;
     }
+    CloseHandle(process.hThread);
+    if (startedOut != nullptr) *startedOut = true;
+    if (waitForExit)
+    {
+        DWORD exitCode = 0;
+        const bool ok = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(process.hProcess, &exitCode) && exitCode == 0;
+        if (!ok) errorOut = QStringLiteral("Batch command failed (exit code %1)").arg(exitCode);
+        if (processHandle != nullptr) *processHandle = process.hProcess;
+        else CloseHandle(process.hProcess);
+        return ok;
+    }
+    if (processHandle != nullptr) *processHandle = process.hProcess;
+    else CloseHandle(process.hProcess);
+    return true;
+#else
+    Q_UNUSED(batchPath);
+    Q_UNUSED(workingDirectory);
+    Q_UNUSED(runMode);
+    Q_UNUSED(waitForExit);
+    errorOut = QStringLiteral("Batch commands are only supported on Windows");
+    return false;
+#endif
 }
 
 } // namespace
 
 ExpansionResult expand(const QString& text, const Context& ctx)
 {
+    return expand(text, ctx, false);
+}
+
+ExpansionResult expand(const QString& text, const Context& ctx, bool dryRun)
+{
     ExpandState state;
+    state.dryRun = dryRun;
     ExpansionResult result;
     result.text = expandString(text, ctx, state);
     result.tempFiles = state.tempFiles;
     result.confirm = state.confirm;
+    result.error = state.error;
     return result;
 }
 
@@ -1739,6 +2511,22 @@ bool containsPerItemVariables(const QStringList& texts)
         for (int i = 0; i < text.size();)
         {
             const QChar ch = text.at(i);
+
+            if (ch == u'{')
+            {
+                const int close = text.indexOf(u'}', i + 1);
+                if (close >= 0)
+                {
+                    const QString alias = text.mid(i + 1, close - i - 1).toLower();
+                    if (alias == QStringLiteral("filepath") || alias == QStringLiteral("file") ||
+                        alias == QStringLiteral("file|noext") || alias == QStringLiteral("ext"))
+                    {
+                        return true;
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
 
             if (ch == u'$' && i + 1 < text.size() && (text.at(i + 1) == u'(' || text.at(i + 1) == u'['))
             {
@@ -1836,247 +2624,308 @@ bool containsPerItemVariables(const QStringList& texts)
     return false;
 }
 
-bool launch(const QString& commandTemplate, const QStringList& argumentTemplates, const LaunchOptions& options,
-            const Context& ctx, QString* error)
+void initializeTemporaryFileCleanup()
 {
-    const auto setError = [error](const QString& message) {
-        if (error != nullptr)
-        {
-            *error = message;
-        }
-    };
+    static std::atomic_bool initialized{false};
+    if (initialized.exchange(true)) return;
+    sweepTemporaryFiles();
+    if (QCoreApplication::instance() != nullptr)
+    {
+        auto* timer = new QTimer(QCoreApplication::instance());
+        timer->setInterval(20 * 60 * 1000);
+        QObject::connect(timer, &QTimer::timeout, timer, [] { sweepTemporaryFiles(); });
+        timer->start();
+    }
+}
 
-    // 1. Pre-process: %? flags, %[prompt], %[message], %<capture>.
+PreviewResult previewLaunch(const QString& commandTemplate, const QStringList& argumentTemplates,
+                            const LaunchOptions& options, const Context& ctx)
+{
+    PreviewResult result;
+    EffectiveDirectives directives;
+    directives.loopMode = options.loopMode;
+    directives.runMode = options.runMode;
+    for (const QString& directive : options.directives) applyDirective(directives, directive);
+    QString command = commandTemplate;
+    stripTextDirectives(command, directives);
+    QStringList arguments = argumentTemplates;
+    for (QString& argument : arguments) stripTextDirectives(argument, directives);
+    result.preserveSelection = directives.preserveSelection;
+    QString directory = options.workingDirectory;
+    QString planError;
+    const QList<ExpandedInvocation> plan = makePlan(command, arguments, directory, directives, ctx, true, nullptr,
+                                                     false, &planError);
+    result.error = planError;
+    if (!planError.isEmpty()) return result;
+    for (const ExpandedInvocation& invocation : plan)
+    {
+        PreviewInvocation preview{invocation.command, invocation.arguments, invocation.workingDirectory};
+        if (hasSuffixInsensitive(preview.command, QStringLiteral(".bat")) ||
+            hasSuffixInsensitive(preview.command, QStringLiteral(".cmd")))
+        {
+            const QString commandLine = buildCommandLine(preview.command, preview.arguments, false);
+            preview.command = comspecPath();
+            preview.arguments = {QStringLiteral("/D"), QStringLiteral("/S"),
+                                 resolvedRunMode(directives) == 1 ? QStringLiteral("/K") : QStringLiteral("/C"),
+                                 commandLine};
+        }
+        result.invocations.append(preview);
+    }
+    result.invocationCount = result.invocations.size();
+    result.preserveSelection = directives.preserveSelection;
+    return result;
+}
+
+LaunchResult launchDetailed(const QString& commandTemplate, const QStringList& argumentTemplates,
+                            const LaunchOptions& options, const Context& ctx)
+{
+    initializeTemporaryFileCleanup();
+    LaunchResult result;
+    EffectiveDirectives directives;
+    directives.loopMode = options.loopMode;
+    directives.runMode = options.runMode;
+    for (const QString& directive : options.directives) applyDirective(directives, directive);
+    QString commandSource = commandTemplate;
+    stripTextDirectives(commandSource, directives);
+    QStringList argumentSources = argumentTemplates;
+    for (QString& argument : argumentSources) stripTextDirectives(argument, directives);
+    result.preserveSelection = directives.preserveSelection;
+    QString directorySource = options.workingDirectory;
+    const QString defaultDirectoryTemplate = directorySource.trimmed();
+    const bool useShortcutWorkingDirectory = defaultDirectoryTemplate.isEmpty() ||
+        defaultDirectoryTemplate.compare(QStringLiteral("%P"), Qt::CaseInsensitive) == 0 ||
+        defaultDirectoryTemplate.compare(QStringLiteral("%p"), Qt::CaseInsensitive) == 0 ||
+        defaultDirectoryTemplate.compare(QStringLiteral("{sourcepath}"), Qt::CaseInsensitive) == 0;
+
     PreprocessState preprocess;
-    QString processedCommand;
-    QStringList processedArguments;
-    QString processedWorkingDirectory;
-
-    const auto abortWithCleanup = [&]() {
+    LaunchOptions effectiveOptions = options;
+    effectiveOptions.runMode = resolvedRunMode(directives);
+    effectiveOptions.loopMode = directives.loopMode;
+    effectiveOptions.directives.clear();
+    QString command;
+    QStringList arguments;
+    QString directory;
+    const auto fail = [&result, &preprocess](const QString& error, bool cancelled = false) {
         removeFiles(preprocess.tempFiles);
-        setError(preprocess.error.isEmpty() ? QStringLiteral("Launch cancelled") : preprocess.error);
-        return false;
+        result.error = error;
+        result.cancelled = cancelled;
+        return result;
     };
-
-    if (!preprocessTemplate(commandTemplate, ctx, options, preprocess, processedCommand))
+    if (!preprocessTemplate(commandSource, ctx, effectiveOptions, preprocess, command))
+        return fail(preprocess.error.isEmpty() ? QStringLiteral("Launch cancelled") : preprocess.error,
+                    preprocess.error == QStringLiteral("Input cancelled"));
+    for (const QString& argumentSource : argumentSources)
     {
-        return abortWithCleanup();
+        QString argument;
+        if (!preprocessTemplate(argumentSource, ctx, effectiveOptions, preprocess, argument))
+            return fail(preprocess.error.isEmpty() ? QStringLiteral("Launch cancelled") : preprocess.error,
+                        preprocess.error == QStringLiteral("Input cancelled"));
+        arguments.append(argument);
     }
-    processedArguments.reserve(argumentTemplates.size());
-    for (const QString& argument : argumentTemplates)
-    {
-        QString processed;
-        if (!preprocessTemplate(argument, ctx, options, preprocess, processed))
-        {
-            return abortWithCleanup();
-        }
-        processedArguments.append(processed);
-    }
-    if (!options.workingDirectory.isEmpty())
-    {
-        if (!preprocessTemplate(options.workingDirectory, ctx, options, preprocess, processedWorkingDirectory))
-        {
-            return abortWithCleanup();
-        }
-    }
+    if (!directorySource.isEmpty() && !preprocessTemplate(directorySource, ctx, effectiveOptions, preprocess, directory))
+        return fail(preprocess.error.isEmpty() ? QStringLiteral("Launch cancelled") : preprocess.error,
+                    preprocess.error == QStringLiteral("Input cancelled"));
 
-    QStringList tempFilesToClean = preprocess.tempFiles;
-
-    // 2. Confirmation preview with the group context.
-    if (preprocess.confirm)
+    if (preprocess.confirm && QApplication::instance() != nullptr)
     {
-        QStringList previewTempFiles;
-        const auto expandForPreview = [&previewTempFiles](const QString& part, const Context& context) {
-            const ExpansionResult result = expand(part, context);
-            previewTempFiles.append(result.tempFiles);
-            return result.text;
-        };
-        const QString previewCommand = expandForPreview(processedCommand, ctx).trimmed();
-        QStringList previewArguments;
-        for (const QString& argument : processedArguments)
+        effectiveOptions.workingDirectory = directory;
+        const PreviewResult preview = previewLaunch(command, arguments, effectiveOptions, ctx);
+        if (!preview.error.isEmpty()) return fail(preview.error);
+        result.invocationCount = preview.invocationCount;
+        QStringList lines;
+        for (const PreviewInvocation& invocation : preview.invocations)
+            lines.append(buildWindowsCommandLine(invocation.command, invocation.arguments));
+        const QString question = preview.invocationCount > 1
+            ? QStringLiteral("Run %1 commands?\n\n%2").arg(preview.invocationCount).arg(lines.join(u'\n'))
+            : QStringLiteral("Run command?\n\n%1").arg(lines.join(u'\n'));
+        if (QMessageBox::question(options.parent, QStringLiteral("Confirm"),
+                                  question) != QMessageBox::Yes)
         {
-            previewArguments.append(expandForPreview(argument, ctx));
-        }
-        const QString previewLine = buildCommandLine(previewCommand, previewArguments, false);
-        removeFiles(previewTempFiles);
-        if (QApplication::instance() != nullptr)
-        {
-            const QMessageBox::StandardButton answer =
-                QMessageBox::question(options.parent, QStringLiteral("Confirm"),
-                                      QStringLiteral("Run command?\n\n%1").arg(previewLine));
-            if (answer != QMessageBox::Yes)
-            {
-                // DC semantics: declining is a silent success.
-                removeFiles(tempFilesToClean);
-                return true;
-            }
+            removeFiles(preprocess.tempFiles);
+            result.success = true;
+            result.cancelled = true;
+            result.preserveSelection = directives.preserveSelection;
+            return result;
         }
     }
 
-    // 3. Per-file invocations against the active effective file list.
-    QStringList allTemplates;
-    allTemplates.append(processedCommand);
-    allTemplates.append(processedArguments);
-    if (!processedWorkingDirectory.isEmpty())
+    QStringList tempFiles = preprocess.tempFiles;
+    QString planningError;
+    QList<ExpandedInvocation> invocations = makePlan(command, arguments, directory, directives, ctx, false,
+                                                      &tempFiles, true, &planningError);
+    if (!planningError.isEmpty())
     {
-        allTemplates.append(processedWorkingDirectory);
+        removeFiles(tempFiles);
+        result.error = planningError;
+        return result;
     }
-    const QStringList effectiveActive = effectivePaths(activePanel(ctx));
-    QList<Context> invocationContexts;
-    if (containsPerItemVariables(allTemplates) && !effectiveActive.isEmpty())
+    result.invocationCount = invocations.size();
+    result.preserveSelection = directives.preserveSelection;
+    if (invocations.isEmpty())
     {
-        for (const QString& file : effectiveActive)
-        {
-            Context invocationContext = ctx;
-            invocationContext.selectedPaths = QStringList{file};
-            invocationContext.cursorPath = file;
-            invocationContexts.append(invocationContext);
-        }
+        removeFiles(tempFiles);
+        result.success = true;
+        return result;
     }
-    else
-    {
-        invocationContexts.append(ctx);
-    }
-
-    // 4. Expand command, arguments and working directory per invocation.
-    QList<ExpandedInvocation> invocations;
-    for (const Context& invocationContext : invocationContexts)
-    {
-        ExpandedInvocation invocation;
-        const ExpansionResult commandResult = expand(processedCommand, invocationContext);
-        tempFilesToClean.append(commandResult.tempFiles);
-        invocation.command = commandResult.text.trimmed();
-        for (const QString& argument : processedArguments)
-        {
-            const ExpansionResult argumentResult = expand(argument, invocationContext);
-            tempFilesToClean.append(argumentResult.tempFiles);
-            invocation.arguments.append(argumentResult.text);
-        }
-        if (processedWorkingDirectory.isEmpty())
-        {
-            invocation.workingDirectory = invocationContext.activeDirectory;
-        }
-        else
-        {
-            const ExpansionResult directoryResult = expand(processedWorkingDirectory, invocationContext);
-            tempFilesToClean.append(directoryResult.tempFiles);
-            invocation.workingDirectory = directoryResult.text.isEmpty() ? invocationContext.activeDirectory
-                                                                          : directoryResult.text;
-        }
-        if (!invocation.workingDirectory.isEmpty() && !QFileInfo(invocation.workingDirectory).isDir())
-        {
-            invocation.workingDirectory.clear();
-        }
-        invocations.append(invocation);
-    }
-
-    QString firstError;
-    const auto recordFailure = [&firstError](const QString& message) {
-        if (firstError.isEmpty())
-        {
-            firstError = message;
-        }
-    };
-
-    bool anyCommand = false;
     for (const ExpandedInvocation& invocation : invocations)
     {
         if (invocation.command.isEmpty())
         {
-            recordFailure(QStringLiteral("Empty command after placeholder expansion"));
+            removeFiles(tempFiles);
+            result.error = QStringLiteral("Empty command after placeholder expansion");
+            return result;
         }
-        else
-        {
-            anyCommand = true;
-        }
-    }
-    if (!anyCommand)
-    {
-        removeFiles(tempFilesToClean);
-        setError(firstError);
-        return false;
     }
 
-    // 5. throughShell: one generated .bat for all invocations.
-    if (options.throughShell)
+    TemporaryLease lease = std::make_shared<TemporaryFiles>();
+    lease->paths = tempFiles;
+    trackTemporaryFiles(lease);
+    if (effectiveOptions.throughShell)
     {
         QString batchError;
         const QString batchPath = createBatchFile(invocations, batchError);
         if (batchPath.isEmpty())
         {
-            removeFiles(tempFilesToClean);
-            setError(batchError);
-            return false;
+            removeFiles(tempFiles);
+            result.error = batchError;
+            return result;
         }
-        QString runError;
-        const bool ok = runQProcess(comspecPath(),
-                                    {options.closeShell ? QStringLiteral("/C") : QStringLiteral("/K"), batchPath}, {},
-                                    options.waitForExit, runError);
-        removeFiles(tempFilesToClean);
-        if (options.waitForExit)
+        lease->paths.append(batchPath);
         {
-            QFile::remove(batchPath);
+            auto& registry = temporaryRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            registry.active.insert(QDir::fromNativeSeparators(batchPath), lease);
         }
-        else
-        {
-            scheduleFileRemoval(batchPath, 2000);
-        }
-        if (!ok)
-        {
-            setError(runError);
-            return false;
-        }
-        return true;
+        QString error;
+        bool started = false;
+        const int batchRunMode = (effectiveOptions.runMode == 0 && !effectiveOptions.closeShell)
+                                     ? 1 : effectiveOptions.runMode;
+#ifdef Q_OS_WIN
+        HANDLE process = nullptr;
+        const bool ok = launchBatchFile(batchPath, {}, batchRunMode, effectiveOptions.waitForExit,
+                                        error, &started, &process);
+        if (process != nullptr) retainUntilExit(process, lease);
+        else if (started) lease->ttlOnly.store(true);
+#else
+        const bool ok = launchBatchFile(batchPath, {}, batchRunMode, effectiveOptions.waitForExit,
+                                        error, &started);
+        if (started) lease->ttlOnly.store(true);
+#endif
+        result.started = started;
+        result.success = ok;
+        result.error = error;
+        return result;
     }
 
-    // 6. Direct launch modes.
     bool allOk = true;
     for (const ExpandedInvocation& invocation : invocations)
     {
-        if (invocation.command.isEmpty())
-        {
-            allOk = false;
-            continue;
-        }
-        QString runError;
+        QString error;
         bool ok = true;
-        switch (options.runMode)
+        bool started = false;
+#ifdef Q_OS_WIN
+        HANDLE process = nullptr;
+#endif
+        const bool shortcut = hasSuffixInsensitive(invocation.command, QStringLiteral(".lnk"));
+        const bool batchCommand = hasSuffixInsensitive(invocation.command, QStringLiteral(".bat")) ||
+                                  hasSuffixInsensitive(invocation.command, QStringLiteral(".cmd"));
+        if (batchCommand)
         {
-        case 3: // hidden
-            ok = launchViaShellExecute(invocation, false, true, options.waitForExit, runError);
+            QString batchError;
+            const QString batchPath = createBatchFile({invocation}, batchError);
+            if (batchPath.isEmpty())
+            {
+                error = batchError;
+                ok = false;
+            }
+            else
+            {
+                lease->paths.append(batchPath);
+                {
+                    auto& registry = temporaryRegistry();
+                    std::lock_guard<std::mutex> lock(registry.mutex);
+                    registry.active.insert(QDir::fromNativeSeparators(batchPath), lease);
+                }
+                ok = launchBatchFile(batchPath, invocation.workingDirectory,
+                                 effectiveOptions.runMode, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                 , &process
+#endif
+                                 );
+            }
+        }
+        else if (shortcut)
+        {
+            // Let the Windows shell resolve the target and preserve native
+            // shortcut arguments/workdir while retaining a process HANDLE.
+            ExpandedInvocation shortcutInvocation = invocation;
+            if (useShortcutWorkingDirectory) shortcutInvocation.workingDirectory.clear();
+            ok = launchViaShellExecute(shortcutInvocation, effectiveOptions.runMode == 4,
+                                       effectiveOptions.runMode == 3, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                       , &process
+#endif
+                                       );
+        }
+        else switch (effectiveOptions.runMode)
+        {
+        case 3:
+            ok = launchViaShellExecute(invocation, false, true, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                       , &process
+#endif
+                                       );
             break;
-        case 4: // elevated
-            ok = launchViaShellExecute(invocation, true, false, options.waitForExit, runError);
+        case 4:
+            ok = launchViaShellExecute(invocation, true, false, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                       , &process
+#endif
+                                       );
             break;
-        case 1: // terminal, stay open
-            ok = launchInTerminal(invocation, true, options.waitForExit, runError);
+        case 1:
+            ok = launchInTerminal(invocation, true, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                  , &process
+#endif
+                                  );
             break;
-        case 2: // terminal, close after
-            ok = launchInTerminal(invocation, false, options.waitForExit, runError);
+        case 2:
+            ok = launchInTerminal(invocation, false, effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                                  , &process
+#endif
+                                  );
             break;
-        case 0:
         default:
             ok = runQProcess(invocation.command, invocation.arguments, invocation.workingDirectory,
-                             options.waitForExit, runError);
+                             effectiveOptions.waitForExit, error, &started
+#ifdef Q_OS_WIN
+                             , &process
+#endif
+                             );
             break;
         }
-        if (!ok)
-        {
-            allOk = false;
-            recordFailure(runError);
-        }
+#ifdef Q_OS_WIN
+        if (process != nullptr) retainUntilExit(process, lease);
+        else if (started) lease->ttlOnly.store(true);
+#else
+        if (started) lease->ttlOnly.store(true);
+#endif
+        result.started = result.started || started;
+        if (!ok && result.error.isEmpty()) result.error = error;
+        allOk = allOk && ok;
     }
+    result.success = allOk;
+    return result;
+}
 
-    // Expansion temp files are removed after the launch attempt (for
-    // detached launches this mirrors Double Commander and races the child
-    // process opening list/capture files).
-    removeFiles(tempFilesToClean);
-    if (!allOk)
-    {
-        setError(firstError.isEmpty() ? QStringLiteral("Launch failed") : firstError);
-        return false;
-    }
-    return true;
+bool launch(const QString& commandTemplate, const QStringList& argumentTemplates, const LaunchOptions& options,
+            const Context& ctx, QString* error)
+{
+    const LaunchResult result = launchDetailed(commandTemplate, argumentTemplates, options, ctx);
+    if (error != nullptr) *error = result.error;
+    return result.success;
 }
 
 } // namespace fc::placeholders

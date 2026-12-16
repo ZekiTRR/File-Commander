@@ -65,6 +65,10 @@ public:
     // results (operationFinished) in the status bar.
     [[nodiscard]] GitStatusService* gitStatusService() const noexcept;
     [[nodiscard]] QStringList selectedPaths() const;
+    // Selects exact paths represented by the current listing without moving
+    // the cursor. When keepExisting is true, existing marks are preserved.
+    // Returns false without changing selection if any path is unavailable.
+    [[nodiscard]] bool selectPaths(const QStringList& paths, bool keepExisting);
     // selectedPaths(), or the single cursor item when nothing is selected
     // (the ".." row never counts): the TC/DC file-operation fallback.
     [[nodiscard]] QStringList selectedOrCursorPaths() const;

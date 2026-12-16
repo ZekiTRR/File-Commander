@@ -3,12 +3,24 @@
 #include "AppearanceRoles.h"
 #include "fccore/Settings.h"
 #include "fcui/ActionIcons.h"
+#include "fcui/IconResolver.h"
 #include "fcui/ToolbarEditorDialog.h"
 #include "fcwin/IconLibrary.h"
+#include "fcwin/ShellShortcut.h"
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QDir>
+#include <QDrag>
+#include <QDragMoveEvent>
+#include <QFileDialog>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QStandardPaths>
+#include <QScreen>
+#include <QToolButton>
+#include <QUuid>
 #include <QFileInfo>
 #include <QIcon>
 #include <QMainWindow>
@@ -133,13 +145,22 @@ QString sanitizedObjectNameBase(const QString& name, int fallbackIndex)
     return base;
 }
 
+qreal applicationDevicePixelRatio()
+{
+    return qApp->primaryScreen() != nullptr ? qApp->primaryScreen()->devicePixelRatio() : 1.0;
+}
+
 QIcon iconFromPath(const QString& iconPath, int iconIndex = 0)
 {
-    const QString resolved = ToolbarHost::resolvedToolbarPath(iconPath);
-    if (!resolved.isEmpty() && QFileInfo::exists(resolved)) {
-        return win::loadLibraryIcon(resolved, iconIndex);
-    }
-    return {};
+    return IconResolver::resolve(iconPath, iconIndex, {}, {},
+                                 Settings::dataDirectory(), 24, applicationDevicePixelRatio());
+}
+
+int logicalIconSize(QObject* parent)
+{
+    if (const auto* toolbar = qobject_cast<const QToolBar*>(parent))
+        return toolbar->iconSize().width();
+    return 24;
 }
 
 QIcon fallbackIcon(QObject* parent, QStyle::StandardPixmap kind)
@@ -149,19 +170,191 @@ QIcon fallbackIcon(QObject* parent, QStyle::StandardPixmap kind)
     return style != nullptr ? style->standardIcon(kind) : QIcon();
 }
 
+constexpr auto kButtonMime = "application/x-filecommander-toolbar-button";
+
+ToolbarButtonDef* findButton(QList<ToolbarButtonDef>& buttons, const QString& uid)
+{
+    if (uid.isEmpty())
+        return nullptr;
+    for (ToolbarButtonDef& button : buttons) {
+        if (button.uid == uid)
+            return &button;
+        if (auto* child = findButton(button.children, uid))
+            return child;
+    }
+    return nullptr;
+}
+
+void renewIdentity(ToolbarButtonDef& button)
+{
+    button.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    button.shortcut.clear();
+    for (ToolbarButtonDef& child : button.children)
+        renewIdentity(child);
+}
+
+void ensureIdentities(QList<ToolbarButtonDef>& buttons, QSet<QString>& used)
+{
+    for (ToolbarButtonDef& button : buttons) {
+        if (button.uid.isEmpty() || used.contains(button.uid))
+            button.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        used.insert(button.uid);
+        ensureIdentities(button.children, used);
+    }
+}
+
+QStringList localDropPaths(const QMimeData* mime)
+{
+    QStringList paths;
+    if (!mime->hasUrls())
+        return paths;
+    const QList<QUrl> urls = mime->urls();
+    if (urls.isEmpty())
+        return paths;
+    for (const QUrl& url : urls) {
+        if (!url.isLocalFile() || !QFileInfo::exists(url.toLocalFile()))
+            return {};
+        paths.append(QDir::toNativeSeparators(url.toLocalFile()));
+    }
+    return paths;
+}
+
+bool creatableTarget(const QString& path)
+{
+    static const QSet<QString> extensions{QStringLiteral("exe"), QStringLiteral("lnk"),
+        QStringLiteral("bat"), QStringLiteral("cmd"), QStringLiteral("lua"),
+        QStringLiteral("py"), QStringLiteral("ps1")};
+    return QFileInfo(path).isFile() && extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
+struct ScriptDirectives
+{
+    bool perFile = false;
+    bool preserveSelection = false;
+    bool processOnly = false;
+    bool keep = false;
+};
+
+QString normalizedDirective(const QString& raw)
+{
+    QString directive = raw.trimmed();
+    if (directive.startsWith(u'@'))
+        directive.remove(0, 1);
+    return directive.trimmed().toLower();
+}
+
+void applyScriptDirective(ScriptDirectives& state, const QString& raw)
+{
+    const QString name = normalizedDirective(raw);
+    if (name == QStringLiteral("perfile")) state.perFile = true;
+    else if (name == QStringLiteral("once")) state.perFile = false;
+    else if (name == QStringLiteral("nodeselect")) state.preserveSelection = true;
+    else if (name == QStringLiteral("admin") || name == QStringLiteral("hidden")
+             || name == QStringLiteral("keep")) {
+        state.processOnly = true;
+        if (name == QStringLiteral("keep")) state.keep = true;
+    }
+}
+
+void stripLeadingScriptDirectives(QString& text, ScriptDirectives& state,
+                                 QStringList* extractedDirectives = nullptr)
+{
+    int offset = 0;
+    bool found = false;
+    while (offset < text.size()) {
+        while (offset < text.size() && text.at(offset).isSpace()) ++offset;
+        if (offset >= text.size() || text.at(offset) != u'@') break;
+        int end = offset + 1;
+        while (end < text.size() && !text.at(end).isSpace()) ++end;
+        const QString name = normalizedDirective(text.mid(offset, end - offset));
+        if (name != QStringLiteral("perfile") && name != QStringLiteral("once")
+            && name != QStringLiteral("nodeselect") && name != QStringLiteral("admin")
+            && name != QStringLiteral("hidden") && name != QStringLiteral("keep"))
+            break;
+        applyScriptDirective(state, name);
+        if (extractedDirectives != nullptr)
+            extractedDirectives->append(QLatin1Char('@') + name);
+        found = true;
+        offset = end;
+    }
+    if (found) text.remove(0, offset);
+}
+
+QString unquoteTarget(QString path)
+{
+    path = path.trimmed();
+    if (path.size() >= 2 && path.startsWith(u'"') && path.endsWith(u'"'))
+        path = path.mid(1, path.size() - 2);
+    return path;
+}
+
+QString resolveToolbarTarget(const QString& source, const placeholders::Context& context,
+                             const QString& dataDirectory, bool searchPath)
+{
+    const QString expanded = unquoteTarget(placeholders::expand(source, context, true).text);
+    if (expanded.isEmpty())
+        return {};
+    QString resolved = IconResolver::resolvePath(expanded, dataDirectory);
+    if (!QFileInfo::exists(resolved)) {
+        const QString legacy = IconResolver::resolvePath(
+            expanded, QFileInfo(ToolbarDefinitions::filePath()).absolutePath());
+        if (QFileInfo::exists(legacy))
+            resolved = legacy;
+    }
+    if (searchPath && !QFileInfo::exists(resolved)
+        && !expanded.contains(u'/') && !expanded.contains(u'\\') && !expanded.contains(u':')) {
+        const QString executable = QStandardPaths::findExecutable(expanded);
+        if (!executable.isEmpty())
+            resolved = executable;
+    }
+    return resolved;
+}
+
+void overrideSelection(placeholders::Context& context, const QStringList& paths)
+{
+    context.selectedPaths = paths;
+    context.cursorPath = paths.value(0);
+    if (QDir::cleanPath(context.leftDirectory).compare(QDir::cleanPath(context.activeDirectory), Qt::CaseInsensitive) == 0) {
+        context.leftSelectedPaths = paths;
+        context.leftCursorPath = context.cursorPath;
+    }
+    if (QDir::cleanPath(context.rightDirectory).compare(QDir::cleanPath(context.activeDirectory), Qt::CaseInsensitive) == 0) {
+        context.rightSelectedPaths = paths;
+        context.rightCursorPath = context.cursorPath;
+    }
+}
+
+placeholders::LaunchOptions launchOptions(const ToolbarButtonDef& def, QWidget* parent)
+{
+    placeholders::LaunchOptions options;
+    options.workingDirectory = ToolbarHost::resolvedToolbarPath(def.workingDirectory);
+    options.runMode = def.runMode;
+    options.waitForExit = def.waitForExit;
+    options.throughShell = def.throughShell;
+    options.closeShell = def.closeShell;
+    options.parent = parent;
+    options.loopMode = def.loopMode == ToolbarLoopMode::PerFile ? placeholders::LoopMode::PerFile
+        : def.loopMode == ToolbarLoopMode::Once ? placeholders::LoopMode::Once : placeholders::LoopMode::Auto;
+    options.directives = def.directives;
+    return options;
+}
+
 } // namespace
 
-ToolbarHost::ToolbarHost(QObject* parent) : QObject(parent) {}
+ToolbarHost::ToolbarHost(QObject* parent) : QObject(parent),
+    m_toolbarDataDirectory(Settings::dataDirectory()),
+    m_dragToken(QUuid::createUuid().toString(QUuid::WithoutBraces)) {}
 
 QString ToolbarHost::resolvedToolbarPath(const QString& path)
 {
     if (path.isEmpty() || path.contains(u'%') || QFileInfo(path).isAbsolute())
-    {
         return path;
-    }
+    const QString expanded = IconResolver::resolvePath(path, Settings::dataDirectory());
+    if (QFileInfo::exists(expanded))
+        return expanded;
     const QString base = QFileInfo(ToolbarDefinitions::filePath()).absolutePath();
-    const QString candidate = QDir(base).filePath(path);
-    return QFileInfo::exists(candidate) ? QDir::cleanPath(candidate) : path;
+    const QString candidate = IconResolver::resolvePath(path, base);
+    return QFileInfo::exists(candidate) ? candidate : path;
 }
 
 void ToolbarHost::setActions(const QHash<QString, QAction*>& actions)
@@ -182,6 +375,59 @@ void ToolbarHost::setCommandDispatcher(CommandDispatcher dispatcher)
 void ToolbarHost::setScriptRunner(ScriptRunner runner)
 {
     m_scriptRunner = std::move(runner);
+}
+
+void ToolbarHost::setScriptButtonRunner(ScriptButtonRunner runner)
+{
+    m_scriptButtonRunner = std::move(runner);
+}
+
+void ToolbarHost::setToolbarDataDirectory(const QString& directory)
+{
+    m_toolbarDataDirectory = directory;
+}
+
+QList<ToolbarButtonDef> ToolbarHost::searchableButtons() const
+{
+    QList<ToolbarButtonDef> result;
+    const auto collect = [&result](const auto& self, const QList<ToolbarButtonDef>& buttons) -> void {
+        for (const ToolbarButtonDef& button : buttons) {
+            if (button.type != ToolbarButtonType::Separator && button.type != ToolbarButtonType::Submenu)
+                result.append(button);
+            self(self, button.children);
+        }
+    };
+    for (const ToolbarDef& bar : m_lastDefs)
+        if (!bar.dynamicDrives)
+            collect(collect, bar.buttons);
+    return result;
+}
+
+bool ToolbarHost::triggerButton(const QString& uid)
+{
+    for (ToolbarDef& bar : m_lastDefs) {
+        if (!bar.dynamicDrives) {
+            if (const auto* button = findButton(bar.buttons, uid)) {
+                const ToolbarButtonDef copy = *button;
+                return executeButton(copy, placeholderContext(), bar.reportErrors);
+            }
+        }
+    }
+    return false;
+}
+
+QList<ToolbarButtonDef>* ToolbarHost::buttonsAt(int defIndex, const QStringList& parentPath)
+{
+    if (defIndex < 0 || defIndex >= m_lastDefs.size())
+        return nullptr;
+    auto* buttons = &m_lastDefs[defIndex].buttons;
+    for (const QString& uid : parentPath) {
+        auto it = std::find_if(buttons->begin(), buttons->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+        if (it == buttons->end() || it->type != ToolbarButtonType::Submenu)
+            return nullptr;
+        buttons = &it->children;
+    }
+    return buttons;
 }
 
 void ToolbarHost::setDriveNavigator(DriveNavigator navigator)
@@ -300,6 +546,238 @@ bool ToolbarHost::eventFilter(QObject* watched, QEvent* event)
             return true;
         }
     }
+
+    QWidget* widget = qobject_cast<QWidget*>(watched);
+    if (widget != nullptr && widget->property("toolbarUid").isValid()) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() == Qt::LeftButton) {
+                m_dragWidget = widget;
+                m_dragStart = mouse->pos();
+                m_dragUid = widget->property("toolbarUid").toString();
+                m_dragActive = false;
+            }
+        } else if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+            leaveSubbar(qobject_cast<QToolBar*>(widget->parentWidget()));
+            return true;
+        } else if (event->type() == QEvent::MouseMove && m_dragWidget == widget) {
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            QToolBar* toolbar = qobject_cast<QToolBar*>(widget->parentWidget());
+            const bool unlocked = toolbar != nullptr && toolbar->isMovable();
+            if (!m_dragActive && (mouse->pos() - m_dragStart).manhattanLength() >= QApplication::startDragDistance()
+                && ((mouse->modifiers() & Qt::AltModifier) != 0 || unlocked)) {
+                m_dragActive = true;
+                auto* drag = new QDrag(widget);
+                auto* mime = new QMimeData();
+                mime->setData(QLatin1String(kButtonMime), (m_dragToken + QLatin1Char('|') + m_dragUid).toUtf8());
+                drag->setMimeData(mime);
+                drag->exec(Qt::MoveAction);
+                m_dragActive = false;
+                m_dragWidget.clear();
+                m_dragUid.clear();
+                return true;
+            }
+        } else if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* drag = static_cast<QDragMoveEvent*>(event);
+            if (drag->mimeData()->hasUrls() || drag->mimeData()->hasFormat(QLatin1String(kButtonMime))) {
+                drag->acceptProposedAction();
+                QToolBar* toolbar = qobject_cast<QToolBar*>(widget->parentWidget());
+                if (toolbar != nullptr) {
+                    if (m_dropIndicator == nullptr) {
+                        m_dropIndicator = new QWidget(toolbar);
+                        m_dropIndicator->setStyleSheet(QStringLiteral("background:#3488ff;"));
+                    }
+                    const QPoint local = widget->mapTo(toolbar, drag->position().toPoint());
+                    const QPoint center = toolbar->mapFromGlobal(widget->mapToGlobal(widget->rect().center()));
+                    const bool before = toolbar->orientation() == Qt::Horizontal ? local.x() < center.x()
+                                                                                 : local.y() < center.y();
+                    const int axis = toolbar->orientation() == Qt::Horizontal
+                        ? center.x() + (before ? -widget->width() / 2 : widget->width() / 2)
+                        : center.y() + (before ? -widget->height() / 2 : widget->height() / 2);
+                    m_dropIndicator->setGeometry(toolbar->orientation() == Qt::Horizontal
+                        ? QRect(axis, 1, 3, toolbar->height() - 2)
+                        : QRect(1, axis, toolbar->width() - 2, 3));
+                    m_dropIndicator->show();
+                }
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* drop = static_cast<QDropEvent*>(event);
+            if (m_dropIndicator != nullptr) m_dropIndicator->hide();
+            const QByteArray payload = drop->mimeData()->data(QLatin1String(kButtonMime));
+            QToolBar* toolbar = qobject_cast<QToolBar*>(widget->parentWidget());
+            if (!payload.isEmpty() && toolbar != nullptr) {
+                BarMapping* mapping = nullptr;
+                for (BarMapping& candidate : m_barMappings)
+                    if (candidate.toolbar == toolbar) { mapping = &candidate; break; }
+                const QString text = QString::fromUtf8(payload);
+                const int delimiter = text.indexOf(QLatin1Char('|'));
+                if (mapping != nullptr && delimiter >= 0 && text.left(delimiter) == m_dragToken) {
+                    QList<ToolbarButtonDef>* buttons = buttonsAt(mapping->defIndex, mapping->parentPath);
+                    const QString sourceUid = text.mid(delimiter + 1);
+                    const QString targetUid = widget->property("toolbarUid").toString();
+                    if (buttons != nullptr) {
+                        auto source = std::find_if(buttons->begin(), buttons->end(), [&sourceUid](const ToolbarButtonDef& b) { return b.uid == sourceUid; });
+                        auto target = std::find_if(buttons->begin(), buttons->end(), [&targetUid](const ToolbarButtonDef& b) { return b.uid == targetUid; });
+                        if (source != buttons->end() && target != buttons->end()) {
+                            int insertion = static_cast<int>(std::distance(buttons->begin(), target));
+                            const QPoint local = drop->position().toPoint();
+                            const bool after = toolbar->orientation() == Qt::Horizontal
+                                ? local.x() >= widget->width() / 2 : local.y() >= widget->height() / 2;
+                            if (after) ++insertion;
+                            const int sourceIndex = static_cast<int>(std::distance(buttons->begin(), source));
+                            ToolbarButtonDef moved = *source;
+                            buttons->removeAt(sourceIndex);
+                            if (sourceIndex < insertion) --insertion;
+                            buttons->insert(qBound(0, insertion, buttons->size()), moved);
+                            persistAndRebuild();
+                            drop->acceptProposedAction();
+                            return true;
+                        }
+                    }
+                }
+            }
+            const QString uid = widget->property("toolbarUid").toString();
+            const QStringList paths = localDropPaths(drop->mimeData());
+            if (!paths.isEmpty()) {
+                std::optional<ToolbarButtonDef> target;
+                for (const ToolbarDef& bar : std::as_const(m_lastDefs)) {
+                    if (const ToolbarButtonDef* found = findButton(
+                            const_cast<QList<ToolbarButtonDef>&>(bar.buttons), uid)) {
+                        target = *found;
+                        break;
+                    }
+                }
+                if (target.has_value() && target->type != ToolbarButtonType::Submenu
+                    && target->type != ToolbarButtonType::Separator) {
+                    placeholders::Context context = placeholderContext();
+                    overrideSelection(context, paths);
+                    executeButton(*target, context, true);
+                } else {
+                    return QObject::eventFilter(watched, event);
+                }
+                drop->acceptProposedAction();
+                return true;
+            }
+        }
+    }
+
+    QToolBar* toolbar = qobject_cast<QToolBar*>(watched);
+    if (toolbar != nullptr) {
+        if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+            leaveSubbar(toolbar);
+            return true;
+        }
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            auto* drag = static_cast<QDragMoveEvent*>(event);
+            if (drag->mimeData()->hasUrls() || drag->mimeData()->hasFormat(QLatin1String(kButtonMime))) {
+                drag->acceptProposedAction();
+                if (m_dropIndicator == nullptr) {
+                    m_dropIndicator = new QWidget(toolbar);
+                    m_dropIndicator->setStyleSheet(QStringLiteral("background:#3488ff;"));
+                }
+                const QPoint pos = drag->position().toPoint();
+                const bool horizontal = toolbar->orientation() == Qt::Horizontal;
+                m_dropIndicator->setGeometry(horizontal ? QRect(pos.x(), 1, 3, toolbar->height() - 2)
+                                                        : QRect(1, pos.y(), toolbar->width() - 2, 3));
+                m_dropIndicator->show();
+                return true;
+            }
+        } else if (event->type() == QEvent::DragLeave) {
+            if (m_dropIndicator != nullptr) m_dropIndicator->hide();
+        } else if (event->type() == QEvent::Drop) {
+            auto* drop = static_cast<QDropEvent*>(event);
+            if (m_dropIndicator != nullptr) m_dropIndicator->hide();
+            BarMapping* mapping = nullptr;
+            for (BarMapping& candidate : m_barMappings)
+                if (candidate.toolbar == toolbar) { mapping = &candidate; break; }
+            if (mapping == nullptr || mapping->defIndex < 0 || mapping->defIndex >= m_lastDefs.size())
+                return QObject::eventFilter(watched, event);
+            QList<ToolbarButtonDef>* buttons = buttonsAt(mapping->defIndex, mapping->parentPath);
+            if (buttons == nullptr)
+                return QObject::eventFilter(watched, event);
+            const QPoint pos = drop->position().toPoint();
+            int insertion = mapping->insertionEnd;
+            for (QAction* action : toolbar->actions()) {
+                const auto it = mapping->actionToButton.constFind(action);
+                if (it == mapping->actionToButton.cend() || !action->isVisible()) continue;
+                QWidget* buttonWidget = toolbar->widgetForAction(action);
+                if (buttonWidget == nullptr || !buttonWidget->isVisible() || buttonWidget->geometry().isEmpty()) continue;
+                const QPoint local = toolbar->mapFromGlobal(buttonWidget->mapToGlobal(buttonWidget->rect().center()));
+                const bool before = toolbar->orientation() == Qt::Horizontal
+                    ? (toolbar->layoutDirection() == Qt::RightToLeft ? pos.x() > local.x() : pos.x() < local.x())
+                    : pos.y() < local.y();
+                if (before) { insertion = it.value(); break; }
+                insertion = it.value() + 1;
+            }
+            const QByteArray payload = drop->mimeData()->data(QLatin1String(kButtonMime));
+            if (!payload.isEmpty()) {
+                const QString text = QString::fromUtf8(payload);
+                const int delimiter = text.indexOf(QLatin1Char('|'));
+                if (delimiter >= 0 && text.left(delimiter) == m_dragToken) {
+                    const QString uid = text.mid(delimiter + 1);
+                    auto source = std::find_if(buttons->begin(), buttons->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+                    if (source != buttons->end()) {
+                        const int sourceIndex = static_cast<int>(std::distance(buttons->begin(), source));
+                        ToolbarButtonDef moved = *source;
+                        buttons->removeAt(sourceIndex);
+                        if (sourceIndex < insertion) --insertion;
+                        buttons->insert(qBound(0, insertion, buttons->size()), moved);
+                        persistAndRebuild();
+                        drop->acceptProposedAction();
+                        return true;
+                    }
+                }
+            }
+            const QStringList paths = localDropPaths(drop->mimeData());
+            if (!paths.isEmpty()) {
+                const QString source = paths.first();
+                if (paths.size() == 1 && creatableTarget(source)) {
+                    const QString suffix = QFileInfo(source).suffix().toLower();
+                    ToolbarButtonDef button;
+                    button.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    button.label = QFileInfo(source).completeBaseName();
+                    button.workingDirectory = QStringLiteral("%P");
+                    if (suffix == QStringLiteral("lua")) {
+                        button.type = ToolbarButtonType::Script;
+                        button.scriptMode = ToolbarScriptMode::File;
+                        button.scriptPath = source;
+                    } else {
+                        button.type = ToolbarButtonType::Program;
+                        if (suffix == QStringLiteral("lnk"))
+                            button.iconPath = source;
+                        button.command = suffix == QStringLiteral("py") ? QStringLiteral("python.exe")
+                            : suffix == QStringLiteral("ps1") ? QStringLiteral("powershell.exe")
+                            : source;
+                        button.arguments = suffix == QStringLiteral("exe") || suffix == QStringLiteral("lnk")
+                            ? QStringList{QStringLiteral("%f")}
+                            : suffix == QStringLiteral("py") ? QStringList{source, QStringLiteral("%f")}
+                            : suffix == QStringLiteral("ps1") ? QStringList{QStringLiteral("-NoProfile"), QStringLiteral("-File"), source, QStringLiteral("%f")}
+                            : QStringList{QStringLiteral("%f")};
+                        if (suffix == QStringLiteral("bat") || suffix == QStringLiteral("cmd"))
+                            button.throughShell = true;
+                    }
+                    buttons->insert(qBound(0, insertion, buttons->size()), button);
+                    persistAndRebuild();
+                } else if (paths.size() == 1) {
+                    auto* target = buttonsAt(mapping->defIndex, mapping->parentPath);
+                    if (target != nullptr) {
+                        ToolbarButtonDef button;
+                        button.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                        button.type = ToolbarButtonType::Program;
+                        button.label = QFileInfo(source).completeBaseName();
+                        button.command = source;
+                        button.arguments = {QStringLiteral("%f")};
+                        button.workingDirectory = QStringLiteral("%P");
+                        target->insert(qBound(0, insertion, target->size()), button);
+                        persistAndRebuild();
+                    }
+                }
+            }
+            drop->acceptProposedAction();
+            return true;
+        }
+    }
     return QObject::eventFilter(watched, event);
 }
 
@@ -391,21 +869,46 @@ int ToolbarHost::effectiveIconSize(const ToolbarDef& def) const
     return m_baseIconSize > 0 ? m_baseIconSize : 24;
 }
 
-void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
+void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors,
+                                const placeholders::Context* context)
 {
-    placeholders::LaunchOptions options;
-    options.workingDirectory = resolvedToolbarPath(def.workingDirectory);
-    options.runMode = def.runMode;
-    options.waitForExit = def.waitForExit;
-    options.throughShell = def.throughShell;
-    options.closeShell = def.closeShell;
-    options.parent = m_window.data();
+    const placeholders::Context snapshot = context != nullptr ? *context : placeholderContext();
+    placeholders::LaunchOptions options = launchOptions(def, m_window.data());
+    QString command = def.command.trimmed();
+    ScriptDirectives textDirectives;
+    QStringList commandDirectives;
+    stripLeadingScriptDirectives(command, textDirectives, &commandDirectives);
+    options.directives.append(commandDirectives);
 
-    QString error;
-    if (!placeholders::launch(resolvedToolbarPath(def.command), def.arguments, options, placeholderContext(), &error)) {
-        qWarning() << "ToolbarHost: failed to launch" << def.command << error;
+    const bool hasTemplate = command.contains(u'%') || command.contains(QStringLiteral("$("))
+        || command.contains(QStringLiteral("$[")) || command.contains(u'{');
+    const QStringList commandWords = QProcess::splitCommand(command);
+    if (!hasTemplate && (QFileInfo::exists(command) || commandWords.size() <= 1)) {
+        // Resolve the same directive-free source used by targetPath() before
+        // handing it to the launcher, so it cannot depend on process cwd.
+        command = resolveToolbarTarget(command, snapshot, m_toolbarDataDirectory, true);
+    } else {
+        command = resolvedToolbarPath(command);
+    }
+    QString suffix = QFileInfo(command).suffix().toLower();
+    if (suffix == QStringLiteral("lnk")) {
+        const auto target = win::resolveShortcut(command);
+        if (target) {
+            command = *target;
+            suffix = QFileInfo(command).suffix().toLower();
+        }
+    }
+    if (suffix == QStringLiteral("bat") || suffix == QStringLiteral("cmd")) {
+        // QProcess cannot execute command scripts directly; the executor's
+        // generated batch wrapper safely forwards the argument vector.
+        options.throughShell = true;
+    }
+    const placeholders::LaunchResult result = placeholders::launchDetailed(
+        command, def.arguments, options, snapshot);
+    if (!result.success || result.cancelled) {
+        qWarning() << "ToolbarHost: failed to launch" << def.command << result.error;
         const QString message =
-            error.isEmpty() ? tr("Failed to start \"%1\"").arg(def.command) : error;
+            result.error.isEmpty() ? tr("Failed to start \"%1\"").arg(def.command) : result.error;
         if (m_window != nullptr && m_window->statusBar() != nullptr) {
             m_window->statusBar()->showMessage(message, 5000);
         }
@@ -415,23 +918,163 @@ void ToolbarHost::launchProgram(const ToolbarButtonDef& def, bool reportErrors)
     }
 }
 
-void ToolbarHost::runScript(const ToolbarButtonDef& def, bool reportErrors)
+QString ToolbarHost::targetPath(const ToolbarButtonDef& def, const placeholders::Context& context) const
 {
-    const placeholders::Context ctx = placeholderContext();
-    const QString scriptPath = resolvedToolbarPath(placeholders::expand(def.command, ctx).text.trimmed());
-    if (scriptPath.isEmpty())
+    if (def.type == ToolbarButtonType::Script && def.scriptMode == ToolbarScriptMode::Inline)
+        return {};
+    QString source = def.type == ToolbarButtonType::Script && !def.scriptPath.isEmpty()
+        ? def.scriptPath : def.command;
+    ScriptDirectives directives;
+    stripLeadingScriptDirectives(source, directives);
+    QString resolved = resolveToolbarTarget(source, context, m_toolbarDataDirectory,
+                                            def.type == ToolbarButtonType::Program);
+    if (def.type == ToolbarButtonType::Program
+        && QFileInfo(resolved).suffix().compare(QStringLiteral("lnk"), Qt::CaseInsensitive) == 0) {
+        const auto target = win::resolveShortcut(resolved);
+        if (target)
+            return *target;
+    }
+    return resolved;
+}
+
+bool ToolbarHost::targetMissing(const ToolbarButtonDef& def, const placeholders::Context& context,
+                                QString* path) const
+{
+    if (def.type == ToolbarButtonType::Action || def.type == ToolbarButtonType::Separator
+        || def.type == ToolbarButtonType::Submenu)
+        return false;
+    const QString resolved = targetPath(def, context);
+    if (path != nullptr)
+        *path = resolved;
+    if (def.type == ToolbarButtonType::Script && def.scriptMode == ToolbarScriptMode::Inline)
+        return false;
+    if (def.type == ToolbarButtonType::Program) {
+        // Shell built-ins and command-line templates must reach the launcher;
+        // a filesystem preflight cannot validate them as one literal path.
+        QString command = def.command;
+        ScriptDirectives directives;
+        for (const QString& directive : def.directives)
+            applyScriptDirective(directives, directive);
+        stripLeadingScriptDirectives(command, directives);
+        for (QString argument : def.arguments)
+            stripLeadingScriptDirectives(argument, directives);
+        command = placeholders::expand(command, context, true).text.trimmed();
+        if (def.throughShell || def.runMode == 1 || def.runMode == 2 || directives.keep)
+            return false;
+        if (QFileInfo::exists(resolved))
+            return false;
+        const QStringList words = QProcess::splitCommand(command);
+        if (words.size() > 1) {
+            const QString first = words.first();
+            if ((!first.contains(u'/') && !first.contains(u'\\') && !first.contains(u':'))
+                || (command.startsWith(u'"') && command.indexOf(u'"', 1) < command.size() - 1))
+                return false;
+        }
+    }
+    if (resolved.isEmpty())
+        return true;
+    return !QFileInfo::exists(resolved);
+}
+
+bool ToolbarHost::recoverMissingTarget(const ToolbarButtonDef& def, const QString& path)
+{
+    if (m_window == nullptr)
+        return false;
+    const QString title = tr("Missing toolbar target");
+    const auto choice = QMessageBox::question(m_window.data(), title,
+        tr("The target was not found:\n%1\n\nChoose a replacement file or edit the button?").arg(path),
+        QMessageBox::Open | QMessageBox::Apply | QMessageBox::Cancel, QMessageBox::Open);
+    if (choice == QMessageBox::Open) {
+        const QString replacement = QFileDialog::getOpenFileName(m_window.data(), title);
+        if (!replacement.isEmpty()) {
+            for (ToolbarDef& bar : m_lastDefs) {
+                if (ToolbarButtonDef* target = findButton(bar.buttons, def.uid)) {
+                    if (target->type == ToolbarButtonType::Script) target->scriptPath = replacement;
+                    else target->command = replacement;
+                    persistAndRebuild();
+                    return true;
+                }
+            }
+        }
+    } else if (choice == QMessageBox::Apply) {
+        editButton(def.uid);
+    }
+    return false;
+}
+
+void ToolbarHost::runScript(const ToolbarButtonDef& def, bool reportErrors,
+                            const placeholders::Context* context)
+{
+    const placeholders::Context ctx = context != nullptr ? *context : placeholderContext();
+    ToolbarButtonDef effectiveDef = def;
+    ScriptDirectives directives;
+    directives.perFile = def.loopMode == ToolbarLoopMode::PerFile;
+    for (const QString& directive : def.directives)
+        applyScriptDirective(directives, directive);
+    // command is metadata even for inline buttons; inlineCode is Lua source
+    // and must never be parsed as launcher directives.
+    stripLeadingScriptDirectives(effectiveDef.command, directives);
+    if (!effectiveDef.scriptPath.isEmpty())
+        stripLeadingScriptDirectives(effectiveDef.scriptPath, directives);
+    effectiveDef.arguments.clear();
+    for (QString argument : def.arguments) {
+        const QString original = argument;
+        stripLeadingScriptDirectives(argument, directives);
+        if (argument.trimmed().isEmpty() && argument != original)
+            continue;
+        effectiveDef.arguments.append(argument);
+    }
+    effectiveDef.loopMode = directives.perFile ? ToolbarLoopMode::PerFile : ToolbarLoopMode::Once;
+    effectiveDef.directives = {directives.perFile ? QStringLiteral("perfile") : QStringLiteral("once")};
+    // The in-process Lua runner preserves selection already; it has no
+    // automatic post-run deselection. Keep this explicit for custom runners.
+    if (directives.preserveSelection)
+        effectiveDef.directives.append(QStringLiteral("nodeselect"));
+    const QString scriptPath = targetPath(effectiveDef, ctx);
+    if (def.scriptMode != ToolbarScriptMode::Inline && scriptPath.isEmpty())
     {
         qWarning() << "ToolbarHost: script button with an empty path";
         return;
     }
     QStringList arguments;
-    arguments.reserve(def.arguments.size());
-    for (const QString& argument : def.arguments)
-    {
-        arguments.append(placeholders::expand(argument, ctx).text);
-    }
+    arguments.reserve(effectiveDef.arguments.size());
     QString error;
-    const bool ok = m_scriptRunner && m_scriptRunner(scriptPath, arguments, &error);
+    bool ok = false;
+    // Elevation and console/window modes belong to an external process.
+    // Running this Lua callback cannot satisfy them, so report the limitation.
+    if (directives.processOnly)
+        error = tr("@admin, @hidden and @keep require an external process and are not supported by in-process toolbar Lua scripts.");
+    QStringList invocations;
+    if (directives.perFile) {
+        invocations = ctx.selectedPaths;
+        if (invocations.isEmpty() && !ctx.cursorPath.isEmpty())
+            invocations.append(ctx.cursorPath);
+    }
+    if (invocations.isEmpty())
+        invocations.append(QString{});
+    ok = error.isEmpty();
+    for (const QString& file : std::as_const(invocations)) {
+        if (!ok) break;
+        placeholders::Context invocationContext = ctx;
+        if (!file.isEmpty())
+            overrideSelection(invocationContext, {file});
+        arguments.clear();
+        arguments.reserve(effectiveDef.arguments.size());
+        for (const QString& argument : effectiveDef.arguments)
+            arguments.append(placeholders::expand(argument, invocationContext).text);
+        ToolbarButtonDef runnerDef = effectiveDef;
+        if (runnerDef.scriptMode == ToolbarScriptMode::File) {
+            runnerDef.scriptPath = scriptPath;
+            if (runnerDef.command.isEmpty()) runnerDef.command = scriptPath;
+        }
+        const bool invocationOk = m_scriptButtonRunner
+            ? m_scriptButtonRunner(runnerDef, arguments, invocationContext, &error)
+            : (m_scriptRunner && m_scriptRunner(scriptPath, arguments, &error));
+        if (!invocationOk) {
+            ok = false;
+            break;
+        }
+    }
     if (!ok)
     {
         const QString message =
@@ -448,6 +1091,42 @@ void ToolbarHost::runScript(const ToolbarButtonDef& def, bool reportErrors)
     }
 }
 
+bool ToolbarHost::executeButton(const ToolbarButtonDef& def, const placeholders::Context& context,
+                                bool reportErrors)
+{
+    QString missing;
+    if (targetMissing(def, context, &missing)) {
+        recoverMissingTarget(def, missing);
+        return false;
+    }
+    switch (def.type) {
+    case ToolbarButtonType::Action: {
+        QAction* original = m_actions.value(def.id);
+        if (original == nullptr || !original->isEnabled())
+            return false;
+        if (!def.parameters.isEmpty() && m_commandDispatcher) {
+            QStringList expanded;
+            for (const QString& parameter : def.parameters)
+                expanded.append(placeholders::expand(parameter, context).text);
+            if (m_commandDispatcher(def.id, expanded))
+                return true;
+        }
+        original->trigger();
+        return true;
+    }
+    case ToolbarButtonType::Program:
+        launchProgram(def, reportErrors, &context);
+        return true;
+    case ToolbarButtonType::Script:
+        runScript(def, reportErrors, &context);
+        return true;
+    case ToolbarButtonType::Submenu:
+    case ToolbarButtonType::Separator:
+        return false;
+    }
+    return false;
+}
+
 QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* parent, bool reportErrors)
 {
     if (def.type == ToolbarButtonType::Separator) {
@@ -455,6 +1134,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
     }
 
     auto* action = new QAction(parent);
+    action->setProperty("toolbarUid", def.uid);
     switch (def.type) {
     case ToolbarButtonType::Action: {
         QAction* const original = m_actions.value(def.id);
@@ -514,20 +1194,8 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
             const QPointer<QAction> originalPtr(original);
             const QPointer<ToolbarHost> host(this);
             connect(action, &QAction::triggered, action, [host, originalPtr, def] {
-                if (host != nullptr && !def.parameters.isEmpty() && host->m_commandDispatcher) {
-                    QStringList expanded;
-                    expanded.reserve(def.parameters.size());
-                    const placeholders::Context ctx = host->placeholderContext();
-                    for (const QString& parameter : def.parameters) {
-                        expanded.append(placeholders::expand(parameter, ctx).text);
-                    }
-                    if (host->m_commandDispatcher(def.id, expanded)) {
-                        return;
-                    }
-                }
-                if (originalPtr != nullptr) {
-                    originalPtr->trigger();
-                }
+                if (host != nullptr && originalPtr != nullptr && originalPtr->isEnabled())
+                    host->executeButton(def, host->placeholderContext(), false);
             });
             connect(original, &QAction::toggled, action, [action](bool checked) { action->setChecked(checked); });
             connect(original, &QAction::changed, action, [action, originalPtr] {
@@ -542,48 +1210,71 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         break;
     }
     case ToolbarButtonType::Program: {
-        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
-        if (icon.isNull()) {
-            icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
+        const QString target = targetPath(def, placeholderContext());
+        QString iconTarget = QFileInfo(def.command).suffix().compare(QStringLiteral("lnk"), Qt::CaseInsensitive) == 0
+            ? IconResolver::resolvePath(def.command, m_toolbarDataDirectory) : target;
+        if (def.iconPath.isEmpty()) {
+            for (const QString& argument : def.arguments) {
+                const QString suffix = QFileInfo(argument).suffix().toLower();
+                if ((suffix == QStringLiteral("py") || suffix == QStringLiteral("ps1")
+                     || suffix == QStringLiteral("bat") || suffix == QStringLiteral("cmd"))
+                    && QFileInfo::exists(argument)) {
+                    iconTarget = argument;
+                    break;
+                }
+            }
         }
+        const int iconSize = logicalIconSize(parent);
+        QIcon icon = IconResolver::resolve(def.iconPath, def.iconIndex, {}, iconTarget,
+            m_toolbarDataDirectory, iconSize, applicationDevicePixelRatio(), fallbackIcon(parent, QStyle::SP_FileDialogContentsView));
         action->setIcon(icon);
         QString label = def.label;
         if (label.isEmpty()) {
             label = QFileInfo(def.command).fileName();
         }
         action->setText(label.isEmpty() ? tr("Program") : label);
-        action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
+        QString tooltip = !def.tooltip.isEmpty() ? def.tooltip : def.command;
+        QString missing;
+        if (targetMissing(def, placeholderContext(), &missing)) {
+            tooltip += tr("\n[File not found: %1]").arg(missing);
+            action->setIcon(IconResolver::withWarning(icon, iconSize, applicationDevicePixelRatio()));
+        }
+        action->setToolTip(tooltip);
         if (!def.shortcut.isEmpty()) {
             action->setShortcut(QKeySequence(def.shortcut));
         }
         const QPointer<ToolbarHost> host(this);
         connect(action, &QAction::triggered, action, [host, def, reportErrors] {
-            if (host != nullptr) {
-                host->launchProgram(def, reportErrors);
-            }
+            if (host != nullptr)
+                host->executeButton(def, host->placeholderContext(), reportErrors);
         });
         break;
     }
     case ToolbarButtonType::Script: {
-        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
-        if (icon.isNull()) {
-            icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
-        }
+        const QString target = targetPath(def, placeholderContext());
+        const int iconSize = logicalIconSize(parent);
+        QIcon icon = IconResolver::resolve(def.iconPath, def.iconIndex, {}, target,
+            m_toolbarDataDirectory, iconSize, applicationDevicePixelRatio(), fallbackIcon(parent, QStyle::SP_FileDialogContentsView));
         action->setIcon(icon);
         QString label = def.label;
         if (label.isEmpty()) {
             label = QFileInfo(def.command).fileName();
         }
         action->setText(label.isEmpty() ? tr("Script") : label);
-        action->setToolTip(!def.tooltip.isEmpty() ? def.tooltip : def.command);
+        QString tooltip = !def.tooltip.isEmpty() ? def.tooltip : target;
+        QString missing;
+        if (targetMissing(def, placeholderContext(), &missing)) {
+            tooltip += tr("\n[File not found: %1]").arg(missing);
+            action->setIcon(IconResolver::withWarning(icon, iconSize, applicationDevicePixelRatio()));
+        }
+        action->setToolTip(tooltip);
         if (!def.shortcut.isEmpty()) {
             action->setShortcut(QKeySequence(def.shortcut));
         }
         const QPointer<ToolbarHost> host(this);
         connect(action, &QAction::triggered, action, [host, def, reportErrors] {
-            if (host != nullptr) {
-                host->runScript(def, reportErrors);
-            }
+            if (host != nullptr)
+                host->executeButton(def, host->placeholderContext(), reportErrors);
         });
         break;
     }
@@ -598,7 +1289,14 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         if (!def.shortcut.isEmpty()) {
             action->setShortcut(QKeySequence(def.shortcut));
         }
-        action->setMenu(makeSubmenu(def, parent));
+        if (def.submenuMode == ToolbarSubmenuMode::Flyout)
+            action->setMenu(makeSubmenu(def, parent));
+        else {
+            const QPointer<ToolbarHost> host(this);
+            connect(action, &QAction::triggered, action, [host, uid = def.uid] {
+                if (host != nullptr) host->enterSubbar(uid);
+            });
+        }
         break;
     }
     case ToolbarButtonType::Separator:
@@ -645,6 +1343,11 @@ void ToolbarHost::populateToolbar(QToolBar* toolbar, const QList<ToolbarButtonDe
         }
         if (QAction* action = makeButtonAction(def, toolbar, reportErrors)) {
             toolbar->addAction(action);
+            if (QWidget* widget = toolbar->widgetForAction(action)) {
+                widget->setProperty("toolbarUid", def.uid);
+                widget->installEventFilter(this);
+                widget->setAcceptDrops(true);
+            }
         }
     }
 }
@@ -675,6 +1378,9 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
     }
     m_toolbars.clear();
     m_lastDefs = defs;
+    QSet<QString> usedUids;
+    for (ToolbarDef& bar : m_lastDefs)
+        ensureIdentities(bar.buttons, usedUids);
     m_barMappings.clear();
     m_middleShown = false;
     applyMiddleThickness();
@@ -704,13 +1410,17 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
         // Segments keep indexes into def.buttons for the bar-button
         // context menu mapping. A dynamic drives bar has no editable
         // buttons: it always builds exactly one toolbar.
-        QList<QList<int>> segmentIndexes;
-        if (def.dynamicDrives) {
-            segmentIndexes.append(QList<int>{});
-        } else {
-            QList<int> currentIndexes;
-            for (int buttonIndex = 0; buttonIndex < def.buttons.size(); ++buttonIndex) {
-                const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
+            const QStringList parentPath = m_subbarPaths.value(index);
+            QList<ToolbarButtonDef>* visibleButtons = buttonsAt(index, parentPath);
+            if (visibleButtons == nullptr)
+                visibleButtons = &m_lastDefs[index].buttons;
+            QList<QList<int>> segmentIndexes;
+            if (def.dynamicDrives) {
+                segmentIndexes.append(QList<int>{});
+            } else {
+                QList<int> currentIndexes;
+                for (int buttonIndex = 0; buttonIndex < visibleButtons->size(); ++buttonIndex) {
+                    const ToolbarButtonDef& button = visibleButtons->at(buttonIndex);
                 if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 2) {
                     segmentIndexes.append(currentIndexes);
                     currentIndexes.clear();
@@ -726,9 +1436,11 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             QList<ToolbarButtonDef> segment;
             segment.reserve(segmentButtonIndexes.size());
             for (const int buttonIndex : segmentButtonIndexes) {
-                segment.append(def.buttons.at(buttonIndex));
+                segment.append(visibleButtons->at(buttonIndex));
             }
-            if (segment.isEmpty() && !def.dynamicDrives) {
+            const bool emptySubbar = !parentPath.isEmpty() && segmentIndexes.size() == 1
+                && segmentButtonIndexes.isEmpty();
+            if (segment.isEmpty() && !def.dynamicDrives && !emptySubbar) {
                 continue;
             }
 
@@ -770,12 +1482,21 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
             }
             toolbar->setIconSize(QSize(pixels, pixels));
             toolbar->setToolButtonStyle(toolButtonStyleFor(def.textMode));
+            toolbar->setAcceptDrops(true);
+            toolbar->installEventFilter(this);
+            toolbar->setFocusPolicy(Qt::StrongFocus);
             if (def.flat) {
                 installFlatButtonStyle(toolbar);
             }
             if (def.dynamicDrives) {
                 populateDriveButtons(toolbar);
             } else {
+                if (!parentPath.isEmpty()) {
+                    auto* back = new QAction(tr("← Back"), toolbar);
+                    back->setProperty("toolbarBack", true);
+                    connect(back, &QAction::triggered, this, [this, toolbar] { leaveSubbar(toolbar); });
+                    toolbar->addAction(back);
+                }
                 populateToolbar(toolbar, segment, def.reportErrors);
             }
             if (def.buttonSize > 0 && def.textMode == 0) {
@@ -814,13 +1535,16 @@ void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& 
                 BarMapping mapping;
                 mapping.toolbar = toolbar;
                 mapping.defIndex = index;
+                mapping.parentPath = parentPath;
+                mapping.insertionEnd = segmentButtonIndexes.isEmpty()
+                    ? visibleButtons->size() : segmentButtonIndexes.last() + 1;
                 const QList<QAction*> actions = toolbar->actions();
                 qsizetype actionPos = 0;
+                if (!parentPath.isEmpty() && !actions.isEmpty())
+                    ++actionPos; // Back button is not part of the model.
                 for (const int buttonIndex : segmentButtonIndexes) {
-                    const ToolbarButtonDef& button = def.buttons.at(buttonIndex);
-                    if (button.type == ToolbarButtonType::Separator && button.separatorStyle == 1) {
-                        continue; // space separators are widgets, not actions
-                    }
+                    // addWidget() also inserts a QWidgetAction for a spacer.
+                    // Consume it to keep every later model index aligned.
                     if (actionPos < actions.size()) {
                         mapping.actionToButton.insert(actions.at(actionPos++), buttonIndex);
                     }
@@ -853,6 +1577,7 @@ bool ToolbarHost::persistAndRebuild()
         }
         return false;
     }
+    emit definitionsChanged();
     // Deferred: callers run inside QMenu::exec() on the stack above us;
     // deleting/recreating toolbars synchronously here would destroy
     // objects the menu machinery still references.
@@ -863,6 +1588,83 @@ bool ToolbarHost::persistAndRebuild()
         }
     });
     return true;
+}
+
+void ToolbarHost::scheduleRebuild()
+{
+    if (m_rebuildPending)
+        return;
+    m_rebuildPending = true;
+    QTimer::singleShot(0, this, [this] {
+        m_rebuildPending = false;
+        if (m_window != nullptr)
+            rebuild(m_window.data(), m_lastDefs, m_baseIconSize);
+    });
+}
+
+void ToolbarHost::enterSubbar(const QString& uid)
+{
+    for (int index = 0; index < m_lastDefs.size(); ++index) {
+        if (ToolbarButtonDef* button = findButton(m_lastDefs[index].buttons, uid);
+            button != nullptr && button->type == ToolbarButtonType::Submenu
+            && button->submenuMode == ToolbarSubmenuMode::Subbar) {
+            QStringList path = m_subbarPaths.value(index);
+            path.append(uid);
+            m_subbarPaths.insert(index, path);
+            scheduleRebuild();
+            return;
+        }
+    }
+}
+
+void ToolbarHost::leaveSubbar(QToolBar* toolbar)
+{
+    if (toolbar == nullptr)
+        return;
+    for (const BarMapping& mapping : std::as_const(m_barMappings)) {
+        if (mapping.toolbar == toolbar && !mapping.parentPath.isEmpty()) {
+            QStringList path = mapping.parentPath;
+            path.removeLast();
+            m_subbarPaths.insert(mapping.defIndex, path);
+            scheduleRebuild();
+            return;
+        }
+    }
+}
+
+void ToolbarHost::editButton(const QString& uid)
+{
+    const QString buttonUid = uid;
+    for (ToolbarDef& bar : m_lastDefs) {
+        if (ToolbarButtonDef* button = findButton(bar.buttons, buttonUid)) {
+            const QStringList ids = m_actions.keys();
+            ToolbarButtonDef edited = *button;
+            const QPointer<ToolbarHost> host(this);
+            const ToolbarEditorDialog::ContextProvider provider = [host] {
+                return host != nullptr ? host->placeholderContext() : placeholders::Context{};
+            };
+            bool changed = false;
+            switch (edited.type) {
+            case ToolbarButtonType::Action: changed = ToolbarEditorDialog::editActionButton(m_window.data(), edited, ids); break;
+            case ToolbarButtonType::Program: changed = ToolbarEditorDialog::editProgramButton(m_window.data(), edited, provider); break;
+            case ToolbarButtonType::Script: changed = ToolbarEditorDialog::editScriptButton(m_window.data(), edited, provider); break;
+            case ToolbarButtonType::Submenu: changed = ToolbarEditorDialog::editSubmenuButton(m_window.data(), edited, ids, {}, provider); break;
+            case ToolbarButtonType::Separator: changed = ToolbarEditorDialog::editSeparatorButton(m_window.data(), edited); break;
+            }
+            // A modal editor can process a rebuild or host destruction. Never
+            // retain a reference into m_lastDefs across its event loop.
+            if (host != nullptr && changed) {
+                for (ToolbarDef& currentBar : host->m_lastDefs) {
+                    if (ToolbarButtonDef* current = findButton(currentBar.buttons, buttonUid)) {
+                        *current = edited;
+                        host->persistAndRebuild();
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+    }
 }
 
 void ToolbarHost::addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
@@ -1042,132 +1844,121 @@ void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)
     // to one of them would be destroyed while its exec() loop is still
     // running.
     QMenu menu(m_window.data());
-    const bool hasButton =
-        foundMapping != nullptr && buttonIndex >= 0
-        && buttonIndex < m_lastDefs.at(foundMapping->defIndex).buttons.size();
-    ToolbarButtonDef* button = nullptr;
-    ToolbarDef* barDef = nullptr;
+    QList<ToolbarButtonDef>* buttons = foundMapping != nullptr
+        ? buttonsAt(foundMapping->defIndex, foundMapping->parentPath) : nullptr;
+    const bool hasButton = buttons != nullptr && buttonIndex >= 0 && buttonIndex < buttons->size();
+    const QString uid = hasButton ? buttons->at(buttonIndex).uid : QString{};
+    const int defIndex = foundMapping != nullptr ? foundMapping->defIndex : -1;
+    const QStringList parentPath = foundMapping != nullptr ? foundMapping->parentPath : QStringList{};
     if (hasButton)
     {
-        barDef = &m_lastDefs[foundMapping->defIndex];
-        button = &barDef->buttons[buttonIndex];
-
         QAction* editAction = menu.addAction(tr("Edit..."));
-        connect(editAction, &QAction::triggered, this, [this, button, barDef, buttonIndex] {
-            const QStringList knownIds = m_actions.keys();
-            bool changed = false;
-            switch (button->type)
-            {
-            case ToolbarButtonType::Action:
-                changed = ToolbarEditorDialog::editActionButton(m_window.data(), *button, knownIds);
-                break;
-            case ToolbarButtonType::Program:
-                changed = ToolbarEditorDialog::editProgramButton(m_window.data(), *button);
-                break;
-            case ToolbarButtonType::Script:
-                changed = ToolbarEditorDialog::editScriptButton(m_window.data(), *button);
-                break;
-            case ToolbarButtonType::Separator:
-                changed = ToolbarEditorDialog::editSeparatorButton(m_window.data(), *button);
-                break;
-            case ToolbarButtonType::Submenu:
-                changed = ToolbarEditorDialog::editSubmenuButton(m_window.data(), *button, knownIds);
-                break;
-            }
-            if (changed)
-            {
-                persistAndRebuild();
-            }
-            (void)barDef;
-            (void)buttonIndex;
-        });
+        connect(editAction, &QAction::triggered, this, [this, uid] { editButton(uid); });
 
         QAction* deleteAction = menu.addAction(tr("Delete"));
-        connect(deleteAction, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
-            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
-            if (buttonIndex >= 0 && buttonIndex < target.buttons.size())
-            {
-                target.buttons.removeAt(buttonIndex);
-                persistAndRebuild();
+        connect(deleteAction, &QAction::triggered, this, [this, defIndex, parentPath, uid] {
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                const auto it = std::find_if(target->begin(), target->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+                if (it != target->end()) { target->erase(it); persistAndRebuild(); }
             }
         });
 
         QAction* duplicateAction = menu.addAction(tr("Duplicate"));
-        connect(duplicateAction, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
-            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
-            if (buttonIndex >= 0 && buttonIndex < target.buttons.size())
-            {
-                ToolbarButtonDef copy = target.buttons.at(buttonIndex);
-                copy.shortcut.clear();
-                target.buttons.insert(buttonIndex + 1, copy);
-                persistAndRebuild();
+        connect(duplicateAction, &QAction::triggered, this, [this, defIndex, parentPath, uid] {
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                const auto it = std::find_if(target->begin(), target->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+                if (it != target->end()) {
+                    ToolbarButtonDef copy = *it; renewIdentity(copy);
+                    target->insert(static_cast<int>(std::distance(target->begin(), it)) + 1, copy);
+                    persistAndRebuild();
+                }
             }
         });
 
         QAction* moveLeft = menu.addAction(tr("Move Left"));
         moveLeft->setEnabled(buttonIndex > 0);
-        connect(moveLeft, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
-            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
-            if (buttonIndex > 0 && buttonIndex < target.buttons.size())
-            {
-                target.buttons.swapItemsAt(buttonIndex, buttonIndex - 1);
-                persistAndRebuild();
+        connect(moveLeft, &QAction::triggered, this, [this, defIndex, parentPath, uid] {
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                const auto it = std::find_if(target->begin(), target->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+                const int index = static_cast<int>(std::distance(target->begin(), it));
+                if (it != target->end() && index > 0) { target->swapItemsAt(index, index - 1); persistAndRebuild(); }
             }
         });
 
         QAction* moveRight = menu.addAction(tr("Move Right"));
-        moveRight->setEnabled(buttonIndex >= 0 && buttonIndex + 1 < barDef->buttons.size());
-        connect(moveRight, &QAction::triggered, this, [this, foundMapping, buttonIndex] {
-            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
-            if (buttonIndex >= 0 && buttonIndex + 1 < target.buttons.size())
-            {
-                target.buttons.swapItemsAt(buttonIndex, buttonIndex + 1);
-                persistAndRebuild();
+        moveRight->setEnabled(buttonIndex >= 0 && buttons != nullptr && buttonIndex + 1 < buttons->size());
+        connect(moveRight, &QAction::triggered, this, [this, defIndex, parentPath, uid] {
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                const auto it = std::find_if(target->begin(), target->end(), [&uid](const ToolbarButtonDef& b) { return b.uid == uid; });
+                const int index = static_cast<int>(std::distance(target->begin(), it));
+                if (it != target->end() && index + 1 < target->size()) { target->swapItemsAt(index, index + 1); persistAndRebuild(); }
             }
         });
 
         QAction* copyAction = menu.addAction(tr("Copy Button"));
-        connect(copyAction, &QAction::triggered, this, [this, button] { m_buttonClipboard = *button; });
+        connect(copyAction, &QAction::triggered, this, [this, defIndex, parentPath, uid] {
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                for (const ToolbarButtonDef& item : std::as_const(*target))
+                    if (item.uid == uid) {
+                        m_buttonClipboardJson = serializeToolbarButton(item);
+                        QApplication::clipboard()->setText(QString::fromUtf8(m_buttonClipboardJson));
+                        break;
+                    }
+            }
+        });
 
         menu.addSeparator();
     }
 
-    if (m_buttonClipboard.has_value())
+    const bool hasClipboard = !QApplication::clipboard()->text().trimmed().isEmpty()
+        || !m_buttonClipboardJson.isEmpty();
+    if (hasClipboard)
     {
         QAction* pasteAction = menu.addAction(tr("Paste Button"));
-        connect(pasteAction, &QAction::triggered, this, [this, foundMapping, buttonIndex, hasButton] {
-            if (foundMapping == nullptr || !m_buttonClipboard.has_value())
-            {
-                return;
+        connect(pasteAction, &QAction::triggered, this, [this, defIndex, parentPath, buttonIndex, hasButton] {
+            if (defIndex < 0) return;
+            QByteArray data = QApplication::clipboard()->text().trimmed().toUtf8();
+            if (data.isEmpty()) data = m_buttonClipboardJson;
+            ToolbarButtonDef copy;
+            if (!deserializeToolbarButton(data, &copy)) return;
+            renewIdentity(copy);
+            if (auto* target = buttonsAt(defIndex, parentPath)) {
+                const int insertion = hasButton ? buttonIndex + 1 : target->size();
+                target->insert(qBound(0, insertion, target->size()), copy);
+                persistAndRebuild();
             }
-            ToolbarDef& target = m_lastDefs[foundMapping->defIndex];
-            ToolbarButtonDef copy = *m_buttonClipboard;
-            copy.shortcut.clear();
-            if (hasButton && buttonIndex >= 0 && buttonIndex < target.buttons.size())
-            {
-                target.buttons.insert(buttonIndex + 1, copy);
+        });
+    }
+
+    if (foundMapping != nullptr && !m_lastDefs[defIndex].dynamicDrives) {
+        QAction* lockAction = menu.addAction(tr("Lock Toolbars"));
+        lockAction->setCheckable(true);
+        lockAction->setChecked(!m_lastDefs[defIndex].movable);
+        connect(lockAction, &QAction::toggled, this, [this, defIndex](bool locked) {
+            if (defIndex >= 0 && defIndex < m_lastDefs.size()) {
+                m_lastDefs[defIndex].movable = !locked;
+                persistAndRebuild();
             }
-            else
-            {
-                target.buttons.append(copy);
-            }
-            persistAndRebuild();
         });
     }
 
     QAction* customizeAction = menu.addAction(tr("Customize Toolbars..."));
     connect(customizeAction, &QAction::triggered, this, [this] {
+        const QPointer<ToolbarHost> host(this);
         QStringList knownIds = m_actions.keys();
         std::sort(knownIds.begin(), knownIds.end());
         ToolbarEditorDialog dialog(knownIds, m_window.data());
+        dialog.setContextProvider([host] {
+            return host != nullptr ? host->placeholderContext() : placeholders::Context{};
+        });
         // Rebuild only when the editor saved (Accepted), and defer it out
         // of this menu's exec() frame (see persistAndRebuild).
-        if (dialog.exec() == QDialog::Accepted)
+        if (dialog.exec() == QDialog::Accepted && host != nullptr)
         {
-            QTimer::singleShot(0, this, [this] {
-                if (m_window != nullptr)
+            QTimer::singleShot(0, host.data(), [host] {
+                if (host != nullptr && host->m_window != nullptr)
                 {
-                    rebuild(m_window.data(), ToolbarDefinitions::load(), m_baseIconSize);
+                    host->rebuild(host->m_window.data(), ToolbarDefinitions::load(), host->m_baseIconSize);
                 }
             });
         }
@@ -1186,12 +1977,16 @@ void ToolbarHost::rebuild(QMainWindow* window, int baseIconSize)
     }
     m_window = window;
 
-    // A saved (possibly empty) toolbars.xml is authoritative; only a
-    // missing file falls back to the built-in layout.
-    QList<ToolbarDef> defs;
-    if (QFileInfo::exists(ToolbarDefinitions::filePath())) {
-        defs = ToolbarDefinitions::load();
-    } else {
+    // Loading owns JSON/XML migration and backup recovery. An existing but
+    // invalid document must not be replaced by the built-in layout.
+    const QString jsonPath = ToolbarDefinitions::filePath();
+    const QString xmlPath = ToolbarDefinitions::legacyFilePath();
+    const bool hasSavedDefinitions = QFileInfo::exists(jsonPath)
+        || QFileInfo::exists(jsonPath + QStringLiteral(".bak"))
+        || QFileInfo::exists(xmlPath)
+        || QFileInfo::exists(xmlPath + QStringLiteral(".bak"));
+    QList<ToolbarDef> defs = ToolbarDefinitions::load();
+    if (!hasSavedDefinitions) {
         defs = ToolbarDefinitions::defaultMainToolbar();
     }
     rebuildFromDefs(window, defs);

@@ -21,16 +21,18 @@ configured for the dev machine in `scripts/*.ps1`.
 
 ## 2. Toolbar buttons
 
-Toolbars are stored in `<exe>\toolbars.xml` and edited in
+Toolbars are stored in `<exe>\toolbars.json` and edited in
 **Settings → Toolbars**. Button types:
 
 | Type | Purpose |
 |---|---|
 | `action` | Built-in command by `id` (see below). |
 | `program` | Launch a program with arguments and working directory (placeholders supported). |
-| `script` | Run a Lua script through `LuaScriptEngine`. |
+| `script` | Run a Lua file or inline Lua code through `LuaScriptEngine`. |
 | `submenu` | Nested menu with child buttons. |
-| `separator` | Line, space or line break (`style="line|space|break"`). |
+| `separator` | Line, space or line break. JSON uses the numeric
+  `separatorStyle` field; the legacy XML `style="line|space|break"` attribute
+  remains supported during import. |
 
 Core built-in toolbar ids: `back`, `forward`, `up`, `refresh`, `copy`, `move`,
 `delete`, `view`, `settings`, `duplicate`, `copyfiles`, `cutfiles`,
@@ -47,6 +49,17 @@ Launch options for `program`/`script`:
   (`/C` close, `/K` stay).
 - `shortcut` — per-button hotkey.
 - `workingDirectory` and `arguments` expand placeholders.
+- Scripts support `scriptMode=file|inline`, relative `scriptPath`, `inlineCode`,
+  `loopMode=auto|perfile|once`, and the `@perfile` / `@once` directives. Lua
+  runs once by default; `perfile` invokes it separately for each selected item.
+
+On first launch, an existing `toolbars.xml` (including its backup) is imported;
+the XML source is left untouched. JSON writes are atomic and keep
+`toolbars.json.bak`. If no configuration exists, the built-in toolbar is shown
+without writing a file until the user changes it. The Command Palette indexes
+leaf `Action`, `Program`, and `Script` buttons, including nested buttons and
+buttons on hidden toolbars. Submenu containers and separators are not separate
+palette actions; dynamic drive toolbars are excluded.
 
 ## 3. Placeholders
 
@@ -67,8 +80,9 @@ and the command line. The full grammar is documented in
 
 Modifiers: panel suffix `[lrstbp]` (`%pr` = right directory), a digit selects
 the Nth file, `%{prefix}{postfix}` wrapping, `%"0`/`%"1` (quoting),
-`%/0`/`%/1` (trailing slash), `%F`/`%L`/`%R` (temp `.lst` file with names /
-full paths / relative paths), `%?` (confirm), `%[prompt;default]` (input),
+`%/0`/`%/1` (trailing slash), `%F`/`%L`/`%R` (temp `.tmp` file with names /
+full paths / relative paths; `.bat` may be used for shell execution), `%?`
+(confirm), `%[prompt;default]` (input),
 `%[message]` (message), `%<command>` (substitute command output), `%NAME%`
 (environment variable). Salamander variables `$(Name)`, `$(FullPath)`,
 `$(WinDir)`, `$(SysDir)` and relatives are also supported.
@@ -99,10 +113,20 @@ Placeholders `%f`, `%p`, `%t`, `%d`, `%a` are expanded before launch.
 
 ## 6. Lua scripts
 
-A `script` button runs a Lua file. The `DC` table (file and panel operations,
+A `script` button runs a Lua file or inline code. The `DC` table (file and panel operations,
 dialogs) and `SysUtils` table (process launch, date/time, registry, paths) are
 available. Scripts run **without a sandbox** — treat them like executables and
 only run trusted scripts.
+
+The Lua `fc` API exposes a snapshot of the active panel (`selection`,
+`focused`, `source_path`, `dest_path`, `args`), path/filesystem helpers,
+`exec`, `refresh`, `select`, notifications, and cancellable `ui.progress`.
+`fc.refresh()` refreshes both panels; `fc.refresh("source"|"dest")` targets one.
+`fc.select` changes the active panel selection only when every path is present
+in its current listing. The Command Palette invokes actionable toolbar leaves
+by UID, including nested buttons and buttons on hidden toolbars, but not
+submenu containers. See [SMART-TOOLBARS.md](../SMART-TOOLBARS.md) for examples
+and the button format.
 
 ## 7. External archivers
 

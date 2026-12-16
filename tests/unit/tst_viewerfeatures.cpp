@@ -13,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPair>
 #include <QPlainTextEdit>
 #include <QPoint>
@@ -432,10 +433,13 @@ void ViewerFeaturesTest::indentGuidesAndBracketMatching()
     QTRY_VERIFY_WITH_TIMEOUT(editor.extraSelections().isEmpty(), 2000);
 
     editor.viewport()->setMouseTracking(true);
-    QTest::mouseMove(editor.viewport(), characterCenter(editor, parenOpen));
-    QTRY_VERIFY_WITH_TIMEOUT(hasExtraSelectionAt(editor, parenOpen)
-                                 && hasExtraSelectionAt(editor, parenClose),
-                             2000);
+    const QPoint hoverPoint = characterCenter(editor, parenOpen);
+    QMouseEvent hoverMove(QEvent::MouseMove, QPointF(hoverPoint),
+                          QPointF(editor.viewport()->mapToGlobal(hoverPoint)),
+                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(editor.viewport(), &hoverMove);
+    QVERIFY(hasExtraSelectionAt(editor, parenOpen)
+            && hasExtraSelectionAt(editor, parenClose));
     QCOMPARE(editor.toPlainText(), brackets);
     QCOMPARE(editor.document()->isModified(), false);
 }

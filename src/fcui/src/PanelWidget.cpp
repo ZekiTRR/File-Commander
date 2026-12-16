@@ -3897,6 +3897,125 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
     }
 }
 
+bool PanelWidget::selectPaths(const QStringList& paths, bool keepExisting)
+{
+    if (m_model == nullptr)
+    {
+        return false;
+    }
+
+    QItemSelectionModel* selection = nullptr;
+    QList<QModelIndex> matches;
+    QHash<QString, QModelIndex> indexedPaths;
+    QSet<QString> ambiguousPaths;
+    const auto lookupKey = [](const QString& path) {
+        const QString normalized = normalizeInput(path);
+        // Virtual folder rows carry full paths, so classify each entry rather
+        // than the current panel. Archive and VFS names retain their case.
+        if (normalized.startsWith(archiveScheme) || win::isVfsPath(normalized)
+            || fc::isVirtualFolderPath(normalized))
+        {
+            return normalized;
+        }
+#ifdef Q_OS_WIN
+        return normalized.toCaseFolded();
+#else
+        return normalized;
+#endif
+    };
+    const auto addMatch = [&indexedPaths, &ambiguousPaths, &lookupKey](const QString& path,
+                                                                       const QModelIndex& index) {
+        if (!index.isValid() || path.isEmpty())
+        {
+            return;
+        }
+        const QString key = lookupKey(path);
+        if (key.isEmpty())
+        {
+            return;
+        }
+        const auto existing = indexedPaths.constFind(key);
+        if (existing == indexedPaths.cend())
+        {
+            indexedPaths.insert(key, index);
+        }
+        else if (existing.value() != index)
+        {
+            ambiguousPaths.insert(key);
+        }
+    };
+
+    const bool treeListActive = m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView;
+    if (treeListActive)
+    {
+        if (m_treeListView == nullptr || m_treeListModel == nullptr)
+        {
+            return false;
+        }
+        selection = m_treeListView->selectionModel();
+        std::function<void(const QModelIndex&)> collectIndexes;
+        collectIndexes = [this, &collectIndexes, &addMatch](const QModelIndex& parent) {
+            for (int row = 0; row < m_treeListModel->rowCount(parent); ++row)
+            {
+                const QModelIndex index = m_treeListModel->index(row, 0, parent);
+                addMatch(m_treeListModel->pathForIndex(index), index);
+                collectIndexes(index);
+            }
+        };
+        collectIndexes({});
+    }
+    else
+    {
+        if (m_view == nullptr)
+        {
+            return false;
+        }
+        selection = m_view->selectionModel();
+        for (int row = 0; row < m_model->rowCount(); ++row)
+        {
+            const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+            if (m_model->entryAt(index) == nullptr)
+            {
+                continue;
+            }
+            const QStringView name = m_model->nameView(index);
+            if (name.isEmpty())
+            {
+                continue;
+            }
+            const QString path = isVirtualFolderPath()
+                                     ? name.toString()
+                                     : joinPath(m_currentPath, name.toString());
+            addMatch(path, index);
+        }
+    }
+    if (selection == nullptr)
+    {
+        return false;
+    }
+
+    for (const QString& path : paths)
+    {
+        const QString key = lookupKey(path);
+        const auto match = indexedPaths.constFind(key);
+        if (key.isEmpty() || ambiguousPaths.contains(key) || match == indexedPaths.cend())
+        {
+            return false;
+        }
+        matches.append(match.value());
+    }
+
+    if (!keepExisting)
+    {
+        selection->clearSelection();
+    }
+    for (const QModelIndex& index : std::as_const(matches))
+    {
+        selection->select(index, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    }
+    return true;
+}
+
 bool PanelWidget::selectPathRow(const QString& path)
 {
     // Cursor only (NoUpdate): placing the cursor must not disturb the

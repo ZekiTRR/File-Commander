@@ -3,6 +3,7 @@
 #include "fcui/ActionIcons.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/ToolbarDefinitions.h"
+#include "fcui/PlaceholderExpander.h"
 
 #include <QDialog>
 #include <QHash>
@@ -16,6 +17,7 @@
 #include <QVariant>
 
 #include <vector>
+#include <functional>
 
 class QCheckBox;
 class QComboBox;
@@ -53,6 +55,7 @@ public:
     // Toolbars page (MainWindow passes its registered toolbar actions).
     void setActionIconTargets(const QList<QPair<QString, QString>>& targets);
     void setToolbarActionCategories(const QHash<QString, QString>& categories);
+    void setContextProvider(std::function<placeholders::Context()> provider);
 
     // The master-password vault shown in the vault section (MainWindow
     // passes its shared store; without this the process-wide
@@ -73,7 +76,7 @@ signals:
 
 private:
     void load();
-    void save();
+    bool save();
     void exportConfig();
     void importConfig();
     void updateAccentColorUi();
@@ -102,6 +105,7 @@ private:
     void applyIconPackToSelectedToolbar();
     void clearIconsInSelectedToolbar();
     void updateSettingsButtonActions();
+    [[nodiscard]] int selectedSettingsButtonIndex() const;
 
     // Context Menu page helpers (user-defined items merged into the
     // native shell menu; in-memory until save()).
@@ -239,12 +243,15 @@ private:
 
     // Toolbars page state.
     QList<ToolbarDef> m_toolbars;
+    bool m_toolbarConfigValid = true;
+    QString m_toolbarConfigError;
     int m_currentSettingsToolbar = -1;
     bool m_loadingSettingsToolbar = false;
     QStringList m_toolbarActionIds;
     QHash<QString, QString> m_toolbarActionCategories;
     QListWidget* m_settingsToolbarList = nullptr;   // NOLINT: Qt-parented widget
     QListWidget* m_settingsButtonList = nullptr;    // NOLINT: Qt-parented widget
+    QLineEdit* m_settingsButtonFilter = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarPositionCombo = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarIconSizeCombo = nullptr;    // NOLINT: Qt-parented widget
     QComboBox* m_toolbarButtonSizeCombo = nullptr;  // NOLINT: Qt-parented widget
@@ -296,6 +303,7 @@ private:
     QHash<QString, PreviewChange> m_previewSnapshot;
     QList<ToolbarDef> m_snapshotToolbars;
     bool m_toolbarsPreviewed = false;
+    std::function<placeholders::Context()> m_contextProvider;
     bool m_previewEnabled = false;
     void recordPreview(const QString& key, const QVariant& before, const QVariant& after);
     void previewActionIcons();

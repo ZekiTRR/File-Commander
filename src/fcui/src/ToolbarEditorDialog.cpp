@@ -4,13 +4,18 @@
 #include "fcui/ToolbarTcBar.h"
 #include "fcui/ToolbarDcBar.h"
 #include "fcwin/IconLibrary.h"
+#include "fcui/PlaceholderExpander.h"
 
 #include <QAbstractItemModel>
+#include <QApplication>
+#include <QClipboard>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QFrame>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -22,14 +27,26 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QShortcut>
+#include <QStandardPaths>
+#include <QStackedWidget>
 #include <QSpinBox>
+#include <QToolButton>
+#include <QTextCursor>
+#include <QTimer>
+#include <QTemporaryFile>
+#include <QUuid>
 #include <QVBoxLayout>
 
 #include <QtAlgorithms>
 
 #include <functional>
+#include <algorithm>
 
 namespace fc {
 namespace {
@@ -52,6 +69,596 @@ QStringList trimmedLines(const QString& text)
     return lines;
 }
 
+QString quoteForPreview(const QString& value)
+{
+    QString escaped = value;
+    escaped.replace(u'\\', QStringLiteral("\\\\"));
+    escaped.replace(u'"', QStringLiteral("\\\""));
+    return QStringLiteral("\"%1\"").arg(escaped);
+}
+
+QString previewInvocationText(const placeholders::PreviewInvocation& invocation)
+{
+    QStringList parts{quoteForPreview(invocation.command)};
+    for (const QString& argument : invocation.arguments)
+    {
+        parts.append(quoteForPreview(argument));
+    }
+    return parts.join(u' ');
+}
+
+struct ToolbarConfigLoadResult
+{
+    QList<ToolbarDef> definitions;
+    QString error;
+    bool valid = true;
+};
+
+bool validateToolbarPrimaryFile(const QString& path, QString* error)
+{
+    QFile source(path);
+    if (!source.open(QIODevice::ReadOnly))
+    {
+        if (error != nullptr) *error = QObject::tr("Could not open %1").arg(path);
+        return false;
+    }
+    const QByteArray contents = source.readAll();
+    const QString suffix = QFileInfo(path).suffix();
+    QTemporaryFile staged(QDir(QFileInfo(path).absolutePath())
+                              .filePath(QStringLiteral(".fc-toolbar-validate-XXXXXX.%1").arg(suffix)));
+    if (!staged.open() || staged.write(contents) != contents.size() || !staged.flush())
+    {
+        if (error != nullptr) *error = QObject::tr("Could not validate toolbar definition %1").arg(path);
+        return false;
+    }
+    QString validationError;
+    const auto validated = ToolbarDefinitions::loadFromFile(staged.fileName(), &validationError);
+    Q_UNUSED(validated);
+    if (error != nullptr) *error = validationError;
+    return validationError.isEmpty();
+}
+
+ToolbarConfigLoadResult loadToolbarConfig()
+{
+    const QString jsonPath = ToolbarDefinitions::filePath();
+    const QString xmlPath = ToolbarDefinitions::legacyFilePath();
+    const QString jsonBackupPath = jsonPath + QStringLiteral(".bak");
+    const QString xmlBackupPath = xmlPath + QStringLiteral(".bak");
+    const bool hasJson = QFileInfo::exists(jsonPath);
+    const bool hasJsonBackup = QFileInfo::exists(jsonBackupPath);
+    const bool hasXml = QFileInfo::exists(xmlPath);
+    const bool hasXmlBackup = QFileInfo::exists(xmlBackupPath);
+
+    if (!hasJson && !hasJsonBackup && !hasXml && !hasXmlBackup)
+    {
+        return {ToolbarDefinitions::defaultMainToolbar(), {}, true};
+    }
+
+    const bool useJson = hasJson || hasJsonBackup;
+    const QString path = useJson ? jsonPath : xmlPath;
+    ToolbarConfigLoadResult result;
+    const bool hasPrimary = useJson ? hasJson : hasXml;
+    QString primaryError;
+    if (hasPrimary && !validateToolbarPrimaryFile(path, &primaryError))
+    {
+        QString fallbackError;
+        result.definitions = ToolbarDefinitions::loadFromFile(path, &fallbackError);
+        result.valid = false;
+        result.error = QObject::tr("The toolbar definition %1 is invalid: %2. Import a valid toolbar definition or reset toolbars explicitly before saving.")
+                           .arg(path, primaryError);
+        return result;
+    }
+    QString loadError;
+    result.definitions = ToolbarDefinitions::loadFromFile(path, &loadError);
+    if (!loadError.isEmpty())
+    {
+        result.valid = false;
+        result.error = loadError;
+        return result;
+    }
+    if (!useJson)
+    {
+        // Preserve the model's normal XML-to-JSON migration after validating
+        // the primary document, so a corrupt XML file can never be migrated.
+        result.definitions = ToolbarDefinitions::load();
+    }
+    return result;
+}
+
+void assignFreshUids(ToolbarButtonDef& def)
+{
+    def.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    def.shortcut.clear();
+    for (ToolbarButtonDef& child : def.children)
+    {
+        assignFreshUids(child);
+    }
+}
+
+void normalizeTextDirectives(QString& text, QStringList& directives)
+{
+    static const QRegularExpression expression(
+        QStringLiteral("^\\s*@(perfile|once|nodeselect|admin|hidden|keep)(?=\\s|$)\\s*"),
+        QRegularExpression::CaseInsensitiveOption);
+    while (true)
+    {
+        const QRegularExpressionMatch match = expression.match(text);
+        if (!match.hasMatch()) break;
+        const QString directive = match.captured(1).toLower();
+        if (!directives.contains(directive)) directives.append(directive);
+        text.remove(0, match.capturedLength());
+    }
+}
+
+bool buttonMatchesFilter(const ToolbarButtonDef& def, const QString& filter)
+{
+    if (filter.isEmpty())
+    {
+        return true;
+    }
+    const QString haystack = QStringList{def.label, def.command, def.scriptPath, def.shortcut, def.id}.join(u'\n');
+    if (haystack.contains(filter, Qt::CaseInsensitive))
+    {
+        return true;
+    }
+    for (const ToolbarButtonDef& child : def.children)
+    {
+        if (buttonMatchesFilter(child, filter))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool editLaunchButton(QWidget* parent, ToolbarButtonDef& def,
+                     const ToolbarEditorDialog::ContextProvider& contextProvider, bool script)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(script ? QObject::tr("Script Button") : QObject::tr("Program Button"));
+    dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+
+    QString initialCommand = def.command;
+    QStringList initialArguments = def.arguments;
+    QStringList initialDirectives = def.directives;
+    QString initialDirectory = def.workingDirectory;
+    if (!script) normalizeTextDirectives(initialCommand, initialDirectives);
+    for (QString& argument : initialArguments) normalizeTextDirectives(argument, initialDirectives);
+    normalizeTextDirectives(initialDirectory, initialDirectives);
+    auto* labelEdit = new QLineEdit(def.label, &dialog);
+    auto* commandEdit = new QLineEdit(initialCommand, &dialog);
+    auto* scriptPathEdit = new QLineEdit(def.scriptPath.isEmpty() ? def.command : def.scriptPath, &dialog);
+    auto* inlineCodeEdit = new QPlainTextEdit(&dialog);
+    inlineCodeEdit->setPlainText(def.inlineCode);
+    inlineCodeEdit->setMinimumHeight(150);
+    auto* scriptModeCombo = new QComboBox(&dialog);
+    scriptModeCombo->addItem(QObject::tr("Lua file"), static_cast<int>(ToolbarScriptMode::File));
+    scriptModeCombo->addItem(QObject::tr("Inline Lua"), static_cast<int>(ToolbarScriptMode::Inline));
+    scriptModeCombo->setCurrentIndex(scriptModeCombo->findData(static_cast<int>(def.scriptMode)));
+    auto* scriptStack = new QStackedWidget(&dialog);
+    auto* scriptFilePage = new QWidget(&dialog);
+    auto* scriptFileLayout = new QHBoxLayout(scriptFilePage);
+    scriptFileLayout->setContentsMargins(0, 0, 0, 0);
+    scriptFileLayout->addWidget(scriptPathEdit, 1);
+    auto* browseScriptButton = new QPushButton(QObject::tr("Browse..."), scriptFilePage);
+    scriptFileLayout->addWidget(browseScriptButton);
+    scriptStack->addWidget(scriptFilePage);
+    scriptStack->addWidget(inlineCodeEdit);
+    scriptStack->setCurrentIndex(scriptModeCombo->currentData().toInt() == static_cast<int>(ToolbarScriptMode::Inline) ? 1 : 0);
+    QObject::connect(scriptModeCombo, &QComboBox::currentIndexChanged, &dialog,
+                     [scriptModeCombo, scriptStack](int) { scriptStack->setCurrentIndex(scriptModeCombo->currentData().toInt() == static_cast<int>(ToolbarScriptMode::Inline) ? 1 : 0); });
+    QObject::connect(browseScriptButton, &QPushButton::clicked, &dialog, [scriptPathEdit, parent] {
+        const QString path = QFileDialog::getOpenFileName(parent, QObject::tr("Select Lua Script"),
+                                                           QFileInfo(scriptPathEdit->text()).absolutePath(),
+                                                           QObject::tr("Lua scripts (*.lua);;All Files (*.*)"));
+        if (!path.isEmpty()) scriptPathEdit->setText(QDir::toNativeSeparators(path));
+    });
+
+    auto* browseCommandButton = new QPushButton(QObject::tr("Browse..."), &dialog);
+    auto* commandRow = new QWidget(&dialog);
+    auto* commandRowLayout = new QHBoxLayout(commandRow);
+    commandRowLayout->setContentsMargins(0, 0, 0, 0);
+    commandRowLayout->addWidget(commandEdit, 1);
+    commandRowLayout->addWidget(browseCommandButton);
+    QObject::connect(browseCommandButton, &QPushButton::clicked, &dialog, [commandEdit, parent] {
+        const QString path = QFileDialog::getOpenFileName(parent, QObject::tr("Select Program"),
+                                                           QFileInfo(commandEdit->text()).absolutePath(),
+                                                           QObject::tr("Programs (*.exe *.bat *.cmd *.com *.ps1);;All Files (*.*)"));
+        if (!path.isEmpty()) commandEdit->setText(QDir::toNativeSeparators(path));
+    });
+
+    auto* argumentsEdit = new QPlainTextEdit(&dialog);
+    argumentsEdit->setPlaceholderText(script
+        ? QObject::tr("One argument per line, passed to Lua as varargs (...). Use + Macro to insert placeholders.")
+        : QObject::tr("One argument per line. Use + Macro to insert placeholders without shell quoting."));
+    argumentsEdit->setPlainText(initialArguments.join(u'\n'));
+    auto* macroButton = new QToolButton(&dialog);
+    macroButton->setText(QObject::tr("+ Macro"));
+    macroButton->setPopupMode(QToolButton::InstantPopup);
+    auto* macroMenu = new QMenu(macroButton);
+    auto* perFileMenu = macroMenu->addMenu(QObject::tr("Current file"));
+    for (const auto& entry : {qMakePair(QObject::tr("Full path"), QStringLiteral("%f")),
+                              qMakePair(QObject::tr("Name with extension"), QStringLiteral("{file}")),
+                              qMakePair(QObject::tr("Name without extension"), QStringLiteral("{file|noext}")),
+                              qMakePair(QObject::tr("Extension"), QStringLiteral("{ext}"))})
+    {
+        QAction* action = perFileMenu->addAction(entry.first);
+        QObject::connect(action, &QAction::triggered, argumentsEdit, [argumentsEdit, value = entry.second] {
+            QTextCursor cursor = argumentsEdit->textCursor(); cursor.insertText(value); argumentsEdit->setTextCursor(cursor); argumentsEdit->setFocus();
+        });
+    }
+    auto* allFilesMenu = macroMenu->addMenu(QObject::tr("All selected files"));
+    for (const auto& entry : {qMakePair(QObject::tr("All paths"), QStringLiteral("%n")),
+                              qMakePair(QObject::tr("UTF-8 file list"), QStringLiteral("%L")),
+                              qMakePair(QObject::tr("Names list"), QStringLiteral("%F"))})
+    {
+        QAction* action = allFilesMenu->addAction(entry.first);
+        QObject::connect(action, &QAction::triggered, argumentsEdit, [argumentsEdit, value = entry.second] {
+            QTextCursor cursor = argumentsEdit->textCursor(); cursor.insertText(value); argumentsEdit->setTextCursor(cursor); argumentsEdit->setFocus();
+        });
+    }
+    macroMenu->addSeparator();
+    for (const auto& entry : {qMakePair(QObject::tr("Active panel path"), QStringLiteral("%P")),
+                              qMakePair(QObject::tr("Target panel path"), QStringLiteral("%T"))})
+    {
+        QAction* action = macroMenu->addAction(entry.first);
+        QObject::connect(action, &QAction::triggered, argumentsEdit, [argumentsEdit, value = entry.second] {
+            QTextCursor cursor = argumentsEdit->textCursor(); cursor.insertText(value); argumentsEdit->setTextCursor(cursor); argumentsEdit->setFocus();
+        });
+    }
+    macroButton->setMenu(macroMenu);
+    auto* argsRow = new QWidget(&dialog);
+    auto* argsLayout = new QHBoxLayout(argsRow);
+    argsLayout->setContentsMargins(0, 0, 0, 0);
+    argsLayout->addWidget(argumentsEdit, 1);
+    argsLayout->addWidget(macroButton, 0, Qt::AlignTop);
+
+    auto* previewLabel = new QLabel(&dialog);
+    previewLabel->setWordWrap(true);
+    previewLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    previewLabel->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
+    auto* loopCombo = new QComboBox(&dialog);
+    loopCombo->addItem(QObject::tr("Auto (by macros)"), static_cast<int>(ToolbarLoopMode::Auto));
+    loopCombo->addItem(QObject::tr("Once per file"), static_cast<int>(ToolbarLoopMode::PerFile));
+    loopCombo->addItem(QObject::tr("Once with all files"), static_cast<int>(ToolbarLoopMode::Once));
+    ToolbarLoopMode initialLoopMode = def.loopMode;
+    for (const QString& directive : initialDirectives)
+    {
+        if (directive.compare(QStringLiteral("perfile"), Qt::CaseInsensitive) == 0 ||
+            directive.compare(QStringLiteral("@perfile"), Qt::CaseInsensitive) == 0)
+            initialLoopMode = ToolbarLoopMode::PerFile;
+        else if (directive.compare(QStringLiteral("once"), Qt::CaseInsensitive) == 0 ||
+                 directive.compare(QStringLiteral("@once"), Qt::CaseInsensitive) == 0)
+            initialLoopMode = ToolbarLoopMode::Once;
+    }
+    loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(initialLoopMode)));
+    auto* noDeselect = new QCheckBox(QObject::tr("Keep file selection"), &dialog);
+    auto* asAdmin = new QCheckBox(QObject::tr("Run as administrator"), &dialog);
+    auto* hidden = new QCheckBox(QObject::tr("Hide console window"), &dialog);
+    auto* keep = new QCheckBox(QObject::tr("Keep terminal open"), &dialog);
+    const auto hasDirective = [&initialDirectives](const QString& name) {
+        return std::any_of(initialDirectives.cbegin(), initialDirectives.cend(), [&name](const QString& value) {
+            return value.compare(name, Qt::CaseInsensitive) == 0 || value.compare(QStringLiteral("@") + name, Qt::CaseInsensitive) == 0;
+        });
+    };
+    noDeselect->setChecked(hasDirective(QStringLiteral("nodeselect")));
+    asAdmin->setChecked(hasDirective(QStringLiteral("admin")));
+    hidden->setChecked(hasDirective(QStringLiteral("hidden")));
+    keep->setChecked(hasDirective(QStringLiteral("keep")));
+
+    auto* workingDirEdit = new QLineEdit(initialDirectory, &dialog);
+    workingDirEdit->setPlaceholderText(QObject::tr("Blank = active panel folder"));
+    auto* browseWorkingDirButton = new QPushButton(QObject::tr("Browse..."), &dialog);
+    auto* workingDirRow = new QWidget(&dialog);
+    auto* workingDirLayout = new QHBoxLayout(workingDirRow);
+    workingDirLayout->setContentsMargins(0, 0, 0, 0);
+    workingDirLayout->addWidget(workingDirEdit, 1);
+    workingDirLayout->addWidget(browseWorkingDirButton);
+    QObject::connect(browseWorkingDirButton, &QPushButton::clicked, &dialog, [workingDirEdit, parent] {
+        const QString dir = QFileDialog::getExistingDirectory(parent, QObject::tr("Select Working Directory"),
+                                                               QFileInfo(workingDirEdit->text()).absolutePath());
+        if (!dir.isEmpty()) workingDirEdit->setText(QDir::toNativeSeparators(dir));
+    });
+
+    auto* runModeCombo = new QComboBox(&dialog);
+    runModeCombo->addItem(QObject::tr("Normal"), 0);
+    runModeCombo->addItem(QObject::tr("Terminal (stay open)"), 1);
+    runModeCombo->addItem(QObject::tr("Terminal (close after)"), 2);
+    runModeCombo->addItem(QObject::tr("Hidden"), 3);
+    runModeCombo->addItem(QObject::tr("As administrator"), 4);
+    runModeCombo->setCurrentIndex(qBound(0, def.runMode, 4));
+    auto* waitCheck = new QCheckBox(QObject::tr("Wait for exit"), &dialog);
+    waitCheck->setChecked(def.waitForExit);
+    auto* throughShellCheck = new QCheckBox(QObject::tr("Through shell (.bat, one call per file)"), &dialog);
+    throughShellCheck->setChecked(def.throughShell);
+    auto* closeShellCheck = new QCheckBox(QObject::tr("Close shell window after the run"), &dialog);
+    closeShellCheck->setChecked(def.closeShell);
+
+    auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
+    const QString inferredIconPath = !def.iconPath.isEmpty() ? def.iconPath
+        : (script ? (def.scriptPath.isEmpty() ? def.command : def.scriptPath) : def.command);
+    auto* iconIndexSpin = new QSpinBox(&dialog);
+    iconIndexSpin->setRange(0, 100000);
+    iconIndexSpin->setValue(def.iconIndex);
+    auto* iconPreview = new QLabel(&dialog);
+    iconPreview->setFixedSize(32, 32);
+    auto* pickIconButton = new QPushButton(QObject::tr("Pick Icon..."), &dialog);
+    const auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
+        const QString path = iconEdit->text().trimmed();
+        const int count = win::iconLibraryCount(path);
+        if (count > 0) iconIndexSpin->setMaximum(count - 1);
+        const QIcon icon = win::loadLibraryIcon(path, iconIndexSpin->value(), 32);
+        iconPreview->setPixmap(icon.isNull() ? QPixmap{} : icon.pixmap(32, 32));
+    };
+    QObject::connect(iconEdit, &QLineEdit::textChanged, &dialog, refreshIconPreview);
+    QObject::connect(iconIndexSpin, &QSpinBox::valueChanged, &dialog, refreshIconPreview);
+    auto* iconRow = new QWidget(&dialog);
+    auto* iconLayout = new QHBoxLayout(iconRow);
+    iconLayout->setContentsMargins(0, 0, 0, 0);
+    iconLayout->addWidget(iconEdit, 1);
+    iconLayout->addWidget(iconIndexSpin);
+    iconLayout->addWidget(iconPreview);
+    iconLayout->addWidget(pickIconButton);
+    QObject::connect(pickIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, inferredIconPath, parent] {
+        IconPickerDialog picker(parent);
+        picker.setSelection(iconEdit->text().trimmed().isEmpty() ? inferredIconPath : iconEdit->text().trimmed(), iconIndexSpin->value());
+        if (picker.exec() == QDialog::Accepted)
+        {
+            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconIndexSpin->setValue(picker.iconIndex());
+        }
+    });
+    if (iconEdit->text().isEmpty() && !inferredIconPath.isEmpty()) iconEdit->setText(inferredIconPath);
+    refreshIconPreview();
+
+    auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
+    auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
+    hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+    bool syncingTextDirectives = false;
+    QObject::connect(argumentsEdit, &QPlainTextEdit::textChanged, &dialog,
+                     [&, argumentsEdit, loopCombo, noDeselect, asAdmin, hidden, keep, commandEdit]( ) {
+        if (syncingTextDirectives) return;
+        const QString text = commandEdit->text() + u'\n' + argumentsEdit->toPlainText();
+        const QRegularExpression directivePattern(QStringLiteral("(?:^|\\n)\\s*@(perfile|once|nodeselect|admin|hidden|keep)(?:\\s|$)"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatchIterator matches = directivePattern.globalMatch(text);
+        QStringList found;
+        while (matches.hasNext()) found.append(matches.next().captured(1).toLower());
+        if (found.isEmpty()) return;
+        syncingTextDirectives = true;
+        if (found.contains(QStringLiteral("perfile"))) loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(ToolbarLoopMode::PerFile)));
+        else if (found.contains(QStringLiteral("once"))) loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(ToolbarLoopMode::Once)));
+        if (found.contains(QStringLiteral("nodeselect"))) noDeselect->setChecked(true);
+        if (found.contains(QStringLiteral("admin"))) asAdmin->setChecked(true);
+        if (found.contains(QStringLiteral("hidden"))) hidden->setChecked(true);
+        if (found.contains(QStringLiteral("keep"))) keep->setChecked(true);
+        syncingTextDirectives = false;
+    });
+
+    auto* presetsButton = new QToolButton(&dialog);
+    presetsButton->setText(QObject::tr("Insert preset"));
+    presetsButton->setPopupMode(QToolButton::InstantPopup);
+    auto* presetsMenu = new QMenu(presetsButton);
+    if (script)
+    {
+        const auto addPreset = [presetsMenu, inlineCodeEdit, scriptModeCombo](const QString& title, const QString& code) {
+            QAction* action = presetsMenu->addAction(title);
+            QObject::connect(action, &QAction::triggered, inlineCodeEdit, [inlineCodeEdit, scriptModeCombo, code] {
+                inlineCodeEdit->setPlainText(code);
+                scriptModeCombo->setCurrentIndex(scriptModeCombo->findData(static_cast<int>(ToolbarScriptMode::Inline)));
+            });
+        };
+        addPreset(QObject::tr("SHA256 to clipboard"), QStringLiteral("local file = fc.focused()\nif file and not fc.fs.is_dir(file) then\n    local hash = fc.hash(file, \"sha256\")\n    fc.clipboard.set(hash)\n    fc.ui.notify(\"SHA256 copied\", hash)\nend"));
+        addPreset(QObject::tr("SHA256 Markdown in target folder"), QStringLiteral("local files = fc.selection()\nlocal prog = fc.ui.progress(\"Calculating SHA256...\", #files)\nlocal lines = { \"| File | Size | SHA256 |\", \"| :--- | ---: | :--- |\" }\nfor _, path in ipairs(files) do\n    if not fc.fs.is_dir(path) then\n        if prog:is_canceled() then break end\n        local name = fc.path.name(path)\n        local hash = fc.hash(path, \"sha256\")\n        table.insert(lines, string.format(\"| %s | %d | `%s` |\", name, fc.fs.size(path), hash))\n        prog:step(name)\n    end\nend\nprog:close()\nlocal out = fc.path.join(fc.dest_path(), \"hashes.md\")\nfc.fs.write_text(out, table.concat(lines, \"\\n\"))\nfc.refresh(\"dest\")"));
+        addPreset(QObject::tr("Move files into same-named folders"), QStringLiteral("for _, path in ipairs(fc.selection()) do\n    if not fc.fs.is_dir(path) then\n        local target = fc.path.join(fc.path.dir(path), fc.path.stem(path))\n        fc.fs.mkdir(target)\n        fc.fs.move(path, fc.path.join(target, fc.path.name(path)))\n    end\nend\nfc.refresh(\"source\")"));
+    }
+    else
+    {
+        QAction* powershell = presetsMenu->addAction(QObject::tr("Open PowerShell here"));
+        QObject::connect(powershell, &QAction::triggered, &dialog, [commandEdit, argumentsEdit] {
+            const QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh.exe"));
+            const QString powershellPath = pwsh.isEmpty() ? QStringLiteral("powershell.exe") : pwsh;
+            commandEdit->setText(powershellPath);
+            argumentsEdit->setPlainText(QStringLiteral("-NoExit\n-Command\nSet-Location -LiteralPath '%P'"));
+        });
+        QAction* archive = presetsMenu->addAction(QObject::tr("Archive each selected file with 7-Zip"));
+        QObject::connect(archive, &QAction::triggered, &dialog, [commandEdit, argumentsEdit, loopCombo, &dialog] {
+            QString path = QStandardPaths::findExecutable(QStringLiteral("7z.exe"));
+            if (path.isEmpty()) path = QStandardPaths::findExecutable(QStringLiteral("7za.exe"));
+            if (path.isEmpty())
+                path = QFileDialog::getOpenFileName(&dialog, QObject::tr("Select 7-Zip"), QString(), QObject::tr("7-Zip executable (7z.exe 7za.exe);;All Files (*.*)"));
+            if (path.isEmpty())
+            {
+                QMessageBox::information(&dialog, QObject::tr("Archive preset"), QObject::tr("Select a 7-Zip executable to use this preset."));
+                return;
+            }
+            commandEdit->setText(path);
+            argumentsEdit->setPlainText(QStringLiteral("a\n{filepath}.7z\n{filepath}"));
+            loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(ToolbarLoopMode::PerFile)));
+        });
+    }
+    presetsButton->setMenu(presetsMenu);
+
+    auto* directiveRow = new QHBoxLayout();
+    directiveRow->addWidget(new QLabel(QObject::tr("Loop:"), &dialog));
+    directiveRow->addWidget(loopCombo);
+    directiveRow->addWidget(noDeselect);
+    directiveRow->addWidget(asAdmin);
+    directiveRow->addWidget(hidden);
+    directiveRow->addWidget(keep);
+    directiveRow->addStretch(1);
+
+    const auto refreshPreview = [&, previewLabel, commandEdit, scriptPathEdit, scriptModeCombo, argumentsEdit,
+                                 loopCombo, noDeselect, asAdmin, hidden, keep, workingDirEdit] {
+        placeholders::Context context;
+        if (contextProvider) context = contextProvider();
+        if (script)
+        {
+            const int effectiveCount = context.selectedPaths.isEmpty() ? (context.cursorPath.isEmpty() ? 0 : 1)
+                                                                        : context.selectedPaths.size();
+            const ToolbarLoopMode mode = static_cast<ToolbarLoopMode>(loopCombo->currentData().toInt());
+            int count = 1;
+            if (mode == ToolbarLoopMode::PerFile) count = qMax(1, effectiveCount);
+            else if (mode == ToolbarLoopMode::Auto) count = 1;
+            const QString target = scriptModeCombo->currentData().toInt() == static_cast<int>(ToolbarScriptMode::Inline)
+                                       ? QObject::tr("Inline Lua") : scriptPathEdit->text().trimmed();
+            previewLabel->setText(QObject::tr("Preview: %1 call(s)\nScript: %2\nLua arguments are passed as separate values.")
+                                      .arg(count).arg(target.isEmpty() ? QObject::tr("(no path selected)") : target));
+            return;
+        }
+        placeholders::LaunchOptions options;
+        options.workingDirectory = workingDirEdit->text();
+        options.runMode = runModeCombo->currentData().toInt();
+        options.waitForExit = waitCheck->isChecked();
+        options.throughShell = throughShellCheck->isChecked();
+        options.closeShell = closeShellCheck->isChecked();
+        options.loopMode = static_cast<placeholders::LoopMode>(loopCombo->currentData().toInt());
+        if (noDeselect->isChecked()) options.directives.append(QStringLiteral("nodeselect"));
+        if (asAdmin->isChecked()) options.directives.append(QStringLiteral("admin"));
+        if (hidden->isChecked()) options.directives.append(QStringLiteral("hidden"));
+        if (keep->isChecked()) options.directives.append(QStringLiteral("keep"));
+        const QStringList args = argumentsEdit->toPlainText().split(u'\n', Qt::SkipEmptyParts);
+        const placeholders::PreviewResult preview = placeholders::previewLaunch(commandEdit->text(), args, options, context);
+        if (!preview.error.isEmpty())
+        {
+            previewLabel->setText(QObject::tr("Preview unavailable: %1").arg(preview.error));
+        }
+        else if (preview.invocations.isEmpty())
+        {
+            previewLabel->setText(QObject::tr("Preview: %1 call(s); no command is available.").arg(preview.invocationCount));
+        }
+        else
+        {
+            previewLabel->setText(QObject::tr("Preview: %1 call(s)\nFirst call: %2")
+                                      .arg(preview.invocationCount).arg(previewInvocationText(preview.invocations.first())));
+        }
+    };
+    QObject::connect(argumentsEdit, &QPlainTextEdit::textChanged, &dialog, refreshPreview);
+    QObject::connect(commandEdit, &QLineEdit::textChanged, &dialog, refreshPreview);
+    QObject::connect(scriptPathEdit, &QLineEdit::textChanged, &dialog, refreshPreview);
+    QObject::connect(scriptModeCombo, &QComboBox::currentIndexChanged, &dialog, refreshPreview);
+    QObject::connect(loopCombo, &QComboBox::currentIndexChanged, &dialog, refreshPreview);
+    QObject::connect(workingDirEdit, &QLineEdit::textChanged, &dialog, refreshPreview);
+    QObject::connect(runModeCombo, &QComboBox::currentIndexChanged, &dialog, refreshPreview);
+    QObject::connect(waitCheck, &QCheckBox::toggled, &dialog, refreshPreview);
+    QObject::connect(throughShellCheck, &QCheckBox::toggled, &dialog, refreshPreview);
+    QObject::connect(closeShellCheck, &QCheckBox::toggled, &dialog, refreshPreview);
+    for (QCheckBox* check : {noDeselect, asAdmin, hidden, keep})
+        QObject::connect(check, &QCheckBox::toggled, &dialog, refreshPreview);
+
+    auto* form = new QFormLayout(&dialog);
+    form->addRow(QObject::tr("Label:"), labelEdit);
+    if (script)
+    {
+        form->addRow(QObject::tr("Script mode:"), scriptModeCombo);
+        form->addRow(QObject::tr("Lua script:"), scriptStack);
+    }
+    else
+    {
+        form->addRow(QObject::tr("Command:"), commandRow);
+    }
+    form->addRow(QObject::tr("Arguments:"), argsRow);
+    form->addRow(QString(), presetsButton);
+    form->addRow(QString(), previewLabel);
+    form->addRow(QString(), directiveRow);
+    form->addRow(QObject::tr("Working directory:"), workingDirRow);
+    if (!script)
+    {
+        form->addRow(QObject::tr("Run mode:"), runModeCombo);
+        form->addRow(waitCheck);
+        form->addRow(throughShellCheck);
+        form->addRow(closeShellCheck);
+    }
+    form->addRow(QObject::tr("Icon:"), iconRow);
+    form->addRow(QObject::tr("Hotkey:"), hotkeyEdit);
+    form->addRow(QObject::tr("Tooltip:"), tooltipEdit);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, commandEdit, script, scriptModeCombo] {
+        if (!script && commandEdit->text().trimmed().isEmpty())
+        {
+            QMessageBox::warning(&dialog, QObject::tr("Program Button"), QObject::tr("A command is required."));
+            return;
+        }
+        Q_UNUSED(scriptModeCombo);
+        dialog.accept();
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    // Widgets of the inactive branch are parented to the dialog but never added to
+    // the form layout; hide them so they do not float at (0, 0) over the dialog.
+    if (script)
+    {
+        commandRow->hide();
+        runModeCombo->hide();
+        waitCheck->hide();
+        throughShellCheck->hide();
+        closeShellCheck->hide();
+    }
+    else
+    {
+        scriptModeCombo->hide();
+        scriptStack->hide();
+    }
+    refreshPreview();
+    auto* previewTimer = new QTimer(&dialog);
+    previewTimer->setInterval(250);
+    QObject::connect(previewTimer, &QTimer::timeout, &dialog, [&dialog, refreshPreview, previewTimer] {
+        if (dialog.isVisible()) refreshPreview();
+        else previewTimer->stop();
+    });
+    previewTimer->start();
+
+    if (dialog.exec() != QDialog::Accepted) return false;
+    QStringList textualDirectives;
+    QString commandValue = commandEdit->text().trimmed();
+    if (!script) normalizeTextDirectives(commandValue, textualDirectives);
+    QStringList argumentValues = argumentsEdit->toPlainText().split(u'\n', Qt::SkipEmptyParts);
+    for (QString& argument : argumentValues) normalizeTextDirectives(argument, textualDirectives);
+    QString directoryValue = workingDirEdit->text().trimmed();
+    normalizeTextDirectives(directoryValue, textualDirectives);
+    for (const QString& directive : textualDirectives)
+    {
+        if (directive == QStringLiteral("perfile")) loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(ToolbarLoopMode::PerFile)));
+        else if (directive == QStringLiteral("once")) loopCombo->setCurrentIndex(loopCombo->findData(static_cast<int>(ToolbarLoopMode::Once)));
+        else if (directive == QStringLiteral("nodeselect")) noDeselect->setChecked(true);
+        else if (directive == QStringLiteral("admin")) asAdmin->setChecked(true);
+        else if (directive == QStringLiteral("hidden")) hidden->setChecked(true);
+        else if (directive == QStringLiteral("keep")) keep->setChecked(true);
+    }
+    def.type = script ? ToolbarButtonType::Script : ToolbarButtonType::Program;
+    def.label = labelEdit->text().trimmed();
+    if (script)
+    {
+        def.scriptMode = static_cast<ToolbarScriptMode>(scriptModeCombo->currentData().toInt());
+        def.scriptPath = scriptPathEdit->text().trimmed();
+        def.inlineCode = inlineCodeEdit->toPlainText();
+        def.command = def.scriptPath;
+    }
+    else
+    {
+        def.command = commandValue;
+        def.runMode = runModeCombo->currentData().toInt();
+        def.waitForExit = waitCheck->isChecked();
+        def.throughShell = throughShellCheck->isChecked();
+        def.closeShell = closeShellCheck->isChecked();
+    }
+    def.arguments = argumentValues;
+    def.workingDirectory = directoryValue;
+    def.loopMode = static_cast<ToolbarLoopMode>(loopCombo->currentData().toInt());
+    def.directives.clear();
+    if (def.loopMode == ToolbarLoopMode::PerFile) def.directives.append(QStringLiteral("perfile"));
+    else if (def.loopMode == ToolbarLoopMode::Once) def.directives.append(QStringLiteral("once"));
+    if (noDeselect->isChecked()) def.directives.append(QStringLiteral("nodeselect"));
+    if (asAdmin->isChecked()) def.directives.append(QStringLiteral("admin"));
+    if (hidden->isChecked()) def.directives.append(QStringLiteral("hidden"));
+    if (keep->isChecked()) def.directives.append(QStringLiteral("keep"));
+    def.iconPath = iconEdit->text().trimmed();
+    def.iconIndex = iconIndexSpin->value();
+    def.shortcut = hotkeyEdit->keySequence().toString();
+    def.tooltip = tooltipEdit->text().trimmed();
+    return true;
+}
+
 }  // namespace
 
 ToolbarEditorDialog::ToolbarEditorDialog(const QStringList& knownActionIds, QWidget* parent,
@@ -62,15 +669,22 @@ ToolbarEditorDialog::ToolbarEditorDialog(const QStringList& knownActionIds, QWid
     setWindowFlag(Qt::WindowContextHelpButtonHint, false);
     buildUi();
 
-    if (QFileInfo::exists(ToolbarDefinitions::filePath())) {
-        m_toolbars = ToolbarDefinitions::load();
-    } else {
-        m_toolbars = ToolbarDefinitions::defaultMainToolbar();
-    }
+    const ToolbarConfigLoadResult loaded = loadToolbarConfig();
+    m_toolbars = loaded.definitions;
+    m_toolbarConfigValid = loaded.valid;
     m_currentIndex = m_toolbars.isEmpty() ? -1 : 0;
+    if (!m_toolbarConfigValid)
+    {
+        QMessageBox::warning(this, tr("Toolbar Editor"), loaded.error);
+    }
     refreshToolbarList();
-    m_previewEnabled = true;
+    m_previewEnabled = m_toolbarConfigValid;
     resize(780, 540);
+}
+
+void ToolbarEditorDialog::setContextProvider(ContextProvider provider)
+{
+    m_contextProvider = std::move(provider);
 }
 
 void ToolbarEditorDialog::buildUi()
@@ -86,6 +700,10 @@ void ToolbarEditorDialog::buildUi()
     leftLayout->addWidget(new QLabel(tr("Toolbars:"), this));
     m_toolbarList = new QListWidget(this);
     leftLayout->addWidget(m_toolbarList, 1);
+
+    m_buttonFilter = new QLineEdit(this);
+    m_buttonFilter->setPlaceholderText(tr("Filter buttons by name, command, script or hotkey..."));
+    leftLayout->addWidget(m_buttonFilter);
 
     auto* addToolbarButton = new QPushButton(tr("Add Toolbar"), this);
     auto* addDriveBarButton = new QPushButton(tr("Add Drive Bar"), this);
@@ -109,7 +727,10 @@ void ToolbarEditorDialog::buildUi()
     connect(m_buttonList->model(), &QAbstractItemModel::rowsMoved, this,
             [this](const QModelIndex&, int, int, const QModelIndex&, int destRow) {
                 reorderButtonsFromList(destRow);
-            });
+             });
+    connect(m_buttonFilter, &QLineEdit::textChanged, this, [this](const QString&) {
+        refreshButtonList();
+    });
 
     m_addActionButton = new QPushButton(tr("Add Action..."), this);
     m_addProgramButton = new QPushButton(tr("Add Program..."), this);
@@ -353,12 +974,15 @@ void ToolbarEditorDialog::buildUi()
     connect(m_buttonList, &QListWidget::currentRowChanged, this, [this](int row) {
         const int toolbarIndex = currentToolbarIndex();
         const int count = toolbarIndex >= 0 ? m_toolbars.at(toolbarIndex).buttons.size() : 0;
-        const bool hasSelection = row >= 0 && row < count;
+        const int index = row >= 0 && m_buttonList->item(row) != nullptr
+                              ? m_buttonList->item(row)->data(Qt::UserRole).toInt() : -1;
+        const bool hasSelection = index >= 0 && index < count;
         m_editButtonButton->setEnabled(hasSelection);
         m_deleteButtonButton->setEnabled(hasSelection);
         m_duplicateButtonButton->setEnabled(hasSelection);
-        m_moveUpButton->setEnabled(hasSelection && row > 0);
-        m_moveDownButton->setEnabled(hasSelection && row + 1 < count);
+        const bool canReorder = m_buttonFilter == nullptr || m_buttonFilter->text().trimmed().isEmpty();
+        m_moveUpButton->setEnabled(hasSelection && canReorder && index > 0);
+        m_moveDownButton->setEnabled(hasSelection && canReorder && index + 1 < count);
     });
     connect(m_buttonList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { editSelectedButton(); });
 
@@ -438,6 +1062,7 @@ void ToolbarEditorDialog::buildUi()
         }
         commitSettings();
         ToolbarDef copy = m_toolbars.at(index);
+        for (ToolbarButtonDef& button : copy.buttons) assignFreshUids(button);
         copy.name = uniqueToolbarName(QStringLiteral("%1 %2").arg(copy.name, tr("Copy")));
         copy.breakBefore = true;
         m_toolbars.insert(index + 1, copy);
@@ -459,6 +1084,28 @@ void ToolbarEditorDialog::buildUi()
     connect(m_duplicateButtonButton, &QPushButton::clicked, this, [this] { duplicateSelectedButton(); });
     connect(m_moveUpButton, &QPushButton::clicked, this, [this] { moveSelectedButton(-1); });
     connect(m_moveDownButton, &QPushButton::clicked, this, [this] { moveSelectedButton(1); });
+    auto* copyShortcut = new QShortcut(QKeySequence::Copy, m_buttonList);
+    copyShortcut->setContext(Qt::WidgetShortcut);
+    connect(copyShortcut, &QShortcut::activated, this, [this] {
+        const int toolbarIndex = currentToolbarIndex();
+        const int buttonIndex = selectedButtonIndex();
+        if (toolbarIndex >= 0 && toolbarIndex < m_toolbars.size() && buttonIndex >= 0 &&
+            buttonIndex < m_toolbars.at(toolbarIndex).buttons.size())
+            QApplication::clipboard()->setText(QString::fromUtf8(serializeToolbarButton(m_toolbars.at(toolbarIndex).buttons.at(buttonIndex))));
+    });
+    auto* pasteShortcut = new QShortcut(QKeySequence::Paste, m_buttonList);
+    pasteShortcut->setContext(Qt::WidgetShortcut);
+    connect(pasteShortcut, &QShortcut::activated, this, [this] {
+        ToolbarButtonDef pasted;
+        QString error;
+        if (!deserializeToolbarButton(QApplication::clipboard()->text().toUtf8(), &pasted, &error))
+        {
+            QMessageBox::warning(this, tr("Paste Button"), tr("The clipboard does not contain a valid toolbar button."));
+            return;
+        }
+        assignFreshUids(pasted);
+        insertButton(pasted);
+    });
 
     // Connect to the Save button itself rather than accepted(): whether a
     // Save-role button emits accepted() has varied, clicked() has not.
@@ -578,6 +1225,10 @@ void ToolbarEditorDialog::refreshButtonList()
     if (hasToolbar && !isDynamic) {
         const QList<ToolbarButtonDef>& buttons = m_toolbars.at(index).buttons;
         for (int buttonIndex = 0; buttonIndex < buttons.size(); ++buttonIndex) {
+            if (m_buttonFilter != nullptr && !buttonMatchesFilter(buttons.at(buttonIndex), m_buttonFilter->text().trimmed()))
+            {
+                continue;
+            }
             auto* item = new QListWidgetItem(buttonDisplayText(buttons.at(buttonIndex)), m_buttonList);
             item->setData(Qt::UserRole, buttonIndex);
         }
@@ -589,8 +1240,9 @@ void ToolbarEditorDialog::refreshButtonList()
     m_addSeparatorButton->setEnabled(canEditButtons);
     m_addSubmenuButton->setEnabled(canEditButtons);
     m_searchReplaceButton->setEnabled(canEditButtons);
-    m_buttonList->setDragDropMode(canEditButtons ? QAbstractItemView::InternalMove
-                                                : QAbstractItemView::NoDragDrop);
+    const bool filtered = m_buttonFilter != nullptr && !m_buttonFilter->text().trimmed().isEmpty();
+    m_buttonList->setDragDropMode(canEditButtons && !filtered ? QAbstractItemView::InternalMove
+                                                             : QAbstractItemView::NoDragDrop);
     m_editButtonButton->setEnabled(false);
     m_deleteButtonButton->setEnabled(false);
     m_duplicateButtonButton->setEnabled(false);
@@ -661,11 +1313,20 @@ void ToolbarEditorDialog::insertButton(const ToolbarButtonDef& def)
     }
     commitSettings();
     ToolbarDef& toolbar = m_toolbars[index];
-    const int row = m_buttonList->currentRow();
+    const int row = selectedButtonIndex();
     const int insertAt = row >= 0 && row < toolbar.buttons.size() ? row + 1 : toolbar.buttons.size();
-    toolbar.buttons.insert(insertAt, def);
+    ToolbarButtonDef inserted = def;
+    if (inserted.uid.isEmpty()) inserted.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    toolbar.buttons.insert(insertAt, inserted);
     refreshButtonList();
-    m_buttonList->setCurrentRow(insertAt);
+    for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+        if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == insertAt) m_buttonList->setCurrentRow(visibleRow);
+}
+
+int ToolbarEditorDialog::selectedButtonIndex() const
+{
+    const QListWidgetItem* item = m_buttonList != nullptr ? m_buttonList->currentItem() : nullptr;
+    return item != nullptr ? item->data(Qt::UserRole).toInt() : -1;
 }
 
 bool ToolbarEditorDialog::editActionDef(ToolbarButtonDef& def)
@@ -860,12 +1521,8 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
     return true;
 }
 
-bool ToolbarEditorDialog::editProgramDef(ToolbarButtonDef& def)
-{
-    return editProgramButton(this, def);
-}
-
-bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& def)
+#if 0 // Superseded by editLaunchButton; retained as a migration reference only.
+bool legacyEditProgramButton(QWidget* parent, ToolbarButtonDef& def)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Program Button"));
@@ -1041,10 +1698,23 @@ bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& d
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
 }
+#endif
+
+bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& def)
+{
+    return editProgramButton(parent, def, {});
+}
+
+bool ToolbarEditorDialog::editProgramButton(QWidget* parent, ToolbarButtonDef& def,
+                                            const ContextProvider& contextProvider)
+{
+    return editLaunchButton(parent, def, contextProvider, false);
+}
 
 bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
                                             const QStringList& knownActionIds,
-                                            const QHash<QString, QString>& actionCategories)
+                                            const QHash<QString, QString>& actionCategories,
+                                            const ContextProvider& contextProvider)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Submenu Button"));
@@ -1054,6 +1724,10 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     auto* tooltipEdit = new QLineEdit(def.tooltip, &dialog);
     auto* hotkeyEdit = new QKeySequenceEdit(&dialog);
     hotkeyEdit->setKeySequence(QKeySequence(def.shortcut));
+    auto* submenuModeCombo = new QComboBox(&dialog);
+    submenuModeCombo->addItem(tr("Dropdown menu"), static_cast<int>(ToolbarSubmenuMode::Flyout));
+    submenuModeCombo->addItem(tr("Nested toolbar"), static_cast<int>(ToolbarSubmenuMode::Subbar));
+    submenuModeCombo->setCurrentIndex(submenuModeCombo->findData(static_cast<int>(def.submenuMode)));
     auto* iconEdit = new QLineEdit(def.iconPath, &dialog);
     iconEdit->setPlaceholderText(tr("Blank = default folder icon"));
     auto* pickIconButton = new QPushButton(tr("Pick Icon..."), &dialog);
@@ -1095,6 +1769,8 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
 
     // Nested buttons editor (recursive).
     QList<ToolbarButtonDef> children = def.children;
+    auto* childrenFilter = new QLineEdit(&dialog);
+    childrenFilter->setPlaceholderText(tr("Filter nested buttons..."));
     auto* childrenList = new QListWidget(&dialog);
     const auto childText = [&dialog](const ToolbarButtonDef& child) {
         QString main;
@@ -1124,22 +1800,32 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
         }
         return QStringLiteral("%1  [%2]").arg(main, type);
     };
-    const auto refreshChildren = [&children, childrenList, &childText](int selectRow) {
+    const auto refreshChildren = [&children, childrenList, childrenFilter, &childText](int selectIndex) {
         childrenList->clear();
+        const QString filter = childrenFilter->text().trimmed();
         for (int i = 0; i < children.size(); ++i)
         {
             auto* listItem = new QListWidgetItem(childText(children.at(i)), childrenList);
             listItem->setData(Qt::UserRole, i);
+            listItem->setHidden(!buttonMatchesFilter(children.at(i), filter));
         }
-        if (!children.isEmpty())
+        for (int row = 0; row < childrenList->count(); ++row)
         {
-            childrenList->setCurrentRow(qBound(0, selectRow, children.size() - 1));
+            if (childrenList->item(row)->data(Qt::UserRole).toInt() == selectIndex && !childrenList->item(row)->isHidden())
+            {
+                childrenList->setCurrentRow(row);
+                break;
+            }
         }
     };
+    connect(childrenFilter, &QLineEdit::textChanged, &dialog, [&refreshChildren, childrenList](const QString&) {
+        const int selected = childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1;
+        refreshChildren(selected);
+    });
     refreshChildren(0);
 
     const auto editChildAt = [&dialog, &children, &refreshChildren, childrenList, &knownActionIds,
-                              &actionCategories](int row) {
+                              &actionCategories, &contextProvider](int row) {
         if (row < 0 || row >= children.size())
         {
             return;
@@ -1151,24 +1837,26 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
             editActionButton(&dialog, child, knownActionIds, actionCategories);
             break;
         case ToolbarButtonType::Program:
-            editProgramButton(&dialog, child);
+            editProgramButton(&dialog, child, contextProvider);
             break;
         case ToolbarButtonType::Script:
-            editScriptButton(&dialog, child);
+            editScriptButton(&dialog, child, contextProvider);
             break;
         case ToolbarButtonType::Separator:
             editSeparatorButton(&dialog, child);
             break;
         case ToolbarButtonType::Submenu:
-            editSubmenuButton(&dialog, child, knownActionIds, actionCategories);
+            editSubmenuButton(&dialog, child, knownActionIds, actionCategories, contextProvider);
             break;
         }
         refreshChildren(row);
     };
     const auto insertChild = [&children, &refreshChildren, childrenList](const ToolbarButtonDef& child) {
-        const int row = childrenList->currentRow();
+        const int row = childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1;
         const int insertAt = row >= 0 && row < children.size() ? row + 1 : children.size();
-        children.insert(insertAt, child);
+        ToolbarButtonDef inserted = child;
+        if (inserted.uid.isEmpty()) inserted.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        children.insert(insertAt, inserted);
         refreshChildren(insertAt);
     };
 
@@ -1195,6 +1883,11 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     auto* childrenRow = new QHBoxLayout();
     childrenRow->addWidget(childrenList, 1);
     childrenRow->addLayout(childrenButtons);
+    auto* childrenWidget = new QWidget(&dialog);
+    auto* childrenLayout = new QVBoxLayout(childrenWidget);
+    childrenLayout->setContentsMargins(0, 0, 0, 0);
+    childrenLayout->addWidget(childrenFilter);
+    childrenLayout->addLayout(childrenRow);
 
     connect(addActionChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds, &actionCategories] {
         ToolbarButtonDef child;
@@ -1208,18 +1901,18 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
             insertChild(child);
         }
     });
-    connect(addProgramChild, &QPushButton::clicked, &dialog, [insertChild, &dialog] {
+    connect(addProgramChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &contextProvider] {
         ToolbarButtonDef child;
         child.type = ToolbarButtonType::Program;
-        if (editProgramButton(&dialog, child))
+        if (editProgramButton(&dialog, child, contextProvider))
         {
             insertChild(child);
         }
     });
-    connect(addScriptChild, &QPushButton::clicked, &dialog, [insertChild, &dialog] {
+    connect(addScriptChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &contextProvider] {
         ToolbarButtonDef child;
         child.type = ToolbarButtonType::Script;
-        if (editScriptButton(&dialog, child))
+        if (editScriptButton(&dialog, child, contextProvider))
         {
             insertChild(child);
         }
@@ -1232,20 +1925,20 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
             insertChild(child);
         }
     });
-    connect(addSubmenuChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds, &actionCategories] {
+    connect(addSubmenuChild, &QPushButton::clicked, &dialog, [insertChild, &dialog, &knownActionIds, &actionCategories, &contextProvider] {
         ToolbarButtonDef child;
         child.type = ToolbarButtonType::Submenu;
-        if (editSubmenuButton(&dialog, child, knownActionIds, actionCategories))
+        if (editSubmenuButton(&dialog, child, knownActionIds, actionCategories, contextProvider))
         {
             insertChild(child);
         }
     });
     connect(editChildButton, &QPushButton::clicked, &dialog,
-            [editChildAt, childrenList] { editChildAt(childrenList->currentRow()); });
+            [editChildAt, childrenList] { editChildAt(childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1); });
     connect(childrenList, &QListWidget::itemDoubleClicked, &dialog,
             [editChildAt](QListWidgetItem* item) { editChildAt(item->data(Qt::UserRole).toInt()); });
     connect(deleteChildButton, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
-        const int row = childrenList->currentRow();
+        const int row = childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1;
         if (row < 0 || row >= children.size())
         {
             return;
@@ -1253,16 +1946,18 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
         children.removeAt(row);
         refreshChildren(row);
     });
-    connect(moveChildUp, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
-        const int row = childrenList->currentRow();
+    connect(moveChildUp, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList, childrenFilter] {
+        if (!childrenFilter->text().trimmed().isEmpty()) return;
+        const int row = childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1;
         if (row > 0 && row < children.size())
         {
             children.swapItemsAt(row, row - 1);
             refreshChildren(row - 1);
         }
     });
-    connect(moveChildDown, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList] {
-        const int row = childrenList->currentRow();
+    connect(moveChildDown, &QPushButton::clicked, &dialog, [&children, &refreshChildren, childrenList, childrenFilter] {
+        if (!childrenFilter->text().trimmed().isEmpty()) return;
+        const int row = childrenList->currentItem() ? childrenList->currentItem()->data(Qt::UserRole).toInt() : -1;
         if (row >= 0 && row + 1 < children.size())
         {
             children.swapItemsAt(row, row + 1);
@@ -1273,9 +1968,10 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     auto* form = new QFormLayout(&dialog);
     form->addRow(tr("Label:"), labelEdit);
     form->addRow(tr("Icon:"), iconRow);
+    form->addRow(tr("Display mode:"), submenuModeCombo);
     form->addRow(tr("Hotkey:"), hotkeyEdit);
     form->addRow(tr("Tooltip:"), tooltipEdit);
-    form->addRow(tr("Buttons in submenu:"), childrenRow);
+    form->addRow(tr("Buttons in submenu:"), childrenWidget);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -1289,6 +1985,7 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     def.label = labelEdit->text().trimmed();
     def.iconPath = iconEdit->text().trimmed();
     def.iconIndex = iconIndexSpin->value();
+    def.submenuMode = static_cast<ToolbarSubmenuMode>(submenuModeCombo->currentData().toInt());
     def.shortcut = hotkeyEdit->keySequence().toString();
     def.tooltip = tooltipEdit->text().trimmed();
     def.children = children;
@@ -1323,7 +2020,8 @@ bool ToolbarEditorDialog::editSeparatorButton(QWidget* parent, ToolbarButtonDef&
     return true;
 }
 
-bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& def)
+#if 0 // Superseded by editLaunchButton; retained as a migration reference only.
+bool legacyEditScriptButton(QWidget* parent, ToolbarButtonDef& def)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(tr("Script Button"));
@@ -1431,6 +2129,18 @@ bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& de
     def.shortcut = hotkeyEdit->keySequence().toString();
     def.tooltip = tooltipEdit->text().trimmed();
     return true;
+}
+#endif
+
+bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& def)
+{
+    return editScriptButton(parent, def, {});
+}
+
+bool ToolbarEditorDialog::editScriptButton(QWidget* parent, ToolbarButtonDef& def,
+                                            const ContextProvider& contextProvider)
+{
+    return editLaunchButton(parent, def, contextProvider, true);
 }
 
 int ToolbarEditorDialog::searchReplaceInToolbar(QWidget* parent, ToolbarDef& bar)
@@ -1548,7 +2258,7 @@ void ToolbarEditorDialog::addProgramButton()
 {
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Program;
-    if (editProgramDef(def)) {
+    if (editProgramButton(this, def, m_contextProvider)) {
         insertButton(def);
     }
 }
@@ -1557,7 +2267,7 @@ void ToolbarEditorDialog::addScriptButton()
 {
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Script;
-    if (editScriptButton(this, def))
+    if (editScriptButton(this, def, m_contextProvider))
     {
         insertButton(def);
     }
@@ -1567,7 +2277,7 @@ void ToolbarEditorDialog::addSubmenuButton()
 {
     ToolbarButtonDef def;
     def.type = ToolbarButtonType::Submenu;
-    if (editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories)) {
+    if (editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories, m_contextProvider)) {
         insertButton(def);
     }
 }
@@ -1578,7 +2288,7 @@ void ToolbarEditorDialog::editSelectedButton()
     if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
-    const int row = m_buttonList->currentRow();
+    const int row = selectedButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size()) {
         return;
@@ -1589,20 +2299,21 @@ void ToolbarEditorDialog::editSelectedButton()
         editActionDef(def);
         break;
     case ToolbarButtonType::Program:
-        editProgramDef(def);
+        editProgramButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Script:
-        editScriptButton(this, def);
+        editScriptButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Submenu:
-        editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories);
+        editSubmenuButton(this, def, m_knownActionIds, m_knownActionCategories, m_contextProvider);
         break;
     case ToolbarButtonType::Separator:
         editSeparatorButton(this, def);
         break;
     }
     refreshButtonList();
-    m_buttonList->setCurrentRow(row);
+    for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+        if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == row) m_buttonList->setCurrentRow(visibleRow);
 }
 
 void ToolbarEditorDialog::deleteSelectedButton()
@@ -1611,7 +2322,7 @@ void ToolbarEditorDialog::deleteSelectedButton()
     if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
-    const int row = m_buttonList->currentRow();
+    const int row = selectedButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size()) {
         return;
@@ -1619,7 +2330,8 @@ void ToolbarEditorDialog::deleteSelectedButton()
     toolbar.buttons.removeAt(row);
     refreshButtonList();
     if (!toolbar.buttons.isEmpty()) {
-        m_buttonList->setCurrentRow(qMin(row, toolbar.buttons.size() - 1));
+        for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+            if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == qMin(row, toolbar.buttons.size() - 1)) m_buttonList->setCurrentRow(visibleRow);
     }
 }
 
@@ -1630,21 +2342,23 @@ void ToolbarEditorDialog::duplicateSelectedButton()
     {
         return;
     }
-    const int row = m_buttonList->currentRow();
+    const int row = selectedButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     if (row < 0 || row >= toolbar.buttons.size())
     {
         return;
     }
     ToolbarButtonDef copy = toolbar.buttons.at(row);
-    copy.shortcut.clear(); // a clone must not steal the original's hotkey
+    assignFreshUids(copy);
     toolbar.buttons.insert(row + 1, copy);
     refreshButtonList();
-    m_buttonList->setCurrentRow(row + 1);
+    for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+        if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == row + 1) m_buttonList->setCurrentRow(visibleRow);
 }
 
 void ToolbarEditorDialog::reorderButtonsFromList(int destRow)
 {
+    if (m_buttonFilter != nullptr && !m_buttonFilter->text().trimmed().isEmpty()) return;
     const int index = currentToolbarIndex();
     if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives)
     {
@@ -1680,7 +2394,9 @@ void ToolbarEditorDialog::reorderButtonsFromList(int destRow)
     refreshButtonList();
     if (!toolbar.buttons.isEmpty())
     {
-        m_buttonList->setCurrentRow(qBound(0, destRow, toolbar.buttons.size() - 1));
+        const int original = qBound(0, destRow, toolbar.buttons.size() - 1);
+        for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+            if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == original) m_buttonList->setCurrentRow(visibleRow);
     }
 }
 
@@ -1690,7 +2406,7 @@ void ToolbarEditorDialog::moveSelectedButton(int direction)
     if (index < 0 || index >= m_toolbars.size() || m_toolbars.at(index).dynamicDrives) {
         return;
     }
-    const int row = m_buttonList->currentRow();
+    const int row = selectedButtonIndex();
     ToolbarDef& toolbar = m_toolbars[index];
     const int target = row + direction;
     if (row < 0 || row >= toolbar.buttons.size() || target < 0 || target >= toolbar.buttons.size()) {
@@ -1698,11 +2414,18 @@ void ToolbarEditorDialog::moveSelectedButton(int direction)
     }
     toolbar.buttons.swapItemsAt(row, target);
     refreshButtonList();
-    m_buttonList->setCurrentRow(target);
+    for (int visibleRow = 0; visibleRow < m_buttonList->count(); ++visibleRow)
+        if (m_buttonList->item(visibleRow)->data(Qt::UserRole).toInt() == target) m_buttonList->setCurrentRow(visibleRow);
 }
 
 bool ToolbarEditorDialog::saveToFile()
 {
+    if (!m_toolbarConfigValid)
+    {
+        QMessageBox::warning(this, tr("Toolbar Editor"),
+                             tr("The existing toolbar definition is invalid. Import a valid definition or reset it explicitly before saving."));
+        return false;
+    }
     commitSettings();
     if (!ToolbarDefinitions::save(m_toolbars)) {
         QMessageBox::warning(this, tr("Toolbar Editor"),

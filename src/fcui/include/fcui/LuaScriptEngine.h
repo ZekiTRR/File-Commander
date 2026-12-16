@@ -4,10 +4,22 @@
 #include <QStringList>
 
 #include <functional>
+#include <memory>
 
 class QWidget;
 
 namespace fc::lua {
+
+enum class ScriptPanel { Source, Dest, Both };
+
+struct ProgressCallbacks
+{
+    // Exceptions from callbacks are reported as Lua runtime errors. close is
+    // invoked at most once, including runner cleanup after script failure.
+    std::function<void(const QString&)> step;
+    std::function<bool()> isCanceled;
+    std::function<void()> close;
+};
 
 // Host callbacks backing the DC / SysUtils / Dialogs / Clipbrd / LazUtf8
 // Lua tables. Every callback is optional: when a std::function is empty the
@@ -65,7 +77,31 @@ struct ScriptContext
     // nullptr suppresses the error dialog (the error is still reported
     // through the out parameter).
     QWidget* dialogParent = nullptr;
+
+    // Host metadata; fc.args is always the canonical newline-joined argv.
+    QString toolbarArguments;
+    std::function<void(ScriptPanel)> refreshPanels;
+    std::function<bool(const QStringList&, bool)> selectFiles;
+    std::function<void(const QString&, const QString&)> notify;
+    std::function<std::shared_ptr<ProgressCallbacks>(const QString&, int)> createProgress;
+
+    // executeScript override for relative fc.* filesystem paths, fc.exec and
+    // scoped loadfile/dofile/require. Empty keeps the script's directory.
+    // Standard Lua io/os and legacy DC/SysUtils keep their existing semantics;
+    // this never changes the process cwd or the loaded script's source name.
+    QString workingDirectory;
 };
+
+// fc.fs.file_count(paths) counts existing regular files in a path array; use
+// it for progress denominators when loops skip directories. fc.fs.write_text
+// atomically replaces an existing target (or creates it if absent). Copy and
+// move do not overwrite targets. Copy supports regular files only; directory
+// move is rename-only (cross-volume directory moves are not supported). A
+// canceled chunked operation raises a Lua runtime error and discards its
+// partial output; scripts that check progress:is_canceled() between items,
+// break, and close progress may intentionally save partial results. Already
+// completed operations in a script are not rolled back. Progress close is
+// idempotent and runner cleanup closes it on success or failure.
 
 // Runs the Lua script at scriptPath with a fresh lua_State on the calling
 // (GUI) thread. scriptPath is read with QFile (never handed to Lua's
@@ -80,5 +116,11 @@ struct ScriptContext
 // with an error instead of recursing further.
 bool executeScript(const QString& scriptPath, const QStringList& arguments,
                    const ScriptContext& context, QString* error = nullptr);
+
+// Relative fc filesystem paths, loadfile/dofile and local require modules
+// resolve against scriptDirectory without changing the process working directory.
+bool executeInlineScript(const QString& source, const QString& sourceName,
+                         const QString& scriptDirectory, const QStringList& arguments,
+                         const ScriptContext& context, QString* error = nullptr);
 
 } // namespace fc::lua

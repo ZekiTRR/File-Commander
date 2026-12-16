@@ -33,6 +33,7 @@
 #include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
+#include "fcui/IconResolver.h"
 #include "fcui/ImageConverterDialog.h"
 #include "fcui/LanTransferDialog.h"
 #include "fcui/LuaScriptEngine.h"
@@ -92,6 +93,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QEventLoop>
 #include <QFutureWatcher>
 #include <QHash>
 #include <QSet>
@@ -157,10 +159,101 @@
 #include <expected>
 #include <functional>
 #include <optional>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace fc {
 namespace {
+
+QString toolbarScriptFallbackDirectory()
+{
+    const QString appData = qEnvironmentVariable("APPDATA");
+    if (!appData.isEmpty())
+    {
+        return QDir(appData).filePath(QStringLiteral("FileCommander/scripts"));
+    }
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+        .filePath(QStringLiteral("scripts"));
+}
+
+QString resolveToolbarScriptPath(const QString& path)
+{
+    if (path.trimmed().isEmpty())
+    {
+        return {};
+    }
+    QString expandedEnvironment = path.trimmed();
+    const QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    static const QRegularExpression environmentVariable(QStringLiteral("%([^%]+)%"));
+    QRegularExpressionMatchIterator matches = environmentVariable.globalMatch(expandedEnvironment);
+    QList<QRegularExpressionMatch> replacements;
+    while (matches.hasNext())
+    {
+        replacements.append(matches.next());
+    }
+    for (auto it = replacements.crbegin(); it != replacements.crend(); ++it)
+    {
+        const QString name = it->captured(1);
+        for (const QString& key : environment.keys())
+        {
+            if (key.compare(name, Qt::CaseInsensitive) == 0)
+            {
+                expandedEnvironment.replace(it->capturedStart(), it->capturedLength(), environment.value(key));
+                break;
+            }
+        }
+    }
+    if (QFileInfo(expandedEnvironment).isAbsolute())
+    {
+        return IconResolver::resolvePath(expandedEnvironment, {});
+    }
+
+    const QStringList bases{Settings::dataDirectory(),
+                            QFileInfo(ToolbarDefinitions::filePath()).absolutePath(),
+                            toolbarScriptFallbackDirectory()};
+    QString firstCandidate;
+    for (const QString& base : bases)
+    {
+        const QString candidate = IconResolver::resolvePath(path, base);
+        if (firstCandidate.isEmpty())
+        {
+            firstCandidate = candidate;
+        }
+        if (QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    return firstCandidate;
+}
+
+QString resolvedWorkingDirectory(const QString& rawDirectory, const placeholders::Context& snapshot,
+                                 const QString& fallback)
+{
+    if (rawDirectory.trimmed().isEmpty())
+    {
+        return fallback;
+    }
+    const QString expanded = placeholders::expand(rawDirectory, snapshot).text.trimmed();
+    if (expanded.isEmpty())
+    {
+        return fallback;
+    }
+    return IconResolver::resolvePath(expanded, snapshot.activeDirectory);
+}
+
+void closeLuaProgress(QList<std::function<void()>>& closers)
+{
+    const auto pending = std::exchange(closers, {});
+    for (const auto& close : pending)
+    {
+        if (close)
+        {
+            close();
+        }
+    }
+}
 
 QPointer<SettingsDialog> settingsDialog;
 
@@ -470,7 +563,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
         }
     }
 
-    // Visible toolbars come from toolbars.xml via ToolbarHost (created in
+    // Visible toolbars come from toolbars.json via ToolbarHost (created in
     // createActions()). There is deliberately no second built-in toolbar:
     // a hidden QToolBar child would still appear in the window's
     // right-click toolbar menu as a duplicate "Main" entry.
@@ -4998,6 +5091,10 @@ void MainWindow::customizeToolbars()
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
     ToolbarEditorDialog dialog(knownIds, this, toolbarActionCategories());
+    dialog.setContextProvider([this] {
+        return placeholderContextForPanel(m_activePanel.data(),
+                                          m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{});
+    });
     connect(&dialog, &ToolbarEditorDialog::changed, this, [this] {
         if (m_toolbarHost != nullptr)
         {
@@ -5678,7 +5775,17 @@ void MainWindow::showCommandPalette()
     layout->addWidget(edit);
     layout->addWidget(list, 1);
 
-    std::vector<QAction*> commands;
+    struct PaletteEntry
+    {
+        QString text;
+        QString searchText;
+        QString shortcut;
+        QPointer<QAction> action;
+        QString toolbarUid;
+        bool toolbarButton = false;
+        bool enabled = true;
+    };
+    std::vector<PaletteEntry> commands;
     const std::function<void(QMenu*)> collect = [&commands, &collect](QMenu* menu) {
         for (QAction* action : menu->actions())
         {
@@ -5691,7 +5798,9 @@ void MainWindow::showCommandPalette()
                 collect(action->menu());
                 continue;
             }
-            commands.push_back(action);
+            const QString text = action->text().remove(u'&');
+            const QString shortcut = action->shortcut().toString(QKeySequence::NativeText);
+            commands.push_back({text, text + u' ' + shortcut, shortcut, action, {}, false, action->isEnabled()});
         }
     };
     for (QAction* menuAction : menuBar()->actions())
@@ -5702,21 +5811,123 @@ void MainWindow::showCommandPalette()
         }
     }
 
-    const auto rebuild = [&] {
-        const QString needle = edit->text().trimmed();
-        list->clear();
-        for (QAction* action : commands)
+    if (m_toolbarHost != nullptr)
+    {
+        QHash<QString, QString> breadcrumbs;
+        const auto collectToolbarPaths = [&breadcrumbs](const auto& self, const QList<ToolbarButtonDef>& buttons,
+                                                        const QString& toolbarName,
+                                                        const QStringList& parentLabels) -> void {
+            for (const ToolbarButtonDef& button : buttons)
+            {
+                if (button.type == ToolbarButtonType::Submenu)
+                {
+                    QString label = button.label.trimmed();
+                    if (label.isEmpty())
+                    {
+                        label = QObject::tr("Submenu");
+                    }
+                    QStringList next = parentLabels;
+                    next.append(label);
+                    self(self, button.children, toolbarName, next);
+                    continue;
+                }
+                if (button.type == ToolbarButtonType::Separator)
+                {
+                    continue;
+                }
+                QStringList breadcrumb{toolbarName};
+                breadcrumb.append(parentLabels);
+                breadcrumbs.insert(button.uid, breadcrumb.join(QStringLiteral(" › ")));
+            }
+        };
+        const QList<ToolbarDef> definitions = ToolbarDefinitions::load();
+        for (const ToolbarDef& toolbar : definitions)
         {
-            const QString text = action->text().remove(u'&');
-            const QString shortcut = action->shortcut().toString(QKeySequence::NativeText);
-            if (!needle.isEmpty() && !text.contains(needle, Qt::CaseInsensitive) &&
-                !shortcut.contains(needle, Qt::CaseInsensitive))
+            if (toolbar.dynamicDrives)
             {
                 continue;
             }
-            auto* item = new QListWidgetItem(shortcut.isEmpty() ? text : QStringLiteral("%1    %2").arg(text, shortcut),
-                                            list);
-            item->setData(Qt::UserRole, QVariant::fromValue<QObject*>(action));
+            collectToolbarPaths(collectToolbarPaths, toolbar.buttons, toolbar.name, {});
+        }
+
+        const QList<ToolbarButtonDef> buttons = m_toolbarHost->searchableButtons();
+        for (const ToolbarButtonDef& button : buttons)
+        {
+            if (button.type == ToolbarButtonType::Submenu || button.type == ToolbarButtonType::Separator)
+            {
+                continue;
+            }
+            QString label = button.label.trimmed();
+            QString details;
+            QAction* action = nullptr;
+            bool enabled = true;
+            if (button.type == ToolbarButtonType::Action)
+            {
+                action = m_toolbarActions.value(button.id);
+                if (label.isEmpty() && action != nullptr)
+                {
+                    label = action->text().remove(u'&');
+                }
+                if (label.isEmpty())
+                {
+                    label = button.id;
+                }
+                enabled = action != nullptr && action->isEnabled();
+                details = button.id;
+                if (!button.parameters.isEmpty())
+                {
+                    details += u' ' + button.parameters.join(u' ');
+                }
+            }
+            else if (button.type == ToolbarButtonType::Program)
+            {
+                if (label.isEmpty())
+                {
+                    label = button.command;
+                }
+                details = button.command + u' ' + button.arguments.join(u' ');
+            }
+            else if (button.type == ToolbarButtonType::Script)
+            {
+                if (label.isEmpty())
+                {
+                    label = button.scriptMode == ToolbarScriptMode::Inline
+                                ? tr("Inline script")
+                                : (button.scriptPath.isEmpty() ? button.command : button.scriptPath);
+                }
+                details = button.scriptMode == ToolbarScriptMode::Inline
+                              ? tr("Inline Lua script")
+                              : (button.scriptPath.isEmpty() ? button.command : button.scriptPath);
+                details += u' ' + button.arguments.join(u' ');
+            }
+            const QString path = breadcrumbs.value(button.uid);
+            const QString display = path.isEmpty() ? label : path + QStringLiteral(" › ") + label;
+            commands.push_back({display, display + u' ' + details + u' ' + button.shortcut,
+                                button.shortcut, action, button.uid, true, enabled});
+        }
+    }
+
+    const auto rebuild = [&] {
+        const QString needle = edit->text().trimmed();
+        list->clear();
+        for (const PaletteEntry& entry : commands)
+        {
+            if (!needle.isEmpty() && !entry.searchText.contains(needle, Qt::CaseInsensitive))
+            {
+                continue;
+            }
+            const QString display = entry.shortcut.isEmpty()
+                                        ? entry.text
+                                        : QStringLiteral("%1    %2").arg(entry.text, entry.shortcut);
+            auto* item = new QListWidgetItem(display, list);
+            item->setData(Qt::UserRole, entry.toolbarButton ? 1 : 0);
+            item->setData(Qt::UserRole + 1,
+                          entry.toolbarButton ? QVariant(entry.toolbarUid)
+                                              : QVariant::fromValue<QObject*>(entry.action.data()));
+            if (!entry.enabled)
+            {
+                item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+            }
         }
         if (list->count() > 0)
         {
@@ -5731,9 +5942,18 @@ void MainWindow::showCommandPalette()
         {
             return;
         }
-        auto* action = qobject_cast<QAction*>(item->data(Qt::UserRole).value<QObject*>());
+        const bool toolbarButton = item->data(Qt::UserRole).toInt() == 1;
+        const QVariant payload = item->data(Qt::UserRole + 1);
         dialog.accept();
-        if (action != nullptr && action->isEnabled())
+        if (toolbarButton)
+        {
+            if (m_toolbarHost != nullptr)
+            {
+                m_toolbarHost->triggerButton(payload.toString());
+            }
+        }
+        else if (auto* action = qobject_cast<QAction*>(payload.value<QObject*>());
+                 action != nullptr && action->isEnabled())
         {
             action->trigger();
         }
@@ -6440,7 +6660,24 @@ bool MainWindow::executeLuaCommand(const QString& command, const QStringList& ar
 
 bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& arguments, QString* error)
 {
+    PanelWidget* source = m_activePanel.data();
+    const placeholders::Context snapshot =
+        placeholderContextForPanel(source, source != nullptr ? source->selectedPaths() : QStringList{});
+    QList<std::function<void()>> progressClosers;
+    lua::ScriptContext context = makeLuaScriptContext(snapshot, arguments, &progressClosers);
+    const bool ok = lua::executeScript(scriptPath, arguments, context, error);
+    closeLuaProgress(progressClosers);
+    return ok;
+}
+
+lua::ScriptContext MainWindow::makeLuaScriptContext(const placeholders::Context& snapshot,
+                                                    const QStringList& arguments,
+                                                    QList<std::function<void()>>* progressClosers)
+{
+    const QPointer<PanelWidget> sourcePanel(m_activePanel);
+    const QPointer<PanelWidget> destPanel(otherPanel());
     lua::ScriptContext context;
+    context.toolbarArguments = arguments.join(u'\n');
     context.currentPanelIndex = [this] {
         PanelTabs* tabs = tabsForPanel(m_activePanel.data());
         return tabs != nullptr ? paneIndexOf(tabs) : -1;
@@ -6459,9 +6696,8 @@ bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& argu
     context.executeCommand = [this](const QString& command, const QStringList& args) {
         return executeLuaCommand(command, args);
     };
-    context.expandVar = [this](const QString& text) {
-        const QStringList selected = m_activePanel ? m_activePanel->selectedPaths() : QStringList{};
-        return placeholders::expand(text, placeholderContextForPanel(m_activePanel.data(), selected)).text;
+    context.expandVar = [snapshot](const QString& text) {
+        return placeholders::expand(text, snapshot).text;
     };
     context.logWrite = [this](const QString& text) {
         qInfo() << "Lua:" << text;
@@ -6470,20 +6706,17 @@ bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& argu
             statusBar()->showMessage(text, 5000);
         }
     };
-    context.panelPath = [this](bool activePanelFlag) {
-        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
-        return panel != nullptr ? panel->currentPath() : QString{};
+    context.panelPath = [snapshot](bool activePanelFlag) {
+        return activePanelFlag ? snapshot.activeDirectory : snapshot.otherDirectory;
     };
-    context.selectedFiles = [this](bool activePanelFlag) {
-        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
-        return panel != nullptr ? panel->selectedPaths() : QStringList{};
+    context.selectedFiles = [snapshot](bool activePanelFlag) {
+        return activePanelFlag ? snapshot.selectedPaths : snapshot.otherSelectedPaths;
     };
-    context.cursorFile = [this](bool activePanelFlag) {
-        PanelWidget* panel = activePanelFlag ? m_activePanel.data() : otherPanel();
-        return panel != nullptr ? panel->currentItemPath() : QString{};
+    context.cursorFile = [snapshot](bool activePanelFlag) {
+        return activePanelFlag ? snapshot.cursorPath : snapshot.otherCursorPath;
     };
-    context.goToFile = [this](const QString& path, bool activePanelFlag) {
-        PanelWidget* target = activePanelFlag ? m_activePanel.data() : otherPanel();
+    context.goToFile = [sourcePanel, destPanel](const QString& path, bool activePanelFlag) {
+        PanelWidget* target = activePanelFlag ? sourcePanel.data() : destPanel.data();
         if (target == nullptr)
         {
             return false;
@@ -6501,8 +6734,152 @@ bool MainWindow::runLuaScript(const QString& scriptPath, const QStringList& argu
         }
         return true;
     };
+    context.refreshPanels = [sourcePanel, destPanel](lua::ScriptPanel panels) {
+        const bool source = panels == lua::ScriptPanel::Source || panels == lua::ScriptPanel::Both;
+        const bool dest = panels == lua::ScriptPanel::Dest || panels == lua::ScriptPanel::Both;
+        if ((source && sourcePanel == nullptr) || (dest && destPanel == nullptr))
+        {
+            throw std::runtime_error("Could not refresh the requested panel: it is no longer available.");
+        }
+        if (source)
+        {
+            sourcePanel->refresh();
+        }
+        if (dest)
+        {
+            destPanel->refresh();
+        }
+    };
+    context.selectFiles = [this, sourcePanel](const QStringList& paths, bool keepExisting) {
+        if (sourcePanel == nullptr)
+        {
+            const QString message = tr("Could not select files: the active panel is no longer available.");
+            qWarning().noquote() << message;
+            if (statusBar() != nullptr)
+            {
+                statusBar()->showMessage(message, 5000);
+            }
+            return false;
+        }
+        const bool selected = sourcePanel->selectPaths(paths, keepExisting);
+        if (!selected)
+        {
+            const QString message = tr("Could not select files: one or more paths are not in the current listing.");
+            qWarning().noquote() << message;
+            if (statusBar() != nullptr)
+            {
+                statusBar()->showMessage(message, 5000);
+            }
+        }
+        return selected;
+    };
+    context.notify = [this](const QString& title, const QString& text) {
+        const QString message = title.isEmpty() ? text : QStringLiteral("%1: %2").arg(title, text);
+        if (statusBar() != nullptr)
+        {
+            statusBar()->showMessage(message, 5000);
+        }
+        qInfo().noquote() << message;
+    };
+    context.createProgress = [this, progressClosers](const QString& title, int maximum) {
+        struct ProgressState
+        {
+            QPointer<QProgressDialog> dialog;
+            int value = 0;
+            bool closed = false;
+        };
+        const auto state = std::make_shared<ProgressState>();
+        auto* dialog = new QProgressDialog(title, tr("Cancel"), 0, qMax(0, maximum), this);
+        dialog->setWindowTitle(title);
+        dialog->setWindowModality(Qt::WindowModal);
+        dialog->setMinimumDuration(0);
+        dialog->setAutoClose(false);
+        dialog->setAutoReset(false);
+        state->dialog = dialog;
+        dialog->show();
+
+        const auto callbacks = std::make_shared<lua::ProgressCallbacks>();
+        callbacks->step = [state, maximum](const QString& text) {
+            if (state->closed || state->dialog == nullptr)
+            {
+                return;
+            }
+            state->dialog->setLabelText(text);
+            if (maximum > 0)
+            {
+                state->value = qMin(state->value + 1, maximum);
+                state->dialog->setValue(state->value);
+            }
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+        };
+        callbacks->isCanceled = [state] {
+            if (state->dialog == nullptr || state->closed)
+            {
+                return true;
+            }
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+            return state->dialog == nullptr || state->dialog->wasCanceled();
+        };
+        callbacks->close = [state] {
+            if (state->closed)
+            {
+                return;
+            }
+            state->closed = true;
+            if (state->dialog != nullptr)
+            {
+                state->dialog->hide();
+                state->dialog->deleteLater();
+                state->dialog.clear();
+            }
+        };
+        if (progressClosers != nullptr)
+        {
+            progressClosers->append(callbacks->close);
+        }
+        return callbacks;
+    };
     context.dialogParent = this;
-    return lua::executeScript(scriptPath, arguments, context, error);
+    return context;
+}
+
+bool MainWindow::runToolbarScript(const ToolbarButtonDef& definition, const QStringList& arguments,
+                                  const placeholders::Context& snapshot, QString* error)
+{
+    const bool inlineScript = definition.scriptMode == ToolbarScriptMode::Inline;
+    QString scriptPath;
+    QString sourceName;
+    if (inlineScript)
+    {
+        sourceName = definition.label.trimmed().isEmpty()
+                         ? tr("Toolbar script (%1)").arg(definition.uid)
+                         : definition.label;
+    }
+    else
+    {
+        const QString source = definition.scriptPath.isEmpty() ? definition.command : definition.scriptPath;
+        scriptPath = resolveToolbarScriptPath(placeholders::expand(source, snapshot).text.trimmed());
+        sourceName = scriptPath;
+    }
+
+    const QString workingDirectory = resolvedWorkingDirectory(
+        definition.workingDirectory, snapshot, {});
+    QString scriptDirectory = workingDirectory;
+    if (scriptDirectory.isEmpty())
+    {
+        scriptDirectory = inlineScript ? toolbarScriptFallbackDirectory()
+                                       : QFileInfo(scriptPath).absolutePath();
+    }
+
+    QList<std::function<void()>> progressClosers;
+    lua::ScriptContext context = makeLuaScriptContext(snapshot, arguments, &progressClosers);
+    context.workingDirectory = workingDirectory;
+    const bool ok = inlineScript
+                        ? lua::executeInlineScript(definition.inlineCode, sourceName, scriptDirectory,
+                                                   arguments, context, error)
+                        : lua::executeScript(scriptPath, arguments, context, error);
+    closeLuaProgress(progressClosers);
+    return ok;
 }
 
 void MainWindow::registerToolbarAction(const QString& key, QAction* action)
@@ -6606,7 +6983,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
 namespace {
 
 // Legacy generated drive bar: it used to be drawn from these settings keys
-// instead of a ToolbarDef. Fold them into toolbars.xml once and drop the
+// instead of a ToolbarDef. Fold them into toolbars.json once and drop the
 // keys, so deleting the def later cannot be undone by stale settings.
 QList<ToolbarDef> migrateLegacyDriveBar(const QList<ToolbarDef>& defs)
 {
@@ -6694,12 +7071,24 @@ void MainWindow::rebuildToolbar()
     {
         return;
     }
-    if (!QFileInfo::exists(ToolbarDefinitions::filePath()))
+    QList<ToolbarDef> defs = ToolbarDefinitions::load();
+    const QStringList configFiles{ToolbarDefinitions::filePath(),
+                                  ToolbarDefinitions::filePath() + QStringLiteral(".bak"),
+                                  ToolbarDefinitions::legacyFilePath(),
+                                  ToolbarDefinitions::legacyFilePath() + QStringLiteral(".bak")};
+    const bool hasConfiguration = std::any_of(configFiles.cbegin(), configFiles.cend(), [](const QString& path) {
+        return QFileInfo::exists(path);
+    });
+    if (defs.isEmpty() && !hasConfiguration)
     {
-        ToolbarDefinitions::save({ToolbarDefinitions::defaultMainToolbar()});
+        defs = ToolbarDefinitions::defaultMainToolbar();
     }
-    QList<ToolbarDef> defs = migrateLegacyMiddleBar(ToolbarDefinitions::load());
-    defs = migrateLegacyDriveBar(defs);
+    const bool mayApplyLegacyMigrations = !defs.isEmpty() || !hasConfiguration;
+    if (mayApplyLegacyMigrations)
+    {
+        defs = migrateLegacyMiddleBar(defs);
+        defs = migrateLegacyDriveBar(defs);
+    }
     m_toolbarHost->rebuild(this, defs);
     refreshMiddleBar(defs);
     fixMiddleSplitter();
@@ -7619,7 +8008,7 @@ void MainWindow::createActions()
         }
     });
 
-    // User-defined toolbars from toolbars.xml next to the executable.
+    // User-defined toolbars from toolbars.json next to the executable.
     m_toolbarHost = new ToolbarHost(this);
     m_toolbarHost->setActions(m_toolbarActions);
     {
@@ -7676,6 +8065,11 @@ void MainWindow::createActions()
         [this](const QString& path, const QStringList& args, QString* error) {
             return runLuaScript(path, args, error);
         });
+    m_toolbarHost->setScriptButtonRunner(
+        [this](const ToolbarButtonDef& definition, const QStringList& args,
+               const placeholders::Context& snapshot, QString* error) {
+            return runToolbarScript(definition, args, snapshot, error);
+        });
     m_toolbarHost->setDriveNavigator([this](const QString& rootPath) {
         if (m_activePanel == nullptr)
         {
@@ -7689,8 +8083,6 @@ void MainWindow::createActions()
     m_toolbarHost->setMiddleBarHost(m_middleHost, m_middleLayout);
     m_toolbarHost->setMiddleBarHorizontal(m_outerSplitter != nullptr
                                           && m_outerSplitter->orientation() == Qt::Vertical);
-    m_toolbarHost->rebuild(this, ToolbarDefinitions::load());
-
     rebuildToolbar();
 }
 
@@ -8794,6 +9186,10 @@ void MainWindow::openSettings()
     std::sort(knownIds.begin(), knownIds.end());
     dialog->setToolbarActionIds(knownIds);
     dialog->setToolbarActionCategories(toolbarActionCategories());
+    dialog->setContextProvider([this] {
+        return placeholderContextForPanel(m_activePanel.data(),
+                                          m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{});
+    });
     QList<QPair<QString, QString>> iconTargets;
     iconTargets.reserve(m_toolbarActions.size());
     for (auto it = m_toolbarActions.cbegin(); it != m_toolbarActions.cend(); ++it)
@@ -8991,7 +9387,7 @@ void MainWindow::applySettings()
         it.value()->setIcon(toolbarActionIcon(it.key()));
     }
 
-    // Toolbars were persisted by the Settings dialog (toolbars.xml).
+    // Toolbars were persisted by the Settings dialog (toolbars.json).
     if (m_toolbarHost != nullptr)
     {
         m_toolbarHost->setMiddleBarHorizontal(orientation == Qt::Vertical);

@@ -1,27 +1,30 @@
 #pragma once
 
 #include "fcui/ToolbarDefinitions.h"
+#include "fcui/PlaceholderExpander.h"
 
 #include <QDialog>
 #include <QHash>
 #include <QStringList>
 
+#include <functional>
+
 class QCheckBox;
 class QComboBox;
 class QListWidget;
 class QPushButton;
+class QLineEdit;
 
 namespace fc {
 
-// Modal editor for toolbars.xml (Double-Commander-style: a list of toolbars
+// Modal editor for toolbars.json (Double-Commander-style: a list of toolbars
 // on the left, the selected toolbar's buttons on the right, per-toolbar
 // position/icon-size/text-mode/visibility settings). Works on an in-memory
 // copy; nothing is written until Save is pressed, which persists via
 // ToolbarDefinitions::save() and emits changed().
 //
 // The button list shows the selected toolbar's top-level buttons only.
-// Submenu buttons can be created here (empty) but their children are edited
-// by hand in toolbars.xml.
+// Submenu children are edited recursively in the per-button dialog.
 class ToolbarEditorDialog final : public QDialog
 {
     Q_OBJECT
@@ -35,11 +38,16 @@ public:
     static bool editActionButton(QWidget* parent, ToolbarButtonDef& def, const QStringList& knownActionIds,
                                  const QHash<QString, QString>& actionCategories = {});
     static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def);
+    using ContextProvider = std::function<placeholders::Context()>;
+    static bool editProgramButton(QWidget* parent, ToolbarButtonDef& def, const ContextProvider& contextProvider);
     static bool editSubmenuButton(QWidget* parent, ToolbarButtonDef& def,
                                   const QStringList& knownActionIds = {},
-                                  const QHash<QString, QString>& actionCategories = {});
+                                  const QHash<QString, QString>& actionCategories = {},
+                                  const ContextProvider& contextProvider = {});
     static bool editSeparatorButton(QWidget* parent, ToolbarButtonDef& def);
     static bool editScriptButton(QWidget* parent, ToolbarButtonDef& def);
+    static bool editScriptButton(QWidget* parent, ToolbarButtonDef& def, const ContextProvider& contextProvider);
+    void setContextProvider(ContextProvider provider);
 
     // Recursive find & replace over one toolbar's buttons (incl. submenu
     // children). Returns the number of replacements made.
@@ -72,14 +80,16 @@ private:
     void reorderButtonsFromList(int destRow);
     bool saveToFile();
     bool editActionDef(ToolbarButtonDef& def);
-    bool editProgramDef(ToolbarButtonDef& def);
-
+    [[nodiscard]] int selectedButtonIndex() const;
     QStringList m_knownActionIds;
     QHash<QString, QString> m_knownActionCategories;
     QList<ToolbarDef> m_toolbars;
     int m_currentIndex = -1;
     bool m_loading = false;
     bool m_previewEnabled = false;
+    bool m_toolbarConfigValid = true;
+    ContextProvider m_contextProvider;
+    QLineEdit* m_buttonFilter = nullptr;              // NOLINT: Qt-parented widget
 
     QListWidget* m_toolbarList = nullptr;             // NOLINT: Qt-parented widget
     QListWidget* m_buttonList = nullptr;              // NOLINT: Qt-parented widget

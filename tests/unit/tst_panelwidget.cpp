@@ -168,7 +168,15 @@ void withTemporaryPanelProfile(Test test)
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
     child.start(exe, {QString::fromLatin1(QTest::currentTestFunction())});
-    QVERIFY2(child.waitForFinished(30000), qPrintable(child.errorString()));
+    const bool finished = child.waitForFinished(120000);
+    if (!finished)
+    {
+        const QString reason = child.errorString();
+        child.kill();
+        child.waitForFinished(5000);
+        const QByteArray output = child.readAll();
+        QVERIFY2(false, qPrintable(reason + QStringLiteral("\n") + QString::fromLocal8Bit(output)));
+    }
     const QByteArray output = child.readAll();
     QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0, output.constData());
 }

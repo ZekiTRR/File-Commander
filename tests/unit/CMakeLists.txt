@@ -51,3 +51,6 @@ set_target_properties(tst_thememanager PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/theme-test-profile")
 fc_add_qt_test(tst_tcsettingsimport fcui)
 fc_add_qt_test(tst_fcsearch fcsearch)
+fc_add_qt_test(tst_toolbarformats fcui)
+fc_add_qt_test(tst_toolbarautomation fcui)
+set_tests_properties(tst_toolbarautomation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

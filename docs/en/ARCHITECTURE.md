@@ -63,7 +63,8 @@ nothing about the UI. `fcops`/`fcsearch` sit above `fcwin`+`fpfs`.
 Everything lives next to the executable (portable mode, no AppData):
 
 - `FileCommander.ini` — settings (profiles, history, bookmarks, hotkeys).
-- `toolbars.xml` — toolbar layout.
+- `toolbars.json` — toolbar layout; when absent, legacy `toolbars.xml` is
+  migrated once without modifying the XML source.
 - `index/` — SQLite search indexes.
 - `vault.dat` — master-password credential vault (AES-256-GCM).
 - `temp/` — temporary files and logs.
@@ -87,8 +88,15 @@ Presets: `msvc-debug`, `msvc-release`, `msvc-ci` (warnings as errors),
 - **VFS:** a new provider derives from `VfsProvider`; `openVfsProvider` wraps
   it in the serializing decorator.
 - **Plugins:** WDX/WLX hosts in `fcwin` (see [PLUGIN_SDK.md](../PLUGIN_SDK.md)).
-- **Lua:** scripts run through `LuaScriptEngine` with `DC`/`SysUtils` tables.
+- **Lua:** file and inline scripts run through `LuaScriptEngine` with
+  `DC`/`SysUtils` and the `fc` API; UI callbacks bind to panel snapshots.
 - **Toolbars and context menu:** user commands and programs via
-  `toolbars.xml` and the context-menu settings.
+  `toolbars.json` and the context-menu settings. Legacy XML is imported without
+  modifying its source, and only when JSON is absent; corrupt JSON is not
+  replaced by defaults. `ToolbarHost` runs programs, Lua files/inline scripts
+  and internal commands, supports nested bars, reorder/DnD and UID dispatch.
+  The Command Palette indexes actionable leaves, including nested buttons and
+  buttons on hidden toolbars.
+  See [SMART-TOOLBARS.md](../SMART-TOOLBARS.md).
 - **i18n:** `translations/*.ts` compile to `.qm` next to the exe; without files
   the UI keeps its source strings.

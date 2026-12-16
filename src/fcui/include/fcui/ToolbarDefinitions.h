@@ -1,8 +1,11 @@
 #pragma once
 
+#include <QByteArray>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QUuid>
 
 namespace fc {
 
@@ -14,6 +17,10 @@ enum class ToolbarButtonType
     Submenu,
     Script
 };
+
+enum class ToolbarScriptMode { File, Inline };
+enum class ToolbarLoopMode { Auto, PerFile, Once };
+enum class ToolbarSubmenuMode { Flyout, Subbar };
 
 struct ToolbarButtonDef
 {
@@ -35,6 +42,13 @@ struct ToolbarButtonDef
     bool throughShell = false; // run via a generated .bat (one call per invocation)
     bool closeShell = true;    // throughShell: /C (close) vs /K (stay open)
     QList<ToolbarButtonDef> children;  // Submenu: nested buttons
+    QString uid = QStringLiteral("btn_") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    ToolbarScriptMode scriptMode = ToolbarScriptMode::File;
+    QString scriptPath;
+    QString inlineCode;
+    ToolbarLoopMode loopMode = ToolbarLoopMode::Auto;
+    QStringList directives;
+    ToolbarSubmenuMode submenuMode = ToolbarSubmenuMode::Flyout;
 };
 
 struct ToolbarDef
@@ -56,7 +70,7 @@ struct ToolbarDef
     QList<ToolbarButtonDef> buttons;
 };
 
-// Persistent (toolbars.xml next to the executable) toolbar layout.
+// Persistent toolbar layout (toolbars.json, with legacy toolbars.xml import).
 // Double-Commander-style concepts only (button types, dock position,
 // icon size, captions); the XML schema below is our own:
 //
@@ -82,13 +96,17 @@ struct ToolbarDef
 class ToolbarDefinitions final
 {
 public:
-    [[nodiscard]] static QString filePath();  // <exeDir>/toolbars.xml
-    // Returns an empty list when the file is missing or is not well-formed XML
-    // with a <toolbars> root. Malformed individual entries (a toolbar without
-    // a name, an action without an id, a program without a command, an unknown
-    // button type) are skipped without losing the remaining entries.
+    [[nodiscard]] static QString filePath();  // <exeDir>/toolbars.json
+    [[nodiscard]] static QString legacyFilePath();  // <exeDir>/toolbars.xml
+    // Returns an empty list when no valid document can be loaded. Invalid
+    // legacy XML entries are skipped; invalid JSON is rejected as a document.
     [[nodiscard]] static QList<ToolbarDef> load();
+    // Explicit-path operations never trigger legacy migration.
+    [[nodiscard]] static QList<ToolbarDef> load(const QString& path);
     static bool save(const QList<ToolbarDef>& defs);
+    static bool save(const QList<ToolbarDef>& defs, const QString& path);
+    [[nodiscard]] static QList<ToolbarDef> loadFromFile(const QString& path, QString* error = nullptr);
+    static bool saveToFile(const QString& path, const QList<ToolbarDef>& defs, QString* error = nullptr);
     // Built-in layout mirroring MainWindow's registerToolbarAction() ids, in
     // registration order: back, forward, up, refresh | copy, move, delete,
     // view | settings, duplicate | copyfiles, cutfiles, pastefiles |
@@ -101,4 +119,11 @@ private:
     ToolbarDefinitions() = delete;
 };
 
+}  // namespace fc
+
+namespace fc {
+QJsonObject toolbarButtonToJson(const ToolbarButtonDef& button);
+bool toolbarButtonFromJson(const QJsonObject& object, ToolbarButtonDef* button, QString* error = nullptr);
+QByteArray serializeToolbarButton(const ToolbarButtonDef& button);
+bool deserializeToolbarButton(const QByteArray& data, ToolbarButtonDef* button, QString* error = nullptr);
 }  // namespace fc
