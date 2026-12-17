@@ -276,6 +276,33 @@ bool entryOccupiesPath(const QString& path)
     return info.exists() || info.isSymLink();
 }
 
+enum class PathKind
+{
+    Missing,
+    Regular,
+    Reparse
+};
+
+// Classifies a path without following it: symlinks, junctions and any other
+// reparse point count as Reparse.
+PathKind classifyPath(const QString& path)
+{
+#ifdef _WIN32
+    const std::wstring wide = toWin32Path(path).toStdWString();
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return PathKind::Missing;
+    }
+    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? PathKind::Reparse : PathKind::Regular;
+#else
+    const QFileInfo info(path);
+    if (info.isSymLink()) {
+        return PathKind::Reparse;
+    }
+    return info.exists() ? PathKind::Regular : PathKind::Missing;
+#endif
+}
+
 // First free sibling of `path` in the "name (n).ext" series (n starts at 2).
 QString autoRenamedPath(const QString& path)
 {
@@ -837,6 +864,8 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         return {};
     };
 
+    QHash<QString, bool> verifiedSafeDirectories;
+
     struct DestinationPlan
     {
         QString path;
@@ -892,6 +921,9 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
             if (!moveEntryAside(destination, backupPath)) {
                 return std::unexpected(QStringLiteral("Cannot move the existing entry aside: %1").arg(destination));
             }
+            // A replaced directory may become a symlink later (or a file),
+            // so ancestors checked before this point must be checked again.
+            verifiedSafeDirectories.clear();
             plan.backupPath = backupPath;
             plan.backupIsDirectory = destinationIsDirectory;
             ++report.entriesReplaced;
@@ -916,6 +948,34 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         }
     };
 
+    // Pre-existing symlinks/junctions inside the target directory could
+    // redirect an otherwise safe relative path outside `target` (writing
+    // through a junction escapes the targetPrefix check, which only looks
+    // at the string path). Every existing ancestor below the root is
+    // verified once; missing levels are created later as real directories.
+    auto traversesReparsePoint = [&](const QString& destination) -> bool {
+        QStringList chain;
+        for (QString current = QDir::cleanPath(QFileInfo(destination).absolutePath());
+             current.size() > target.size() && current.startsWith(targetPrefix, Qt::CaseInsensitive)
+             && !verifiedSafeDirectories.contains(current);
+             current = QDir::cleanPath(QFileInfo(current).absolutePath())) {
+            chain.prepend(current);
+        }
+        for (const QString& directory : chain) {
+            if (verifiedSafeDirectories.contains(directory)) {
+                continue;
+            }
+            const PathKind kind = classifyPath(directory);
+            if (kind == PathKind::Reparse) {
+                return true;
+            }
+            if (kind == PathKind::Regular) {
+                verifiedSafeDirectories.insert(directory, true);
+            }
+        }
+        return false;
+    };
+
     auto destinationFor = [&](const QString& relativePath) -> std::expected<QString, QString> {
         if (!detail::isSafeRelativePath(relativePath)) {
             return std::unexpected(QStringLiteral("Refusing to extract unsafe path: %1").arg(relativePath));
@@ -923,6 +983,12 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         const QString destination = QDir::cleanPath(target + u'/' + relativePath);
         if (!destination.startsWith(targetPrefix, Qt::CaseInsensitive)) {
             return std::unexpected(QStringLiteral("Refusing to write outside target directory: %1").arg(relativePath));
+        }
+        if (traversesReparsePoint(destination)) {
+            return std::unexpected(
+                QStringLiteral("Refusing to extract through a symbolic link or junction inside the target "
+                               "directory: %1")
+                    .arg(relativePath));
         }
         return destination;
     };
@@ -1228,6 +1294,8 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
             if (planned->backupPath.isEmpty()) {
                 journal(ExtractJournalEntry::Kind::Created, planned->path, {}, false);
             }
+            // The new link may become an ancestor of a later entry.
+            verifiedSafeDirectories.clear();
             ++report.symlinksCreated;
             bytesDone += entry.size;
             continue;
@@ -1254,7 +1322,7 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
             if (targetNormalized && job.relativePath == entry.path) {
                 const QString existingPath = QDir::cleanPath(target + u'/' + *targetNormalized);
                 const QFileInfo existingInfo(existingPath);
-                if (existingInfo.isFile() && !existingInfo.isSymLink()) {
+                if (existingInfo.isFile() && !existingInfo.isSymLink() && !traversesReparsePoint(existingPath)) {
                     const std::wstring destWide = toWin32Path(planned->path).toStdWString();
                     const std::wstring existingWide = toWin32Path(existingPath).toStdWString();
                     linked = CreateHardLinkW(destWide.c_str(), existingWide.c_str(), nullptr) != FALSE;

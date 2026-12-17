@@ -264,6 +264,7 @@ private:
     void updateVolumeLabel();
     // Shows/hides the header nav/refresh/tree buttons per settings.
     void applyHeaderButtonVisibility();
+    void refreshIfDirectoryChanged();
     void updateDriveSelection();
     void showBookmarksMenu();
     void addBookmark();
@@ -340,6 +341,8 @@ private:
     QObject* m_watcher = nullptr;
     QFileSystemWatcher* m_directoryWatcher = nullptr;
     QTimer* m_reloadTimer = nullptr;
+    QTimer* m_directoryPollTimer = nullptr; // NOLINT: Qt-parented timer
+    quint64 m_directoryStamp = 0;           // last-write stamp of the loaded local folder
     QStringList m_history;
     qsizetype m_historyPos = -1;
     QString m_currentPath;

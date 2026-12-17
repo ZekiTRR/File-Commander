@@ -115,6 +115,22 @@ QString directoryIdentity(const QString& path)
 
 } // namespace
 
+std::uint64_t directoryChangeStamp(const QString& directory)
+{
+    if (directory.trimmed().isEmpty())
+    {
+        return 0;
+    }
+    const QString win32Path = toWin32Path(directory);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), GetFileExInfoStandard, &data) == FALSE
+        || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(fileTimeToTicks(data.ftLastWriteTime));
+}
+
 std::expected<DirectorySnapshotPtr, WinError> readDirectory(const QString& directory)
 {
     return readDirectoryWithCancel(directory, CancelToken{});

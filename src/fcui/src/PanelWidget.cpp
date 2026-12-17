@@ -95,6 +95,14 @@ using DirectoryResult = std::expected<DirectorySnapshotPtr, win::WinError>;
 
 constexpr qsizetype maxHistoryEntries = 100;
 
+// Directory-change polling uses a blocking attribute query; restrict it to
+// drive-letter paths so an unreachable network share cannot stall the UI
+// thread on every timer tick.
+bool supportsDirectoryChangePolling(const QString& path)
+{
+    return path.size() >= 2 && path.at(0).isLetter() && path.at(1) == u':';
+}
+
 QString normalizePath(const QString& raw)
 {
     QString path = raw.trimmed();
@@ -257,6 +265,37 @@ protected:
             return;
         }
         QTableView::dropEvent(event);
+    }
+
+    // Plain arrow navigation moves the cursor without touching the selection
+    // (QItemSelectionModel::NoUpdate). Qt then repaints only the current index
+    // cell (column 0), while the cursor bar is painted per cell across the
+    // whole row: without this full-row repaint the bar stayed on the other
+    // columns of the previous row while only the Name cell followed the cursor.
+    void currentChanged(const QModelIndex& current, const QModelIndex& previous) override
+    {
+        QTableView::currentChanged(current, previous);
+        const auto repaintRow = [this](int row) {
+            if (model() == nullptr || row < 0 || row >= model()->rowCount())
+            {
+                return;
+            }
+            const int height = rowHeight(row);
+            if (height <= 0)
+            {
+                return;
+            }
+            const QRect rowRect(0, rowViewportPosition(row), viewport()->width(), height);
+            viewport()->update(rowRect.intersected(viewport()->rect()));
+        };
+        if (previous.isValid())
+        {
+            repaintRow(previous.row());
+        }
+        if (current.isValid())
+        {
+            repaintRow(current.row());
+        }
     }
 
     void keyPressEvent(QKeyEvent* event) override
@@ -1553,6 +1592,15 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
         m_reloadTimer->start();
     });
+    // Watcher fallback: ReadDirectoryChangesW can miss events (buffer
+    // overflow, network shares, a watch dropped while the folder was briefly
+    // locked). Poll the directory's last-write stamp once a second instead;
+    // a single GetFileAttributesExW call is far cheaper than an enumeration
+    // and only runs for the visible panel.
+    m_directoryPollTimer = new QTimer(this);
+    m_directoryPollTimer->setInterval(1000);
+    connect(m_directoryPollTimer, &QTimer::timeout, this, &PanelWidget::refreshIfDirectoryChanged);
+    m_directoryPollTimer->start();
 
     // Rapid navigation debounce: when a read is already running (or a
     // debounce is pending), a new navigation only records its target; the
@@ -2163,6 +2211,7 @@ void PanelWidget::resizeEvent(QResizeEvent* event)
 void PanelWidget::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
+    refreshIfDirectoryChanged();
     if (m_firstSnapshotLoaded)
     {
         // Panels in hidden tabs load invisibly; fit once they become visible
@@ -2742,6 +2791,7 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
         }
     }
     m_currentPath = path;
+    m_directoryStamp = 0;
     emit navigationStarted(path);
     const bool schemeNavigation =
         win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme);
@@ -2810,6 +2860,9 @@ void PanelWidget::rollbackFailedNavigation()
         // target as current. (The error text stays in the status label;
         // callers set it before rolling back.)
         m_currentPath = m_loadedPath;
+        m_directoryStamp = supportsDirectoryChangePolling(m_currentPath)
+                               ? win::directoryChangeStamp(m_currentPath)
+                               : 0;
         m_pathEdit->setText((win::isVfsPath(m_currentPath) || fc::isVirtualFolderPath(m_currentPath)
                              || m_currentPath.startsWith(archiveScheme)
                                  ? m_currentPath
@@ -2923,6 +2976,25 @@ void PanelWidget::invalidateArchiveCache()
 {
     m_archiveProvider.reset();
     m_archiveFile.clear();
+}
+
+void PanelWidget::refreshIfDirectoryChanged()
+{
+    if (isHidden() || m_currentPath.isEmpty() || isArchivePath() || win::isVfsPath(m_currentPath)
+        || isVirtualFolderPath() || !supportsDirectoryChangePolling(m_currentPath)
+        || m_loadDebounceTimer->isActive() || m_reloadTimer->isActive() || m_watcher != nullptr)
+    {
+        return;
+    }
+    const quint64 stamp = win::directoryChangeStamp(m_currentPath);
+    if (stamp == m_directoryStamp)
+    {
+        return;
+    }
+    // Remember the new stamp before reloading: if the reload fails (folder
+    // removed/unreachable) the next poll will not spin on the same change.
+    m_directoryStamp = stamp;
+    m_reloadTimer->start();
 }
 
 void PanelWidget::refresh()
@@ -4771,8 +4843,17 @@ void PanelWidget::loadDirectory(const QString& path)
                     m_directoryWatcher->removePath(m_watchedPath);
                 }
                 m_watchedPath = m_currentPath;
+            }
+            // Re-add a watch dropped externally (e.g. the folder was deleted
+            // and recreated while watched); polling covers the gap until the
+            // next successful listing.
+            if (!m_watchedPath.isEmpty() && !m_directoryWatcher->directories().contains(m_watchedPath))
+            {
                 m_directoryWatcher->addPath(m_watchedPath);
             }
+            m_directoryStamp = supportsDirectoryChangePolling(m_currentPath)
+                                   ? win::directoryChangeStamp(m_currentPath)
+                                   : 0;
             recordRecentDirectory(m_currentPath);
         }
         else

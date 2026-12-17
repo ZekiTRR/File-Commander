@@ -129,6 +129,7 @@ private slots:
     void extractConflictPolicies();
     void extractJournalCreatedEntries();
     void extractCancelRestoresReplacedEntry();
+    void extractRefusesJunctionAncestor();
     void archiveEditRoundTrip();
     void streamedReadsMatchReadFile();
     void multiVolumeZipOpens();
@@ -1176,6 +1177,56 @@ void FpfsTest::extractCancelRestoresReplacedEntry()
     QVERIFY(journal.at(1).kind == ExtractJournalEntry::Kind::Restored);
     QCOMPARE(journal.at(1).path, journal.at(0).path);
     QVERIFY(!QFileInfo::exists(journal.at(0).backupPath));
+}
+
+void FpfsTest::extractRefusesJunctionAncestor()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const QString archivePath = temp.path() + QStringLiteral("/junction.zip");
+    CreateArchiveOptions createOptions;
+    createOptions.format = CreateArchiveOptions::Format::Zip;
+    const auto created = ArchiveProvider::createArchive(archivePath, {sourceDir}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    const QString target = temp.path() + QStringLiteral("/junction-target");
+    const QString outside = temp.path() + QStringLiteral("/junction-outside");
+    QVERIFY(QDir().mkpath(target + QStringLiteral("/src")));
+    QVERIFY(QDir().mkpath(outside));
+    const QString junction = target + QStringLiteral("/src/sub");
+    if (QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                           QDir::toNativeSeparators(junction), QDir::toNativeSeparators(outside)}) != 0)
+    {
+        QSKIP("cannot create a junction in this session (mklink /J failed)");
+    }
+
+    const auto report = [&] {
+        ExtractOptions options;
+        options.conflictPolicy = ExtractConflictPolicy::Skip; // keep the junction in place
+        return provider->extractWithReport(QString{}, target, options);
+    }();
+    // Remove the junction itself before QTemporaryDir cleans up.
+    QProcess::execute(QStringLiteral("cmd"),
+                      {QStringLiteral("/c"), QStringLiteral("rmdir"), QDir::toNativeSeparators(junction)});
+    QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+    // The entry under the junction must not land outside the target; the
+    // sibling entry through a real directory still extracts normally.
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/nested.txt")));
+    QCOMPARE(readWholeFile(target + QStringLiteral("/src/root.txt")), QByteArrayLiteral("hello archive"));
+    bool sawWarning = false;
+    for (const ArchiveWarning& warning : report->warnings)
+    {
+        if (warning.reason.contains(QStringLiteral("junction"), Qt::CaseInsensitive))
+        {
+            sawWarning = true;
+        }
+    }
+    QVERIFY(sawWarning);
 }
 
 void FpfsTest::archiveEditRoundTrip()

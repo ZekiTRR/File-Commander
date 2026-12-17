@@ -233,6 +233,7 @@ private slots:
     void flatViewUpEntryAndExitToCursor();
     void flatViewHotkeyIsRebindable();
     void selectionPreservedAcrossRefresh();
+    void externalDeletionRefreshesPanel();
     void cursorFallbackAndToggleSelection();
     void spaceMarksFirstFileImmediately();
     void diskAnalyzerShowsLegendAndTables();
@@ -2445,6 +2446,37 @@ void PanelWidgetTest::selectionPreservedAcrossRefresh()
 
     panel.refresh();
     QTRY_VERIFY_WITH_TIMEOUT(panel.currentItemPath() == aPath, 5000);
+}
+
+void PanelWidgetTest::externalDeletionRefreshesPanel()
+{
+    // A file removed outside the manager (another program, a shell) must
+    // refresh the visible listing without any explicit refresh request.
+    fc::IconService icons;
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    for (const auto* name : {"a.txt", "b.txt"})
+    {
+        QFile file(QDir(temp.path()).filePath(QString::fromLatin1(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("x") == 1);
+    }
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(temp.path());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000); // ".." + a.txt + b.txt
+
+    const QString bPath = QDir(temp.path()).filePath(QStringLiteral("b.txt"));
+    QVERIFY(QFile::remove(bPath));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000); // ".." + a.txt
+    for (int row = 0; row < panel.model()->rowCount(); ++row)
+    {
+        QVERIFY(panel.model()->nameView(panel.model()->index(row, fc::FileTableModel::NameColumn))
+                != QStringView(QStringLiteral("b.txt")));
+    }
 }
 
 void PanelWidgetTest::cursorFallbackAndToggleSelection()

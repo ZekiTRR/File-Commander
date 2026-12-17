@@ -6,6 +6,7 @@
 #include <QString>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 
 namespace fc::win {
@@ -68,5 +69,12 @@ struct RecursiveReadResult
 // readDirectoryRecursiveDetailed().
 [[nodiscard]] std::expected<DirectorySnapshotPtr, WinError> readDirectoryRecursive(
     const QString& directory, const CancelToken& cancel = {});
+
+// Cheap change stamp for a local directory (its last-write FILETIME ticks,
+// obtained with a single GetFileAttributesExW call). Directory last-write time
+// changes when direct children are created, renamed or deleted, so comparing
+// stamps detects external structural changes without enumerating the folder.
+// Returns 0 when the directory does not exist or cannot be queried.
+[[nodiscard]] std::uint64_t directoryChangeStamp(const QString& directory);
 
 } // namespace fc::win
