@@ -35,6 +35,8 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QStorageInfo>
+#include <QDialog>
+#include <QPointer>
 #include <QTimer>
 #include <QProcess>
 #include <QSet>
@@ -1950,24 +1952,41 @@ void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)
 
     QAction* customizeAction = menu.addAction(tr("Customize Toolbars..."));
     connect(customizeAction, &QAction::triggered, this, [this] {
+        if (m_window == nullptr)
+        {
+            return;
+        }
+        if (auto* existing = m_window->findChild<ToolbarEditorDialog*>())
+        {
+            existing->show();
+            existing->raise();
+            existing->activateWindow();
+            return;
+        }
         const QPointer<ToolbarHost> host(this);
         QStringList knownIds = m_actions.keys();
         std::sort(knownIds.begin(), knownIds.end());
-        ToolbarEditorDialog dialog(knownIds, m_window.data());
-        dialog.setContextProvider([host] {
+        auto* dialog = new ToolbarEditorDialog(knownIds, m_window.data());
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowModality(Qt::NonModal);
+        dialog->setContextProvider([host] {
             return host != nullptr ? host->placeholderContext() : placeholders::Context{};
         });
         // Rebuild only when the editor saved (Accepted), and defer it out
         // of this menu's exec() frame (see persistAndRebuild).
-        if (dialog.exec() == QDialog::Accepted && host != nullptr)
-        {
+        connect(dialog, &QDialog::accepted, this, [host] {
+            if (host == nullptr)
+            {
+                return;
+            }
             QTimer::singleShot(0, host.data(), [host] {
                 if (host != nullptr && host->m_window != nullptr)
                 {
                     host->rebuild(host->m_window.data(), ToolbarDefinitions::load(), host->m_baseIconSize);
                 }
             });
-        }
+        });
+        dialog->show();
     });
 
     menu.exec(globalPosition);

@@ -3142,11 +3142,8 @@ void PanelWidgetTest::topRuleSpansCentralWidth()
 
 void PanelWidgetTest::tabBarTopEdgeErasedOutsideTabs()
 {
-    // The style's top-edge line along the tab bar must not survive in
-    // the empty stretch right of the (single) tab: paintEvent erases it
-    // outside the visible tab shape. Regression shape: hidden scroll
-    // buttons carry a default (0,0,100x30) geometry and must not count
-    // as covered area, or a line segment survives beside the tab.
+    // The strip is custom painted: there are no native close buttons, and no
+    // style frame line survives outside the tab on the empty stretch to the right.
     fc::IconService icons;
     fc::PanelTabs tabs(&icons);
     tabs.resize(800, 400);
@@ -3159,108 +3156,84 @@ void PanelWidgetTest::tabBarTopEdgeErasedOutsideTabs()
     QVERIFY(tabWidget != nullptr);
     QTabBar* bar = tabWidget->tabBar();
     QVERIFY(bar != nullptr);
-
-    int closeRight = -1;
     for (QWidget* child : bar->findChildren<QWidget*>())
     {
-        if (child->parentWidget() == bar && child->isVisible()
-            && QString::fromLatin1(child->metaObject()->className()) == QStringLiteral("CloseButton"))
+        if (child->parentWidget() == bar)
         {
-            closeRight = child->geometry().right();
+            QVERIFY(QString::fromLatin1(child->metaObject()->className()) != QStringLiteral("CloseButton"));
         }
     }
-    QVERIFY(closeRight >= 0);
-
+    QVERIFY(bar->tabRect(0).isValid());
     const QImage image = bar->grab().toImage();
     QVERIFY(!image.isNull());
+    const int edge = bar->tabRect(0).right() + 3;
     for (int y = 0; y < 4 && y < image.height(); ++y)
     {
-        int start = -1;
-        for (int x = 0; x <= image.width(); ++x)
+        const QColor reference = image.pixelColor(image.width() - 1, y);
+        for (int x = edge; x < image.width(); ++x)
         {
-            const bool light = x < image.width()
-                && image.pixelColor(x, y).red() >= 95
-                && qAbs(image.pixelColor(x, y).red() - image.pixelColor(x, y).green()) <= 8
-                && qAbs(image.pixelColor(x, y).green() - image.pixelColor(x, y).blue()) <= 8;
-            if (light && start < 0)
-            {
-                start = x;
-            }
-            if (!light && start >= 0)
-            {
-                // No light run may extend past the visible tab right
-                // border (close button right + its 2px frame allowance).
-                QVERIFY2(x - 1 <= closeRight + 2,
-                         qPrintable(QStringLiteral("row %1: segment [%2-%3] survives right of tab")
-                                        .arg(y)
-                                        .arg(start)
-                                        .arg(x - 1)));
-                start = -1;
-            }
+            QVERIFY2(image.pixelColor(x, y) == reference,
+                     qPrintable(QStringLiteral("row %1: stray pixel at x=%2").arg(y).arg(x)));
         }
     }
 }
 
 void PanelWidgetTest::inactivePaneTabsAreGray()
 {
-    // Greys only, no blue anywhere: the active pane's current tab is the
-    // lightest grey, the inactive pane is overall darker (its current
-    // tab still lighter than its other tabs). The selected tab stands
-    // out by shape (border + rounded top corners), not only by shade.
+    // The active pane's current tab carries the accent line (palette Highlight,
+    // which follows the Settings accent color); the inactive pane uses a
+    // neutral line instead. The tab shape itself is painted by PanelTabBar.
+    const QPalette previousPalette = QApplication::palette();
+    QPalette pal = previousPalette;
+    const QColor accent(QStringLiteral("#d2691e"));
+    pal.setColor(QPalette::Highlight, accent);
+    pal.setColor(QPalette::HighlightedText, Qt::white);
+    QApplication::setPalette(pal);
+    QScopeGuard restorePalette([previousPalette] { QApplication::setPalette(previousPalette); });
+
     fc::IconService icons;
     fc::PanelTabs tabs(&icons);
+    tabs.resize(600, 300);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
     tabs.addTab(QDir::tempPath());
+    QTest::qWait(100);
 
     auto* tabWidget = tabs.findChild<QTabWidget*>();
     QVERIFY(tabWidget != nullptr);
     const QString activeStyle = tabWidget->styleSheet();
-    QVERIFY(!activeStyle.isEmpty());
-    QVERIFY(activeStyle.contains(QStringLiteral("border-top-left-radius")));
-    // Tabs sit below the single toolbar separator line (fcTopRule): the
-    // tab bar carries the gap itself, with no per-pane top border that
-    // would fragment the line.
-    QVERIFY(activeStyle.contains(QStringLiteral("margin-top: 4px")));
-    QVERIFY(activeStyle.contains(QStringLiteral("QTabBar {")) && activeStyle.contains(QStringLiteral("border: none; }")));
+    QVERIFY(activeStyle.contains(QStringLiteral("QTabWidget::pane { border: none; }")));
+    QVERIFY(!activeStyle.contains(QStringLiteral("QTabBar::tab")));
+    QTabBar* bar = tabWidget->tabBar();
+    QVERIFY(bar != nullptr);
+    QVERIFY(bar->tabRect(0).isValid());
 
-    const auto backgroundOf = [](const QString& styleSheet, const QString& selector) {
-        const QRegularExpression re(QRegularExpression::escape(selector)
-                                    + QStringLiteral("\\s*\\{\\s*background:\\s*#([0-9a-fA-F]{6})"));
-        const QRegularExpressionMatch match = re.match(styleSheet);
-        return match.hasMatch() ? match.captured(1) : QString();
-    };
-    // Grey value of a #rrggbb color, or -1 when the color is not pure grey.
-    const auto grayValue = [](const QString& hex) {
-        if (hex.size() != 6)
+    const auto accentPixelCount = [bar](const QColor& wanted) {
+        const QImage image = bar->grab().toImage();
+        const QRect r = bar->tabRect(0);
+        int count = 0;
+        for (int y = r.top(); y < r.top() + 3 && y < image.height(); ++y)
         {
-            return -1;
+            for (int x = r.left() + 8; x < r.right() - 8 && x < image.width(); ++x)
+            {
+                if (image.pixelColor(x, y) == wanted)
+                {
+                    ++count;
+                }
+            }
         }
-        const int r = hex.left(2).toInt(nullptr, 16);
-        const int g = hex.mid(2, 2).toInt(nullptr, 16);
-        const int b = hex.right(2).toInt(nullptr, 16);
-        return (r == g && g == b) ? r : -1;
+        return count;
     };
-
-    const int activeSelected = grayValue(backgroundOf(activeStyle, QStringLiteral("QTabBar::tab:selected")));
-    const int activePlain = grayValue(backgroundOf(activeStyle, QStringLiteral("QTabBar::tab")));
-    QVERIFY(activeSelected >= 0);
-    QVERIFY(activePlain >= 0);
-    QVERIFY(activeSelected > activePlain);
+    QVERIFY2(accentPixelCount(accent) > 20, "active pane tab must show the accent line");
+    QCOMPARE(accentPixelCount(QApplication::palette().color(QPalette::WindowText)), 0);
 
     tabs.setPaneActive(false);
-    const QString inactiveStyle = tabWidget->styleSheet();
-    QVERIFY(inactiveStyle != activeStyle);
-
-    const int inactiveSelected =
-        grayValue(backgroundOf(inactiveStyle, QStringLiteral("QTabBar::tab:selected")));
-    const int inactivePlain = grayValue(backgroundOf(inactiveStyle, QStringLiteral("QTabBar::tab")));
-    QVERIFY(inactiveSelected >= 0);
-    QVERIFY(inactivePlain >= 0);
-    QVERIFY(inactiveSelected > inactivePlain);
-    QVERIFY(activeSelected > inactiveSelected); // inactive pane is overall darker
-    QVERIFY(activePlain > inactivePlain);
+    QTest::qWait(30);
+    QCOMPARE(accentPixelCount(accent), 0);
 
     tabs.setPaneActive(true);
-    QCOMPARE(tabWidget->styleSheet(), activeStyle);
+    QTest::qWait(30);
+    QVERIFY(accentPixelCount(accent) > 20);
 }
 
 static void checkColumnVisibilityToggle()

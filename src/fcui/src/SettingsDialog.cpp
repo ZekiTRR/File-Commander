@@ -1,4 +1,6 @@
 #include "fcui/SettingsDialog.h"
+
+#include <QPointer>
 #include "AppearanceEditor.h"
 
 #include "fccore/Settings.h"
@@ -541,6 +543,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_historyLenSpin->setToolTip(tr("How many recently visited folders are kept in the history"));
     m_statusBarCheck = new QCheckBox(tr("Show status bar"), this);
     m_tabHeaderCheck = new QCheckBox(tr("Show tab header"), this);
+    m_tabShapeCombo = new QComboBox(this);
+    m_tabShapeCombo->addItem(tr("Rounded"), QStringLiteral("rounded"));
+    m_tabShapeCombo->addItem(tr("Rectangular (classic)"), QStringLiteral("square"));
+    m_tabShapeCombo->setToolTip(tr("Shape of the file panel tabs"));
+    m_tabShapeCombo->setAccessibleName(tr("Tab shape"));
     m_verifySftpHostKeysCheck = new QCheckBox(tr("Verify SFTP host keys (trust on first use)"), this);
     m_verifySftpHostKeysCheck->setToolTip(
         tr("Keys are stored in %1 (under the executable folder); a changed key blocks the connection. "
@@ -618,6 +625,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     panelsForm->addRow(tr("History length:"), m_historyLenSpin);
     panelsForm->addRow(m_statusBarCheck);
     panelsForm->addRow(m_tabHeaderCheck);
+    panelsForm->addRow(tr("Tab shape:"), m_tabShapeCombo);
     panelsForm->addRow(m_showNavButtonsCheck);
     panelsForm->addRow(m_showRefreshButtonCheck);
     panelsForm->addRow(m_showTreeButtonCheck);
@@ -1176,9 +1184,19 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
             return;
         }
         commitToolbarSettings();
-        const int count = ToolbarEditorDialog::searchReplaceInToolbar(this, m_toolbars[index]);
+        QPointer<SettingsDialog> self(this);
+        ToolbarDef working = m_toolbars.at(index);
+        const int count = ToolbarEditorDialog::searchReplaceInToolbar(this, working);
+        if (!self)
+        {
+            return;
+        }
         if (count > 0)
         {
+            if (index >= 0 && index < m_toolbars.size() && m_toolbars.at(index).name == working.name)
+            {
+                m_toolbars[index] = working;
+            }
             refreshSettingsButtonList();
             QMessageBox::information(this, tr("Search & Replace"),
                                      tr("%n replacement(s) made.", nullptr, count));
@@ -2398,6 +2416,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectSpin(m_historyLenSpin, QStringLiteral("panels/historyLen"));
     connectCheck(m_statusBarCheck, QStringLiteral("layout/statusBar"));
     connectCheck(m_tabHeaderCheck, QStringLiteral("layout/tabHeader"));
+    connectCombo(m_tabShapeCombo, QStringLiteral("layout/tabShape"));
     connectCheck(m_showNavButtonsCheck, QLatin1String(settingsKey::behaviorShowNavButtons));
     connectCheck(m_showRefreshButtonCheck, QLatin1String(settingsKey::behaviorShowRefreshButton));
     connectCheck(m_showTreeButtonCheck, QLatin1String(settingsKey::behaviorShowTreeButton));
@@ -2935,6 +2954,9 @@ void SettingsDialog::load()
     m_historyLenSpin->setValue(std::clamp(settings.value(QStringLiteral("panels/historyLen"), 20).toInt(), 5, 500));
     m_statusBarCheck->setChecked(settings.value(QStringLiteral("layout/statusBar"), true).toBool());
     m_tabHeaderCheck->setChecked(settings.value(QStringLiteral("layout/tabHeader"), true).toBool());
+    m_tabShapeCombo->setCurrentIndex(std::max(
+        0, m_tabShapeCombo->findData(settings.value(QStringLiteral("layout/tabShape"), QStringLiteral("rounded"))
+                                        .toString())));
     m_showNavButtonsCheck->setChecked(
         settings.value(QLatin1String(settingsKey::behaviorShowNavButtons), true).toBool());
     m_showRefreshButtonCheck->setChecked(
@@ -3738,28 +3760,46 @@ void SettingsDialog::editSelectedSettingsButton()
     {
         return;
     }
-    ToolbarButtonDef& def = toolbar.buttons[row];
+    const QString uid = toolbar.buttons.at(row).uid;
+    ToolbarButtonDef def = toolbar.buttons.at(row);
+    QPointer<SettingsDialog> self(this);
+    bool changed = false;
     switch (def.type)
     {
     case ToolbarButtonType::Action: {
         const QStringList ids = m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds;
-        ToolbarEditorDialog::editActionButton(this, def, ids, m_toolbarActionCategories);
+        changed = ToolbarEditorDialog::editActionButton(this, def, ids, m_toolbarActionCategories);
         break;
     }
     case ToolbarButtonType::Program:
-            ToolbarEditorDialog::editProgramButton(this, def, m_contextProvider);
+        changed = ToolbarEditorDialog::editProgramButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Script:
-            ToolbarEditorDialog::editScriptButton(this, def, m_contextProvider);
+        changed = ToolbarEditorDialog::editScriptButton(this, def, m_contextProvider);
         break;
     case ToolbarButtonType::Submenu:
-        ToolbarEditorDialog::editSubmenuButton(
+        changed = ToolbarEditorDialog::editSubmenuButton(
             this, def, m_toolbarActionIds.isEmpty() ? defaultToolbarActionIds() : m_toolbarActionIds,
             m_toolbarActionCategories, m_contextProvider);
         break;
     case ToolbarButtonType::Separator:
-        ToolbarEditorDialog::editSeparatorButton(this, def);
+        changed = ToolbarEditorDialog::editSeparatorButton(this, def);
         break;
+    }
+    if (!self)
+    {
+        return;
+    }
+    if (changed)
+    {
+        for (ToolbarButtonDef& candidate : m_toolbars[index].buttons)
+        {
+            if (candidate.uid == uid)
+            {
+                candidate = def;
+                break;
+            }
+        }
     }
     refreshSettingsButtonList();
     for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
@@ -4014,6 +4054,7 @@ bool SettingsDialog::save()
     settings.setValue(QStringLiteral("panels/historyLen"), m_historyLenSpin->value());
     settings.setValue(QStringLiteral("layout/statusBar"), m_statusBarCheck->isChecked());
     settings.setValue(QStringLiteral("layout/tabHeader"), m_tabHeaderCheck->isChecked());
+    settings.setValue(QStringLiteral("layout/tabShape"), m_tabShapeCombo->currentData());
     settings.setValue(QLatin1String(settingsKey::behaviorShowNavButtons), m_showNavButtonsCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowRefreshButton), m_showRefreshButtonCheck->isChecked());
     settings.setValue(QLatin1String(settingsKey::behaviorShowTreeButton), m_showTreeButtonCheck->isChecked());

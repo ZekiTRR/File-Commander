@@ -197,6 +197,7 @@ private:
     QSpinBox* m_historyLenSpin = nullptr;       // NOLINT: Qt-parented widget
     QCheckBox* m_statusBarCheck = nullptr;      // NOLINT: Qt-parented widget
     QCheckBox* m_tabHeaderCheck = nullptr;      // NOLINT: Qt-parented widget
+    QComboBox* m_tabShapeCombo = nullptr;       // NOLINT: Qt-parented widget
 
     // Total Commander import page state.
     QLineEdit* m_tcIniPathEdit = nullptr;     // NOLINT: Qt-parented widget

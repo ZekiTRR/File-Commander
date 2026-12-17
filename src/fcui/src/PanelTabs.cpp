@@ -3,6 +3,7 @@
 #include "AppearanceRuntime.h"
 #include "fccore/Settings.h"
 #include "fcui/PanelWidget.h"
+#include "fcui/UiStyle.h"
 
 #include <QApplication>
 #include <QDir>
@@ -22,6 +23,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPen>
 #include <QPixmap>
@@ -157,40 +159,40 @@ void storeTabDecoration(const QString& id, const char* field, const QString& val
     }
 }
 
-QIcon makePinIcon()
+QColor mixColorOf(const QColor& a, const QColor& b, int percentA)
 {
-    static const QIcon icon = [] {
-        QPixmap pixmap(16, 16);
-        pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing);
-        const QColor color = QGuiApplication::palette().windowText().color();
-        painter.setPen(QPen(color, 2));
-        painter.drawEllipse(QRectF(5, 1, 6, 6));
-        painter.drawLine(QPointF(8, 7), QPointF(8, 14));
-        painter.drawLine(QPointF(4, 10), QPointF(12, 10));
-        return QIcon(pixmap);
-    }();
-    return icon;
+    const int pa = std::clamp(percentA, 0, 100);
+    const int pb = 100 - pa;
+    return QColor((a.red() * pa + b.red() * pb) / 100, (a.green() * pa + b.green() * pb) / 100,
+                  (a.blue() * pa + b.blue() * pb) / 100);
 }
 
-QIcon makeLockIcon()
+QColor withAlphaOf(const QColor& color, int alpha)
 {
-    static const QIcon icon = [] {
-        QPixmap pixmap(16, 16);
-        pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing);
-        const QColor color = QGuiApplication::palette().windowText().color();
-        painter.setPen(QPen(color, 2));
-        painter.drawArc(QRectF(4.5, 1.5, 7, 7), 0, 180 * 16);
-        painter.drawRect(QRectF(3, 8, 10, 6));
-        painter.setBrush(color);
-        painter.drawEllipse(QRectF(7, 10, 2, 2));
-        return QIcon(pixmap);
-    }();
-    return icon;
+    QColor result = color;
+    result.setAlpha(std::clamp(alpha, 0, 255));
+    return result;
 }
+
+struct TabAppearance
+{
+    QColor barBg;
+    QColor activeBg;
+    QColor inactiveBg;
+    QColor hoverBg;
+    QColor activeText;
+    QColor inactiveText;
+    QColor line;
+    QColor lineSoft;
+    QColor accent;
+    QColor accentNeutral;
+    QColor raised;
+    QColor text2;
+    QColor text3;
+    QColor folder;
+    bool paneActive = true;
+    bool square = false;
+};
 
 class TabHost final : public QTabWidget
 {
@@ -202,6 +204,10 @@ public:
     using QTabWidget::setTabBar; // protected in QTabWidget
 };
 
+// Fully custom-painted tab strip: rounded or square tabs, accent line on
+// the active tab, group color dot + prefix chip, pin/lock glyphs and the
+// close glyph. QTabBar still owns layout, scrolling, drag & drop and the
+// context menu; painting and close hit-testing are ours.
 class PanelTabBar final : public QTabBar
 {
 public:
@@ -210,113 +216,126 @@ public:
         , m_owner(owner)
     {
         setAcceptDrops(true);
+        setMouseTracking(true);
+        setExpanding(false);
     }
 
-    void setAppearanceTextColors(const QColor& active, const QColor& inactive)
+    void setAppearance(const TabAppearance& appearance)
     {
-        if (m_activeText != active || m_inactiveText != inactive)
-        {
-            m_activeText = active;
-            m_inactiveText = inactive;
-            update();
-        }
+        m_appearance = appearance;
+        update();
     }
 
-private:
-    QColor m_activeText;
-    QColor m_inactiveText;
+    // Qt lays out the scroll buttons through the style; we keep the
+    // reserved area but place the pair ourselves, bottom aligned with the
+    // tabs, and paint the classic bevel in paintEvent (the buttons
+    // themselves are transparent click targets).
+    void alignScrollButtons()
+    {
+        if (m_aligning)
+        {
+            return;
+        }
+        m_aligning = true;
+        QToolButton* leftButton = nullptr;
+        QToolButton* rightButton = nullptr;
+        const QList<QToolButton*> buttons = findChildren<QToolButton*>(QString(), Qt::FindDirectChildrenOnly);
+        for (QToolButton* button : buttons)
+        {
+            if (!button->accessibleName().startsWith(QStringLiteral("Scroll")))
+            {
+                continue;
+            }
+            if (!button->property("fcScrollHooked").toBool())
+            {
+                button->installEventFilter(this);
+                button->setProperty("fcScrollHooked", true);
+                button->setFocusPolicy(Qt::NoFocus);
+            }
+            if (button->accessibleName().contains(QStringLiteral("Left")))
+            {
+                leftButton = button;
+            }
+            else
+            {
+                rightButton = button;
+            }
+        }
+        constexpr int size = 22;
+        const int y = qMax(0, (height() - size) / 2);
+        const int rightX = width() - 2 - size;
+        const int leftX = rightX - size;
+        const auto place = [&](QToolButton* button, int x) {
+            if (button == nullptr)
+            {
+                return;
+            }
+            button->setArrowType(Qt::NoArrow);
+            button->setIcon(QIcon());
+            button->setFixedSize(size, size);
+            button->move(x, y);
+            button->setStyleSheet(
+                QStringLiteral("QToolButton { background: transparent; border: none; padding: 0; }"));
+        };
+        place(leftButton, leftX);
+        place(rightButton, rightX);
+        m_aligning = false;
+        update();
+    }
 
 protected:
-    void initStyleOption(QStyleOptionTab* option, int index) const override
+    QSize tabSizeHint(int index) const override
     {
-        QTabBar::initStyleOption(option, index);
-        const QColor& text = index == currentIndex() ? m_activeText : m_inactiveText;
-        // Keep explicit tab and group decorations ahead of the theme.
-        if (text.isValid() && !tabTextColor(index).isValid())
-        {
-            option->palette.setColor(QPalette::WindowText, text);
-        }
+        return sizeHintFor(index);
+    }
+
+    QSize minimumTabSizeHint(int index) const override
+    {
+        return sizeHintFor(index);
     }
 
     void tabLayoutChange() override
     {
         QTabBar::tabLayoutChange();
         m_owner->scheduleNewTabButtonPosition();
+        alignScrollButtons();
     }
 
-    // The style draws light frame lines along the tab bar's top edge and
-    // along its base (both across the empty stretches too) - they read
-    // as second separator lines with the tabs hanging from/on them. The
-    // only separator line must be fcTopRule under the toolbars
-    // (MainWindow), with the tab tops below it, so erase every such line
-    // wherever no tab (or scroll button) covers it: repaint the whole
-    // tab-bar height outside the covered intervals with the flat tab-bar
-    // background (the stylesheet already paints it flat there).
-    void paintEvent(QPaintEvent* event) override
+    void resizeEvent(QResizeEvent* event) override
     {
-        QTabBar::paintEvent(event);
-        // tabRect() extends past the visible tab shape on the right (tab
-        // overlap zone), where the style still draws the top-edge line -
-        // that leftover segment beside the tab must go too. The visible
-        // right border sits a few px right of the tab's close button, so
-        // anchor the covered interval there instead of at tabRect().right().
-        QList<QRect> closeButtons;
-        for (QWidget* child : findChildren<QWidget*>())
-        {
-            if (child->parentWidget() == this && child->isVisible()
-                && QString::fromLatin1(child->metaObject()->className()) == QStringLiteral("CloseButton"))
-            {
-                closeButtons.append(child->geometry());
-            }
-        }
-        std::sort(closeButtons.begin(), closeButtons.end(),
-                  [](const QRect& a, const QRect& b) { return a.left() < b.left(); });
-        QList<QPair<int, int>> covered; // x intervals [left, right) to keep
-        for (int i = 0; i < count(); ++i)
-        {
-            const QRect rect = tabRect(i);
-            const int right = (i < closeButtons.size()) ? closeButtons.at(i).right() + 2 : rect.right() + 1;
-            covered.append({rect.left(), right});
-        }
-        // Hidden scroll buttons keep a default (0,0,100x30) geometry:
-        // counting them would protect a 100px stretch beside the first
-        // tab from the erase. Only visible children cover their area.
-        for (QWidget* child : findChildren<QWidget*>())
-        {
-            if (child->parentWidget() == this && child->isVisible()
-                && QString::fromLatin1(child->metaObject()->className()) != QStringLiteral("CloseButton"))
-            {
-                covered.append({child->x(), child->x() + child->width()});
-            }
-        }
-        std::sort(covered.begin(), covered.end());
-        QPainter painter(this);
-        painter.setPen(Qt::NoPen);
-        const QBrush brush(palette().color(QPalette::Window));
-        int x = 0;
-        for (const auto& interval : covered)
-        {
-            if (interval.first > x)
-            {
-                painter.fillRect(QRect(x, 0, interval.first - x, height()), brush);
-            }
-            x = qMax(x, interval.second);
-        }
-        if (x < width())
-        {
-            painter.fillRect(QRect(x, 0, width() - x, height()), brush);
-        }
+        QTabBar::resizeEvent(event);
+        alignScrollButtons();
     }
 
-    void mousePressEvent(QMouseEvent* event) override
+    bool eventFilter(QObject* watched, QEvent* event) override
     {
-        if (event->button() == Qt::LeftButton)
+        switch (event->type())
         {
-            m_pressIndex = tabAt(event->position().toPoint());
-            m_pressPosition = event->position().toPoint();
+        case QEvent::Enter:
+        case QEvent::Leave:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::EnabledChange:
+            update();
+            break;
+        default:
+            break;
         }
-        QTabBar::mousePressEvent(event);
+        return QTabBar::eventFilter(watched, event);
     }
+
+    void leaveEvent(QEvent* event) override
+    {
+        m_hoverIndex = -1;
+        m_hoverCloseIndex = -1;
+        unsetCursor();
+        update();
+        QTabBar::leaveEvent(event);
+    }
+
+    void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
 
     void mouseDoubleClickEvent(QMouseEvent* event) override
     {
@@ -467,31 +486,6 @@ protected:
         event->accept();
     }
 
-    void mouseMoveEvent(QMouseEvent* event) override
-    {
-        if ((event->buttons() & Qt::LeftButton) == 0 || m_pressIndex < 0)
-        {
-            QTabBar::mouseMoveEvent(event);
-            return;
-        }
-        if ((event->position().toPoint() - m_pressPosition).manhattanLength() < QApplication::startDragDistance())
-        {
-            QTabBar::mouseMoveEvent(event);
-            return;
-        }
-        const QString path = m_owner->tabPathAt(m_pressIndex);
-        m_pressIndex = -1;
-        if (path.isEmpty())
-        {
-            return;
-        }
-        auto* mimeData = new QMimeData();
-        mimeData->setData(tabMimeType, QByteArray::number(reinterpret_cast<quintptr>(m_owner)) + ';' + path.toUtf8());
-        auto* drag = new QDrag(this);
-        drag->setMimeData(mimeData);
-        drag->exec(Qt::MoveAction);
-    }
-
     void dragEnterEvent(QDragEnterEvent* event) override
     {
         if (event->mimeData()->hasFormat(tabMimeType))
@@ -542,10 +536,470 @@ protected:
     }
 
 private:
+    struct Visual
+    {
+        QRect shape;
+        QRect close;
+        QRect pin;
+        QRect lock;
+        QRect folder;
+        QRect dot;
+        QRect text;
+        QRect prefix;
+        bool hasColor = false;
+        bool hasPrefix = false;
+        bool hasPin = false;
+        bool hasLock = false;
+    };
+
+    static constexpr int kPadLeft = 9;
+    static constexpr int kPadRight = 6;
+    static constexpr int kCloseSize = 15;
+    static constexpr int kMaxText = 190;
+    static constexpr int kMaxPrefix = 72;
+
+    [[nodiscard]] QFont prefixFont() const
+    {
+        QFont f = font();
+        f.setPointSizeF(std::max(7.0, f.pointSizeF() - 2.0));
+        return f;
+    }
+
+    [[nodiscard]] QColor dotColorFor(int index) const
+    {
+        const QString group = m_owner->tabGroup(index);
+        if (!group.isEmpty())
+        {
+            const QColor groupColor = colorOfGroup(group);
+            if (groupColor.isValid())
+            {
+                return groupColor;
+            }
+        }
+        return m_owner->tabColor(index);
+    }
+
+    [[nodiscard]] QSize sizeHintFor(int index) const
+    {
+        if (index < 0 || index >= count())
+        {
+            return {80, 28};
+        }
+        const QFontMetrics fm = fontMetrics();
+        const QFontMetrics pfm(prefixFont());
+        const QString title = tabText(index);
+        int width = kPadLeft + 14 + 6;
+        width += std::min(fm.horizontalAdvance(title), kMaxText);
+        if (dotColorFor(index).isValid())
+        {
+            width += 7 + 6;
+        }
+        const QString prefix = m_owner->tabPrefix(index).trimmed();
+        if (!prefix.isEmpty())
+        {
+            width += std::min(pfm.horizontalAdvance(prefix), kMaxPrefix) + 10 + 6;
+        }
+        if (m_owner->isTabPinned(index))
+        {
+            width += 4 + 11;
+        }
+        if (m_owner->isTabLocked(index))
+        {
+            width += 4 + 11;
+        }
+        width += 8 + kCloseSize + kPadRight;
+        const int height = std::max(28, fm.height() + 9);
+        return {width, height};
+    }
+
+    [[nodiscard]] Visual visualFor(int index) const
+    {
+        Visual v;
+        const QRect r = tabRect(index);
+        if (!r.isValid() || r.isEmpty() || index < 0 || index >= count())
+        {
+            return v;
+        }
+        const bool active = index == currentIndex();
+        const int topOffset = active ? 0 : 1;
+        const int top = r.top() + topOffset;
+        const int bottom = height();
+        v.shape = QRect(r.left(), top, r.width(), std::max(1, bottom - top));
+        const int cy = height() / 2;
+        const QFontMetrics fm = fontMetrics();
+        const QFontMetrics pfm(prefixFont());
+        int x = r.left() + kPadLeft;
+        if (dotColorFor(index).isValid())
+        {
+            v.hasColor = true;
+            v.dot = QRect(x, cy - 3, 7, 7);
+            x += 7 + 6;
+        }
+        const QString prefix = m_owner->tabPrefix(index).trimmed();
+        if (!prefix.isEmpty())
+        {
+            v.hasPrefix = true;
+            const int chipWidth = std::min(pfm.horizontalAdvance(prefix), kMaxPrefix) + 10;
+            const int chipHeight = std::max(16, pfm.height() + 4);
+            v.prefix = QRect(x, cy - chipHeight / 2, chipWidth, chipHeight);
+            x += chipWidth + 6;
+        }
+        v.folder = QRect(x, cy - 7, 14, 14);
+        x += 14 + 6;
+        const QString title = tabText(index);
+        const int textWidth = std::min(fm.horizontalAdvance(title), kMaxText);
+        v.text = QRect(x, cy - fm.height() / 2, textWidth, fm.height());
+        x += textWidth;
+        if (m_owner->isTabPinned(index))
+        {
+            v.hasPin = true;
+            x += 4;
+            v.pin = QRect(x, cy - 5, 11, 11);
+            x += 11;
+        }
+        if (m_owner->isTabLocked(index))
+        {
+            v.hasLock = true;
+            x += 4;
+            v.lock = QRect(x, cy - 5, 11, 11);
+            x += 11;
+        }
+        v.close = QRect(r.left() + r.width() - kPadRight - kCloseSize, cy - kCloseSize / 2, kCloseSize,
+                        kCloseSize);
+        return v;
+    }
+
+    void updateHover(const QPoint& pos)
+    {
+        const int index = tabAt(pos);
+        int closeIndex = -1;
+        if (index >= 0)
+        {
+            const Visual v = visualFor(index);
+            if (v.close.contains(pos))
+            {
+                closeIndex = index;
+            }
+        }
+        if (index != m_hoverIndex || closeIndex != m_hoverCloseIndex)
+        {
+            m_hoverIndex = index;
+            m_hoverCloseIndex = closeIndex;
+            update();
+        }
+        if (closeIndex >= 0)
+        {
+            setCursor(Qt::PointingHandCursor);
+        }
+        else
+        {
+            unsetCursor();
+        }
+    }
+
     PanelTabs* m_owner = nullptr;
+    TabAppearance m_appearance;
+    int m_hoverIndex = -1;
+    int m_hoverCloseIndex = -1;
     int m_pressIndex = -1;
     QPoint m_pressPosition;
+    bool m_aligning = false;
 };
+
+void PanelTabBar::mousePressEvent(QMouseEvent* event)
+{
+    const QPoint pos = event->position().toPoint();
+    if (event->button() == Qt::LeftButton)
+    {
+        const int index = tabAt(pos);
+        if (index >= 0 && visualFor(index).close.contains(pos))
+        {
+            m_pressIndex = -1;
+            m_owner->closeTab(index);
+            event->accept();
+            return;
+        }
+        m_pressIndex = index;
+        m_pressPosition = pos;
+    }
+    else if (event->button() == Qt::MiddleButton)
+    {
+        const int index = tabAt(pos);
+        if (index >= 0)
+        {
+            m_pressIndex = -1;
+            m_owner->closeTab(index);
+            event->accept();
+            return;
+        }
+    }
+    QTabBar::mousePressEvent(event);
+}
+
+void PanelTabBar::mouseMoveEvent(QMouseEvent* event)
+{
+    const QPoint pos = event->position().toPoint();
+    updateHover(pos);
+    if ((event->buttons() & Qt::LeftButton) == 0 || m_pressIndex < 0)
+    {
+        QTabBar::mouseMoveEvent(event);
+        return;
+    }
+    if ((pos - m_pressPosition).manhattanLength() < QApplication::startDragDistance())
+    {
+        QTabBar::mouseMoveEvent(event);
+        return;
+    }
+    const QString path = m_owner->tabPathAt(m_pressIndex);
+    m_pressIndex = -1;
+    if (path.isEmpty())
+    {
+        return;
+    }
+    auto* mimeData = new QMimeData();
+    mimeData->setData(tabMimeType, QByteArray::number(reinterpret_cast<quintptr>(m_owner)) + ';' + path.toUtf8());
+    auto* drag = new QDrag(this);
+    drag->setMimeData(mimeData);
+    drag->exec(Qt::MoveAction);
+}
+
+void PanelTabBar::paintEvent(QPaintEvent* event)
+{
+    Q_UNUSED(event);
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const TabAppearance& a = m_appearance;
+    painter.fillRect(rect(), a.barBg);
+    if (height() <= 0)
+    {
+        return;
+    }
+    painter.fillRect(QRect(0, height() - 1, width(), 1), mixColorOf(a.lineSoft, a.barBg, 30));
+
+    const QFontMetrics fm = fontMetrics();
+    const QFontMetrics pfm(prefixFont());
+    for (int i = 0; i < count(); ++i)
+    {
+        const QRect r = tabRect(i);
+        if (!r.isValid() || r.isEmpty())
+        {
+            continue;
+        }
+        const bool active = i == currentIndex();
+        const bool hovered = i == m_hoverIndex;
+        const Visual v = visualFor(i);
+        if (v.shape.isEmpty())
+        {
+            continue;
+        }
+        const qreal radius = a.square ? 0.0 : 6.0;
+        QPainterPath path;
+        const QRectF shape = QRectF(v.shape);
+        if (radius > 0.0)
+        {
+            path.moveTo(shape.left(), shape.bottom() + 1.0);
+            path.lineTo(shape.left(), shape.top() + radius);
+            path.quadTo(shape.left(), shape.top(), shape.left() + radius, shape.top());
+            path.lineTo(shape.right() + 1.0 - radius, shape.top());
+            path.quadTo(shape.right() + 1.0, shape.top(), shape.right() + 1.0, shape.top() + radius);
+            path.lineTo(shape.right() + 1.0, shape.bottom() + 1.0);
+            path.closeSubpath();
+        }
+        else
+        {
+            path.addRect(shape);
+        }
+        QColor background = active ? a.activeBg : (hovered ? a.hoverBg : a.inactiveBg);
+        if (!active && !hovered && a.square)
+        {
+            background = a.raised;
+        }
+        if (background.alpha() > 0)
+        {
+            painter.fillPath(path, background);
+        }
+        if (active)
+        {
+            const QColor accent = a.paneActive ? a.accent : a.accentNeutral;
+            painter.save();
+            painter.setClipPath(path);
+            painter.fillRect(QRectF(shape.left(), shape.top(), shape.width(), 2.0), accent);
+            painter.restore();
+        }
+        const QColor borderColor = active ? a.line : (a.square ? a.lineSoft : QColor());
+        if (borderColor.isValid() && borderColor.alpha() > 0)
+        {
+            painter.save();
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(borderColor, 1.0));
+            const QRectF br = shape.adjusted(0.5, 0.5, -0.5, 2.0);
+            QPainterPath border;
+            if (radius > 0.0)
+            {
+                const qreal brRadius = radius;
+                border.moveTo(br.left(), br.bottom());
+                border.lineTo(br.left(), br.top() + brRadius);
+                border.arcTo(QRectF(br.left(), br.top(), brRadius * 2.0, brRadius * 2.0), 180.0, -90.0);
+                border.lineTo(br.right() - brRadius, br.top());
+                border.arcTo(QRectF(br.right() - brRadius * 2.0, br.top(), brRadius * 2.0, brRadius * 2.0), 90.0,
+                             -90.0);
+                border.lineTo(br.right(), br.bottom());
+            }
+            else
+            {
+                border.moveTo(br.left(), br.bottom());
+                border.lineTo(br.left(), br.top());
+                border.lineTo(br.right(), br.top());
+                border.lineTo(br.right(), br.bottom());
+            }
+            painter.drawPath(border);
+            painter.restore();
+        }
+        // Folder glyph.
+        {
+            const QRectF f(v.folder);
+            const qreal fx = f.left();
+            const qreal fy = f.top() + 2.0;
+            const qreal fw = 14.0;
+            const qreal fh = 11.0;
+            QPainterPath folder;
+            folder.moveTo(fx, fy + 2.0);
+            folder.quadTo(fx, fy, fx + 2.0, fy);
+            folder.lineTo(fx + 4.5, fy);
+            folder.lineTo(fx + 6.0, fy + 1.5);
+            folder.lineTo(fx + fw - 1.5, fy + 1.5);
+            folder.quadTo(fx + fw, fy + 1.5, fx + fw, fy + 3.0);
+            folder.lineTo(fx + fw, fy + fh - 1.5);
+            folder.quadTo(fx + fw, fy + fh, fx + fw - 1.5, fy + fh);
+            folder.lineTo(fx + 1.5, fy + fh);
+            folder.quadTo(fx, fy + fh, fx, fy + fh - 1.5);
+            folder.closeSubpath();
+            QColor folderColor = a.folder;
+            if (!active && !hovered)
+            {
+                folderColor = mixColorOf(folderColor, a.barBg, 45);
+            }
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(folderColor);
+            painter.drawPath(folder);
+        }
+        if (v.hasColor)
+        {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(dotColorFor(i));
+            painter.drawEllipse(QRectF(v.dot));
+        }
+        if (v.hasPrefix)
+        {
+            painter.setPen(QPen(a.lineSoft, 1.0));
+            painter.setBrush(a.raised);
+            painter.drawRoundedRect(QRectF(v.prefix).adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0);
+            painter.setFont(prefixFont());
+            painter.setPen(a.text2);
+            painter.drawText(v.prefix, Qt::AlignCenter,
+                             pfm.elidedText(m_owner->tabPrefix(i).trimmed(), Qt::ElideRight,
+                                            v.prefix.width() - 10));
+            painter.setFont(font());
+        }
+        // Title.
+        {
+            QColor titleColor = active ? a.activeText : (hovered ? a.activeText : a.inactiveText);
+            painter.setPen(titleColor);
+            painter.setFont(font());
+            painter.drawText(v.text, Qt::AlignVCenter | Qt::AlignLeft,
+                             fm.elidedText(tabText(i), Qt::ElideRight, v.text.width()));
+        }
+        if (v.hasPin)
+        {
+            const QRectF pr(v.pin);
+            painter.setPen(QPen(a.text3, 1.2));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawEllipse(QRectF(pr.center().x() - 2.0, pr.top() + 1.0, 4.0, 4.0));
+            painter.drawLine(QPointF(pr.center().x(), pr.top() + 5.0), QPointF(pr.center().x(), pr.bottom() + 1.0));
+            painter.drawLine(QPointF(pr.center().x() - 3.0, pr.top() + 8.5),
+                             QPointF(pr.center().x() + 3.0, pr.top() + 8.5));
+        }
+        if (v.hasLock)
+        {
+            const QRectF lr(v.lock);
+            const QColor lockColor = a.paneActive ? a.accent : a.text3;
+            painter.setPen(QPen(lockColor, 1.2));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(QRectF(lr.left() + 1.5, lr.top() + 4.5, lr.width() - 3.0, 6.0), 1.5, 1.5);
+            painter.drawArc(QRectF(lr.left() + 3.0, lr.top() + 0.5, lr.width() - 6.0, 8.0), 0, 180 * 16);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(lockColor);
+            painter.drawEllipse(QPointF(lr.center().x(), lr.center().y() + 1.5), 1.1, 1.1);
+        }
+        const bool showClose = active || hovered || m_hoverCloseIndex == i;
+        if (showClose)
+        {
+            if (m_hoverCloseIndex == i)
+            {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(a.raised);
+                painter.drawRoundedRect(QRectF(v.close), 3.0, 3.0);
+            }
+            QColor crossColor = (m_hoverCloseIndex == i) ? a.activeText : a.text2;
+            crossColor.setAlpha(m_hoverCloseIndex == i ? 235 : (active ? 185 : 150));
+            painter.setPen(QPen(crossColor, 1.4, Qt::SolidLine, Qt::RoundCap));
+            const QRectF cr = QRectF(v.close).adjusted(4.5, 4.5, -4.5, -4.5);
+            painter.drawLine(cr.topLeft(), cr.bottomRight());
+            painter.drawLine(cr.topRight(), cr.bottomLeft());
+        }
+    }
+
+    // Classic beveled scroll-button pair, painted behind the transparent
+    // QToolButton click targets.
+    const QList<QToolButton*> buttons = findChildren<QToolButton*>(QString(), Qt::FindDirectChildrenOnly);
+    for (QToolButton* button : buttons)
+    {
+        if (!button->isVisible() || !button->accessibleName().startsWith(QStringLiteral("Scroll")))
+        {
+            continue;
+        }
+        const QRect r = button->geometry();
+        const bool enabled = button->isEnabled();
+        const bool pressed = button->isDown() && enabled;
+        const bool hovered = button->underMouse() && enabled;
+        QColor bg = pressed ? a.barBg : (hovered ? a.hoverBg : a.raised);
+        if (!enabled)
+        {
+            bg = mixColorOf(a.raised, a.barBg, 40);
+        }
+        painter.fillRect(r, bg);
+        const QColor light = enabled ? mixColorOf(bg, Qt::white, 78) : a.lineSoft;
+        const QColor dark = enabled ? mixColorOf(bg, Qt::black, 72) : a.lineSoft;
+        painter.setPen(QPen(light, 1.0));
+        painter.drawLine(r.topLeft(), r.topRight());
+        painter.drawLine(r.topLeft(), r.bottomLeft());
+        painter.setPen(QPen(dark, 1.0));
+        painter.drawLine(r.bottomLeft(), r.bottomRight());
+        painter.drawLine(r.topRight(), r.bottomRight());
+        painter.setPen(QPen(a.line, 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(r.adjusted(0, 0, -1, -1));
+        const QPointF c = QRectF(r).center();
+        QPainterPath triangle;
+        if (button->accessibleName().contains(QStringLiteral("Left")))
+        {
+            triangle.moveTo(c.x() + 1.5, c.y() - 3.0);
+            triangle.lineTo(c.x() + 1.5, c.y() + 3.0);
+            triangle.lineTo(c.x() - 3.5, c.y());
+        }
+        else
+        {
+            triangle.moveTo(c.x() - 1.5, c.y() - 3.0);
+            triangle.lineTo(c.x() - 1.5, c.y() + 3.0);
+            triangle.lineTo(c.x() + 3.5, c.y());
+        }
+        triangle.closeSubpath();
+        QColor arrowColor = enabled ? a.text2 : withAlphaOf(a.text3, 120);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(arrowColor);
+        painter.drawPath(triangle);
+    }
+}
 
 } // namespace
 
@@ -567,7 +1021,9 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     auto* tabHost = new TabHost(this);
     tabHost->setTabBar(new PanelTabBar(this, tabHost));
     m_tabs = tabHost;
-    m_tabs->setTabsClosable(true);
+    // Tabs are custom painted (PanelTabBar), including the close glyph:
+    // native close buttons are disabled and clicks on the glyph close the tab.
+    m_tabs->setTabsClosable(false);
     m_tabs->setMovable(false);
     m_tabs->setDocumentMode(true);
     m_tabs->setUsesScrollButtons(true);
@@ -581,21 +1037,13 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     // button at the bottom edge of the tab bar at any font size.
     auto* newTabButton = new QToolButton(this);
     m_newTabButton = newTabButton;
-    {
-        QPixmap pixmap(16, 16);
-        pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(QGuiApplication::palette().windowText().color(), 2));
-        painter.drawLine(8, 2, 8, 14);
-        painter.drawLine(2, 8, 14, 8);
-        newTabButton->setIcon(QIcon(pixmap));
-    }
-    newTabButton->setIconSize(QSize(12, 12));
-    newTabButton->setFixedSize(16, 16);
+    newTabButton->setIconSize(QSize(16, 16));
+    newTabButton->setFixedSize(24, 24);
     newTabButton->setAutoRaise(false);
+    newTabButton->setCursor(Qt::PointingHandCursor);
     newTabButton->setToolTip(tr("New Tab (Ctrl+T)"));
     newTabButton->setAccessibleName(tr("New Tab"));
+    refreshTabStyle(); // also builds the "+" glyph in the current theme colors
     connect(newTabButton, &QToolButton::clicked, this, [this] {
         const QString path = currentPanel() != nullptr ? currentPanel()->currentPath() : QDir::homePath();
         addTab(path);
@@ -617,8 +1065,6 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         }
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &PanelTabs::closeTab);
-    // Per-tab close buttons are named in updateTabTitle() (tabLayoutChange
-    // is a protected signal, unreachable from here).
 
     // No reserved column for "+": positionNewTabButton() places it right
     // after the last tab (or hides it when the tabs overflow). The drive
@@ -630,7 +1076,7 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
-    layout->addSpacing(9);
+    layout->addSpacing(5);
     layout->addWidget(m_tabs, 1);
 
     const auto addShortcut = [this](const QKeySequence& sequence, const std::function<void()>& handler) {
@@ -659,10 +1105,14 @@ PanelTabs::PanelTabs(IconService* icons, QWidget* parent)
         }
     };
     applyTabShortcuts();
-    connect(&Settings::instance(), &Settings::changed, this, [applyTabShortcuts](const QString& key) {
+    connect(&Settings::instance(), &Settings::changed, this, [this, applyTabShortcuts](const QString& key) {
         if (key.startsWith(QStringLiteral("shortcuts/")))
         {
             applyTabShortcuts();
+        }
+        else if (key == QStringLiteral("layout/tabShape"))
+        {
+            refreshTabStyle();
         }
     });
     addShortcut(QKeySequence(QStringLiteral("Ctrl+Tab")), [this] {
@@ -872,94 +1322,74 @@ void PanelTabs::setPaneActive(bool active)
 
 void PanelTabs::refreshTabStyle()
 {
-    if (m_tabs == nullptr)
+    if (m_tabs == nullptr || m_tabs->tabBar() == nullptr)
     {
         return;
     }
-    // Default tab greys: TC relationship measured on
-    // Total Commander 11.58 - current tab the lightest, other tabs
-    // darker, inactive pane overall darker than the active one. All
-    // values are additive lightness steps over one palette-derived mid
-    // grey, so both themes keep the ordering.
+    const uistyle::Tokens t = uistyle::tokens();
     const QPalette pal = palette();
-    const QColor base = pal.color(QPalette::Base);
-    const auto blend2 = [](const QColor& first, const QColor& second, int firstPercent) {
-        const auto channel = [&](int f, int s) { return (f * firstPercent + s * (100 - firstPercent)) / 100; };
-        return QColor(channel(first.red(), second.red()), channel(first.green(), second.green()),
-                      channel(first.blue(), second.blue()));
-    };
-    const auto grayify = [](const QColor& color) {
-        const int gray = qGray(color.rgb());
-        return QColor(gray, gray, gray);
-    };
-    const QColor grayWindow = grayify(pal.color(QPalette::Window));
-    const QColor grayButton = grayify(pal.color(QPalette::Button));
-    const QColor grayText = grayify(pal.color(QPalette::WindowText));
-    // Mid face/button grey nudged toward the text grey so the tabs stay
-    // distinguishable from the pane background.
-    const QColor mid = blend2(blend2(grayButton, grayWindow, 50), grayText, 88);
-    const auto shiftedGray = [&mid](int delta) {
-        const int gray = qBound(0, mid.red() + delta, 255);
-        return QColor(gray, gray, gray);
-    };
     const QString region = QStringLiteral("tabs");
-    const QColor inactive = fcappearance::customColor(region, QStringLiteral("InactiveTab"), {});
-    const QColor active = fcappearance::customColor(region, QStringLiteral("ActiveTab"), {});
-    const QColor unselected = inactive.isValid() ? inactive : shiftedGray(m_paneActive ? 8 : 0);
-    const QColor selected = active.isValid() ? active : shiftedGray(m_paneActive ? 26 : 16);
-    const QColor inactiveText = fcappearance::customColor(region, QStringLiteral("InactiveTabText"), {});
-    const QString defaultHover = shiftedGray(m_paneActive ? 16 : 8).name();
-    QString hover = defaultHover;
-    if (inactive.isValid() || active.isValid() || inactiveText.isValid())
+    const QColor customInactive = fcappearance::customColor(region, QStringLiteral("InactiveTab"), {});
+    const QColor customActive = fcappearance::customColor(region, QStringLiteral("ActiveTab"), {});
+    const QColor customActiveText = fcappearance::customColor(region, QStringLiteral("ActiveTabText"), {});
+    const QColor customInactiveText = fcappearance::customColor(region, QStringLiteral("InactiveTabText"), {});
+
+    TabAppearance appearance;
+    appearance.barBg = m_paneActive ? t.chrome : mixColorOf(t.chrome, t.app, 40);
+    appearance.activeBg = customActive.isValid() ? customActive : pal.color(QPalette::Base);
+    appearance.inactiveBg = customInactive.isValid() ? customInactive : QColor(0, 0, 0, 0);
+    appearance.hoverBg = mixColorOf(appearance.barBg, t.text, t.dark ? 91 : 94);
+    if (!m_paneActive)
     {
-        // Hover keeps the inactive label. Limit the shift toward the active face
-        // when the two backgrounds have very different brightness.
-        const QColor text = inactiveText.isValid() ? inactiveText : pal.color(QPalette::WindowText);
-        const QColor tint = blend2(unselected, selected, 80);
-        const int brightness = qGray(unselected.rgb());
-        const int textBrightness = qGray(text.rgb());
-        const int shift = qAbs(qGray(tint.rgb()) - brightness);
-        if (shift >= 5 && shift <= 16 && qAbs(qGray(tint.rgb()) - textBrightness) >= 80)
-        {
-            hover = tint.name();
-        }
-        else
-        {
-            // For low contrast, move the background away from the label.
-            const bool lighten = qAbs(brightness - textBrightness) < 100 ? brightness >= textBrightness
-                                                                          : brightness < 128;
-            hover = blend2(unselected, lighten ? Qt::white : Qt::black, 93).name();
-        }
+        // The inactive pane stays visibly calmer: dimmer active face and hover.
+        appearance.activeBg = mixColorOf(appearance.activeBg, appearance.barBg, 18);
+        appearance.hoverBg = mixColorOf(appearance.hoverBg, appearance.barBg, 30);
     }
-    const QString scrollButton = shiftedGray(m_paneActive ? 12 : 4).name();
-    static_cast<PanelTabBar*>(m_tabs->tabBar())->setAppearanceTextColors(
-        fcappearance::customColor(region, QStringLiteral("ActiveTabText"), {}),
-        inactiveText);
-    // The single separator line under the toolbars is drawn by MainWindow
-    // across the whole central width (fcTopRule); the tab bar keeps a
-    // top margin below that line so the tabs never touch it (and the
-    // per-pane border-top that used to fragment the line is gone). The
-    // selected tab is raised (no top margin, rounded top corners,
-    // side/top border, open bottom) so it stands out by shape,
-    // unselected tabs sit 2px lower without a frame. Overflow scroll
-    // buttons get a large, contrasting hit area (Double Commander
-    // style) instead of the style's tiny arrows.
-    const QString separator = grayify(blend2(pal.color(QPalette::WindowText), base, 35)).name();
-    const QString sheet =
-        QStringLiteral("QTabWidget::pane { border: none; }"
-                       "QTabBar { margin-top: 4px; background: %6; border: none; }"
-                       "QTabBar::tab { background: %1; border: none; padding: 2px 18px; margin-top: 2px; }"
-                       "QTabBar::tab:selected { background: %2; border: 1px solid %4; border-bottom: none;"
-                       " border-top-left-radius: 5px; border-top-right-radius: 5px; margin-top: 0px; }"
-                       "QTabBar::tab:hover { background: %3; }"
-                       "QTabBar::tab:selected:hover { background: %2; }"
-                       "QTabBar QToolButton { min-width: 22px; min-height: 20px; background: %5;"
-                       " border: 1px solid %4; }"
-                       "QTabBar QToolButton:hover { background: %7; }")
-            .arg(unselected.name(), selected.name(), hover, separator, scrollButton, grayWindow.name(), defaultHover);
+    appearance.activeText = customActiveText.isValid() ? customActiveText : t.text;
+    appearance.inactiveText = customInactiveText.isValid() ? customInactiveText : t.text2;
+    appearance.line = t.line;
+    appearance.lineSoft = t.lineSoft;
+    // Palette Highlight follows the accent color from Settings.
+    appearance.accent = t.accent;
+    appearance.accentNeutral = t.text3;
+    appearance.raised = t.raised;
+    appearance.text2 = t.text2;
+    appearance.text3 = t.text3;
+    appearance.folder = t.folder;
+    appearance.paneActive = m_paneActive;
+    appearance.square =
+        Settings::instance().value(QStringLiteral("layout/tabShape"), QStringLiteral("rounded")).toString()
+        == QStringLiteral("square");
+    auto* bar = static_cast<PanelTabBar*>(m_tabs->tabBar());
+    bar->setAppearance(appearance);
+    bar->alignScrollButtons();
+
+    // PanelTabBar paints the strip itself; the sheet only keeps the pane
+    // flat and reserves a fixed hit area for the scroll button pair.
+    const QString sheet = QStringLiteral(
+        "QTabWidget::pane { border: none; }"
+        "QTabBar QToolButton { min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;"
+        " background: transparent; border: none; padding: 0; }");
     if (m_tabs->styleSheet() != sheet)
     {
         m_tabs->setStyleSheet(sheet);
+    }
+    if (m_newTabButton != nullptr)
+    {
+        m_newTabButton->setStyleSheet(
+            QStringLiteral("QToolButton { background: transparent; border: none; border-radius: 4px; }"
+                           "QToolButton:hover { background: %1; }"
+                           "QToolButton:pressed { background: %2; }")
+                .arg(t.hover.name(), t.sunken.name()));
+        QPixmap pixmap(32, 32);
+        pixmap.fill(Qt::transparent);
+        pixmap.setDevicePixelRatio(2.0);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(t.text2, 1.5, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(QPointF(8.0, 3.5), QPointF(8.0, 12.5));
+        painter.drawLine(QPointF(3.5, 8.0), QPointF(12.5, 8.0));
+        m_newTabButton->setIcon(QIcon(pixmap));
     }
 }
 
@@ -1744,28 +2174,13 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     {
         title = QDir::toNativeSeparators(path);
     }
-    const QString prefix = panel->property("fcTabPrefix").toString().trimmed();
-    if (!prefix.isEmpty())
-    {
-        title = prefix + u' ' + title;
-    }
+    // The prefix is painted as a chip by PanelTabBar, not baked into the title.
     const bool titleChanged = m_tabs->tabText(index) != title;
-    if (titleChanged)
-    {
-        m_tabs->setTabText(index, title);
-    }
-    if (QWidget* closeButton = m_tabs->tabBar()->tabButton(index, QTabBar::RightSide))
-    {
-        closeButton->setAccessibleName(tr("Close tab %1").arg(title));
-    }
+    // Called unconditionally: setTabText() also re-measures the tab, which
+    // picks up prefix/dot/pin/lock changes for the custom-painted strip.
+    m_tabs->setTabText(index, title);
     m_tabs->setTabToolTip(index, QDir::toNativeSeparators(path));
-    m_tabs->setTabIcon(index, panelProp(panel, "fcTabLocked") ? makeLockIcon()
-                                : panelProp(panel, "fcTabPinned") ? makePinIcon()
-                                                                   : QIcon());
-    const QString groupName = panel->property("fcTabGroup").toString();
-    const QColor groupColor = groupName.isEmpty() ? QColor() : colorOfGroup(groupName);
-    m_tabs->tabBar()->setTabTextColor(
-        index, groupColor.isValid() ? groupColor : QColor(panel->property("fcTabColor").toString()));
+    m_tabs->tabBar()->update();
     if (titleChanged)
     {
         notifyTabsChanged();

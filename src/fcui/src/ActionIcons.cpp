@@ -34,7 +34,8 @@ QColor baseColor()
 
 QColor accentColor()
 {
-    return QColor(QStringLiteral("#2f7fd0"));
+    const QColor highlight = QGuiApplication::palette().color(QPalette::Active, QPalette::Highlight);
+    return highlight.isValid() ? highlight : QColor(QStringLiteral("#2f7fd0"));
 }
 
 // Draws on a 96x96 pixmap with device pixel ratio 2: painter coordinates

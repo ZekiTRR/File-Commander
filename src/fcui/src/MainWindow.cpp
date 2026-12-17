@@ -80,6 +80,7 @@
 #include <QBoxLayout>
 #include <QStyle>
 #include <QApplication>
+#include <QPointer>
 #include <array>
 #include <QClipboard>
 #include <QCoreApplication>
@@ -5340,14 +5341,23 @@ QHash<QString, QString> toolbarActionCategories()
 
 void MainWindow::customizeToolbars()
 {
+    if (auto* existing = findChild<ToolbarEditorDialog*>())
+    {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
     QStringList knownIds = m_toolbarActions.keys();
     std::sort(knownIds.begin(), knownIds.end());
-    ToolbarEditorDialog dialog(knownIds, this, toolbarActionCategories());
-    dialog.setContextProvider([this] {
+    auto* dialog = new ToolbarEditorDialog(knownIds, this, toolbarActionCategories());
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowModality(Qt::NonModal);
+    dialog->setContextProvider([this] {
         return placeholderContextForPanel(m_activePanel.data(),
                                           m_activePanel != nullptr ? m_activePanel->selectedPaths() : QStringList{});
     });
-    connect(&dialog, &ToolbarEditorDialog::changed, this, [this] {
+    connect(dialog, &ToolbarEditorDialog::changed, this, [this] {
         if (m_toolbarHost != nullptr)
         {
             const QList<ToolbarDef> defs = ToolbarDefinitions::load();
@@ -5355,7 +5365,7 @@ void MainWindow::customizeToolbars()
             refreshMiddleBar(defs);
         }
     });
-    connect(&dialog, &ToolbarEditorDialog::previewChanged, this,
+    connect(dialog, &ToolbarEditorDialog::previewChanged, this,
             [this](const QList<ToolbarDef>& defs) {
                 QTimer::singleShot(0, this, [this, defs] {
                     if (m_toolbarHost != nullptr)
@@ -5366,14 +5376,18 @@ void MainWindow::customizeToolbars()
                     }
                 });
             });
-    if (dialog.exec() != QDialog::Accepted && m_toolbarHost != nullptr)
-    {
+    connect(dialog, &QDialog::rejected, this, [this] {
+        if (m_toolbarHost == nullptr)
+        {
+            return;
+        }
         // Cancelled: revert the live preview from the saved file.
         const QList<ToolbarDef> defs = ToolbarDefinitions::load();
         m_toolbarHost->rebuild(this, defs);
         refreshMiddleBar(defs);
         fixMiddleSplitter();
-    }
+    });
+    dialog->show();
 }
 
 void MainWindow::openSyncDialog()
@@ -6761,13 +6775,22 @@ void MainWindow::createViewMenu()
     auto* fileColorsAction = new QAction(tr("File Type Colors..."), this);
     fileColorsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+O")));
     connect(fileColorsAction, &QAction::triggered, this, [this] {
-        FileColorsDialog dialog(this);
-        dialog.setRules(FileColorsDialog::loadFromSettings());
-        if (dialog.exec() == QDialog::Accepted)
+        if (auto* existing = findChild<FileColorsDialog*>())
         {
-            // Panels reload the rules through the Settings::changed signal.
-            FileColorsDialog::saveToSettings(dialog.rules());
+            existing->show();
+            existing->raise();
+            existing->activateWindow();
+            return;
         }
+        auto* dialog = new FileColorsDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowModality(Qt::NonModal);
+        dialog->setRules(FileColorsDialog::loadFromSettings());
+        connect(dialog, &QDialog::accepted, dialog, [dialog] {
+            // Panels reload the rules through the Settings::changed signal.
+            FileColorsDialog::saveToSettings(dialog->rules());
+        });
+        dialog->show();
     });
 
     viewMenu->addAction(fullScreenAction);
@@ -8029,8 +8052,17 @@ void MainWindow::createActions()
 
     auto* profilesAction = new QAction(tr("Profiles..."), this);
     connect(profilesAction, &QAction::triggered, this, [this] {
-        ProfileDialog dialog(this);
-        dialog.exec();
+        if (auto* existing = findChild<ProfileDialog*>())
+        {
+            existing->show();
+            existing->raise();
+            existing->activateWindow();
+            return;
+        }
+        auto* dialog = new ProfileDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowModality(Qt::NonModal);
+        dialog->show();
     });
 
     auto* aboutAction = new QAction(tr("About FileCommander"), this);
@@ -8612,7 +8644,10 @@ void MainWindow::showKeyboardShortcuts()
     shortcuts.append({QStringLiteral("Backspace"), tr("Up one level (in panels)")});
     shortcuts.append({QStringLiteral("Ctrl+S"), tr("Save (in viewer/editor only)")});
 
-    QDialog dialog(this);
+    auto* dialogStorage = new QDialog(this);
+    dialogStorage->setAttribute(Qt::WA_DeleteOnClose);
+    dialogStorage->setWindowModality(Qt::NonModal);
+    QDialog& dialog = *dialogStorage;
     dialog.setWindowTitle(tr("Keyboard Shortcuts"));
     dialog.resize(520, 420);
 
@@ -8642,7 +8677,7 @@ void MainWindow::showKeyboardShortcuts()
     layout->addWidget(note);
     layout->addWidget(closeButton);
 
-    dialog.exec();
+    dialog.show();
 }
 
 void MainWindow::applyHotkeys()
