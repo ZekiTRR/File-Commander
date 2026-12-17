@@ -426,4 +426,23 @@ QImage shellThumbnailForPath(const QString& path, int pixelSize)
     return iconFromFactory(path, size, true);
 }
 
+QImage recycleBinIcon(int pixelSize)
+{
+    ensureComInitialized();
+    const int size = clampSize(pixelSize);
+    SHSTOCKICONINFO info{};
+    info.cbSize = sizeof(info);
+    if (SUCCEEDED(SHGetStockIconInfo(SIID_RECYCLER, SHGSI_ICON | SHGSI_LARGEICON, &info))
+        && info.hIcon != nullptr)
+    {
+        const QImage image = imageFromHIcon(info.hIcon, size);
+        DestroyIcon(info.hIcon);
+        if (!image.isNull())
+        {
+            return image;
+        }
+    }
+    return {};
+}
+
 } // namespace fc::win

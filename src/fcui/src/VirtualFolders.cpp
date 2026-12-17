@@ -14,6 +14,7 @@ constexpr QLatin1String smartFoldersKey{"virtual/smartFolders"};
 constexpr QLatin1String collectionsKey{"virtual/collections"};
 constexpr QLatin1String smartFolderScheme{"smartfolder://"};
 constexpr QLatin1String collectionScheme{"collection://"};
+constexpr QLatin1String recycleBinScheme{"recyclebin://"};
 
 QString encodedName(const QString& name)
 {
@@ -43,10 +44,20 @@ QString collectionPath(const QString& name)
     return collectionScheme + encodedName(name);
 }
 
+QString recycleBinPath()
+{
+    return QStringLiteral("recyclebin://");
+}
+
 bool parseVirtualFolderPath(const QString& path, VirtualFolderKind& kind, QString& name)
 {
     kind = VirtualFolderKind::None;
     name.clear();
+    if (path.compare(recycleBinScheme, Qt::CaseInsensitive) == 0)
+    {
+        kind = VirtualFolderKind::RecycleBin;
+        return true;
+    }
     QString encoded;
     if (path.startsWith(smartFolderScheme))
     {

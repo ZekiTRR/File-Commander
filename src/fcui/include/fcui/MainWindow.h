@@ -314,6 +314,7 @@ private:
     // from the integration/* settings. Idempotent: live preview and Cancel
     // rollback from the Settings dialog arrive via Settings::changed.
     void applyWindowsIntegrationSettings();
+    void emptyRecycleBinInteractive();
     // Pushes every visible pane's tabs (title, path, active) into the dialog
     // tab-bar controller; no-op until the controller exists.
     void refreshDialogTabBar();

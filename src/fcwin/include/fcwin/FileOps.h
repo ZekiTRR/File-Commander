@@ -89,6 +89,8 @@ struct RecycledItem
     QString originalPath;
     QString parsingName;
     QDateTime dateDeleted;
+    bool isDirectory = false;
+    std::uint64_t size = 0;
 };
 
 // Lists Recycle Bin items (shell property store; see FileOps.cpp). When the
@@ -102,6 +104,10 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems();
 // parent directory of their original location via IFileOperation. All
 // requested items are attempted; the first failure encountered is returned.
 std::expected<void, FileOpError> restoreRecycledItems(const QStringList& parsingNames);
+
+// Permanently empties the Recycle Bin without showing a system confirmation
+// or progress UI (callers confirm in their own dialog first).
+std::expected<void, FileOpError> emptyRecycleBin();
 
 // True for Win32 errors that are likely to clear on a short retry (sharing/
 // lock violations and transient network errors). Conservative by design:

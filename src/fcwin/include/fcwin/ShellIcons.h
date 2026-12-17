@@ -18,4 +18,7 @@ namespace fc::win {
 // empty image when no thumbnail provider is available.
 [[nodiscard]] QImage shellThumbnailForPath(const QString& path, int pixelSize);
 
+// The shell's stock Recycle Bin icon (Windows 11 artwork on current systems).
+[[nodiscard]] QImage recycleBinIcon(int pixelSize);
+
 } // namespace fc::win

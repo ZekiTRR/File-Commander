@@ -32,13 +32,16 @@ enum class VirtualFolderKind
     None,
     SmartFolder,
     Collection,
+    RecycleBin,
 };
 
 [[nodiscard]] QString smartFolderPath(const QString& name);
 [[nodiscard]] QString collectionPath(const QString& name);
+// The built-in Recycle Bin listing ("recyclebin://").
+[[nodiscard]] QString recycleBinPath();
 
-// Parses "smartfolder://<encoded name>" / "collection://<encoded name>".
-// Returns false for unrelated paths.
+// Parses "smartfolder://<encoded name>" / "collection://<encoded name>" and
+// the built-in "recyclebin://" path. Returns false for unrelated paths.
 [[nodiscard]] bool parseVirtualFolderPath(const QString& path, VirtualFolderKind& kind, QString& name);
 [[nodiscard]] bool isVirtualFolderPath(const QString& path);
 

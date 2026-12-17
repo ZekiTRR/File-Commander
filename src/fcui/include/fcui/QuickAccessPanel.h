@@ -45,6 +45,7 @@ public slots:
 
 signals:
     void pathRequested(const QString& path);
+    void emptyRecycleBinRequested();
 
 protected:
     void showEvent(QShowEvent* event) override;

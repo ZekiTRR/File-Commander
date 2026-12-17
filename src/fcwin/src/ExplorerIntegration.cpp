@@ -4,6 +4,7 @@
 #include <QProcess>
 #include <QStringList>
 
+#include <array>
 #include <cstring>
 #include <expected>
 #include <memory>
@@ -42,8 +43,35 @@ constexpr const wchar_t* kClsidCommandKey =
 constexpr const wchar_t* kBackupKey = L"Software\\FileCommander\\ExplorerIntegrationBackup";
 constexpr const wchar_t* kVerb = L"FileCommander";
 
+// Folder/Directory open and explore verbs: the shell reaches these directly
+// on some folder-opening paths, bypassing the "FileCommander" default verb
+// and launching Windows Explorer next to FileCommander. Redirecting their
+// command and clearing DelegateExecute keeps the shell from falling back to
+// the Explorer COM handler.
+struct VerbRedirectSpec
+{
+    const wchar_t* verbKey;
+    const wchar_t* commandKey;
+    const wchar_t* backupPrefix;
+    const wchar_t* label;
+};
+
+constexpr VerbRedirectSpec kVerbRedirects[] = {
+    {L"Software\\Classes\\Folder\\shell\\open",
+     L"Software\\Classes\\Folder\\shell\\open\\command", L"FolderOpen", L"Folder\\shell\\open"},
+    {L"Software\\Classes\\Folder\\shell\\explore",
+     L"Software\\Classes\\Folder\\shell\\explore\\command", L"FolderExplore", L"Folder\\shell\\explore"},
+    {L"Software\\Classes\\Directory\\shell\\open",
+     L"Software\\Classes\\Directory\\shell\\open\\command", L"DirectoryOpen", L"Directory\\shell\\open"},
+    {L"Software\\Classes\\Directory\\shell\\explore",
+     L"Software\\Classes\\Directory\\shell\\explore\\command", L"DirectoryExplore", L"Directory\\shell\\explore"},
+};
+constexpr std::size_t kVerbRedirectCount = sizeof(kVerbRedirects) / sizeof(kVerbRedirects[0]);
+
 // Backup value names under HKCU\Software\FileCommander\ExplorerIntegrationBackup.
 constexpr const wchar_t* kBackupValid = L"Valid";
+constexpr const wchar_t* kBackupFormatVersion = L"FormatVersion";
+constexpr DWORD kBackupFormatVersionRedirects = 2;
 constexpr const wchar_t* kBackupDirectoryPresent = L"DirectoryShellDefaultPresent";
 constexpr const wchar_t* kBackupDirectoryValue = L"DirectoryShellDefault";
 constexpr const wchar_t* kBackupFolderPresent = L"FolderShellDefaultPresent";
@@ -290,6 +318,51 @@ std::expected<bool, QString> isFileCommanderClsidCommandKey()
            && looksLikeQuotedExecutable(rawValueToString(def));
 }
 
+// Same conservative probe for one of the redirected folder open/explore
+// command keys: empty DelegateExecute plus our "--from-shell "%1"" command.
+std::expected<bool, QString> isFileCommanderVerbRedirectCommandKey(const VerbRedirectSpec& spec)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    const auto key = openExistingKey(HKEY_CURRENT_USER, spec.commandKey, KEY_QUERY_VALUE,
+                                     QStringLiteral("Failed to inspect the ") + label
+                                         + QStringLiteral(" command key"));
+    if (!key)
+    {
+        return std::unexpected(key.error());
+    }
+    if (!key->has_value())
+    {
+        return false;
+    }
+    const UniqueHKey& existing = key.value().value();
+    const auto defaultValue =
+        readValue(existing.get(), nullptr, label + QStringLiteral(" command default value"));
+    if (!defaultValue)
+    {
+        return std::unexpected(defaultValue.error());
+    }
+    if (!defaultValue->has_value())
+    {
+        return false;
+    }
+    const auto delegateValue = readValue(existing.get(), L"DelegateExecute",
+                                         label + QStringLiteral(" command DelegateExecute value"));
+    if (!delegateValue)
+    {
+        return std::unexpected(delegateValue.error());
+    }
+    if (!delegateValue->has_value())
+    {
+        return false;
+    }
+    const RawValue& def = defaultValue.value().value();
+    const RawValue& del = delegateValue.value().value();
+    const bool defTypeOk = def.type == REG_SZ || def.type == REG_EXPAND_SZ;
+    const bool delTypeOk = del.type == REG_SZ;
+    return defTypeOk && delTypeOk && rawValueToString(del).isEmpty()
+           && rawValueToString(def).contains(QStringLiteral("--from-shell \"%1\""), Qt::CaseInsensitive);
+}
+
 std::expected<void, QString> setValueBytes(HKEY key,
                                            const wchar_t* valueName,
                                            DWORD type,
@@ -398,6 +471,25 @@ std::expected<bool, QString> isKeyEmpty(HKEY root, const wchar_t* subKey)
                                QStringLiteral(": ") + regStatusText(subKey, queryStatus));
     }
     return subKeyCount == 0 && valueCount == 0;
+}
+
+std::expected<void, QString> deleteKeyIfEmpty(HKEY root, const wchar_t* subKey, const QString& action)
+{
+    const auto empty = isKeyEmpty(root, subKey);
+    if (!empty)
+    {
+        return std::unexpected(empty.error());
+    }
+    if (!*empty)
+    {
+        return {};
+    }
+    const LSTATUS status = RegDeleteKeyW(root, subKey);
+    if (status == ERROR_SUCCESS || isKeyNotFound(status))
+    {
+        return {};
+    }
+    return std::unexpected(action + QStringLiteral(": ") + regStatusText(subKey, status));
 }
 
 // Removes the CLSID parent keys only when they are empty; never touches
@@ -559,6 +651,133 @@ std::expected<void, QString> writeBackupRaw(HKEY backup,
     return setValueBytes(backup, name, value.type, value.data.data(), value.data.size(), context);
 }
 
+struct CapturedRedirect
+{
+    bool verbKeyExisted = false;
+    bool commandKeyExisted = false;
+    bool defaultPresent = false;
+    RawValue defaultValue;
+    bool delegatePresent = false;
+    RawValue delegateValue;
+};
+
+std::wstring redirectBackupName(const VerbRedirectSpec& spec, const wchar_t* field)
+{
+    std::wstring name(spec.backupPrefix);
+    name += field;
+    return name;
+}
+
+std::expected<CapturedRedirect, QString> captureRedirect(const VerbRedirectSpec& spec)
+{
+    CapturedRedirect result;
+    const QString label = QString::fromWCharArray(spec.label);
+    const auto verbKey = openExistingKey(HKEY_CURRENT_USER, spec.verbKey, KEY_QUERY_VALUE,
+                                         QStringLiteral("Failed to inspect ") + label);
+    if (!verbKey)
+    {
+        return std::unexpected(verbKey.error());
+    }
+    result.verbKeyExisted = verbKey->has_value();
+    const auto key =
+        openExistingKey(HKEY_CURRENT_USER, spec.commandKey, KEY_QUERY_VALUE,
+                        QStringLiteral("Failed to inspect ") + label + QStringLiteral("\\command"));
+    if (!key)
+    {
+        return std::unexpected(key.error());
+    }
+    if (!key->has_value())
+    {
+        return result;
+    }
+    result.commandKeyExisted = true;
+    const UniqueHKey& commandKey = key.value().value();
+    const auto defaultValue =
+        readValue(commandKey.get(), nullptr, label + QStringLiteral("\\command default value"));
+    if (!defaultValue)
+    {
+        return std::unexpected(defaultValue.error());
+    }
+    if (defaultValue->has_value())
+    {
+        result.defaultPresent = true;
+        result.defaultValue = defaultValue.value().value();
+    }
+    const auto delegateValue = readValue(commandKey.get(), L"DelegateExecute",
+                                         label + QStringLiteral("\\command DelegateExecute value"));
+    if (!delegateValue)
+    {
+        return std::unexpected(delegateValue.error());
+    }
+    if (delegateValue->has_value())
+    {
+        result.delegatePresent = true;
+        result.delegateValue = delegateValue.value().value();
+    }
+    return result;
+}
+
+std::expected<void, QString> writeRedirectBackup(HKEY backup, const VerbRedirectSpec& spec,
+                                                 const CapturedRedirect& captured)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    if (auto result = setDwordValue(backup,
+                                    redirectBackupName(spec, L"VerbKeyExisted").c_str(),
+                                    captured.verbKeyExisted ? DWORD{1} : DWORD{0},
+                                    label + QStringLiteral(" backup verb key existence"));
+        !result)
+    {
+        return result;
+    }
+    if (auto result = setDwordValue(backup,
+                                    redirectBackupName(spec, L"CommandKeyExisted").c_str(),
+                                    captured.commandKeyExisted ? DWORD{1} : DWORD{0},
+                                    label + QStringLiteral(" backup command key existence"));
+        !result)
+    {
+        return result;
+    }
+    if (auto result = setDwordValue(backup,
+                                    redirectBackupName(spec, L"DefaultPresent").c_str(),
+                                    captured.defaultPresent ? DWORD{1} : DWORD{0},
+                                    label + QStringLiteral(" backup command default presence"));
+        !result)
+    {
+        return result;
+    }
+    if (captured.defaultPresent)
+    {
+        if (auto result = writeBackupRaw(backup,
+                                         redirectBackupName(spec, L"DefaultValue").c_str(),
+                                         captured.defaultValue,
+                                         label + QStringLiteral(" backup command default value"));
+            !result)
+        {
+            return result;
+        }
+    }
+    if (auto result = setDwordValue(backup,
+                                    redirectBackupName(spec, L"DelegatePresent").c_str(),
+                                    captured.delegatePresent ? DWORD{1} : DWORD{0},
+                                    label + QStringLiteral(" backup command DelegateExecute presence"));
+        !result)
+    {
+        return result;
+    }
+    if (captured.delegatePresent)
+    {
+        if (auto result = writeBackupRaw(backup,
+                                         redirectBackupName(spec, L"DelegateValue").c_str(),
+                                         captured.delegateValue,
+                                         label + QStringLiteral(" backup command DelegateExecute value"));
+            !result)
+        {
+            return result;
+        }
+    }
+    return {};
+}
+
 std::expected<void, QString> writeBackup()
 {
     const auto directoryResult = captureShellDefault(kDirectoryShellKey, QStringLiteral("Directory\\shell"));
@@ -575,6 +794,16 @@ std::expected<void, QString> writeBackup()
     if (!clsidResult)
     {
         return std::unexpected(clsidResult.error());
+    }
+    std::array<CapturedRedirect, kVerbRedirectCount> redirects{};
+    for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+    {
+        auto captured = captureRedirect(kVerbRedirects[i]);
+        if (!captured)
+        {
+            return std::unexpected(captured.error());
+        }
+        redirects[i] = std::move(captured.value());
     }
     const CapturedShellDefault& directory = directoryResult.value();
     const CapturedShellDefault& folder = folderResult.value();
@@ -639,6 +868,12 @@ std::expected<void, QString> writeBackup()
         record(writeBackupRaw(backup, kBackupClsidDelegateValue, clsid.delegateValue,
                               QStringLiteral("backup opennewwindow DelegateExecute value")));
     }
+    for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+    {
+        record(writeRedirectBackup(backup, kVerbRedirects[i], redirects[i]));
+    }
+    record(setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionRedirects,
+                         QStringLiteral("backup format version")));
     // The validity flag is written last so a partial backup is never treated as valid.
     record(setDwordValue(backup, kBackupValid, DWORD{1}, QStringLiteral("backup validity flag")));
     if (!failure.isEmpty())
@@ -688,6 +923,26 @@ std::expected<void, QString> installShellVerb(const wchar_t* shellKey,
     return setStringValue(commandKey->get(), nullptr, command, QStringLiteral("verb command"));
 }
 
+std::expected<void, QString> installVerbRedirect(const VerbRedirectSpec& spec, const QString& command)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    const auto commandKey = createKey(
+        HKEY_CURRENT_USER, spec.commandKey,
+        QStringLiteral("Failed to create the %1 command key").arg(label));
+    if (!commandKey)
+    {
+        return std::unexpected(commandKey.error());
+    }
+    if (auto result = setStringValue(commandKey->get(), nullptr, command,
+                                     label + QStringLiteral(" command default value"));
+        !result)
+    {
+        return result;
+    }
+    return setEmptyStringValue(commandKey->get(), L"DelegateExecute",
+                               label + QStringLiteral(" command DelegateExecute value"));
+}
+
 std::expected<void, QString> installIntegration(const QString& executablePath)
 {
     const QString exe = QDir::toNativeSeparators(executablePath);
@@ -719,8 +974,20 @@ std::expected<void, QString> installIntegration(const QString& executablePath)
     {
         return result;
     }
-    return setEmptyStringValue(commandKey->get(), L"DelegateExecute",
-                               QStringLiteral("opennewwindow DelegateExecute value"));
+    if (auto result = setEmptyStringValue(commandKey->get(), L"DelegateExecute",
+                                          QStringLiteral("opennewwindow DelegateExecute value"));
+        !result)
+    {
+        return result;
+    }
+    for (const VerbRedirectSpec& spec : kVerbRedirects)
+    {
+        if (auto result = installVerbRedirect(spec, verbCommand); !result)
+        {
+            return result;
+        }
+    }
+    return {};
 }
 
 std::expected<DWORD, QString> readBackupDword(HKEY backup, const wchar_t* name, const QString& context)
@@ -756,6 +1023,53 @@ std::expected<RawValue, QString> readBackupRaw(HKEY backup, const wchar_t* name,
         return std::unexpected(QStringLiteral("Backup value %1 is missing.").arg(context));
     }
     return raw.value().value();
+}
+
+// Backups written before the folder open/explore redirects existed do not
+// contain them. Those keys were untouched by the old version, so capturing
+// their current state now still records the pre-integration values.
+std::expected<void, QString> upgradeBackupWithRedirects()
+{
+    auto backupKeyResult =
+        openExistingKey(HKEY_CURRENT_USER, kBackupKey, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                        QStringLiteral("Failed to open the Explorer integration backup key"));
+    if (!backupKeyResult)
+    {
+        return std::unexpected(backupKeyResult.error());
+    }
+    if (!backupKeyResult->has_value())
+    {
+        return std::unexpected(QStringLiteral("The Explorer integration backup key is missing."));
+    }
+    const HKEY backup = backupKeyResult.value().value().get();
+    const auto version = readBackupDword(backup, kBackupFormatVersion, QStringLiteral("backup format version"));
+    if (!version)
+    {
+        return std::unexpected(version.error());
+    }
+    if (version.value() >= kBackupFormatVersionRedirects)
+    {
+        return {};
+    }
+    std::array<CapturedRedirect, kVerbRedirectCount> redirects{};
+    for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+    {
+        auto captured = captureRedirect(kVerbRedirects[i]);
+        if (!captured)
+        {
+            return std::unexpected(captured.error());
+        }
+        redirects[i] = std::move(captured.value());
+    }
+    for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+    {
+        if (auto written = writeRedirectBackup(backup, kVerbRedirects[i], redirects[i]); !written)
+        {
+            return std::unexpected(written.error());
+        }
+    }
+    return setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionRedirects,
+                         QStringLiteral("backup format version"));
 }
 
 std::expected<void, QString> rollbackWithBackup()
@@ -795,6 +1109,13 @@ std::expected<void, QString> rollbackWithBackup()
     const bool directoryPresent = directoryPresentResult.value() != 0;
     const bool folderPresent = folderPresentResult.value() != 0;
     const bool clsidExisted = clsidExistedResult.value() != 0;
+    const auto formatVersionResult =
+        readBackupDword(backup, kBackupFormatVersion, QStringLiteral("backup format version"));
+    if (!formatVersionResult)
+    {
+        return std::unexpected(formatVersionResult.error());
+    }
+    const bool hasRedirects = formatVersionResult.value() >= kBackupFormatVersionRedirects;
 
     std::optional<RawValue> directoryValue;
     if (directoryPresent)
@@ -859,6 +1180,73 @@ std::expected<void, QString> rollbackWithBackup()
                 return std::unexpected(raw.error());
             }
             clsidDelegateValue = std::move(raw.value());
+        }
+    }
+
+    std::array<CapturedRedirect, kVerbRedirectCount> redirects{};
+    if (hasRedirects)
+    {
+        for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+        {
+            const VerbRedirectSpec& spec = kVerbRedirects[i];
+            const QString label = QString::fromWCharArray(spec.label);
+            CapturedRedirect captured;
+            const auto verbExisted = readBackupDword(
+                backup, redirectBackupName(spec, L"VerbKeyExisted").c_str(),
+                label + QStringLiteral(" backup verb key existence"));
+            if (!verbExisted)
+            {
+                return std::unexpected(verbExisted.error());
+            }
+            const auto commandExisted = readBackupDword(
+                backup, redirectBackupName(spec, L"CommandKeyExisted").c_str(),
+                label + QStringLiteral(" backup command key existence"));
+            if (!commandExisted)
+            {
+                return std::unexpected(commandExisted.error());
+            }
+            captured.verbKeyExisted = verbExisted.value() != 0;
+            captured.commandKeyExisted = commandExisted.value() != 0;
+            if (captured.commandKeyExisted)
+            {
+                const auto defaultPresent = readBackupDword(
+                    backup, redirectBackupName(spec, L"DefaultPresent").c_str(),
+                    label + QStringLiteral(" backup command default presence"));
+                if (!defaultPresent)
+                {
+                    return std::unexpected(defaultPresent.error());
+                }
+                const auto delegatePresent = readBackupDword(
+                    backup, redirectBackupName(spec, L"DelegatePresent").c_str(),
+                    label + QStringLiteral(" backup command DelegateExecute presence"));
+                if (!delegatePresent)
+                {
+                    return std::unexpected(delegatePresent.error());
+                }
+                captured.defaultPresent = defaultPresent.value() != 0;
+                captured.delegatePresent = delegatePresent.value() != 0;
+                if (captured.defaultPresent)
+                {
+                    auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DefaultValue").c_str(),
+                                             label + QStringLiteral(" backup command default value"));
+                    if (!raw)
+                    {
+                        return std::unexpected(raw.error());
+                    }
+                    captured.defaultValue = std::move(raw.value());
+                }
+                if (captured.delegatePresent)
+                {
+                    auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DelegateValue").c_str(),
+                                             label + QStringLiteral(" backup command DelegateExecute value"));
+                    if (!raw)
+                    {
+                        return std::unexpected(raw.error());
+                    }
+                    captured.delegateValue = std::move(raw.value());
+                }
+            }
+            redirects[i] = std::move(captured);
         }
     }
 
@@ -978,6 +1366,59 @@ std::expected<void, QString> rollbackWithBackup()
         record(cleanupEmptyClsidParents());
     }
 
+    if (hasRedirects)
+    {
+        for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
+        {
+            const VerbRedirectSpec& spec = kVerbRedirects[i];
+            const CapturedRedirect& captured = redirects[i];
+            const QString label = QString::fromWCharArray(spec.label);
+            if (!captured.commandKeyExisted)
+            {
+                record(deleteKeyTree(
+                    HKEY_CURRENT_USER, spec.commandKey,
+                    QStringLiteral("Failed to remove the FileCommander %1 command key").arg(label)));
+                if (!captured.verbKeyExisted)
+                {
+                    record(deleteKeyIfEmpty(
+                        HKEY_CURRENT_USER, spec.verbKey,
+                        QStringLiteral("Failed to remove the empty %1 key").arg(label)));
+                }
+                continue;
+            }
+            const auto commandKey = createKey(
+                HKEY_CURRENT_USER, spec.commandKey,
+                QStringLiteral("Failed to restore the %1 command key").arg(label));
+            if (!commandKey)
+            {
+                recordError(commandKey.error());
+                continue;
+            }
+            if (captured.defaultPresent)
+            {
+                record(setValueBytes(commandKey->get(), nullptr, captured.defaultValue.type,
+                                     captured.defaultValue.data.data(), captured.defaultValue.data.size(),
+                                     label + QStringLiteral(" command default value")));
+            }
+            else
+            {
+                record(deleteValue(commandKey->get(), nullptr,
+                                   label + QStringLiteral(" command default value")));
+            }
+            if (captured.delegatePresent)
+            {
+                record(setValueBytes(commandKey->get(), L"DelegateExecute", captured.delegateValue.type,
+                                     captured.delegateValue.data.data(), captured.delegateValue.data.size(),
+                                     label + QStringLiteral(" command DelegateExecute value")));
+            }
+            else
+            {
+                record(deleteValue(commandKey->get(), L"DelegateExecute",
+                                   label + QStringLiteral(" command DelegateExecute value")));
+            }
+        }
+    }
+
     if (!firstError.isEmpty())
     {
         return std::unexpected(firstError);
@@ -1058,6 +1499,25 @@ std::expected<void, QString> rollbackWithoutBackup()
         record(cleanupEmptyClsidParents());
     }
 
+    for (const VerbRedirectSpec& spec : kVerbRedirects)
+    {
+        const auto ours = isFileCommanderVerbRedirectCommandKey(spec);
+        if (!ours)
+        {
+            recordError(ours.error());
+            continue;
+        }
+        if (!*ours)
+        {
+            continue;
+        }
+        const QString label = QString::fromWCharArray(spec.label);
+        record(deleteKeyTree(HKEY_CURRENT_USER, spec.commandKey,
+                             QStringLiteral("Failed to remove the FileCommander %1 command key").arg(label)));
+        record(deleteKeyIfEmpty(HKEY_CURRENT_USER, spec.verbKey,
+                                QStringLiteral("Failed to remove the empty %1 key").arg(label)));
+    }
+
     if (!firstError.isEmpty())
     {
         return std::unexpected(firstError);
@@ -1091,6 +1551,14 @@ bool ExplorerIntegration::apply(bool enabled, const QString& executablePath, QSt
             if (!backup)
             {
                 return setError(error, backup.error());
+            }
+        }
+        else
+        {
+            const auto upgraded = upgradeBackupWithRedirects();
+            if (!upgraded)
+            {
+                return setError(error, upgraded.error());
             }
         }
         const auto installed = installIntegration(executablePath);
@@ -1145,6 +1613,14 @@ bool ExplorerIntegration::isInstalled()
     if (clsidOurs && *clsidOurs)
     {
         return true;
+    }
+    for (const VerbRedirectSpec& spec : kVerbRedirects)
+    {
+        const auto ours = isFileCommanderVerbRedirectCommandKey(spec);
+        if (ours && *ours)
+        {
+            return true;
+        }
     }
 
     const auto shellDefaultIsVerb = [](const wchar_t* shellKey) {

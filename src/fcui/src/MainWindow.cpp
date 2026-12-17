@@ -1108,6 +1108,8 @@ void MainWindow::createOperationsDock()
             m_activePanel->navigateTo(path);
         }
     });
+    connect(quickAccess, &QuickAccessPanel::emptyRecycleBinRequested, this,
+            &MainWindow::emptyRecycleBinInteractive);
     quickAccessDock->setWidget(quickAccess);
     addDockWidget(Qt::LeftDockWidgetArea, quickAccessDock);
     quickAccessDock->hide(); // see Operations dock: hidden on fresh profiles
@@ -1367,6 +1369,15 @@ void MainWindow::connectPanel(PanelWidget* panel)
     connect(panel, &PanelWidget::contextMenuRequested, this,
             [this, panel](const QPoint& globalPosition, const QStringList& clickedPaths,
                           const QString& directoryPath) {
+                if (directoryPath.compare(recycleBinPath(), Qt::CaseInsensitive) == 0)
+                {
+                    QMenu recycleMenu(this);
+                    QAction* emptyAction = recycleMenu.addAction(tr("Empty Recycle Bin..."));
+                    connect(emptyAction, &QAction::triggered, this,
+                            &MainWindow::emptyRecycleBinInteractive);
+                    recycleMenu.exec(globalPosition);
+                    return;
+                }
                 // Native Explorer menu with the user's own items inserted
                 // into the same popup; falls back to a Qt menu with only
                 // the custom items where no shell menu exists (archives,
@@ -9015,6 +9026,46 @@ void MainWindow::activateFromIntegration()
     }
     raise();
     activateWindow();
+}
+
+void MainWindow::emptyRecycleBinInteractive()
+{
+    if (QMessageBox::question(this, tr("Empty Recycle Bin"),
+                              tr("Permanently delete all items in the Recycle Bin?\nThis cannot be undone."),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes)
+    {
+        return;
+    }
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        if (!error.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Empty Recycle Bin"), error);
+            return;
+        }
+        statusBar()->showMessage(tr("Recycle Bin emptied"), 3000);
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane == nullptr)
+            {
+                continue;
+            }
+            for (PanelWidget* p : pane->panels())
+            {
+                if (p != nullptr && p->currentPath().compare(recycleBinPath(), Qt::CaseInsensitive) == 0)
+                {
+                    p->refresh();
+                }
+            }
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([]() -> QString {
+        const auto result = win::emptyRecycleBin();
+        return result ? QString{} : result.error().message;
+    }));
 }
 
 void MainWindow::onExplorerWinEPressed()

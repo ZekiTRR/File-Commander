@@ -1299,6 +1299,23 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
         {
             item.parsingName = shellItemDisplayName(shellItem.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
         }
+        QString itemFilesystemPath;
+        if (shellItem != nullptr)
+        {
+            itemFilesystemPath =
+                QDir::fromNativeSeparators(shellItemDisplayName(shellItem.Get(), SIGDN_FILESYSPATH));
+            if (!itemFilesystemPath.isEmpty())
+            {
+                const QFileInfo dataInfo(itemFilesystemPath);
+                if (dataInfo.exists())
+                {
+                    item.isDirectory = dataInfo.isDir();
+                    item.size = item.isDirectory
+                                    ? 0
+                                    : static_cast<std::uint64_t>(std::max<qint64>(0, dataInfo.size()));
+                }
+            }
+        }
 
         Microsoft::WRL::ComPtr<IShellItem2> shellItem2;
         Microsoft::WRL::ComPtr<IPropertyStore> propertyStore;
@@ -1433,8 +1450,7 @@ std::expected<QVector<RecycledItem>, FileOpError> listRecycleBinItems()
         bool resolvedByInfoFile = false;
         if (originalFolder.isEmpty() && !nameIsAbsolute && shellItem != nullptr)
         {
-            const QString filesystemPath =
-                QDir::fromNativeSeparators(shellItemDisplayName(shellItem.Get(), SIGDN_FILESYSPATH));
+            const QString filesystemPath = itemFilesystemPath;
             const qsizetype slash = filesystemPath.lastIndexOf(u'/');
             const QString leaf = slash >= 0 ? filesystemPath.mid(slash + 1) : filesystemPath;
             const QString parentPath = slash >= 0 ? filesystemPath.left(slash) : QString{};
@@ -1602,6 +1618,17 @@ std::expected<void, FileOpError> restoreRecycledItems(const QStringList& parsing
     if (aborted != FALSE)
     {
         return std::unexpected(FileOpError{ERROR_REQUEST_ABORTED, QStringLiteral("Restore was aborted")});
+    }
+    return {};
+}
+
+std::expected<void, FileOpError> emptyRecycleBin()
+{
+    const HRESULT result = SHEmptyRecycleBinW(nullptr, nullptr,
+                                             SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+    if (FAILED(result))
+    {
+        return std::unexpected(makeFileOpError(result, {}));
     }
     return {};
 }

@@ -4,6 +4,7 @@
 #include "fccore/Settings.h"
 #include "fcui/PanelWidget.h"
 #include "fcui/UiStyle.h"
+#include "fcui/VirtualFolders.h"
 
 #include <QApplication>
 #include <QDir>
@@ -2169,7 +2170,19 @@ void PanelTabs::updateTabTitle(PanelWidget* panel)
     {
         path = panel->property("fcPendingPath").toString(); // lazy tab not loaded yet
     }
-    QString title = QFileInfo(path).fileName();
+    QString title;
+    {
+        VirtualFolderKind kind;
+        QString name;
+        if (parseVirtualFolderPath(path, kind, name))
+        {
+            title = kind == VirtualFolderKind::RecycleBin ? tr("Recycle Bin") : name;
+        }
+    }
+    if (title.isEmpty())
+    {
+        title = QFileInfo(path).fileName();
+    }
     if (title.isEmpty())
     {
         title = QDir::toNativeSeparators(path);

@@ -7,6 +7,7 @@
 #include "fcui/IconService.h"
 #include "fcui/NetworkConnectDialog.h"
 #include "fcui/VirtualFolders.h"
+#include "fcwin/ShellIcons.h"
 #include "fcwin/MtpProvider.h"
 #include "fcwin/VfsProvider.h"
 
@@ -33,6 +34,7 @@
 #include <QMessageBox>
 #include <QLocale>
 #include <QMenu>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QShowEvent>
@@ -76,7 +78,8 @@ enum class ItemKind
     SmartFolderItem,
     CollectionItem,
     CustomGroup,
-    CustomPlace
+    CustomPlace,
+    RecycleBin
 };
 
 bool sectionVisible(const char* id)
@@ -208,7 +211,7 @@ QString labelForPath(const QString& path)
         QString name;
         if (parseVirtualFolderPath(path, kind, name))
         {
-            return name;
+            return kind == VirtualFolderKind::RecycleBin ? QObject::tr("Recycle Bin") : name;
         }
     }
     const QString name = QFileInfo(path).fileName();
@@ -570,6 +573,15 @@ void QuickAccessPanel::refreshIcons()
         for (int i = 0; i < group->childCount(); ++i)
         {
             QTreeWidgetItem* item = group->child(i);
+            const ItemKind kind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
+            if (kind == ItemKind::RecycleBin)
+            {
+                if (const QImage image = win::recycleBinIcon(px); !image.isNull())
+                {
+                    item->setIcon(0, QIcon(QPixmap::fromImage(image)));
+                }
+                continue;
+            }
             const QString path = item->data(0, pathRole).toString();
             if (path.isEmpty() || win::isVfsPath(path) || isVirtualFolderPath(path))
             {
@@ -822,6 +834,19 @@ void QuickAccessPanel::populateSystem()
         addPathItem(group, path, location.label, style()->standardIcon(location.icon),
                     ItemKind::System);
     }
+
+    QIcon recycleIcon;
+    if (const QImage image = win::recycleBinIcon(iconPixelSize()); !image.isNull())
+    {
+        recycleIcon = QIcon(QPixmap::fromImage(image));
+    }
+    else
+    {
+        recycleIcon = style()->standardIcon(QStyle::SP_TrashIcon);
+    }
+    QTreeWidgetItem* recycleBin =
+        addPathItem(group, recycleBinPath(), tr("Recycle Bin"), recycleIcon, ItemKind::RecycleBin);
+    recycleBin->setToolTip(0, tr("Recycle Bin"));
 }
 
 void QuickAccessPanel::populateRemote()
@@ -1029,6 +1054,13 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
 
     QMenu menu(this);
     const ItemKind kind = static_cast<ItemKind>(item->data(0, kindRole).toInt());
+    if (kind == ItemKind::RecycleBin)
+    {
+        QAction* emptyAction = menu.addAction(tr("Empty Recycle Bin..."));
+        connect(emptyAction, &QAction::triggered, this, [this] { emit emptyRecycleBinRequested(); });
+        menu.exec(m_tree->viewport()->mapToGlobal(position));
+        return;
+    }
     if (kind == ItemKind::CustomPlace)
     {
         QAction* editAction = menu.addAction(tr("Edit Place..."));

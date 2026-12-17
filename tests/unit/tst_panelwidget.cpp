@@ -224,6 +224,7 @@ private slots:
     void directoryTreeKeepsRootsAndHighlightsNew();
     void quickAccessModeSwitchDoesNotRebuild();
     void quickAccessOpenPanelTracksPlacesFontZoom();
+    void placesRecycleBinHasIcon();
     void gitStatusColumnReflectsRepo();
     void viewerOpensImageInImageMode();
     void viewerTextEditingRoundtrip();
@@ -1894,6 +1895,36 @@ void PanelWidgetTest::quickAccessOpenPanelTracksPlacesFontZoom()
         QTRY_COMPARE(panel.zoomPercent(), 100);
         QTRY_VERIFY(tree && tree->fontMetrics().height() == height && tree->iconSize() == iconSize);
     });
+}
+
+void PanelWidgetTest::placesRecycleBinHasIcon()
+{
+    fc::Settings::instance().initialize();
+    auto& settings = fc::Settings::instance();
+    settings.setValue(QStringLiteral("places/sections/system"), true);
+    settings.setValue(QStringLiteral("places/showIcons"), true);
+    fc::IconService icons;
+    fc::QuickAccessPanel panel(&icons);
+    auto* tree = panel.findChild<QTreeWidget*>(QStringLiteral("quickAccessTree"));
+    QVERIFY(tree != nullptr);
+
+    QTreeWidgetItem* recycleBin = nullptr;
+    for (int groupIndex = 0; groupIndex < tree->topLevelItemCount() && recycleBin == nullptr; ++groupIndex)
+    {
+        QTreeWidgetItem* group = tree->topLevelItem(groupIndex);
+        for (int childIndex = 0; childIndex < group->childCount(); ++childIndex)
+        {
+            QTreeWidgetItem* child = group->child(childIndex);
+            if (child->text(0) == QStringLiteral("Recycle Bin"))
+            {
+                recycleBin = child;
+                break;
+            }
+        }
+    }
+    QVERIFY(recycleBin != nullptr);
+    QVERIFY(!recycleBin->icon(0).isNull());
+    QCOMPARE(recycleBin->data(0, Qt::UserRole).toString(), QStringLiteral("recyclebin://"));
 }
 
 void PanelWidgetTest::quickAccessModeSwitchDoesNotRebuild()

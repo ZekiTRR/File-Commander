@@ -27,6 +27,7 @@
 #include "fcui/VirtualFolders.h"
 #include "fcui/ViewerWindow.h"
 #include "fcwin/DirectoryReader.h"
+#include "fcwin/FileOps.h"
 #include "fcwin/VfsProvider.h"
 
 #include <QClipboard>
@@ -101,6 +102,13 @@ constexpr qsizetype maxHistoryEntries = 100;
 bool supportsDirectoryChangePolling(const QString& path)
 {
     return path.size() >= 2 && path.at(0).isLetter() && path.at(1) == u':';
+}
+
+bool isRecycleBinFolderPath(const QString& path)
+{
+    VirtualFolderKind kind;
+    QString name;
+    return parseVirtualFolderPath(path, kind, name) && kind == VirtualFolderKind::RecycleBin;
 }
 
 QString normalizePath(const QString& raw)
@@ -198,6 +206,7 @@ struct VirtualListing
 {
     QList<VirtualRecord> records;
     int missingCount = 0;
+    QString error;
 };
 
 void applyDetailsMetrics(QTableView* view, int overridePx, int zoom)
@@ -1648,6 +1657,12 @@ GitStatusService* PanelWidget::gitStatusService() const noexcept
 QStringList PanelWidget::selectedPaths() const
 {
     QStringList paths;
+    // Recycle Bin rows are named by their deleted original paths; letting
+    // them through here would let file operations hit live paths instead.
+    if (isRecycleBinFolderPath(m_currentPath))
+    {
+        return paths;
+    }
     if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
     {
         for (const QModelIndex& index : m_treeListView->selectionModel()->selectedIndexes())
@@ -1686,6 +1701,10 @@ QStringList PanelWidget::selectedPaths() const
 
 QString PanelWidget::currentItemPath() const
 {
+    if (isRecycleBinFolderPath(m_currentPath))
+    {
+        return {};
+    }
     if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
     {
         const QModelIndex index = m_treeListView->currentIndex();
@@ -3101,7 +3120,9 @@ void PanelWidget::updateBreadcrumbs()
         [[maybe_unused]] const bool parsed = parseVirtualFolderPath(m_currentPath, kind, name);
         const QString label = kind == VirtualFolderKind::SmartFolder
                                   ? tr("Smart Folder: %1").arg(name)
-                                  : tr("Collection: %1").arg(name);
+                                  : kind == VirtualFolderKind::Collection
+                                        ? tr("Collection: %1").arg(name)
+                                        : tr("Recycle Bin");
         addComponent(m_currentPath, label, true);
     }
     else if (win::isVfsPath(m_currentPath))
@@ -3115,8 +3136,7 @@ void PanelWidget::updateBreadcrumbs()
             accumulated += u'/' + parts.at(index);
             addComponent(accumulated, parts.at(index), index == parts.size() - 1);
         }
-    }
-    else
+    }    else
     {
         const QString root = rootPathOf(m_currentPath);
     QString accumulated = root;
@@ -5124,7 +5144,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         }
         query = definition->query;
     }
-    else
+    else if (kind == VirtualFolderKind::Collection)
     {
         const std::optional<FileCollectionDef> definition = findCollection(name);
         if (!definition)
@@ -5138,7 +5158,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
 
     auto* watcher = new QFutureWatcher<VirtualListing>(this);
     m_watcher = watcher;
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path, kind] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path] {
         if (m_watcher == watcher)
         {
             m_watcher = nullptr;
@@ -5149,6 +5169,12 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
             return;
         }
         const VirtualListing listing = watcher->result();
+        if (!listing.error.isEmpty())
+        {
+            m_statusLabel->setText(listing.error);
+            rollbackFailedNavigation();
+            return;
+        }
 
         std::vector<Entry> entries;
         std::vector<char16_t> names;
@@ -5188,18 +5214,37 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         {
             m_statusLabel->setText(tr("%1 item(s) no longer exist").arg(listing.missingCount));
         }
-        (void)kind;
     });
 
     // runSearchSync polls this flag, so a superseded Smart-Folder load stops
     // scanning instead of holding a pool thread until the tree is walked.
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_virtualSearchCancel = cancelled;
-    watcher->setFuture(QtConcurrent::run([query, collectionPaths, cancelled]() -> VirtualListing {
+    watcher->setFuture(QtConcurrent::run([query, collectionPaths, cancelled, kind]() -> VirtualListing {
         VirtualListing listing;
         const auto ticksOf = [](const QFileInfo& info) -> qint64 {
             return (info.lastModified().toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL;
         };
+        if (kind == VirtualFolderKind::RecycleBin)
+        {
+            const auto items = win::listRecycleBinItems();
+            if (!items)
+            {
+                listing.error = items.error().message;
+                return listing;
+            }
+            for (const win::RecycledItem& item : *items)
+            {
+                const qint64 deletedTicks =
+                    item.dateDeleted.isValid()
+                        ? (item.dateDeleted.toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL
+                        : 0;
+                listing.records.append(VirtualRecord{
+                    QDir::cleanPath(QDir::fromNativeSeparators(item.originalPath)),
+                    static_cast<qint64>(item.size), deletedTicks, item.isDirectory});
+            }
+            return listing;
+        }
         if (query)
         {
             for (const SearchMatchRecord& match : SearchEngine::runSearchSync(*query, cancelled.get()))
@@ -5367,6 +5412,12 @@ void PanelWidget::activateIndex(const QModelIndex& index)
         return;
     }
     const QString name = m_model->nameView(index).toString();
+    if (isRecycleBinFolderPath(m_currentPath))
+    {
+        // Recycle Bin entries are named by their original (deleted) path;
+        // there is no live file to open or folder to enter.
+        return;
+    }
     // Virtual-folder entries carry their full local path as the entry name.
     const QString path = isVirtualFolderPath() ? name : joinPath(m_currentPath, name);
     if (entry->isDirectory())
