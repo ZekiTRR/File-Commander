@@ -73,13 +73,24 @@ Everything lives next to the executable (portable mode, no AppData):
 
 ```powershell
 .\scripts\build.ps1 -Preset msvc-debug -Test   # Debug + tests
-.\scripts\build.ps1 -Preset msvc-release       # Release + LTO
+.\scripts\build.ps1 -Preset msvc-release       # Release (/O2, no LTO), app-only
+.\scripts\build.ps1 -Preset msvc-release -Test # Release + all tests
+.\scripts\build.ps1 -Preset msvc-release-lto   # experimental Release + LTO (app-only)
 .\scripts\tidy.ps1                            # clang-tidy
 .\scripts\fuzz.ps1                            # ASan parser fuzzing
 ```
 
-Presets: `msvc-debug`, `msvc-release`, `msvc-ci` (warnings as errors),
-`msvc-asan`. Commands and scripts are documented in [COMMANDS.md](COMMANDS.md).
+Presets: `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release` (Release without
+LTO), `msvc-release-lto` (experimental LTO, separate
+`build/msvc-release-lto`, `BUILD_TESTING=OFF`, no benchmarks or fuzz),
+`msvc-ci` (warnings as errors), `msvc-asan`. Key CMake options:
+`BUILD_TESTING` (default `ON`), `FC_BUILD_BENCHMARKS` (`ON`),
+`FC_ENABLE_PCH` (`ON`, PCH only for `fcui`/`fcwin`), `FC_ENABLE_LTO` (`OFF`).
+Tests (`fc_tests`) and benchmarks (`fc_benchmarks`) are built through dedicated
+targets (`EXCLUDE_FROM_ALL`) and carry CTest labels (`unit`, `gui`,
+`integration`, `external`, `slow`), so a fast subset can be selected with
+`ctest --preset msvc-release -LE "slow|external"`.
+Commands and scripts are documented in [COMMANDS.md](COMMANDS.md).
 
 ## Extensibility
 

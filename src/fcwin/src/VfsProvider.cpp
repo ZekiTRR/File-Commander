@@ -1,10 +1,12 @@
 #include "fcwin/VfsProvider.h"
 
 #include "fcwin/LibrariesProvider.h"
+#include "fcwin/PluginSdk.h"
 #include "fcwin/RegistryProvider.h"
 #include "fcwin/SftpProvider.h"
 #include "fcwin/SmbProvider.h"
 #include "fcwin/WebDavProvider.h"
+#include "fcwin/WfxVfsProvider.h"
 #include "fcwin/WslProvider.h"
 #ifdef FCWIN_HAVE_FTP
 #include "fcwin/FtpProvider.h"
@@ -123,6 +125,18 @@ std::expected<void, QString> VfsProvider::forEachChunk(const QString& path, std:
     }
 }
 
+bool VfsProvider::execute(const QString& path, const QString& verb, void* mainWindowHwnd, QString* error)
+{
+    Q_UNUSED(path);
+    Q_UNUSED(verb);
+    Q_UNUSED(mainWindowHwnd);
+    if (error != nullptr)
+    {
+        *error = QStringLiteral("VFS provider does not support executing entries");
+    }
+    return false;
+}
+
 bool isVfsPath(const QString& path)
 {
     return !vfsSchemeOf(path).isEmpty();
@@ -133,7 +147,7 @@ QString vfsSchemeOf(const QString& path)
     static const QStringList schemes = {QStringLiteral("webdav"), QStringLiteral("webdavs"),
                                         QStringLiteral("ftp"), QStringLiteral("ftps"), QStringLiteral("sftp"),
                                         QStringLiteral("mtp"), QStringLiteral("registry"), QStringLiteral("smb"),
-                                        QStringLiteral("wsl"), QStringLiteral("libraries")};
+                                        QStringLiteral("wsl"), QStringLiteral("libraries"), QStringLiteral("wfx")};
     const qsizetype separator = path.indexOf(QStringLiteral("://"));
     if (separator <= 0)
     {
@@ -275,6 +289,13 @@ public:
         return m_inner->renamePath(from, to);
     }
 
+    [[nodiscard]] bool execute(const QString& path, const QString& verb, void* mainWindowHwnd,
+                               QString* error = nullptr) override
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_inner->execute(path, verb, mainWindowHwnd, error);
+    }
+
 private:
     std::unique_ptr<VfsProvider> m_inner;
     mutable QMutex m_mutex;
@@ -326,6 +347,30 @@ std::expected<std::unique_ptr<VfsProvider>, QString> openVfsProvider(
     if (scheme == QStringLiteral("registry"))
     {
         return makeSerializedVfsProvider(createRegistryProvider(authority));
+    }
+
+    // WFX plugins ("wfx://<plugin name>"): the authority names a loaded WFX
+    // host; credentials are optional and handed to the plugin's RequestProc.
+    if (scheme == QStringLiteral("wfx"))
+    {
+        const qsizetype separator = authority.indexOf(QStringLiteral("://"));
+        const QString pluginName = separator >= 0 ? authority.mid(separator + 3) : authority;
+        VfsCredentials credentials;
+        if (credentialsProvider)
+        {
+            std::optional<VfsCredentials> provided = credentialsProvider(authority);
+            if (!provided)
+            {
+                return std::unexpected(QStringLiteral("Credentials required for %1").arg(authority));
+            }
+            credentials = *provided;
+        }
+        WfxPluginHost* host = sharedPluginManager().wfxHost(pluginName);
+        if (host == nullptr)
+        {
+            return std::unexpected(QStringLiteral("WFX plugin not found: %1").arg(pluginName));
+        }
+        return makeSerializedVfsProvider(createWfxVfsProvider(host, credentials));
     }
 
     // Local-delegation providers: no credentials are consulted (SMB uses the

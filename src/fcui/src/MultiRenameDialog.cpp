@@ -6,6 +6,7 @@
 #include "fcwin/PluginSdk.h"
 #include "fcwin/ShellProperties.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
@@ -104,6 +105,45 @@ std::uint32_t approximateAttributes(const QFileInfo& info)
         attributes |= 0x00000002; // FILE_ATTRIBUTE_HIDDEN
     }
     return attributes;
+}
+
+// Formats an external WDX field value (the QVariant types produced by
+// WdxPluginHost::valueForFile) for use inside a rename mask. Numbers use the
+// C locale so the decimal point stays '.' in file names; dates/times use the
+// ISO-like shapes the built-in providers emit. A UTC ft_datetime value is
+// shown in local time, as Total Commander does.
+QString formatWdxValue(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return {};
+    }
+    switch (value.typeId())
+    {
+    case QMetaType::Bool:
+        return value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    case QMetaType::Int:
+    case QMetaType::UInt:
+        return QString::number(value.toInt());
+    case QMetaType::LongLong:
+        return QString::number(value.toLongLong());
+    case QMetaType::ULongLong:
+        return QString::number(value.toULongLong());
+    case QMetaType::Double:
+    case QMetaType::Float:
+        return QString::number(value.toDouble(), 'g', 15);
+    case QMetaType::QDate:
+        return value.toDate().toString(QStringLiteral("yyyy-MM-dd"));
+    case QMetaType::QTime:
+        return value.toTime().toString(QStringLiteral("hh:mm:ss"));
+    case QMetaType::QDateTime:
+        return value.toDateTime().toLocalTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"));
+    case QMetaType::QByteArray:
+        return QString::fromUtf8(value.toByteArray());
+    case QMetaType::QString:
+    default:
+        return value.toString();
+    }
 }
 
 QString formatDurationHms(const QString& secondsText)
@@ -458,7 +498,72 @@ void MultiRenameDialog::buildUi()
     nameTokens->addWidget(makeTokenButton(QStringLiteral("#"), m_nameMaskEdit, QStringLiteral("#")), 1, 1);
     nameTokens->addWidget(makeTokenButton(tr("[hms]  Time"), m_nameMaskEdit, QStringLiteral("[hms]")), 1, 2);
     nameTokens->addWidget(makeTokenButton(tr("[C]  Counter"), m_nameMaskEdit, QStringLiteral("[C]")), 2, 0);
-    nameTokens->addWidget(makeTokenButton(tr("[=?]  Plugin"), m_nameMaskEdit, QStringLiteral("[=]")), 2, 1, 1, 2);
+    // "[=?] Plugin": a plain click inserts the generic "[=]" placeholder;
+    // the dropdown lists the loaded external WDX plugins and their fields
+    // (with units) and inserts a ready-to-use [=Plugin(<name>).Field{}] token.
+    auto* pluginTokenButton = new QToolButton(this);
+    pluginTokenButton->setText(tr("[=?]  Plugin"));
+    pluginTokenButton->setPopupMode(QToolButton::MenuButtonPopup);
+    pluginTokenButton->setToolTip(tr("Insert a plugin field as [=Plugin(<plugin>).<field>{}]"));
+    auto* pluginTokenMenu = new QMenu(pluginTokenButton);
+    const auto insertPluginToken = [this](const QString& token) {
+        QLineEdit* edit = m_nameMaskEdit != nullptr ? m_nameMaskEdit->lineEdit() : nullptr;
+        if (edit != nullptr)
+        {
+            edit->setFocus();
+            edit->insert(token);
+        }
+    };
+    connect(pluginTokenMenu, &QMenu::aboutToShow, this, [this, pluginTokenMenu, insertPluginToken] {
+        pluginTokenMenu->clear();
+        pluginTokenMenu->addAction(tr("Insert placeholder [=]"), this,
+                                   [insertPluginToken] { insertPluginToken(QStringLiteral("[=]")); });
+        const auto& hosts = win::sharedPluginManager().wdxHosts();
+        bool anyPlugin = false;
+        for (const std::unique_ptr<win::WdxPluginHost>& host : hosts)
+        {
+            if (host == nullptr || !host->isLoaded())
+            {
+                continue;
+            }
+            const QString pluginName = QFileInfo(host->dllPath()).completeBaseName();
+            if (pluginName.isEmpty())
+            {
+                continue;
+            }
+            anyPlugin = true;
+            pluginTokenMenu->addSeparator();
+            QMenu* pluginMenu = pluginTokenMenu->addMenu(pluginName);
+            const QList<win::WdxField> fields = host->supportedFields();
+            if (fields.isEmpty())
+            {
+                QAction* none = pluginMenu->addAction(tr("No fields reported"));
+                none->setEnabled(false);
+                continue;
+            }
+            for (const win::WdxField& field : fields)
+            {
+                QString label = field.name;
+                if (!field.units.isEmpty())
+                {
+                    label += QStringLiteral(" (%1)").arg(field.units);
+                }
+                const QString token = QStringLiteral("[=Plugin(<%1>).%2{}]").arg(pluginName, field.name);
+                pluginMenu->addAction(label, this,
+                                      [insertPluginToken, token] { insertPluginToken(token); });
+            }
+        }
+        if (!anyPlugin)
+        {
+            pluginTokenMenu->addSeparator();
+            QAction* none = pluginTokenMenu->addAction(tr("No content (WDX) plugins loaded"));
+            none->setEnabled(false);
+        }
+    });
+    pluginTokenButton->setMenu(pluginTokenMenu);
+    connect(pluginTokenButton, &QToolButton::clicked, this,
+            [insertPluginToken] { insertPluginToken(QStringLiteral("[=]")); });
+    nameTokens->addWidget(pluginTokenButton, 2, 1, 1, 2);
     nameLayout->addLayout(nameTokens);
 
     auto* extBlock = new QWidget(this);
@@ -1040,12 +1145,10 @@ QString MultiRenameDialog::resolveFileFunction(const QString& path, const QStrin
             }
             return lookup(fieldMap.value(field));
         }
-        // External WDX plugins via the shared PluginManager. The field
-        // keeps its original case (plugin field matching is
-        // case-insensitive in the manager).
-        const QString fieldRaw = body.mid(dot + 1);
-        auto value = win::sharedPluginManager().wdxValueForFile(plugin, fieldRaw, path);
-        return value ? value->toString() : QString{};
+        // External WDX plugins. Plugin and field names are matched
+        // case-insensitively (PluginManager::wdxHost() and the field list
+        // lookup); the host and field indices are cached per preview pass.
+        return resolveWdxField(path, plugin, body.mid(dot + 1));
     }
     const QString key = expr.toLower();
     if (props.contains(key))
@@ -1060,6 +1163,79 @@ QString MultiRenameDialog::resolveFileFunction(const QString& path, const QStrin
         }
     }
     return {};
+}
+
+QString MultiRenameDialog::resolveWdxField(const QString& path, const QString& plugin,
+                                           const QString& field) const
+{
+    // Optional DC-style "{unit}" suffix (e.g. field{1} selects a secondary
+    // unit); the mask engine normalizes Plugin(name).Field{unit} and drops
+    // the unit, so this only catches expressions given with the suffix.
+    QString fieldName = field.trimmed();
+    int unit = 0;
+    const qsizetype brace = fieldName.indexOf(u'{');
+    if (brace >= 0)
+    {
+        const qsizetype close = fieldName.indexOf(u'}', brace + 1);
+        const QString unitText = (close >= 0 ? fieldName.mid(brace + 1, close - brace - 1)
+                                             : fieldName.mid(brace + 1))
+                                     .trimmed();
+        bool ok = false;
+        const int parsed = unitText.toInt(&ok);
+        if (ok && parsed >= 0)
+        {
+            unit = parsed;
+        }
+        fieldName = fieldName.left(brace).trimmed();
+    }
+    if (fieldName.isEmpty())
+    {
+        return {};
+    }
+
+    const QString pluginKey = plugin.trimmed().toLower();
+    const QString fieldKey = fieldName.toLower();
+    win::PluginManager& manager = win::sharedPluginManager();
+    auto it = m_wdxLookupCache.find(pluginKey);
+    if (it == m_wdxLookupCache.end())
+    {
+        WdxPluginLookup entry;
+        entry.host = manager.wdxHost(plugin); // case-insensitive match
+        if (entry.host != nullptr)
+        {
+            const QList<win::WdxField> fields = entry.host->supportedFields();
+            for (qsizetype i = 0; i < fields.size(); ++i)
+            {
+                const QString nameKey = fields.at(i).name.trimmed().toLower();
+                if (!nameKey.isEmpty() && !entry.fieldIndex.contains(nameKey))
+                {
+                    entry.fieldIndex.insert(nameKey, static_cast<int>(i));
+                }
+            }
+        }
+        // A resolved plugin with no field stays cached as a miss (host is
+        // kept so a later field hit in the same pass skips re-enumeration).
+        it = m_wdxLookupCache.insert(pluginKey, entry);
+    }
+    win::WdxPluginHost* const host = it->host;
+    if (host == nullptr)
+    {
+        return {};
+    }
+    const int fieldIndex = it->fieldIndex.value(fieldKey, -1);
+    if (fieldIndex < 0)
+    {
+        return {};
+    }
+    const auto value = host->valueForFile(path, fieldIndex, unit);
+    // Errors (ft_fieldempty, ft_fileerror, ft_ondemand, ...) resolve to an
+    // empty string, like the built-in EXIF/AudioInfo providers; the preview
+    // and name validation report the resulting name instead of plugin text.
+    if (!value)
+    {
+        return {};
+    }
+    return formatWdxValue(*value);
 }
 
 void MultiRenameDialog::ensureFileProperties(const MultiRenamePreset& preset)
@@ -1125,6 +1301,10 @@ void MultiRenameDialog::refreshPreview()
         return;
     }
 
+    // Hosts/field indices are cached only for this pass: clear first so a
+    // plugin reload (unloadAll()/enable/remove) can never leave a dangling
+    // WdxPluginHost pointer in the cache.
+    m_wdxLookupCache.clear();
     const MultiRenamePreset preset = currentPreset();
     // Prefetch [=...] properties asynchronously; rows computed before the
     // cache arrives simply show empty fields and refresh again on arrival.

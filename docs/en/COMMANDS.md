@@ -7,14 +7,61 @@ line and the console. Hotkeys are rebindable in **Settings → Hotkeys**.
 
 | Command | Purpose |
 |---|---|
-| `.\scripts\build.ps1 -Preset msvc-debug -Test` | Configure, build and test Debug. |
-| `.\scripts\build.ps1 -Preset msvc-release` | Release build with LTO. |
+| `.\scripts\build.ps1 -Preset msvc-debug -Test` | Configures (when needed), builds `fc_tests` and runs all tests in Debug. |
+| `.\scripts\build.ps1 -Preset msvc-release` | Release build of the app (`/O2`, no LTO; tests and benchmarks are not built). |
+| `.\scripts\build.ps1 -Preset msvc-release -App` | Same, stated explicitly: only the `filecommander` target. |
+| `.\scripts\build.ps1 -Preset msvc-release -TestName panelwidget` | Builds and runs a single test (`panelwidget` → `tst_panelwidget`). |
+| `.\scripts\build.ps1 -Preset msvc-release -Test` | Builds `fc_tests` and runs all tests in Release. |
+| `.\scripts\build.ps1 -Preset msvc-relwithdebinfo -Test` | RelWithDebInfo: builds and runs all tests. |
+| `.\scripts\build.ps1 -Preset msvc-release-lto` | Experimental Release + LTO, app-only (separate `build\msvc-release-lto`; no tests or benchmarks). |
 | `.\scripts\build.ps1 -Preset msvc-ci` | Debug with `/WX` (warnings as errors). |
 | `.\scripts\build.ps1 -Preset msvc-asan` | Debug with AddressSanitizer. |
-| `ctest --test-dir build\msvc-debug --output-on-failure` | All tests of a preset. |
+| `cmake --build --preset msvc-release --target clean` | Cleans the preset's build artifacts. |
+| `cmake --preset msvc-release --fresh` | Recreates the cache from scratch when `CMakeCache.txt` is stale. |
+| `cmake --build --preset msvc-release --target tst_panelwidget` | Builds one target (also `fc_tests`, `fc_benchmarks`, `bench_filetable`). |
+| `ctest --preset msvc-release --output-on-failure` | All tests of a preset (test presets exist for `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release`). |
+| `ctest --preset msvc-release -LE "slow\|external" --output-on-failure` | Fast tests: exclude slow and external-tool tests. |
+| `ctest --preset msvc-release -L unit --output-on-failure` | Only tests labelled `unit`. |
+| `ctest --test-dir build\msvc-ci --output-on-failure` | All tests of a build tree without a test preset (e.g. `msvc-ci`/`msvc-asan`). |
 | `.\scripts\tidy.ps1 [-Fix] [-BuildDir build\msvc-ci]` | clang-tidy over first-party sources; `-Fix` applies fixes. |
 | `.\scripts\fuzz.ps1 [-SkipBuild] [-TimeoutSec 20]` | Builds the ASan fuzz harness and runs every corpus file in its own process; failures go to `fuzz-crashes/`. |
-| `build\msvc-release\tests\bench\bench_filetable.exe` | Table-model benchmark. |
+| `build\msvc-release\apps\filecommander\filecommander.exe` | The built application (`.\scripts\build.ps1 -Preset msvc-release`). |
+| `build\msvc-release\tests\unit\tst_panelwidget.exe` | Test exe after building the test or `fc_tests` (`tst_thememanager.exe` lives in `tests\unit\Release\theme-test-profile\`). |
+| `build\msvc-release\tests\bench\bench_filetable.exe [directory]` | Table-model benchmark; only appears after building the `fc_benchmarks` (or `bench_filetable`) target, not after an app-only build. |
+
+`scripts/build.ps1` parameters: `-Preset` (`msvc-debug` by default,
+`msvc-relwithdebinfo`, `msvc-release`, `msvc-release-lto`, `msvc-ci`,
+`msvc-asan`), `-App` (`filecommander` target), `-Target <target>`, `-Test`
+(build `fc_tests` and run all tests), `-TestName <name>` (build and run one
+test; the `tst_` prefix is added automatically), `-Configure`/`-NoConfigure`.
+By default a reconfigure is skipped when `CMakeCache.txt` is not older than
+`CMakePresets.json` (Ninja regenerates `build.ninja` itself when
+`CMakeLists.txt` changes). The script sets `VSLANG=1033` and exits with a
+non-zero code when configure/build/tests fail (codes 1/2 and cmake's own code
+for configure).
+
+Targets: the default build of a preset builds only the application; tests
+(`EXCLUDE_FROM_ALL`) are built via the `fc_tests` target or by `tst_*` name,
+benchmarks via `fc_benchmarks`/`bench_filetable`, the fuzz harness when
+`FC_BUILD_FUZZ=ON`. CMake options: `BUILD_TESTING` (default `ON`),
+`FC_BUILD_BENCHMARKS` (`ON`), `FC_ENABLE_PCH` (`ON`, PCH only for
+`fcui`/`fcwin`; disable with `cmake --preset msvc-release -DFC_ENABLE_PCH=OFF`,
+re-enable with `-DFC_ENABLE_PCH=ON`), `FC_ENABLE_LTO` (`OFF`).
+
+CTest labels: `unit`, `gui`, `integration`, `external`, `slow`. A full `ctest`
+run is not filtered by labels; use `-L`/`-LE` to select subsets (see the table
+above).
+
+```powershell
+# clean Release rebuild
+cmake --build --preset msvc-release --target clean
+.\scripts\build.ps1 -Preset msvc-release
+
+# disable PCH and switch it back
+cmake --preset msvc-release -DFC_ENABLE_PCH=OFF
+cmake --build --preset msvc-release
+cmake --preset msvc-release -DFC_ENABLE_PCH=ON
+```
 
 The scripts need MSVC 2022 and Qt 6.6+; the `vcvars64.bat`/Qt paths are
 configured for the dev machine in `scripts/*.ps1`.
@@ -149,7 +196,9 @@ changed in Settings.
   new/close tab, `Ctrl+Shift+L` toggle panel arrangement, `Ctrl+Shift+Q`
   4 panels, `Alt+F1/F2` select drive.
 - **View and search:** `F3` view, `Ctrl+Q` quick view in the opposite panel,
-  `Ctrl+B` flat view, `Ctrl+Shift+F` find, `Ctrl+M` multi-rename,
+  `Ctrl+B` flat view, `Ctrl+F` Find panel (live name filter: plain text is a
+  prefix, `*` a wildcard, regex syntax a regular expression; **Find** runs a
+  recursive search), `Ctrl+Shift+F` find, `Ctrl+M` multi-rename,
   `Ctrl+Shift+H` hashes, `Ctrl+Shift+G` disk analyzer, `Ctrl+F3` developer tools.
 - **Selection:** `Ctrl+A` all, `Ctrl+I` invert, `Ctrl+Shift+M` by mask,
   `Ctrl+Shift+R` by regex.

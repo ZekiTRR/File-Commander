@@ -62,6 +62,38 @@ QSet<PanelTabs*>& livePanels()
     return panels;
 }
 
+// Compares two tab locations the same way MainWindow::sameLocation does:
+// local paths are cleaned and case-folded (Windows); scheme paths are
+// compared with trailing slashes trimmed and case-insensitively, without
+// running QDir::cleanPath over the scheme.
+bool sameTabLocation(const QString& left, const QString& right)
+{
+    QString a = left.trimmed();
+    QString b = right.trimmed();
+    if (a.isEmpty() || b.isEmpty())
+    {
+        return false;
+    }
+    const auto isSchemePath = [](const QString& path) {
+        return path.contains(QStringLiteral("://"));
+    };
+    if (isSchemePath(a) || isSchemePath(b))
+    {
+        while (a.size() > 1 && a.endsWith(u'/'))
+        {
+            a.chop(1);
+        }
+        while (b.size() > 1 && b.endsWith(u'/'))
+        {
+            b.chop(1);
+        }
+        return a.compare(b, Qt::CaseInsensitive) == 0;
+    }
+    a = QDir::cleanPath(QDir::fromNativeSeparators(a));
+    b = QDir::cleanPath(QDir::fromNativeSeparators(b));
+    return a.compare(b, Qt::CaseInsensitive) == 0;
+}
+
 bool panelProp(const PanelWidget* panel, const char* name)
 {
     return panel != nullptr && panel->property(name).toBool();
@@ -1224,10 +1256,23 @@ void PanelTabs::positionNewTabButton()
         }
         else
         {
+            // Overflow shows Qt's scroll buttons at the right edge of the
+            // tab bar. Their hit area (our stylesheet/alignScrollButtons
+            // widen them to 22 px each) sits on top of the tab strip, so the
+            // "+" placed right after the last tab would cover the right
+            // arrow whenever the last tab ends near the right edge. Treat
+            // any visible scroll button as overflow and hide "+" instead.
+            const QList<QToolButton*> scrollButtons =
+                tabBar->findChildren<QToolButton*>(QString(), Qt::FindDirectChildrenOnly);
+            const bool scrollButtonsVisible =
+                std::any_of(scrollButtons.cbegin(), scrollButtons.cend(), [](const QToolButton* button) {
+                    return button->isVisible()
+                           && button->accessibleName().startsWith(QStringLiteral("Scroll"));
+                });
             const QRect last = tabBar->tabRect(count - 1);
             x = tabBarLeft + last.right() + 6;
             y = tabBarTop + last.center().y() - m_newTabButton->height() / 2;
-            fits = last.isValid() && !last.isEmpty()
+            fits = !scrollButtonsVisible && last.isValid() && !last.isEmpty()
                 && x + m_newTabButton->width() <= tabBarLeft + tabBar->width();
         }
     }
@@ -1428,6 +1473,41 @@ QString PanelTabs::tabPathAt(int index) const
         return path.isEmpty() ? panel->property("fcPendingPath").toString() : path;
     }
     return {};
+}
+
+int PanelTabs::indexOfPath(const QString& path) const
+{
+    if (path.trimmed().isEmpty())
+    {
+        return -1;
+    }
+    for (int index = 0; index < m_tabs->count(); ++index)
+    {
+        if (sameTabLocation(tabPathAt(index), path))
+        {
+            return index;
+        }
+    }
+    return -1;
+}
+
+bool PanelTabs::activateTab(int index)
+{
+    if (m_tabs == nullptr || index < 0 || index >= m_tabs->count())
+    {
+        return false;
+    }
+    if (m_tabs->currentIndex() != index)
+    {
+        // currentChanged (connected in the constructor) runs activatePanel()
+        // and emits currentPanelChanged/tabsChanged.
+        m_tabs->setCurrentIndex(index);
+    }
+    else if (PanelWidget* panel = currentPanel())
+    {
+        activatePanel(panel);
+    }
+    return true;
 }
 
 QString PanelTabs::tabTitleAt(int index) const

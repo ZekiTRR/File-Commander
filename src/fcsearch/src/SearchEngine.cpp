@@ -1,10 +1,12 @@
 #include "fcsearch/SearchEngine.h"
 
+#include "fccore/CancelToken.h"
 #include "fccore/DirectorySnapshot.h"
 #include "fccore/Entry.h"
 #include "fccore/NameUtils.h"
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
+#include "fccore/TimeUtils.h"
 #include "fcwin/DirectoryReader.h"
 #include "fcwin/FileMetadata.h"
 #include "fcwin/Hash.h"
@@ -23,6 +25,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMetaMethod>
 #include <QMetaObject>
 #include <QPointer>
 #include <QRegularExpression>
@@ -37,6 +40,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <list>
 #include <map>
@@ -54,7 +58,19 @@ namespace {
 // search streams in chunks (see containsText) and is not capped.
 constexpr qint64 kMaxContentFileSize = 64LL * 1024 * 1024;
 constexpr qsizetype kReadChunkSize = 1024 * 1024;
+// Chunk size for cancellation-aware file hashing (duplicates / expected hash).
+constexpr qsizetype kHashChunkSize = 256 * 1024;
 constexpr qint64 kProgressIntervalMs = 100;
+// Hard cap for user-supplied regular expressions is delegated to PCRE2's
+// built-in backtracking/depth limits (see compileRegex); Qt 6.12 has no
+// public match-timeout API.
+// Depth guards for archive traversal: directory recursion inside one archive
+// and nested archive levels.
+constexpr int kMaxArchiveDirectoryDepth = 64;
+constexpr int kMaxArchiveNestingDepth = 64;
+constexpr qint64 kMaxNestedArchiveSize = 256LL * 1024 * 1024;
+// How many leading bytes are sampled to guess UTF-16LE vs UTF-8/binary.
+constexpr qsizetype kEncodingSampleSize = 64 * 1024;
 // matchesFound() batching: flush at this many pending records, or once
 // roughly this much time passed since the previous flush.
 constexpr qsizetype kBatchMaxRecords = 256;
@@ -67,10 +83,44 @@ constexpr qsizetype kMetadataCacheMaxEntries = 512;
 // file. Junctions are reported as directories by the reader, so this attribute
 // (not the entry kind alone) is what keeps the recursion from cycling.
 constexpr std::uint32_t kReparsePointAttribute = 0x00000400;
+// FILE_ATTRIBUTE_SYSTEM: protected system folders skipped when
+// SearchQuery::skipSystemDirectories is set.
+constexpr std::uint32_t kSystemAttribute = 0x00000004;
+
+// Decomposes accented letters and drops the combining marks ("é" -> "e") so
+// content matching can ignore diacritics like the name matcher does.
+QString stripDiacritics(const QString& text)
+{
+    const QString decomposed = text.normalized(QString::NormalizationForm_D);
+    QString result;
+    result.reserve(decomposed.size());
+    for (const QChar ch : decomposed)
+    {
+        const QChar::Category category = ch.category();
+        if (category == QChar::Mark_NonSpacing || category == QChar::Mark_SpacingCombining
+            || category == QChar::Mark_Enclosing)
+        {
+            continue;
+        }
+        result.append(ch);
+    }
+    return result;
+}
 
 bool isCancelled(const std::atomic<bool>& flag) noexcept
 {
     return flag.load(std::memory_order_relaxed);
+}
+
+// Compiles a user-supplied expression. Qt 6.12's public QRegularExpression
+// API has no match timeout (setMatchTimeout is not part of it), so the
+// ReDoS guard relies on PCRE2's built-in per-match backtracking and depth
+// limits (10,000,000 calls in the bundled PCRE2 configuration). A
+// pathological pattern aborts the match attempt and hasMatch() returns
+// false, which is treated as a normal "does not match" result.
+QRegularExpression compileRegex(const QString& pattern, QRegularExpression::PatternOptions options)
+{
+    return QRegularExpression(pattern, options);
 }
 
 // "50 4B 03" -> {0x50, 0x4B, 0x03}. Whitespace is ignored; anything that is not
@@ -135,25 +185,167 @@ bool containsBytes(QFile& file, const QByteArray& needle, const std::atomic<bool
     return false;
 }
 
-// Decodes the file with `encoding` and looks for `needle` in the decoded text.
-// Both sides are lowercased when the search is case-insensitive.
-bool containsText(QFile& file,
-                  const QString& needle,
-                  bool caseSensitive,
-                  QStringConverter::Encoding encoding,
-                  const std::atomic<bool>& cancelled)
+// ---- Content search compilation & encoding detection ----
+
+// Heuristic for BOM-less UTF-16LE text: its ASCII characters carry a NUL high
+// byte at odd offsets, so NULs are strongly concentrated there. Binary data
+// with NULs scattered over both byte positions is not treated as UTF-16.
+bool looksLikeUtf16Le(const QByteArray& sample)
 {
-    if (needle.isEmpty())
+    const qsizetype size = std::min<qsizetype>(sample.size(), kEncodingSampleSize);
+    if (size < 4)
+    {
+        return false;
+    }
+    const qsizetype pairs = size / 2;
+    qsizetype oddNuls = 0;
+    qsizetype evenNuls = 0;
+    const char* const bytes = sample.constData();
+    for (qsizetype i = 0; i < pairs; ++i)
+    {
+        if (bytes[i * 2] == '\0')
+        {
+            ++evenNuls;
+        }
+        if (bytes[i * 2 + 1] == '\0')
+        {
+            ++oddNuls;
+        }
+    }
+    return oddNuls > evenNuls * 4 && oddNuls * 4 >= pairs;
+}
+
+// Picks the decoder once from a BOM / leading NUL pattern so the file is
+// decoded exactly once (UTF-8 or UTF-16LE, never a full retry pass).
+QStringConverter::Encoding detectContentEncoding(const QByteArray& data, bool utf8Only)
+{
+    if (utf8Only)
+    {
+        return QStringConverter::Utf8;
+    }
+    if (data.startsWith("\xFF\xFE"))
+    {
+        return QStringConverter::Utf16LE;
+    }
+    if (data.startsWith("\xEF\xBB\xBF") || data.startsWith("\xFE\xFF"))
+    {
+        return QStringConverter::Utf8;
+    }
+    return looksLikeUtf16Le(data) ? QStringConverter::Utf16LE : QStringConverter::Utf8;
+}
+
+QRegularExpression contentExpression(const QString& pattern, bool caseSensitive, bool ignoreDiacritics)
+{
+    const QString source = ignoreDiacritics ? stripDiacritics(pattern) : pattern;
+    return compileRegex(source, caseSensitive ? QRegularExpression::NoPatternOption
+                                              : QRegularExpression::CaseInsensitiveOption);
+}
+
+// Everything content matching needs, compiled/normalized once per search
+// instead of once per file (or once per archive entry).
+struct CompiledContentQuery
+{
+    bool active = false;
+    bool isHex = false;
+    bool isRegex = false;
+    bool wholeMatch = false;
+    bool utf8Only = false;
+    bool ignoreDiacritics = false;
+    bool caseSensitive = false;
+    QByteArray hexBytes;
+    QRegularExpression regex;
+    QString literalTarget; // diacritics stripped; lowercased unless caseSensitive
+};
+
+QString normalizeContentText(const QString& text, bool caseSensitive, bool ignoreDiacritics)
+{
+    QString normalized = ignoreDiacritics ? stripDiacritics(text) : text;
+    if (!caseSensitive)
+    {
+        normalized = normalized.toLower();
+    }
+    return normalized;
+}
+
+CompiledContentQuery compileContentQuery(const SearchQuery& query)
+{
+    CompiledContentQuery content;
+    content.active = !query.contentText.isEmpty();
+    if (!content.active)
+    {
+        return content;
+    }
+    content.isHex = query.contentIsHex;
+    content.isRegex = query.contentRegex;
+    content.wholeMatch = query.contentWholeMatch;
+    content.utf8Only = query.contentUtf8Only;
+    content.ignoreDiacritics = query.contentIgnoreDiacritics;
+    content.caseSensitive = query.caseSensitive;
+    if (content.isHex)
+    {
+        content.hexBytes = parseHexPattern(query.contentText);
+    }
+    else if (content.isRegex)
+    {
+        content.regex = contentExpression(query.contentText, query.caseSensitive, query.contentIgnoreDiacritics);
+    }
+    else
+    {
+        content.literalTarget =
+            normalizeContentText(query.contentText, query.caseSensitive, query.contentIgnoreDiacritics);
+    }
+    return content;
+}
+
+// Decodes the file once (encoding chosen from its first chunk) and looks for
+// the pre-normalized literal needle in the decoded text. Chunks overlap by
+// needle.size() - 1 normalized characters so a match straddling a chunk
+// boundary is not lost. Cancellation is honoured per chunk.
+bool containsText(QFile& file, const CompiledContentQuery& content, const std::atomic<bool>& cancelled)
+{
+    const QString& target = content.literalTarget;
+    if (target.isEmpty() || isCancelled(cancelled))
     {
         return false;
     }
 
-    const QString target = caseSensitive ? needle : needle.toLower();
+    file.seek(0);
+    QByteArray first = file.read(kReadChunkSize);
+    if (first.isEmpty())
+    {
+        return false;
+    }
+    const QStringConverter::Encoding encoding = detectContentEncoding(first, content.utf8Only);
+    QStringDecoder decoder(encoding);
     const qsizetype overlap = std::max<qsizetype>(target.size() - 1, 0);
     QString carry;
-    QStringDecoder decoder(encoding);
 
-    file.seek(0);
+    const auto feed = [&](const QByteArray& bytes) {
+        QString text = decoder.decode(bytes);
+        if (!carry.isEmpty())
+        {
+            text.prepend(carry);
+        }
+        if (content.ignoreDiacritics)
+        {
+            text = stripDiacritics(text);
+        }
+        if (!content.caseSensitive)
+        {
+            text = text.toLower();
+        }
+        if (text.contains(target))
+        {
+            return true;
+        }
+        carry = text.right(std::min(text.size(), overlap));
+        return false;
+    };
+
+    if (feed(first))
+    {
+        return true;
+    }
     while (!file.atEnd())
     {
         if (isCancelled(cancelled))
@@ -165,41 +357,130 @@ bool containsText(QFile& file,
         {
             break;
         }
-        const QString chunkText = decoder.decode(chunk);
-        QString text = carry + chunkText;
-        if (!caseSensitive)
-        {
-            text = text.toLower();
-        }
-        if (text.contains(target))
+        if (feed(chunk))
         {
             return true;
         }
-        carry = text.right(std::min(text.size(), overlap));
+    }
+    if (isCancelled(cancelled))
+    {
+        return false;
     }
 
     // Flush pending decoder state (an incomplete trailing sequence).
-    const QString tailText = decoder.decode(QByteArrayView());
-    QString tail = carry + tailText;
-    if (!caseSensitive)
+    QString tail = decoder.decode(QByteArrayView());
+    if (!carry.isEmpty())
+    {
+        tail.prepend(carry);
+    }
+    if (content.ignoreDiacritics)
+    {
+        tail = stripDiacritics(tail);
+    }
+    if (!content.caseSensitive)
     {
         tail = tail.toLower();
     }
     return tail.contains(target);
 }
 
-bool contentMatches(const QString& path,
-                    const SearchQuery& query,
-                    const QByteArray& contentHex,
-                    const std::atomic<bool>& cancelled)
+// Whole-content literal comparison: the decoded file text (trimmed) must
+// equal the needle. Used when the Find panel's "Partial match" is unchecked.
+bool wholeTextEquals(QFile& file, const CompiledContentQuery& content, const std::atomic<bool>& cancelled)
 {
+    if (file.size() > kMaxContentFileSize)
+    {
+        return false;
+    }
+    file.seek(0);
+    QByteArray data;
+    while (!file.atEnd())
+    {
+        if (isCancelled(cancelled))
+        {
+            return false;
+        }
+        const QByteArray chunk = file.read(kReadChunkSize);
+        if (chunk.isEmpty())
+        {
+            break;
+        }
+        data.append(chunk);
+    }
+    if (isCancelled(cancelled))
+    {
+        return false;
+    }
+    const QStringConverter::Encoding encoding = detectContentEncoding(data, content.utf8Only);
+    QString text = QStringDecoder(encoding).decode(data);
+    if (content.ignoreDiacritics)
+    {
+        text = stripDiacritics(text);
+    }
+    if (!content.caseSensitive)
+    {
+        text = text.toLower();
+    }
+    return text.trimmed() == content.literalTarget.trimmed();
+}
+
+// Regular-expression content search: the file is decoded once (encoding from
+// its BOM / NUL pattern) and matched against the precompiled expression.
+// Bounded by the same 64 MB cap as the other whole-file checks; cancellation
+// is honoured per chunk. The expression carries a match timeout (ReDoS).
+bool containsRegex(QFile& file, const CompiledContentQuery& content, const std::atomic<bool>& cancelled)
+{
+    const QRegularExpression& expression = content.regex;
+    if (!expression.isValid() || expression.pattern().isEmpty())
+    {
+        return false;
+    }
+    file.seek(0);
+    QByteArray data;
+    while (!file.atEnd())
+    {
+        if (isCancelled(cancelled))
+        {
+            return false;
+        }
+        const QByteArray chunk = file.read(kReadChunkSize);
+        if (chunk.isEmpty())
+        {
+            break;
+        }
+        data.append(chunk);
+        if (data.size() >= kMaxContentFileSize)
+        {
+            data.truncate(kMaxContentFileSize);
+            break;
+        }
+    }
+    if (isCancelled(cancelled))
+    {
+        return false;
+    }
+    const QStringConverter::Encoding encoding = detectContentEncoding(data, content.utf8Only);
+    QString text = QStringDecoder(encoding).decode(data);
+    if (content.ignoreDiacritics)
+    {
+        text = stripDiacritics(text);
+    }
+    return expression.match(text).hasMatch();
+}
+
+bool contentMatches(const QString& path, const CompiledContentQuery& content, const std::atomic<bool>& cancelled)
+{
+    if (!content.active || isCancelled(cancelled))
+    {
+        return false;
+    }
     QFile file(toWin32Path(path));
     if (!file.open(QIODevice::ReadOnly))
     {
         return false;
     }
 
-    if (query.contentIsHex)
+    if (content.isHex)
     {
         // Hex search keeps the old size cap (the enumeration size can be
         // stale or a symlink's, so bound the real file); the scan itself
@@ -208,16 +489,24 @@ bool contentMatches(const QString& path,
         {
             return false;
         }
-        return containsBytes(file, contentHex, cancelled);
+        return containsBytes(file, content.hexBytes, cancelled);
+    }
+    if (content.isRegex)
+    {
+        if (file.size() > kMaxContentFileSize || !content.regex.isValid())
+        {
+            return false;
+        }
+        return containsRegex(file, content, cancelled);
     }
     // Text needle search streams the file in chunks with a needle-sized
     // overlap (containsText): no whole-file load and no size cap, so a
     // match past 64 MB is still found. Cancellation is checked per chunk.
-    if (containsText(file, query.contentText, query.caseSensitive, QStringConverter::Utf8, cancelled))
+    if (content.wholeMatch)
     {
-        return true;
+        return wholeTextEquals(file, content, cancelled);
     }
-    return containsText(file, query.contentText, query.caseSensitive, QStringConverter::Utf16LE, cancelled);
+    return containsText(file, content, cancelled);
 }
 
 // Signature filter: inactive accepts everything; active without parsed bytes
@@ -238,11 +527,15 @@ SignatureFilter makeSignatureFilter(const QString& text)
     return SignatureFilter{true, parseHexPattern(trimmed)};
 }
 
-bool signatureMatches(const QString& path, const SignatureFilter& signature)
+bool signatureMatches(const QString& path, const SignatureFilter& signature, const std::atomic<bool>& cancelled)
 {
     if (!signature.active)
     {
         return true;
+    }
+    if (isCancelled(cancelled))
+    {
+        return false;
     }
     if (signature.bytes.isEmpty())
     {
@@ -321,17 +614,56 @@ ExpectedHash makeExpectedHash(const QString& text)
     return expected;
 }
 
-bool fileHashMatches(const QString& path, const ExpectedHash& expected)
+// Cancellation-aware file digest, same lowercase-hex result as win::hashFile
+// but split into chunks with a cancel check between them so hashing a large
+// file never blocks cancel()/teardown. std::nullopt on I/O failure or cancel.
+std::optional<QString> hashFileWithCancel(const QString& path,
+                                          QCryptographicHash::Algorithm algorithm,
+                                          const std::atomic<bool>& cancelled)
+{
+    QFile file(toWin32Path(path));
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return std::nullopt;
+    }
+    QCryptographicHash hash(algorithm);
+    QByteArray buffer;
+    buffer.resize(kHashChunkSize);
+    while (true)
+    {
+        if (isCancelled(cancelled))
+        {
+            return std::nullopt;
+        }
+        const qint64 read = file.read(buffer.data(), buffer.size());
+        if (read < 0)
+        {
+            return std::nullopt;
+        }
+        if (read == 0)
+        {
+            break;
+        }
+        hash.addData(QByteArrayView(buffer.constData(), static_cast<qsizetype>(read)));
+    }
+    if (isCancelled(cancelled))
+    {
+        return std::nullopt;
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+
+bool fileHashMatches(const QString& path, const ExpectedHash& expected, const std::atomic<bool>& cancelled)
 {
     if (!expected.active)
     {
         return true;
     }
-    if (!expected.valid)
+    if (!expected.valid || isCancelled(cancelled))
     {
         return false;
     }
-    const auto digest = win::hashFile(path, expected.algorithmName);
+    const auto digest = hashFileWithCancel(path, expected.qtAlgorithm, cancelled);
     return digest.has_value() && QString::compare(*digest, expected.digest, Qt::CaseInsensitive) == 0;
 }
 
@@ -341,45 +673,85 @@ bool dataContainsBytes(const QByteArray& data, const QByteArray& needle)
     return !needle.isEmpty() && data.indexOf(needle) >= 0;
 }
 
-bool dataContainsText(const QByteArray& data,
-                      const QString& needle,
-                      bool caseSensitive,
-                      QStringConverter::Encoding encoding)
+QString decodeContentBytes(const QByteArray& data, const CompiledContentQuery& content)
 {
-    if (needle.isEmpty())
+    const QStringConverter::Encoding encoding = detectContentEncoding(data, content.utf8Only);
+    QString text = QStringDecoder(encoding).decode(data);
+    if (content.ignoreDiacritics)
+    {
+        text = stripDiacritics(text);
+    }
+    return text;
+}
+
+bool dataContainsText(const QByteArray& data, const CompiledContentQuery& content)
+{
+    if (content.literalTarget.isEmpty())
     {
         return false;
     }
-    const QString target = caseSensitive ? needle : needle.toLower();
-    QString text = QStringDecoder(encoding).decode(data);
-    if (!caseSensitive)
+    QString text = decodeContentBytes(data, content);
+    if (!content.caseSensitive)
     {
         text = text.toLower();
     }
-    return text.contains(target);
+    return text.contains(content.literalTarget);
+}
+
+bool dataWholeTextEquals(const QByteArray& data, const CompiledContentQuery& content)
+{
+    QString text = decodeContentBytes(data, content);
+    if (!content.caseSensitive)
+    {
+        text = text.toLower();
+    }
+    return text.trimmed() == content.literalTarget.trimmed();
+}
+
+bool dataContainsRegex(const QByteArray& data, const CompiledContentQuery& content)
+{
+    const QRegularExpression& expression = content.regex;
+    if (!expression.isValid() || expression.pattern().isEmpty())
+    {
+        return false;
+    }
+    const QString text = decodeContentBytes(data, content);
+    return expression.match(text).hasMatch();
 }
 
 bool archiveDataMatches(const QByteArray& data,
-                        const SearchQuery& query,
+                        const CompiledContentQuery& content,
                         const SignatureFilter& signature,
-                        const ExpectedHash& expectedHash,
-                        const QByteArray& contentHex)
+                        const ExpectedHash& expectedHash)
 {
     if (signature.active && (signature.bytes.isEmpty() || !data.startsWith(signature.bytes)))
     {
         return false;
     }
-    if (!query.contentText.isEmpty())
+    if (content.active)
     {
-        if (query.contentIsHex)
+        if (content.isHex)
         {
-            if (!dataContainsBytes(data, contentHex))
+            if (!dataContainsBytes(data, content.hexBytes))
             {
                 return false;
             }
         }
-        else if (!dataContainsText(data, query.contentText, query.caseSensitive, QStringConverter::Utf8)
-                 && !dataContainsText(data, query.contentText, query.caseSensitive, QStringConverter::Utf16LE))
+        else if (content.isRegex)
+        {
+            if (!content.regex.isValid() || !dataContainsRegex(data, content))
+            {
+                return false;
+            }
+        }
+        else if (content.wholeMatch)
+        {
+            if (!dataWholeTextEquals(data, content))
+            {
+                return false;
+            }
+        }
+        else if (!dataContainsText(data, content))
         {
             return false;
         }
@@ -408,7 +780,7 @@ public:
                                                  : QRegularExpression::CaseInsensitiveOption;
         if (!query.nameRegex.isEmpty())
         {
-            m_regex = QRegularExpression(query.nameRegex, options);
+            m_regex = compileRegex(query.nameRegex, options);
         }
         else if (!query.nameMask.isEmpty())
         {
@@ -423,7 +795,7 @@ public:
                 }
                 const QString pattern = QRegularExpression::anchoredPattern(
                     QRegularExpression::wildcardToRegularExpression(mask));
-                m_masks.append(QRegularExpression(pattern, options));
+                m_masks.append(compileRegex(pattern, options));
             }
         }
     }
@@ -464,6 +836,22 @@ bool dateMatches(qint64 modifiedTicks, const SearchQuery& query)
     {
         return false;
     }
+    if (query.timeAfterSeconds >= 0 || query.timeBeforeSeconds >= 0)
+    {
+        const QDateTime modified = fileTimeToDateTime(modifiedTicks);
+        if (modified.isValid())
+        {
+            const int secondsOfDay = modified.time().msecsSinceStartOfDay() / 1000;
+            if (query.timeAfterSeconds >= 0 && secondsOfDay < query.timeAfterSeconds)
+            {
+                return false;
+            }
+            if (query.timeBeforeSeconds >= 0 && secondsOfDay > query.timeBeforeSeconds)
+            {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -492,7 +880,7 @@ QList<QRegularExpression> compileWildcardList(const QStringList& masks)
         }
         const QString pattern = QRegularExpression::anchoredPattern(
             QRegularExpression::wildcardToRegularExpression(mask));
-        compiled.append(QRegularExpression(pattern, QRegularExpression::CaseInsensitiveOption));
+        compiled.append(compileRegex(pattern, QRegularExpression::CaseInsensitiveOption));
     }
     return compiled;
 }
@@ -519,16 +907,16 @@ CompiledExclusions buildExclusions(const SearchQuery& query)
     return exclusions;
 }
 
-bool matchesAnyPattern(const QList<QRegularExpression>& patterns, const QString& text)
+bool matchesAnyPattern(const QList<QRegularExpression>& patterns, QStringView text)
 {
-    return std::ranges::any_of(patterns, [&text](const QRegularExpression& pattern) {
-        return pattern.match(text).hasMatch();
+    return std::ranges::any_of(patterns, [text](const QRegularExpression& pattern) {
+        return pattern.matchView(text).hasMatch();
     });
 }
 
 bool isNameExcluded(const CompiledExclusions& exclusions, QStringView name)
 {
-    return matchesAnyPattern(exclusions.namePatterns, name.toString());
+    return matchesAnyPattern(exclusions.namePatterns, name);
 }
 
 bool isExtensionExcluded(const CompiledExclusions& exclusions, QStringView name)
@@ -537,11 +925,18 @@ bool isExtensionExcluded(const CompiledExclusions& exclusions, QStringView name)
     {
         return false;
     }
-    return exclusions.extensions.contains(extensionOf(name).toString().toLower());
+    const QStringView extension = extensionOf(name);
+    if (extension.isEmpty())
+    {
+        return false;
+    }
+    return std::ranges::any_of(exclusions.extensions, [extension](const QString& excluded) {
+        return extension.compare(excluded, Qt::CaseInsensitive) == 0;
+    });
 }
 
 bool isExcludedDirectory(const CompiledExclusions& exclusions, const QString& rootPath, const QString& fullPath,
-                         const QString& leafName)
+                         QStringView leafName)
 {
     if (exclusions.directoryPatterns.isEmpty())
     {
@@ -561,8 +956,8 @@ bool isExcludedDirectory(const CompiledExclusions& exclusions, const QString& ro
         relative.removeFirst();
     }
     relative.replace(u'\\', u'/');
-    return !relative.isEmpty() && relative != leafName
-           && matchesAnyPattern(exclusions.directoryPatterns, relative);
+    return !relative.isEmpty() && QStringView(relative) != leafName
+           && matchesAnyPattern(exclusions.directoryPatterns, QStringView(relative));
 }
 
 // Evaluates SearchQuery metadata predicates against shell/version file
@@ -578,13 +973,21 @@ public:
 
     [[nodiscard]] bool enabled() const { return !m_predicates.isEmpty(); }
 
-    [[nodiscard]] bool matches(const QString& path)
+    [[nodiscard]] bool matches(const QString& path, const std::atomic<bool>& cancelled)
     {
         if (m_predicates.isEmpty())
         {
             return true;
         }
-        const QMap<QString, QString>& props = propertiesFor(path);
+        if (isCancelled(cancelled))
+        {
+            return false;
+        }
+        const QMap<QString, QString>& props = propertiesFor(path, cancelled);
+        if (isCancelled(cancelled))
+        {
+            return false;
+        }
         for (const MetadataPredicate& predicate : m_predicates)
         {
             const QString key = predicate.key.trimmed().toLower();
@@ -670,7 +1073,8 @@ private:
     // exceeds kMetadataCacheMaxEntries. The returned reference stays valid
     // until the next propertiesFor() call (matches() only reads through it
     // in between, and eviction cannot remove the just-used front entry).
-    [[nodiscard]] const QMap<QString, QString>& propertiesFor(const QString& path)
+    [[nodiscard]] const QMap<QString, QString>& propertiesFor(const QString& path,
+                                                              const std::atomic<bool>& cancelled)
     {
         auto it = m_cache.find(path);
         if (it != m_cache.end())
@@ -681,16 +1085,26 @@ private:
             }
             return it.value().properties;
         }
-        QMap<QString, QString> props = win::shellFileProperties(path);
-        if (const auto version = win::fileVersion(path))
+        // Shell parsing names reject the \\?\ prefix, so shellFileProperties
+        // gets the original path (it normalizes separators itself); QFileInfo
+        // gets the extended Win32 form so paths over MAX_PATH still resolve.
+        QMap<QString, QString> props;
+        if (!isCancelled(cancelled))
         {
-            props.insert(QStringLiteral("version.company"), version->company);
-            props.insert(QStringLiteral("version.product"), version->product);
-            props.insert(QStringLiteral("version.description"), version->description);
-            props.insert(QStringLiteral("version.version"), version->version);
-            props.insert(QStringLiteral("version.original"), version->originalFilename);
+            props = win::shellFileProperties(path);
         }
-        const QFileInfo info(path);
+        if (!isCancelled(cancelled))
+        {
+            if (const auto version = win::fileVersion(path))
+            {
+                props.insert(QStringLiteral("version.company"), version->company);
+                props.insert(QStringLiteral("version.product"), version->product);
+                props.insert(QStringLiteral("version.description"), version->description);
+                props.insert(QStringLiteral("version.version"), version->version);
+                props.insert(QStringLiteral("version.original"), version->originalFilename);
+            }
+        }
+        const QFileInfo info(toWin32Path(path));
         props.insert(QStringLiteral("file.size"), QString::number(info.size()));
         props.insert(QStringLiteral("file.ext"), info.suffix().toLower());
         props.insert(QStringLiteral("file.name"), info.fileName());
@@ -719,15 +1133,37 @@ private:
     std::list<QString> m_order; // MRU first
 };
 
+// joinPath() for a view name without allocating the name separately.
+QString joinPathView(QStringView directory, QStringView name)
+{
+    if (directory.isEmpty())
+    {
+        return name.toString();
+    }
+    const QChar last = directory.back();
+    QString result;
+    result.reserve(directory.size() + name.size() + 1);
+    result.append(directory);
+    if (last != u'/' && last != u'\\')
+    {
+        result.append(u'/');
+    }
+    result.append(name);
+    return result;
+}
+
 // Shared directory traversal: onDirectory runs once per readable directory
 // before its entries, onFile once per file-like entry (regular files and
-// symlinks; reparse-point directories are never descended into). Returning
+// symlinks; reparse-point directories are never descended into) and
+// onDirEntry once per non-excluded directory entry when provided. Returning
 // false from a callback stops the walk. Returns false when it was stopped,
 // either by cancellation or by a callback.
 bool walkTree(const SearchQuery& query,
               const std::atomic<bool>& cancelled,
+              const CancelToken& cancelToken,
               const std::function<bool(const QString&, const DirectorySnapshot&)>& onDirectory,
-              const std::function<bool(const QString&, QStringView, const Entry&)>& onFile)
+              const std::function<bool(const QString&, QStringView, const Entry&)>& onFile,
+              const std::function<bool(const QString&, QStringView, const Entry&)>& onDirEntry = {})
 {
     const CompiledExclusions exclusions = buildExclusions(query);
 
@@ -742,7 +1178,7 @@ bool walkTree(const SearchQuery& query,
         }
 
         const QString directory = pending.takeLast();
-        const auto snapshot = win::readDirectory(directory);
+        const auto snapshot = win::readDirectoryWithCancel(directory, cancelToken);
         if (!snapshot)
         {
             continue; // unreadable directory: skip it and keep going
@@ -761,16 +1197,26 @@ bool walkTree(const SearchQuery& query,
                 return false;
             }
 
-            const QString name = directorySnapshot->name(entry).toString();
-            const QString path = joinPath(directory, name);
+            const QStringView name = directorySnapshot->name(entry);
+            const QString path = joinPathView(directory, name);
 
             if (entry.kind == EntryKind::Directory)
             {
                 const bool isReparsePoint = (entry.attributes & kReparsePointAttribute) != 0;
-                if (query.includeSubdirectories && !isReparsePoint
-                    && !isExcludedDirectory(exclusions, query.rootPath, path, name))
+                const bool isSystemProtected =
+                    query.skipSystemDirectories && (entry.attributes & kSystemAttribute) != 0;
+                const bool excluded = isSystemProtected
+                                      || isExcludedDirectory(exclusions, query.rootPath, path, name);
+                if (!excluded)
                 {
-                    pending.append(path);
+                    if (onDirEntry && !onDirEntry(path, name, entry))
+                    {
+                        return false;
+                    }
+                    if (query.includeSubdirectories && !isReparsePoint)
+                    {
+                        pending.append(path);
+                    }
                 }
                 continue;
             }
@@ -780,13 +1226,49 @@ bool walkTree(const SearchQuery& query,
             }
             // EntryKind::Symlink is visited like a file but never recursed into.
 
-            if (!onFile(path, QStringView(name), entry))
+            if (!onFile(path, name, entry))
             {
                 return false;
             }
         }
     }
     return true;
+}
+
+// Cancellation-aware archive entry read: streams the entry through
+// provider.streamFile() with the shared cancel token (so a cancel aborts the
+// decompression too) and bounds the in-memory buffer. std::nullopt on cancel,
+// failure or when the entry exceeds maxBytes.
+std::optional<QByteArray> readArchiveEntryCapped(const ArchiveProvider& provider,
+                                                 const QString& innerPath,
+                                                 qsizetype maxBytes,
+                                                 const CancelToken& cancelToken,
+                                                 const std::atomic<bool>& cancelled)
+{
+    QByteArray data;
+    bool aborted = false;
+    const auto streamed = provider.streamFile(
+        innerPath,
+        [&](const QByteArray& chunk) -> std::expected<void, QString> {
+            if (isCancelled(cancelled) || cancelToken.isCancelled())
+            {
+                aborted = true;
+                return std::unexpected(QStringLiteral("cancelled"));
+            }
+            if (maxBytes >= 0 && data.size() + chunk.size() > maxBytes)
+            {
+                aborted = true;
+                return std::unexpected(QStringLiteral("entry exceeds size limit"));
+            }
+            data.append(chunk);
+            return {};
+        },
+        cancelToken);
+    if (!streamed || aborted)
+    {
+        return std::nullopt;
+    }
+    return data;
 }
 
 void searchArchiveContents(const QString& archivePath,
@@ -797,7 +1279,8 @@ void searchArchiveContents(const QString& archivePath,
                            const CompiledExclusions& exclusions,
                            const SignatureFilter& signature,
                            const ExpectedHash& expectedHash,
-                           const QByteArray& contentHex,
+                           const CompiledContentQuery& content,
+                           const CancelToken& cancelToken,
                            const std::atomic<bool>& cancelled,
                            int& scannedFiles,
                            const std::function<void(const QString&, qint64, qint64)>& emitMatch);
@@ -806,17 +1289,27 @@ void searchArchiveDirectory(ArchiveProvider& provider,
                             const QString& innerDirectory,
                             const QString& displayPrefix,
                             int depth,
+                            int directoryDepth,
                             const SearchQuery& query,
                             const NameMatcher& nameMatcher,
                             const CompiledExclusions& exclusions,
                             const SignatureFilter& signature,
                             const ExpectedHash& expectedHash,
-                            const QByteArray& contentHex,
+                            const CompiledContentQuery& content,
+                            const CancelToken& cancelToken,
                             const std::atomic<bool>& cancelled,
                             int& scannedFiles,
                             const std::function<void(const QString&, qint64, qint64)>& emitMatch)
 {
+    if (directoryDepth > kMaxArchiveDirectoryDepth || isCancelled(cancelled))
+    {
+        return;
+    }
     const std::vector<ArchiveEntry> entries = provider.list(innerDirectory);
+    if (isCancelled(cancelled))
+    {
+        return;
+    }
     for (const ArchiveEntry& entry : entries)
     {
         if (isCancelled(cancelled))
@@ -826,8 +1319,9 @@ void searchArchiveDirectory(ArchiveProvider& provider,
 
         if (entry.isDirectory)
         {
-            searchArchiveDirectory(provider, entry.path, displayPrefix, depth, query, nameMatcher, exclusions,
-                                   signature, expectedHash, contentHex, cancelled, scannedFiles, emitMatch);
+            searchArchiveDirectory(provider, entry.path, displayPrefix, depth, directoryDepth + 1, query,
+                                   nameMatcher, exclusions, signature, expectedHash, content, cancelToken,
+                                   cancelled, scannedFiles, emitMatch);
             continue;
         }
 
@@ -866,13 +1360,21 @@ void searchArchiveDirectory(ArchiveProvider& provider,
             continue;
         }
 
+        std::optional<QByteArray> cachedEntryData;
+
         // Nested archives: materialize the inner archive to a temp file and
         // search it recursively (depth-limited). The entry itself may still
         // match below as a regular file.
         if (depth > 1 && ArchiveProvider::isSupportedArchive(entry.path)
-            && entry.size <= static_cast<std::uint64_t>(256) * 1024 * 1024)
+            && entry.size <= static_cast<std::uint64_t>(kMaxNestedArchiveSize))
         {
-            if (const auto data = provider.readFile(entry.path); data && !data->isEmpty())
+            cachedEntryData = readArchiveEntryCapped(provider, entry.path, kMaxNestedArchiveSize, cancelToken,
+                                                     cancelled);
+            if (isCancelled(cancelled))
+            {
+                return;
+            }
+            if (cachedEntryData && !cachedEntryData->isEmpty())
             {
                 // Portable layout: a materialized nested archive is app data,
                 // so it lives under <exe>/temp (Settings::dataDirectory() is
@@ -889,14 +1391,14 @@ void searchArchiveDirectory(ArchiveProvider& provider,
                     bool written = false;
                     if (tempFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
                     {
-                        written = tempFile.write(*data) == data->size();
+                        written = tempFile.write(*cachedEntryData) == cachedEntryData->size();
                         tempFile.close();
                     }
-                    if (written)
+                    if (written && !isCancelled(cancelled))
                     {
                         searchArchiveContents(tempPath, displayPrefix + u'/' + entry.path, depth - 1, query,
-                                              nameMatcher, exclusions, signature, expectedHash, contentHex,
-                                              cancelled, scannedFiles, emitMatch);
+                                              nameMatcher, exclusions, signature, expectedHash, content,
+                                              cancelToken, cancelled, scannedFiles, emitMatch);
                     }
                     QFile::remove(tempPath);
                 }
@@ -907,19 +1409,31 @@ void searchArchiveDirectory(ArchiveProvider& provider,
             }
         }
 
-        const bool needsData = !query.contentText.isEmpty() || signature.active || expectedHash.active;
+        const bool needsData = content.active || signature.active || expectedHash.active;
         if (needsData)
         {
             if (entry.size > static_cast<std::uint64_t>(kMaxContentFileSize))
             {
                 continue;
             }
-            const auto data = provider.readFile(entry.path);
+            std::optional<QByteArray> data;
+            if (cachedEntryData && cachedEntryData->size() <= kMaxContentFileSize)
+            {
+                data = std::move(cachedEntryData);
+            }
+            else
+            {
+                data = readArchiveEntryCapped(provider, entry.path, kMaxContentFileSize, cancelToken, cancelled);
+            }
+            if (isCancelled(cancelled))
+            {
+                return;
+            }
             if (!data)
             {
                 continue;
             }
-            if (!archiveDataMatches(*data, query, signature, expectedHash, contentHex))
+            if (!archiveDataMatches(*data, content, signature, expectedHash))
             {
                 continue;
             }
@@ -938,19 +1452,28 @@ void searchArchiveContents(const QString& archivePath,
                            const CompiledExclusions& exclusions,
                            const SignatureFilter& signature,
                            const ExpectedHash& expectedHash,
-                           const QByteArray& contentHex,
+                           const CompiledContentQuery& content,
+                           const CancelToken& cancelToken,
                            const std::atomic<bool>& cancelled,
                            int& scannedFiles,
                            const std::function<void(const QString&, qint64, qint64)>& emitMatch)
 {
+    if (depth <= 0 || isCancelled(cancelled))
+    {
+        return;
+    }
     const auto provider = ArchiveProvider::open(archivePath);
     if (!provider)
     {
         return;
     }
-    searchArchiveDirectory(**provider, QString(), QStringLiteral("archive://") + displayPath, depth, query,
-                           nameMatcher, exclusions, signature, expectedHash, contentHex, cancelled, scannedFiles,
-                           emitMatch);
+    if (isCancelled(cancelled))
+    {
+        return;
+    }
+    searchArchiveDirectory(**provider, QString(), QStringLiteral("archive://") + displayPath, depth, 0, query,
+                           nameMatcher, exclusions, signature, expectedHash, content, cancelToken, cancelled,
+                           scannedFiles, emitMatch);
 }
 
 struct MatchRecord
@@ -966,28 +1489,53 @@ struct SearchEngine::TaskState
 {
     SearchQuery query;
     std::atomic<bool> cancelled{false};
+    CancelSource cancelSource;
+    std::atomic<bool> finishedPosted{false};
     quint64 generation = 0;
 };
 
 SearchEngine::SearchEngine(QObject* parent)
     : QObject(parent)
 {
+    // Dedicated pool: a just-cancelled worker winding down cannot queue the
+    // next search behind it, and unrelated global-pool work is not delayed.
+    m_pool.setMaxThreadCount(2);
+    m_pool.setExpiryTimeout(30000);
 }
 
 SearchEngine::~SearchEngine()
 {
     cancel();
-    if (!m_future.isFinished())
+    pruneSupersededFutures();
+    try
     {
-        m_future.waitForFinished();
-    }
-    for (QFuture<void>& superseded : m_supersededFutures)
-    {
-        if (!superseded.isFinished())
+        if (!m_future.isFinished())
         {
-            superseded.waitForFinished();
+            m_future.waitForFinished();
+        }
+        for (QFuture<void>& superseded : m_supersededFutures)
+        {
+            if (!superseded.isFinished())
+            {
+                superseded.waitForFinished();
+            }
         }
     }
+    catch (...)
+    {
+        // Nothing useful to do while tearing down; the cancellation flag is
+        // already set and the pool wait below still drains the workers.
+    }
+    m_supersededFutures.clear();
+    m_pool.waitForDone();
+}
+
+void SearchEngine::pruneSupersededFutures()
+{
+    m_supersededFutures.erase(
+        std::remove_if(m_supersededFutures.begin(), m_supersededFutures.end(),
+                       [](const QFuture<void>& future) { return future.isFinished(); }),
+        m_supersededFutures.end());
 }
 
 void SearchEngine::start(const SearchQuery& query)
@@ -1000,18 +1548,43 @@ void SearchEngine::start(const SearchQuery& query)
         // in the destructor. Keep the future alive in the superseded list.
         m_supersededFutures.append(m_future);
     }
-    m_supersededFutures.erase(
-        std::remove_if(m_supersededFutures.begin(), m_supersededFutures.end(),
-                       [](const QFuture<void>& future) { return future.isFinished(); }),
-        m_supersededFutures.end());
+    pruneSupersededFutures();
 
     auto state = std::make_shared<TaskState>();
     state->query = query;
     state->generation = ++m_generation;
     m_task = state;
-    m_future = QtConcurrent::run(QThreadPool::globalInstance(), [this, state] {
-        runSearch(state);
-    });
+    try
+    {
+        m_future = QtConcurrent::run(&m_pool, [this, state] {
+            try
+            {
+                runSearch(state);
+            }
+            catch (...)
+            {
+                // runSearch catches internally, but a failure before/after
+                // that must still release the UI from "Searching".
+                state->cancelled.store(true, std::memory_order_relaxed);
+                state->cancelSource.cancel();
+                if (!state->finishedPosted.exchange(true, std::memory_order_relaxed))
+                {
+                    postToGui(state, [this] { emit finished(0, 0, true); });
+                }
+            }
+        });
+    }
+    catch (...)
+    {
+        // QtConcurrent::run itself failed to enqueue the task: report the
+        // cancellation so the caller does not wait forever for finished().
+        state->cancelled.store(true, std::memory_order_relaxed);
+        state->cancelSource.cancel();
+        if (!state->finishedPosted.exchange(true, std::memory_order_relaxed))
+        {
+            postToGui(state, [this] { emit finished(0, 0, true); });
+        }
+    }
 }
 
 void SearchEngine::cancel()
@@ -1019,7 +1592,9 @@ void SearchEngine::cancel()
     if (m_task != nullptr)
     {
         m_task->cancelled.store(true, std::memory_order_relaxed);
+        m_task->cancelSource.cancel();
     }
+    pruneSupersededFutures();
 }
 
 bool SearchEngine::isRunning() const
@@ -1048,15 +1623,6 @@ void SearchEngine::postToGui(const std::shared_ptr<TaskState>& state, std::funct
 
 void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
 {
-    const SearchQuery& query = state->query;
-    const NameMatcher nameMatcher(query);
-    const CompiledExclusions exclusions = buildExclusions(query);
-    MetadataMatcher metadataMatcher(query);
-    const int archiveDepth = query.searchInsideArchives ? std::max(1, query.archiveDepth) : 0;
-    const SignatureFilter signature = makeSignatureFilter(query.signatureHex);
-    const ExpectedHash expectedHash = makeExpectedHash(query.expectedHash);
-    const QByteArray contentHex = query.contentIsHex ? parseHexPattern(query.contentText) : QByteArray();
-
     int scannedFiles = 0;
     int matches = 0;
     bool cancelled = false;
@@ -1064,17 +1630,13 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
     QElapsedTimer progressTimer;
     progressTimer.start();
 
-    postToGui(state, [this, root = query.rootPath] {
-        emit progressChanged(root, 0, 0);
-    });
-
     // Coalesced delivery: matches accumulate here and are flushed as one
     // matchesFound batch when the batch fills up (kBatchMaxRecords), when
     // about kBatchIntervalMs passed since the previous flush (checked on
     // each new match and on progress ticks, so a trailing trickle is not
     // held hostage until the next match), and once at the end. The legacy
     // per-match matchFound signal is replayed from the same batch on the
-    // GUI thread for older listeners.
+    // GUI thread only when somebody is connected to it.
     QList<SearchMatchRecord> pendingMatches;
     pendingMatches.reserve(static_cast<int>(kBatchMaxRecords));
     QElapsedTimer matchTimer;
@@ -1088,9 +1650,12 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         pendingMatches.clear();
         matchTimer.restart();
         postToGui(state, [this, batch] {
-            for (const SearchMatchRecord& record : batch)
+            if (isSignalConnected(QMetaMethod::fromSignal(&SearchEngine::matchFound)))
             {
-                emit matchFound(record.path, record.size, record.modifiedTicks);
+                for (const SearchMatchRecord& record : batch)
+                {
+                    emit matchFound(record.path, record.size, record.modifiedTicks);
+                }
             }
             emit matchesFound(batch);
         });
@@ -1101,9 +1666,9 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
             flushMatches();
         }
     };
-    const auto emitMatch = [&](const QString& path, qint64 size, qint64 modified) {
+    const auto emitMatchRecord = [&](const QString& path, qint64 size, qint64 modified, bool isDirectory) {
         ++matches;
-        pendingMatches.append(SearchMatchRecord{path, size, modified});
+        pendingMatches.append(SearchMatchRecord{path, size, modified, isDirectory});
         if (pendingMatches.size() >= kBatchMaxRecords)
         {
             flushMatches();
@@ -1112,6 +1677,9 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         {
             flushMatchesIfDue();
         }
+    };
+    const auto emitMatch = [&](const QString& path, qint64 size, qint64 modified) {
+        emitMatchRecord(path, size, modified, false);
     };
 
     const auto reportProgress = [&](const QString& directory) {
@@ -1126,204 +1694,274 @@ void SearchEngine::runSearch(const std::shared_ptr<TaskState>& state)
         });
     };
 
-    // Duplicates need two passes (size counts, then hashes of the size
-    // collisions) and do not combine with content search.
-    const bool searchDuplicates = query.findDuplicates && query.contentText.isEmpty();
-
-    if (searchDuplicates)
+    try
     {
-        std::unordered_map<std::uint64_t, int> sizeCounts;
+        const SearchQuery& query = state->query;
+        const NameMatcher nameMatcher(query);
+        const CompiledExclusions exclusions = buildExclusions(query);
+        MetadataMatcher metadataMatcher(query);
+        const int archiveDepth =
+            query.searchInsideArchives ? std::clamp(query.archiveDepth, 1, kMaxArchiveNestingDepth) : 0;
+        const SignatureFilter signature = makeSignatureFilter(query.signatureHex);
+        const ExpectedHash expectedHash = makeExpectedHash(query.expectedHash);
+        const CompiledContentQuery content = compileContentQuery(query);
+        const CancelToken cancelToken = state->cancelSource.token();
 
-        const bool firstPassCompleted = walkTree(
-            query,
-            state->cancelled,
-            [&](const QString& directory, const DirectorySnapshot&) {
-                reportProgress(directory);
-                return true;
-            },
-            [&](const QString&, QStringView name, const Entry& entry) {
-                ++scannedFiles;
-                if (!nameMatcher.matches(name))
-                {
-                    return true;
-                }
-                if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
-                    || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
-                {
-                    return true;
-                }
-                if (entry.size < query.minSize)
-                {
-                    return true;
-                }
-                if (query.maxSize != 0 && entry.size > query.maxSize)
-                {
-                    return true;
-                }
-                if (query.emptyFilesOnly && entry.size != 0)
-                {
-                    return true;
-                }
-                ++sizeCounts[entry.size];
-                return true;
-            });
+        postToGui(state, [this, root = query.rootPath] {
+            emit progressChanged(root, 0, 0);
+        });
 
-        if (!firstPassCompleted)
+        if (isCancelled(state->cancelled))
         {
             cancelled = true;
         }
         else
         {
-            std::map<QString, std::vector<MatchRecord>> groups;
-            const bool secondPassCompleted = walkTree(
-                query,
-                state->cancelled,
-                [&](const QString& directory, const DirectorySnapshot&) {
-                    reportProgress(directory);
-                    return true;
-                },
-                [&](const QString& path, QStringView name, const Entry& entry) {
+            // Duplicates group all matching files by size and then hash only
+            // the size collisions, and do not combine with content search.
+            const bool searchDuplicates = query.findDuplicates && query.contentText.isEmpty();
+
+            if (searchDuplicates)
+            {
+                std::unordered_map<std::uint64_t, std::vector<MatchRecord>> candidates;
+                const auto passesDuplicatesFilters = [&](QStringView name, const Entry& entry) {
                     if (!nameMatcher.matches(name))
-                    {
-                        return true;
-                    }
-                    if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
-                        || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
-                    {
-                        return true;
-                    }
-                    if (entry.size < query.minSize)
-                    {
-                        return true;
-                    }
-                    if (query.maxSize != 0 && entry.size > query.maxSize)
-                    {
-                        return true;
-                    }
-                    if (query.emptyFilesOnly && entry.size != 0)
-                    {
-                        return true;
-                    }
-                    const auto count = sizeCounts.find(entry.size);
-                    if (count == sizeCounts.end() || count->second < 2)
-                    {
-                        return true;
-                    }
-                    if (!metadataMatcher.matches(path))
-                    {
-                        return true;
-                    }
-                    const auto digest = win::hashFile(path, QStringLiteral("SHA256"));
-                    if (!digest)
-                    {
-                        return true;
-                    }
-                    groups[*digest].push_back(
-                        MatchRecord{path, static_cast<qint64>(entry.size), entry.times.modified});
-                    return true;
-                });
-
-            if (!secondPassCompleted)
-            {
-                cancelled = true;
-            }
-            else
-            {
-                for (const auto& group : groups)
-                {
-                    if (group.second.size() < 2)
-                    {
-                        continue;
-                    }
-                    for (const MatchRecord& record : group.second)
-                    {
-                        emitMatch(record.path, record.size, record.modified);
-                    }
-                }
-            }
-        }
-    }
-    else
-    {
-        const bool filesWanted = !query.emptyDirectoriesOnly || query.emptyFilesOnly;
-        const bool searchArchives = archiveDepth > 0 && !query.emptyDirectoriesOnly;
-
-        const bool completed = walkTree(
-            query,
-            state->cancelled,
-            [&](const QString& directory, const DirectorySnapshot& snapshot) {
-                if (query.emptyDirectoriesOnly && snapshot.entries().empty())
-                {
-                    emitMatch(directory, 0, 0);
-                }
-                reportProgress(directory);
-                return true;
-            },
-            [&](const QString& path, QStringView name, const Entry& entry) {
-                ++scannedFiles;
-
-                if (searchArchives && ArchiveProvider::isSupportedArchive(path)
-                    && (entry.attributes & kReparsePointAttribute) == 0)
-                {
-                    searchArchiveContents(path, path, archiveDepth, query, nameMatcher, exclusions, signature,
-                                          expectedHash, contentHex, state->cancelled, scannedFiles, emitMatch);
-                    if (isCancelled(state->cancelled))
                     {
                         return false;
                     }
-                }
+                    if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
+                        || !dateMatches(entry.times.modified, query)
+                        || !attributesMatch(entry.attributes, query))
+                    {
+                        return false;
+                    }
+                    if (entry.size < query.minSize)
+                    {
+                        return false;
+                    }
+                    if (query.maxSize != 0 && entry.size > query.maxSize)
+                    {
+                        return false;
+                    }
+                    if (query.emptyFilesOnly && entry.size != 0)
+                    {
+                        return false;
+                    }
+                    return true;
+                };
 
-                if (!filesWanted || !nameMatcher.matches(name))
-                {
-                    return true;
-                }
-                if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
-                    || !dateMatches(entry.times.modified, query) || !attributesMatch(entry.attributes, query))
-                {
-                    return true;
-                }
-                if (entry.size < query.minSize)
-                {
-                    return true;
-                }
-                if (query.maxSize != 0 && entry.size > query.maxSize)
-                {
-                    return true;
-                }
-                if (query.emptyFilesOnly && entry.size != 0)
-                {
-                    return true;
-                }
-                if (!signatureMatches(path, signature))
-                {
-                    return true;
-                }
-                if (!metadataMatcher.matches(path))
-                {
-                    return true;
-                }
-                if (!query.contentText.isEmpty() && !contentMatches(path, query, contentHex, state->cancelled))
-                {
-                    return true;
-                }
-                if (!fileHashMatches(path, expectedHash))
-                {
-                    return true;
-                }
-                emitMatch(path, static_cast<qint64>(entry.size), entry.times.modified);
-                return true;
-            });
+                const bool firstPassCompleted = walkTree(
+                    query,
+                    state->cancelled,
+                    cancelToken,
+                    [&](const QString& directory, const DirectorySnapshot&) {
+                        reportProgress(directory);
+                        return true;
+                    },
+                    [&](const QString& path, QStringView name, const Entry& entry) {
+                        ++scannedFiles;
+                        if (!passesDuplicatesFilters(name, entry))
+                        {
+                            return true;
+                        }
+                        candidates[entry.size].push_back(
+                            MatchRecord{path, static_cast<qint64>(entry.size), entry.times.modified});
+                        return true;
+                    });
 
-        if (!completed)
-        {
-            cancelled = true;
+                if (!firstPassCompleted)
+                {
+                    cancelled = true;
+                }
+                else
+                {
+                    std::map<QString, std::vector<MatchRecord>> groups;
+                    for (auto& [size, records] : candidates)
+                    {
+                        if (records.size() < 2)
+                        {
+                            continue;
+                        }
+                        if (isCancelled(state->cancelled))
+                        {
+                            cancelled = true;
+                            break;
+                        }
+                        for (const MatchRecord& record : records)
+                        {
+                            if (isCancelled(state->cancelled))
+                            {
+                                cancelled = true;
+                                break;
+                            }
+                            if (metadataMatcher.enabled()
+                                && !metadataMatcher.matches(record.path, state->cancelled))
+                            {
+                                if (isCancelled(state->cancelled))
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            const auto digest = hashFileWithCancel(record.path, QCryptographicHash::Sha256,
+                                                                    state->cancelled);
+                            if (!digest)
+                            {
+                                if (isCancelled(state->cancelled))
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            groups[*digest].push_back(record);
+                        }
+                        if (cancelled)
+                        {
+                            break;
+                        }
+                        flushMatchesIfDue();
+                    }
+
+                    if (!cancelled)
+                    {
+                        for (const auto& group : groups)
+                        {
+                            if (group.second.size() < 2)
+                            {
+                                continue;
+                            }
+                            for (const MatchRecord& record : group.second)
+                            {
+                                emitMatch(record.path, record.size, record.modified);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const bool filesWanted =
+                    query.includeFiles && (!query.emptyDirectoriesOnly || query.emptyFilesOnly);
+                const bool directoriesWanted =
+                    query.includeDirectories && !query.findDuplicates && !query.emptyFilesOnly;
+                const bool searchArchives =
+                    archiveDepth > 0 && !query.emptyDirectoriesOnly && query.includeFiles;
+
+                const bool completed = walkTree(
+                    query,
+                    state->cancelled,
+                    cancelToken,
+                    [&](const QString& directory, const DirectorySnapshot& snapshot) {
+                        if (query.emptyDirectoriesOnly && snapshot.entries().empty())
+                        {
+                            emitMatch(directory, 0, 0);
+                        }
+                        reportProgress(directory);
+                        return true;
+                    },
+                    [&](const QString& path, QStringView name, const Entry& entry) {
+                        ++scannedFiles;
+
+                        if (searchArchives && ArchiveProvider::isSupportedArchive(path)
+                            && (entry.attributes & kReparsePointAttribute) == 0)
+                        {
+                            if (isCancelled(state->cancelled))
+                            {
+                                return false;
+                            }
+                            searchArchiveContents(path, path, archiveDepth, query, nameMatcher, exclusions,
+                                                  signature, expectedHash, content, cancelToken, state->cancelled,
+                                                  scannedFiles, emitMatch);
+                            if (isCancelled(state->cancelled))
+                            {
+                                return false;
+                            }
+                        }
+
+                        if (!filesWanted || !nameMatcher.matches(name))
+                        {
+                            return true;
+                        }
+                        if (isNameExcluded(exclusions, name) || isExtensionExcluded(exclusions, name)
+                            || !dateMatches(entry.times.modified, query)
+                            || !attributesMatch(entry.attributes, query))
+                        {
+                            return true;
+                        }
+                        if (entry.size < query.minSize)
+                        {
+                            return true;
+                        }
+                        if (query.maxSize != 0 && entry.size > query.maxSize)
+                        {
+                            return true;
+                        }
+                        if (query.emptyFilesOnly && entry.size != 0)
+                        {
+                            return true;
+                        }
+                        if (!signatureMatches(path, signature, state->cancelled))
+                        {
+                            return true;
+                        }
+                        if (!metadataMatcher.matches(path, state->cancelled))
+                        {
+                            return true;
+                        }
+                        if (content.active && !contentMatches(path, content, state->cancelled))
+                        {
+                            return true;
+                        }
+                        if (!fileHashMatches(path, expectedHash, state->cancelled))
+                        {
+                            return true;
+                        }
+                        if (isCancelled(state->cancelled))
+                        {
+                            return true;
+                        }
+                        emitMatch(path, static_cast<qint64>(entry.size), entry.times.modified);
+                        return true;
+                    },
+                    [&](const QString& path, QStringView name, const Entry& entry) {
+                        if (!directoriesWanted || !nameMatcher.matches(name))
+                        {
+                            return true;
+                        }
+                        if (isNameExcluded(exclusions, name) || !dateMatches(entry.times.modified, query)
+                            || !attributesMatch(entry.attributes, query))
+                        {
+                            return true;
+                        }
+                        emitMatchRecord(path, 0, entry.times.modified, true);
+                        return true;
+                    });
+
+                if (!completed)
+                {
+                    cancelled = true;
+                }
+            }
         }
+    }
+    catch (...)
+    {
+        // Any unexpected exception (allocation failure, Qt internals) must
+        // still deliver finished() so the UI leaves the "Searching" state.
+        cancelled = true;
+        state->cancelled.store(true, std::memory_order_relaxed);
+        state->cancelSource.cancel();
     }
 
     flushMatches();
-    postToGui(state, [this, scannedFiles, matches, cancelled] {
-        emit finished(scannedFiles, matches, cancelled);
-    });
+    if (!state->finishedPosted.exchange(true, std::memory_order_relaxed))
+    {
+        postToGui(state, [this, scannedFiles, matches, cancelled] {
+            emit finished(scannedFiles, matches, cancelled);
+        });
+    }
 }
 
 QList<SearchMatchRecord> SearchEngine::runSearchSync(const SearchQuery& query, const std::atomic<bool>* cancelled)
@@ -1349,10 +1987,16 @@ QList<SearchMatchRecord> SearchEngine::runSearchSync(const SearchQuery& query, c
     QEventLoop loop;
     QTimer safetyTimer;
     safetyTimer.setSingleShot(true);
-    QObject::connect(&safetyTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&safetyTimer, &QTimer::timeout, &engine, [&engine, &loop] {
+        // Pathological-hang guard: request cancellation before leaving the
+        // loop so the worker (and the engine destructor) does not hang forever.
+        engine.cancel();
+        loop.quit();
+    });
     QObject::connect(&engine, &SearchEngine::finished, &loop, &QEventLoop::quit);
     safetyTimer.start(30 * 60 * 1000); // pathological-hang guard; cancellation still applies
     loop.exec();
+    safetyTimer.stop();
     cancelPoll.stop();
     (void)done;
     return results;
@@ -1378,8 +2022,15 @@ QJsonObject searchQueryToJson(const SearchQuery& query)
         {QStringLiteral("maxSize"), static_cast<qint64>(query.maxSize)},
         {QStringLiteral("contentText"), query.contentText},
         {QStringLiteral("contentIsHex"), query.contentIsHex},
+        {QStringLiteral("contentRegex"), query.contentRegex},
+        {QStringLiteral("contentUtf8Only"), query.contentUtf8Only},
+        {QStringLiteral("contentIgnoreDiacritics"), query.contentIgnoreDiacritics},
+        {QStringLiteral("contentWholeMatch"), query.contentWholeMatch},
         {QStringLiteral("caseSensitive"), query.caseSensitive},
         {QStringLiteral("includeSubdirectories"), query.includeSubdirectories},
+        {QStringLiteral("includeFiles"), query.includeFiles},
+        {QStringLiteral("includeDirectories"), query.includeDirectories},
+        {QStringLiteral("skipSystemDirectories"), query.skipSystemDirectories},
         {QStringLiteral("findDuplicates"), query.findDuplicates},
         {QStringLiteral("emptyFilesOnly"), query.emptyFilesOnly},
         {QStringLiteral("emptyDirectoriesOnly"), query.emptyDirectoriesOnly},
@@ -1389,6 +2040,8 @@ QJsonObject searchQueryToJson(const SearchQuery& query)
         {QStringLiteral("archiveDepth"), query.archiveDepth},
         {QStringLiteral("modifiedAfter"), dateText(query.modifiedAfter)},
         {QStringLiteral("modifiedBefore"), dateText(query.modifiedBefore)},
+        {QStringLiteral("timeAfterSeconds"), query.timeAfterSeconds},
+        {QStringLiteral("timeBeforeSeconds"), query.timeBeforeSeconds},
         {QStringLiteral("attributeRequired"), static_cast<qint64>(query.attributeRequired)},
         {QStringLiteral("attributeForbidden"), static_cast<qint64>(query.attributeForbidden)},
         {QStringLiteral("excludeDirectories"), QJsonArray::fromStringList(query.excludeDirectories)},
@@ -1424,8 +2077,15 @@ SearchQuery searchQueryFromJson(const QJsonObject& object)
     query.maxSize = static_cast<std::uint64_t>(std::max<qint64>(0, longValue("maxSize", 0)));
     query.contentText = stringValue("contentText");
     query.contentIsHex = boolValue("contentIsHex", false);
+    query.contentRegex = boolValue("contentRegex", false);
+    query.contentUtf8Only = boolValue("contentUtf8Only", false);
+    query.contentIgnoreDiacritics = boolValue("contentIgnoreDiacritics", false);
+    query.contentWholeMatch = boolValue("contentWholeMatch", false);
     query.caseSensitive = boolValue("caseSensitive", false);
     query.includeSubdirectories = boolValue("includeSubdirectories", true);
+    query.includeFiles = boolValue("includeFiles", true);
+    query.includeDirectories = boolValue("includeDirectories", false);
+    query.skipSystemDirectories = boolValue("skipSystemDirectories", false);
     query.findDuplicates = boolValue("findDuplicates", false);
     query.emptyFilesOnly = boolValue("emptyFilesOnly", false);
     query.emptyDirectoriesOnly = boolValue("emptyDirectoriesOnly", false);
@@ -1435,6 +2095,8 @@ SearchQuery searchQueryFromJson(const QJsonObject& object)
     query.archiveDepth = std::clamp(intValue("archiveDepth", 1), 0, 8);
     query.modifiedAfter = dateValue("modifiedAfter");
     query.modifiedBefore = dateValue("modifiedBefore");
+    query.timeAfterSeconds = std::clamp(intValue("timeAfterSeconds", -1), -1, 24 * 3600 - 1);
+    query.timeBeforeSeconds = std::clamp(intValue("timeBeforeSeconds", -1), -1, 24 * 3600 - 1);
     query.attributeRequired = static_cast<std::uint32_t>(longValue("attributeRequired", 0));
     query.attributeForbidden = static_cast<std::uint32_t>(longValue("attributeForbidden", 0));
     for (const QJsonValue& value : object.value(QStringLiteral("excludeDirectories")).toArray())

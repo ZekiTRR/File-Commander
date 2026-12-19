@@ -9,6 +9,7 @@
 #include "fcui/VirtualFolders.h"
 #include "fcwin/ShellIcons.h"
 #include "fcwin/MtpProvider.h"
+#include "fcwin/PluginSdk.h"
 #include "fcwin/VfsProvider.h"
 
 #include <QAction>
@@ -423,6 +424,17 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
                 setZoomPercent(stored.isValid() ? stored.toInt() : settings.value(QStringLiteral("view/fontZoom"), 100).toInt());
             }
         }
+        else if (key.startsWith(QStringLiteral("plugins/")))
+        {
+            // Enabled WFX plugins may have changed; re-query on the next
+            // deferred sidebar load.
+            m_wfxCacheValid = false;
+            m_placesDirty = true;
+            if (isVisible())
+            {
+                refresh();
+            }
+        }
         else if (key == QLatin1String(settingsKey::navigationBookmarks)
                  || key == QLatin1String(pinnedFilesKey)
                  || key == QStringLiteral("virtual/smartFolders")
@@ -620,6 +632,7 @@ void QuickAccessPanel::refreshPlaces()
 {
     m_volumesCacheValid = false;
     m_mtpCacheValid = false;
+    m_wfxCacheValid = false;
     m_placesDirty = true;
     refresh();
 }
@@ -873,6 +886,21 @@ void QuickAccessPanel::populateRemote()
                     ItemKind::Remote);
     }
 
+    // WFX filesystem plugins appear as one root entry each. Loading enabled
+    // plugins runs their DLL/init code, so it is deferred out of the
+    // refresh/paint path; until the cache is filled the previous entries (if
+    // any) are shown, and refresh() is only triggered when the list changes.
+    if (!m_wfxCacheValid && !m_wfxLoadScheduled)
+    {
+        m_wfxLoadScheduled = true;
+        QTimer::singleShot(0, this, &QuickAccessPanel::loadWfxPlaces);
+    }
+    const qsizetype wfxCount = std::min(m_wfxPathsCache.size(), m_wfxNamesCache.size());
+    for (qsizetype index = 0; index < wfxCount; ++index)
+    {
+        addPathItem(group, m_wfxPathsCache.at(index), m_wfxNamesCache.at(index), networkIcon, ItemKind::Remote);
+    }
+
     struct Hive
     {
         const char* authority;
@@ -889,6 +917,56 @@ void QuickAccessPanel::populateRemote()
     {
         addPathItem(group, QStringLiteral("%1/").arg(QLatin1String(hive.authority)),
                     tr(hive.label), registryIcon, ItemKind::Remote);
+    }
+}
+
+void QuickAccessPanel::loadWfxPlaces()
+{
+    m_wfxLoadScheduled = false;
+    if (m_wfxCacheValid)
+    {
+        return;
+    }
+
+    QStringList labels;
+    QStringList paths;
+    // wfxHosts() lazily loads enabled WFX plugins (blocking on DLL code).
+    // This runs from a deferred single-shot, never directly from populate.
+    const auto& hosts = win::sharedPluginManager().wfxHosts();
+    for (const auto& host : hosts)
+    {
+        if (host == nullptr)
+        {
+            continue;
+        }
+        const QString pluginName = host->pluginName();
+        if (pluginName.isEmpty())
+        {
+            continue;
+        }
+        QString label = host->rootName().trimmed();
+        if (label.isEmpty())
+        {
+            label = pluginName;
+        }
+        labels.append(label);
+        paths.append(QStringLiteral("wfx://%1/").arg(pluginName));
+    }
+
+    m_wfxCacheValid = true;
+    if (labels == m_wfxNamesCache && paths == m_wfxPathsCache)
+    {
+        return; // unchanged: no rebuild needed
+    }
+    m_wfxNamesCache = labels;
+    m_wfxPathsCache = paths;
+    if (isVisible())
+    {
+        refresh();
+    }
+    else
+    {
+        m_placesDirty = true;
     }
 }
 
@@ -1076,7 +1154,8 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
         menu.addSeparator();
     }
     else if (kind == ItemKind::Remote && win::vfsSchemeOf(path) != QStringLiteral("registry")
-             && win::vfsSchemeOf(path) != QStringLiteral("mtp"))
+             && win::vfsSchemeOf(path) != QStringLiteral("mtp")
+             && win::vfsSchemeOf(path) != QStringLiteral("wfx"))
     {
         QAction* removeAction = menu.addAction(tr("Remove Connection"));
         connect(removeAction, &QAction::triggered, this, [this, path] {

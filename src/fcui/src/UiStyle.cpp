@@ -232,6 +232,13 @@ QListWidget, QTableWidget, QTreeWidget, QListView, QTableView {
 QListWidget::item { padding: 5px 7px; border-radius: 4px; }
 QListWidget::item:hover { background-color: %RAISED%; }
 QListWidget::item:selected { background-color: %SELECTION%; color: %SELECTIONTEXT%; }
+QListWidget[fcColumnBrowser="true"] {
+    background-color: %SUNKEN%; color: %TEXT%; border: none;
+    border-right: 1px solid %LINESOFT%; border-radius: 0px; padding: 0px; outline: none;
+}
+QListWidget[fcColumnBrowser="true"]::item { padding: 2px 4px; border-radius: 0px; }
+QListWidget[fcColumnBrowser="true"]::item:hover { background-color: %RAISED%; }
+QListWidget[fcColumnBrowser="true"]::item:selected { background-color: %SELECTION%; color: %SELECTIONTEXT%; }
 QTableWidget { gridline-color: %LINESOFT%; }
 QTableWidget::item { padding: 2px 8px; border: none; }
 QTableWidget::item:hover { background-color: %RAISED%; }

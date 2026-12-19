@@ -7,14 +7,59 @@
 
 | Команда | Что делает |
 |---|---|
-| `.\scripts\build.ps1 -Preset msvc-debug -Test` | Конфигурирует, собирает и прогоняет тесты в Debug. |
-| `.\scripts\build.ps1 -Preset msvc-release` | Release-сборка с LTO. |
+| `.\scripts\build.ps1 -Preset msvc-debug -Test` | Конфигурирует (при необходимости), собирает `fc_tests` и прогоняет все тесты в Debug. |
+| `.\scripts\build.ps1 -Preset msvc-release` | Release-сборка приложения (`/O2`, без LTO; тесты и бенчмарки не собираются). |
+| `.\scripts\build.ps1 -Preset msvc-release -App` | То же явно: только цель `filecommander`. |
+| `.\scripts\build.ps1 -Preset msvc-release -TestName panelwidget` | Собирает и запускает один тест (`panelwidget` → `tst_panelwidget`). |
+| `.\scripts\build.ps1 -Preset msvc-release -Test` | Собирает `fc_tests` и прогоняет все тесты в Release. |
+| `.\scripts\build.ps1 -Preset msvc-relwithdebinfo -Test` | RelWithDebInfo: собирает и прогоняет все тесты. |
+| `.\scripts\build.ps1 -Preset msvc-release-lto` | Экспериментальный Release + LTO, app-only (отдельная `build\msvc-release-lto`; без тестов и бенчмарков). |
 | `.\scripts\build.ps1 -Preset msvc-ci` | Debug с `/WX` (предупреждения как ошибки). |
 | `.\scripts\build.ps1 -Preset msvc-asan` | Debug + AddressSanitizer. |
-| `ctest --test-dir build\msvc-debug --output-on-failure` | Все тесты выбранного пресета. |
+| `cmake --build --preset msvc-release --target clean` | Очистка артефактов сборки пресета. |
+| `cmake --preset msvc-release --fresh` | Пересоздание кэша с нуля при проблемах с `CMakeCache.txt`. |
+| `cmake --build --preset msvc-release --target tst_panelwidget` | Сборка конкретной цели (также `fc_tests`, `fc_benchmarks`, `bench_filetable`). |
+| `ctest --preset msvc-release --output-on-failure` | Все тесты пресета (имена тестовых пресетов есть у `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release`). |
+| `ctest --preset msvc-release -LE "slow\|external" --output-on-failure` | Быстрые тесты: исключить медленные и зависящие от внешних инструментов. |
+| `ctest --preset msvc-release -L unit --output-on-failure` | Только тесты с меткой `unit`. |
+| `ctest --test-dir build\msvc-ci --output-on-failure` | Все тесты дерева сборки без тестового пресета (например, `msvc-ci`/`msvc-asan`). |
 | `.\scripts\tidy.ps1 [-Fix] [-BuildDir build\msvc-ci]` | clang-tidy по first-party исходникам; `-Fix` применяет автоправки. |
 | `.\scripts\fuzz.ps1 [-SkipBuild] [-TimeoutSec 20]` | Собирает ASan fuzz-харнесс и прогоняет каждый файл корпуса в отдельном процессе; падения складывает в `fuzz-crashes/`. |
-| `build\msvc-release\tests\bench\bench_filetable.exe` | Бенчмарк модели таблицы. |
+| `build\msvc-release\apps\filecommander\filecommander.exe` | Собранное приложение (`.\scripts\build.ps1 -Preset msvc-release`). |
+| `build\msvc-release\tests\unit\tst_panelwidget.exe` | Тестовый exe после сборки теста/цели `fc_tests` (`tst_thememanager.exe` — в `tests\unit\Release\theme-test-profile\`). |
+| `build\msvc-release\tests\bench\bench_filetable.exe [directory]` | Бенчмарк модели таблицы; появляется только после сборки цели `fc_benchmarks` (или `bench_filetable`), а не после app-сборки. |
+
+Параметры `scripts/build.ps1`: `-Preset` (`msvc-debug` по умолчанию,
+`msvc-relwithdebinfo`, `msvc-release`, `msvc-release-lto`, `msvc-ci`,
+`msvc-asan`), `-App` (цель `filecommander`), `-Target <цель>`, `-Test` (собрать
+`fc_tests` и прогнать все тесты), `-TestName <имя>` (собрать и прогнать один
+тест; префикс `tst_` добавляется автоматически), `-Configure`/`-NoConfigure`.
+По умолчанию повторный configure пропускается, если `CMakeCache.txt` не старше
+`CMakePresets.json` (Ninja сам перегенерирует `build.ninja` при изменении
+`CMakeLists.txt`). Скрипт выставляет `VSLANG=1033` и возвращает ненулевой код
+возврата при ошибке configure/build/тестов (коды 1/2 и код cmake для configure).
+
+Цели: обычная сборка пресета собирает только приложение; тесты
+(`EXCLUDE_FROM_ALL`) собираются целью `fc_tests` или по имени `tst_*`,
+бенчмарки — `fc_benchmarks`/`bench_filetable`, fuzz-харнесс — при
+`FC_BUILD_FUZZ=ON`. Опции CMake: `BUILD_TESTING` (по умолчанию `ON`),
+`FC_BUILD_BENCHMARKS` (`ON`), `FC_ENABLE_PCH` (`ON`, PCH только для
+`fcui`/`fcwin`; отключается `cmake --preset msvc-release -DFC_ENABLE_PCH=OFF`,
+вернуть — `-DFC_ENABLE_PCH=ON`), `FC_ENABLE_LTO` (`OFF`).
+
+Метки CTest: `unit`, `gui`, `integration`, `external`, `slow`. Полный прогон
+`ctest` метки не фильтруют; фильтрация — через `-L`/`-LE` (см. таблицу выше).
+
+```powershell
+# чистая пересборка Release
+cmake --build --preset msvc-release --target clean
+.\scripts\build.ps1 -Preset msvc-release
+
+# отключение PCH и возврат обратно
+cmake --preset msvc-release -DFC_ENABLE_PCH=OFF
+cmake --build --preset msvc-release
+cmake --preset msvc-release -DFC_ENABLE_PCH=ON
+```
 
 Скрипты требуют MSVC 2022 и Qt 6.6+; пути `vcvars64.bat`/Qt заданы в
 `scripts/*.ps1` под dev-машину и при необходимости правятся там же.
@@ -157,7 +202,9 @@ MultiArc-подобные команды задаются в настройка�
   (внешний редактор из **Настройки → Preview → Editor command**, `%f` — файл;
   пустая команда — встроенный редактор вьювера; без настройки — `notepad.exe %f`),
   повторный `F3`/`F4` закрывает открытый вьювер, `Ctrl+Q` quick view в противоположной
-  панели, `Ctrl+B` плоский вид, `Ctrl+Shift+F` поиск, `Ctrl+M` multi-rename,
+  панели, `Ctrl+B` плоский вид, `Ctrl+F` панель поиска (живой фильтр имени:
+  текст — префикс, `*` — шаблон, regex — регулярное выражение; кнопка **Find**
+  запускает рекурсивный поиск), `Ctrl+Shift+F` поиск, `Ctrl+M` multi-rename,
   `Ctrl+Shift+H` хэши, `Ctrl+Shift+G` анализ диска, `Ctrl+F3` инструменты
   разработчика.
 - **Выделение:** `Space` отметить/снять файл под курсором и перейти к

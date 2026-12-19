@@ -9,6 +9,7 @@
 #include <expected>
 #include <functional>
 #include <optional>
+#include <vector>
 
 namespace fc::win {
 
@@ -23,7 +24,10 @@ struct FileOpError
 using ProgressFunction = std::function<bool(std::uint64_t doneBytes, std::uint64_t totalBytes)>;
 
 // Copies one file through CopyFile2: long-path aware, preserves attributes and
-// timestamps, and reports progress through the callback.
+// timestamps, and reports progress through the callback. A new target (not
+// currently present) is written directly by CopyFile2; an existing target is
+// replaced atomically through a sibling temp file + rename so a cancelled or
+// failed copy never truncates it.
 std::expected<void, FileOpError> copyFile(const QString& source, const QString& target, const ProgressFunction& progress);
 
 struct StreamedCopyOptions
@@ -53,6 +57,32 @@ std::expected<void, FileOpError> moveFile(const QString& source, const QString& 
 // consulted after every removed entry; returning false aborts the walk and
 // propagates as ERROR_REQUEST_ABORTED (entries already removed stay removed).
 std::expected<void, FileOpError> deletePath(const QString& path, const ProgressFunction& progress);
+
+// One entry of a directory listing obtained from a single FindFirstFileExW
+// pass. Attributes are Win32 FILE_ATTRIBUTE_* bits; size is the file size
+// (0 for directories).
+struct DirectoryEntry
+{
+    QString name;
+    std::uint32_t attributes = 0;
+    std::uint64_t size = 0;
+};
+
+// Lists a directory (without "." and ".."). An empty directory yields an
+// empty vector; any other listing failure is returned as an error.
+std::expected<std::vector<DirectoryEntry>, FileOpError> listDirectory(const QString& directory);
+
+// Deletes one entry without recursing. When `attributes` comes from a
+// listing the entry is not stat'ed again; otherwise GetFileAttributesW is
+// queried once. Reparse points (junctions/symlinks) are removed as links
+// only. A read-only entry gets one retry after clearing the bit.
+std::expected<void, FileOpError> deleteEntry(const QString& path,
+                                             std::optional<std::uint32_t> attributes = std::nullopt);
+
+// Creates one directory through CreateDirectoryW. Returns true when it was
+// created, false when a directory already existed at the path; a non-directory
+// at the path or a failure is an error.
+std::expected<bool, FileOpError> createDirectory(const QString& path);
 
 // Sends the paths to the Recycle Bin through IFileOperation (STA thread).
 std::expected<void, FileOpError> recyclePaths(const QStringList& paths);

@@ -1,8 +1,11 @@
 #pragma once
 
 #include "fccore/CancelToken.h"
+#include "fcui/NameFilter.h"
+#include "fcwin/FileOps.h"
 
 #include <QElapsedTimer>
+#include <QList>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -48,8 +51,8 @@ class FileTableModel;
 class IconService;
 class PreviewPane;
 
-// One file panel: navigation toolbar with breadcrumbs, quick filter, optional
-// directory tree, table view and status.
+// One file panel: navigation toolbar with breadcrumbs, live name filter,
+// optional directory tree, table view and status.
 class PanelWidget final : public QWidget
 {
     Q_OBJECT
@@ -59,6 +62,13 @@ public:
     ~PanelWidget() override;
 
     [[nodiscard]] QString currentPath() const;
+    // Live name filter applied to the displayed listing (files and folders).
+    // An empty filter shows everything. Setting it is immediate: the model
+    // is rebuilt synchronously, no debounce. nameFilterChanged() is emitted
+    // whenever the filter changes, including the automatic clear performed
+    // on navigation, so an external filter editor can stay in sync.
+    void setNameFilter(const NameFilter& filter);
+    [[nodiscard]] const NameFilter& nameFilter() const noexcept;
     [[nodiscard]] FileTableModel* model() const noexcept;
     // This panel's Git status/operation service (owned by the panel, also
     // handed to the model). Exposed so MainWindow can surface operation
@@ -69,9 +79,18 @@ public:
     // the cursor. When keepExisting is true, existing marks are preserved.
     // Returns false without changing selection if any path is unavailable.
     [[nodiscard]] bool selectPaths(const QStringList& paths, bool keepExisting);
+    // Immediately selects and marks the row for path (cursor, mark, ensure
+    // visible) and focuses the file view. Returns false without changing state
+    // when the panel is loading or path is not in the loaded listing.
+    [[nodiscard]] bool selectAndFocusPath(const QString& path);
     // selectedPaths(), or the single cursor item when nothing is selected
     // (the ".." row never counts): the TC/DC file-operation fallback.
     [[nodiscard]] QStringList selectedOrCursorPaths() const;
+    // Recycle Bin rows map back to the shell items listed for recyclebin://
+    // (selected rows, or the cursor row when nothing is marked). Empty for
+    // non-Recycle-Bin folders; selectedPaths() intentionally stays empty
+    // there because row names are deleted original paths, not live files.
+    [[nodiscard]] QList<win::RecycledItem> selectedRecycledItems() const;
     // Toggles the mark on the cursor row; with advance=true the cursor
     // moves to the next row afterwards (Space and Ins), without it stays
     // (Ctrl+Space).
@@ -152,12 +171,17 @@ public slots:
     // Toggles this panel's side directory tree (TC separate-tree button).
     void toggleDirectoryTree();
     [[nodiscard]] QComboBox* driveComboWidget() const { return m_driveCombo; }
-    // Selects the row for path after the next directory load finishes
-    // (used after creating a file so it becomes the current row).
+    // Selects the row for path after the next directory load finishes (cursor
+    // + mark + scrolled into view). When the path is already present in the
+    // loaded listing it is selected immediately.
     void queueSelectPath(const QString& path);
 
 signals:
     void pathChanged(const QString& path, int itemCount);
+    // Emitted whenever the live name filter changes (user edit, navigation
+    // clearing it, or a failed-navigation rollback restoring it).
+    void nameFilterChanged(const QString& pattern);
+    // Ctrl+F is handled by MainWindow now; kept for panels hosted without it.
     // Emitted when the current row moves to another file (quick-view follow).
     void currentFileChanged(const QString& path);
     // Emitted synchronously in navigate() before the async load finishes.
@@ -202,8 +226,7 @@ private:
     // Shows/hides the empty-state hint over the file view (empty folder or
     // filter without matches) and keeps it aligned with the view stack.
     void updateEmptyState();
-    // Moves the current index of the visible view by delta rows (used to
-    // return keyboard focus from the quick filter into the file list).
+    // Moves the current index of the visible view by delta rows.
     void moveCurrentIndex(int delta);
     // Applies a Space/Ins toggle pressed while a directory load was in
     // flight (marking the old snapshot would be wiped by the finish).
@@ -214,6 +237,31 @@ private:
     // cursor on the first file, nothing marked). clearSelection=false
     // keeps a restored selection when only the cursor needs a home.
     void placeCursorOnFirstEntry(bool clearSelection);
+    // Finds the row for target in the currently displayed listing (matched by
+    // full path, scheme paths included) and selects it: mark, cursor and
+    // scroll into view. Returns false when the row is absent.
+    // clearHiddenFilter=false keeps the current listing untouched (no live
+    // filter reset, no transient reveal): a target hidden by the filters is
+    // left unselected. Used when a filter change restores the previous cursor.
+    bool selectTargetRow(const QString& targetPath, bool clearHiddenFilter = true);
+    // Consumes m_pendingSelectPath against the freshly loaded listing.
+    // Returns true when the target row was selected; on failure the pending
+    // path is kept for a retry instead of being dropped.
+    bool applyPendingSelection();
+    // Places the cursor only (no selection change) on an existing path in the
+    // active view, handling the tree-in-list model too.
+    bool placeCursorOnPath(const QString& path);
+    // Restores selection/cursor after a reload of the same folder in any view
+    // mode; falls back to the first entry when there is nothing to restore.
+    void restoreSelectionAfterLoad(const QStringList& selectedPaths, const QString& cursorPath);
+    // Path of the current cursor entry for reload restore (empty for ".." /
+    // group rows and the tree-list root).
+    [[nodiscard]] QString cursorPathForRestore() const;
+    void schedulePendingSelectionRetry();
+    void retryPendingSelection();
+    // Applies the pending PanelWidget name filter to the freshly installed
+    // listing (navigation clears the filter without touching the old rows).
+    void syncModelNameFilterAfterLoad();
     bool selectPathRow(const QString& path);
     void selectPathsExact(const QStringList& paths);
     void enterFlatListing(const QString& rootPath);
@@ -249,8 +297,21 @@ private:
     void scheduleBreadcrumbUpdate();
     void showAddressEdit();
     void hideAddressEdit();
-    void showQuickFilter();
-    void hideQuickFilter();
+    // Direct type-to-filter: printable keys typed while a file view has
+    // focus build a NameFilter pattern and filter the current listing only
+    // (never navigate). Returns true when the key was consumed.
+    [[nodiscard]] bool handleTypeFilterKey(QKeyEvent* event);
+    void setTypedFilter(const QString& pattern);
+    void clearTypedFilter();
+    void updateTypeFilterBadge();
+    // Applies `filter` immediately (programmatic callers, navigation and the
+    // Find panel); cancels any queued type-to-filter debounce first.
+    void applyNameFilter(const NameFilter& filter);
+    void flushPendingNameFilter();
+    // Remembers selection/cursor/scroll around a model filter update.
+    void restoreFilterViewState(const QStringList& selectedPaths, const QString& cursorPath, int previousRow,
+                                int scrollValue, QAbstractItemView* activeView);
+    [[nodiscard]] QAbstractItemView* activeFilterView() const;
     void showContextMenu(QAbstractItemView* view, const QPoint& viewportPosition);
     void activateTreeIndex(const QModelIndex& index);
     void updatePreviewForIndex(const QModelIndex& index);
@@ -292,7 +353,18 @@ private:
     bool m_panelActive = false;
     bool m_panelActiveKnown = false;
     QLineEdit* m_pathEdit = nullptr;
-    QLineEdit* m_filterEdit = nullptr;
+    NameFilter m_nameFilter;
+    // Pattern accumulated from keystrokes on the file view; kept separately
+    // from a Find-panel filter so the badge can show exactly what was typed.
+    QString m_typedFilter;
+    // Type-to-filter is leading-edge + coalescing: the first keystroke applies
+    // at once, subsequent fast keystrokes settle on this single-shot timer.
+    QTimer* m_filterDebounceTimer = nullptr; // NOLINT: Qt-parented timer
+    NameFilter m_pendingNameFilter;
+    bool m_hasPendingNameFilter = false;
+    int m_typeFilterErrorState = -1; // -1 unstyled, 0 valid, 1 invalid
+    QString m_navPreviousTypedFilter;
+    QLabel* m_typeFilterBadge = nullptr;
     QWidget* m_breadcrumbBar = nullptr;
     QHBoxLayout* m_breadcrumbLayout = nullptr;
     QTableView* m_view = nullptr;
@@ -324,6 +396,10 @@ private:
     bool m_flatCursorToTopPending = false;
     bool m_flatAtTop = false;
     QString m_pendingSelectPath;
+    // Retry timer for a pending select target that is not in the model yet
+    // (deferred tree populate, watcher reload, etc.): 5 attempts, 50 ms each.
+    QTimer* m_pendingSelectRetryTimer = nullptr; // NOLINT: Qt-parented timer
+    int m_pendingSelectRetryCount = 0;
     // Path whose hash is awaited before copying it to the clipboard (Hash
     // column activation); cleared on algorithm changes.
     QString m_pendingHashPath;
@@ -343,6 +419,12 @@ private:
     QTimer* m_reloadTimer = nullptr;
     QTimer* m_directoryPollTimer = nullptr; // NOLINT: Qt-parented timer
     quint64 m_directoryStamp = 0;           // last-write stamp of the loaded local folder
+    // Path that requested the debounced reload (watcher event or poll) and
+    // whether its directory stamp was already validated by the poll path.
+    QString m_reloadRequestedPath;
+    bool m_reloadStampPrevalidated = false;
+    QStringList m_driveRoots; // cached async drive enumeration (QStorageInfo off the GUI thread)
+    quint64 m_driveRequestId = 0;
     QStringList m_history;
     qsizetype m_historyPos = -1;
     QString m_currentPath;
@@ -350,10 +432,9 @@ private:
     QStringList m_navPreviousHistory;
     qsizetype m_navPreviousHistoryPos = -1;
     // Pre-navigation UI state restored by rollbackFailedNavigation():
-    // the quick filter (cleared by navigate) and the Flat-view state
+    // the live name filter (cleared by navigate) and the Flat-view state
     // (exiting Flat is part of navigate() when leaving the flat root).
-    QString m_navPreviousFilter;
-    bool m_navPreviousFilterVisible = false;
+    NameFilter m_navPreviousFilter;
     bool m_navPreviousFlatActive = false;
     QString m_navPreviousFlatRoot;
     int m_navPreviousViewMode = DetailsMode;
@@ -361,14 +442,20 @@ private:
     bool m_pendingToggleAfterLoad = false;
     bool m_pendingToggleAdvance = true;
     QString m_watchedPath;
+    QString m_navPreviousWatchedPath; // watch restored when a navigation fails
     QString m_archivePasswordForNextOpen;
     quint64 m_loadGeneration = 0;
     CancelSource m_loadCancelSource;
+    // Path of the read currently in flight (local/archive/VFS/virtual): a
+    // repeated loadDirectory() for it is a no-op instead of a cancel+re-read.
+    QString m_loadingPath;
     // Debounce for bursts of navigation (held arrows, fast clicks): while a
     // read is running or a debounce is pending, only the newest path is kept
     // and read after a short settle; the superseded read is cancelled.
     QTimer* m_loadDebounceTimer = nullptr; // NOLINT: Qt-parented timer
     QString m_pendingLoadPath;
+    // Shell items behind the current recyclebin:// listing (selectedRecycledItems).
+    QList<win::RecycledItem> m_recycledItems;
     // Free-space label cache: QStorageInfo can block on dead shares, so it is
     // never queried synchronously in the load path.
     QString m_volumeCacheRoot;

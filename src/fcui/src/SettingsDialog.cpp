@@ -68,6 +68,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 
 namespace fc {
 namespace {
@@ -95,6 +96,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"newFolder", "New Folder", "F7"},
     {"rename", "Rename", "F2"},
     {"duplicate", "Duplicate", "Ctrl+Shift+D"},
+    {"findPanel", "Find Panel (live filter)", "Ctrl+F"},
     {"find", "Find Files...", "Ctrl+Shift+F"},
     {"refresh", "Refresh", "Ctrl+R"},
     {"goBack", "Back", "Alt+Left"},
@@ -137,6 +139,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"focusCommandLine", "Focus Command Line", "Ctrl+K"},
     {"orientation", "Toggle Panel Arrangement", "Ctrl+Shift+L"},
     {"fourPanes", "Four Panels", "Ctrl+Shift+Q"},
+    {"columnMode", "OneCommander Mode", "`"},
     {"copyMultiple", "Copy to Multiple Targets...", "Ctrl+Alt+M"},
     {"addToCollection", "Add Selected to Collection...", "Ctrl+Shift+J"},
     {"openWith", "Open With...", "Ctrl+Shift+O"},
@@ -1842,10 +1845,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_vaultConfirmEdit->setAccessibleName(tr("Confirm master password"));
     m_vaultStatusLabel->setAccessibleName(tr("Vault status"));
 
-    // Plugins page: WDX/WLX hosts are loaded live through the shared
-    // PluginManager (enable/disable applies immediately, persisted in
-    // the exe-local INI); WCX/WFX entries are probe-only (no runtime
-    // host yet) and are shown with their probe result.
+    // Plugins page: WDX/WLX/WCX/WFX hosts are loaded live through the
+    // shared PluginManager (enable/disable applies immediately, persisted
+    // in the exe-local INI); the plugin type is auto-detected from the
+    // PE exports, the file extension or a pluginst.inf manifest.
     m_pluginKindCombo = new QComboBox(this);
     for (const auto kind :
          {win::PluginKind::Wdx, win::PluginKind::Wlx, win::PluginKind::Wcx, win::PluginKind::Wfx})
@@ -1854,6 +1857,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     }
     m_pluginList = new QListWidget(this);
     m_addPluginButton = new QPushButton(tr("Add..."), this);
+    m_installPluginButton = new QPushButton(tr("Install from folder..."), this);
     m_removePluginButton = new QPushButton(tr("Remove"), this);
     m_togglePluginButton = new QPushButton(tr("Enable/Disable"), this);
     m_pluginInfoLabel = new QLabel(this);
@@ -1861,6 +1865,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_pluginInfoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     auto* pluginButtonsRow = new QHBoxLayout();
     pluginButtonsRow->addWidget(m_addPluginButton);
+    pluginButtonsRow->addWidget(m_installPluginButton);
     pluginButtonsRow->addWidget(m_removePluginButton);
     pluginButtonsRow->addWidget(m_togglePluginButton);
     pluginButtonsRow->addStretch(1);
@@ -1874,18 +1879,21 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     pluginsLayout->addWidget(m_pluginList, 1);
     pluginsLayout->addLayout(pluginButtonsRow);
     pluginsLayout->addWidget(new QLabel(
-        tr("WDX content and WLX viewer plugins are loaded at runtime (x64 only). "
-           "WCX packers and WFX filesystems are probe-only for now."),
+        tr("WDX content, WLX viewer, WCX packer and WFX filesystem plugins are loaded at runtime (x64 only). "
+           "Add... accepts plugin DLLs (.wlx/.wdx/.wcx/.wfx/.dll and 64-bit variants) or a pluginst.inf manifest; "
+           "Install from folder... installs a package containing pluginst.inf."),
         this));
     pluginsLayout->addWidget(m_pluginInfoLabel);
     connect(m_pluginKindCombo, &QComboBox::currentIndexChanged, this, [this](int) { refreshPluginList(); });
     connect(m_pluginList, &QListWidget::currentRowChanged, this, [this](int) { updatePluginInfo(); });
     connect(m_addPluginButton, &QPushButton::clicked, this, [this] { addPluginFromFile(); });
+    connect(m_installPluginButton, &QPushButton::clicked, this, [this] { installPluginFromFolder(); });
     connect(m_removePluginButton, &QPushButton::clicked, this, [this] { removeSelectedPlugin(); });
     connect(m_togglePluginButton, &QPushButton::clicked, this, [this] { toggleSelectedPlugin(); });
     m_pluginList->setAccessibleName(tr("Plugins"));
     m_pluginKindCombo->setAccessibleName(tr("Plugin type"));
     m_addPluginButton->setAccessibleName(tr("Add plugin"));
+    m_installPluginButton->setAccessibleName(tr("Install plugin from folder or pluginst.inf"));
     m_removePluginButton->setAccessibleName(tr("Remove plugin"));
     m_togglePluginButton->setAccessibleName(tr("Enable or disable plugin"));
 
@@ -3088,7 +3096,7 @@ void SettingsDialog::load()
             std::clamp((bytesPerSecond + 512 * 1024) / (1024 * 1024), 0LL, 1024LL);
         m_speedLimitSpin->setValue(static_cast<int>(mibPerSecond));
     }
-    m_resumeCopiesCheck->setChecked(settings.value(QStringLiteral("operations/resumeCopies"), true).toBool());
+    m_resumeCopiesCheck->setChecked(settings.value(QStringLiteral("operations/resumeCopies"), false).toBool());
     m_copyAclCheck->setChecked(settings.value(QStringLiteral("operations/copyAcl"), false).toBool());
     m_useRecycleBinCheck->setChecked(settings.value(QStringLiteral("operations/useRecycleBin"), true).toBool());
 
@@ -3172,6 +3180,55 @@ win::PluginKind pluginKindOf(const QListWidgetItem* item)
     return item != nullptr ? static_cast<win::PluginKind>(item->data(Qt::UserRole + 1).toInt())
                            : win::PluginKind::Wdx;
 }
+
+std::optional<win::PluginKind> pluginKindFromExtension(const QString& path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == QStringLiteral("wlx") || suffix == QStringLiteral("wlx64"))
+    {
+        return win::PluginKind::Wlx;
+    }
+    if (suffix == QStringLiteral("wdx") || suffix == QStringLiteral("wdx64"))
+    {
+        return win::PluginKind::Wdx;
+    }
+    if (suffix == QStringLiteral("wcx") || suffix == QStringLiteral("wcx64"))
+    {
+        return win::PluginKind::Wcx;
+    }
+    if (suffix == QStringLiteral("wfx") || suffix == QStringLiteral("wfx64"))
+    {
+        return win::PluginKind::Wfx;
+    }
+    return std::nullopt;
+}
+
+std::optional<win::PluginKind> pluginKindFromManifestType(const QString& type)
+{
+    const QString normalized = type.trimmed().toLower();
+    if (normalized == QStringLiteral("wlx") || normalized == QStringLiteral("wlx64"))
+    {
+        return win::PluginKind::Wlx;
+    }
+    if (normalized == QStringLiteral("wdx") || normalized == QStringLiteral("wdx64"))
+    {
+        return win::PluginKind::Wdx;
+    }
+    if (normalized == QStringLiteral("wcx") || normalized == QStringLiteral("wcx64"))
+    {
+        return win::PluginKind::Wcx;
+    }
+    if (normalized == QStringLiteral("wfx") || normalized == QStringLiteral("wfx64"))
+    {
+        return win::PluginKind::Wfx;
+    }
+    return std::nullopt;
+}
+
+bool samePluginPath(const QString& left, const QString& right)
+{
+    return QDir::cleanPath(left).compare(QDir::cleanPath(right), Qt::CaseInsensitive) == 0;
+}
 } // namespace
 
 void SettingsDialog::refreshPluginList()
@@ -3188,9 +3245,21 @@ void SettingsDialog::refreshPluginList()
     }
     m_pluginList->clear();
     win::PluginManager& manager = win::sharedPluginManager();
+    // Lazy-load enabled plugins of this kind so the loaded state shown in
+    // the page reflects the real hosts (WCX/WFX load on first access).
+    (void)manager.ensurePluginsLoaded(kind);
     for (const win::PluginEntry& entry : manager.configuredPlugins(kind, true))
     {
+        QString description = m_pluginDescriptions.value(entry.dllPath);
+        if (description.isEmpty())
+        {
+            description = win::pluginDescription(entry.dllPath);
+        }
         QString text = QStringLiteral("%1 (%2)").arg(entry.name, win::pluginKindName(entry.kind));
+        if (!description.isEmpty())
+        {
+            text += QStringLiteral(" — ") + description;
+        }
         text += entry.enabled ? tr(" — enabled") : tr(" — disabled");
         if (entry.loaded)
         {
@@ -3204,7 +3273,7 @@ void SettingsDialog::refreshPluginList()
         item->setData(Qt::UserRole, entry.dllPath);
         item->setData(Qt::UserRole + 1, static_cast<int>(entry.kind));
         item->setData(Qt::UserRole + 2, entry.enabled);
-        if (!previousPath.isEmpty() && entry.dllPath == previousPath)
+        if (!previousPath.isEmpty() && samePluginPath(entry.dllPath, previousPath))
         {
             m_pluginList->setCurrentItem(item);
         }
@@ -3232,10 +3301,22 @@ void SettingsDialog::updatePluginInfo()
     const auto kind = pluginKindOf(item);
     const bool enabled = item->data(Qt::UserRole + 2).toBool();
     m_togglePluginButton->setText(enabled ? tr("Disable") : tr("Enable"));
+    QString description = m_pluginDescriptions.value(dllPath);
+    if (description.isEmpty())
+    {
+        description = win::pluginDescription(dllPath);
+    }
     const win::PluginProbeResult probe = win::probePlugin(dllPath, kind);
+    const bool loaded = win::sharedPluginManager().isLoaded(kind, dllPath);
     QStringList lines;
+    if (!description.isEmpty())
+    {
+        lines.append(tr("Description: %1").arg(description));
+    }
     lines.append(tr("Path: %1").arg(QDir::toNativeSeparators(dllPath)));
+    lines.append(tr("Type: %1").arg(win::pluginKindName(kind)));
     lines.append(enabled ? tr("State: enabled") : tr("State: disabled"));
+    lines.append(loaded ? tr("Loaded: yes") : tr("Loaded: no"));
     if (probe.pe.isPe)
     {
         lines.append(tr("Machine: %1%2")
@@ -3261,36 +3342,281 @@ void SettingsDialog::updatePluginInfo()
     m_pluginInfoLabel->setText(lines.join(u'\n'));
 }
 
+void SettingsDialog::showPluginInList(int pluginKind, const QString& dllPath)
+{
+    if (m_pluginKindCombo != nullptr)
+    {
+        for (int index = 0; index < m_pluginKindCombo->count(); ++index)
+        {
+            if (m_pluginKindCombo->itemData(index).toInt() == pluginKind)
+            {
+                if (m_pluginKindCombo->currentIndex() != index)
+                {
+                    const QSignalBlocker blocker(m_pluginKindCombo);
+                    m_pluginKindCombo->setCurrentIndex(index);
+                }
+                break;
+            }
+        }
+    }
+    refreshPluginList();
+    if (m_pluginList == nullptr)
+    {
+        return;
+    }
+    for (int row = 0; row < m_pluginList->count(); ++row)
+    {
+        if (samePluginPath(m_pluginList->item(row)->data(Qt::UserRole).toString(), dllPath))
+        {
+            m_pluginList->setCurrentRow(row);
+            break;
+        }
+    }
+}
+
 void SettingsDialog::addPluginFromFile()
 {
     if (m_pluginKindCombo == nullptr)
     {
         return;
     }
-    const auto kind = static_cast<win::PluginKind>(m_pluginKindCombo->currentData().toInt());
-    const QString path = QFileDialog::getOpenFileName(
-        this, tr("Add %1 plugin").arg(win::pluginKindName(kind)), QString{}, tr("Plugin DLL (*.dll)"));
+    const auto pageKind = static_cast<win::PluginKind>(m_pluginKindCombo->currentData().toInt());
+    QString typePatterns = QStringLiteral("*.dll");
+    switch (pageKind)
+    {
+    case win::PluginKind::Wdx:
+        typePatterns = QStringLiteral("*.wdx *.wdx64 *.dll");
+        break;
+    case win::PluginKind::Wlx:
+        typePatterns = QStringLiteral("*.wlx *.wlx64 *.dll");
+        break;
+    case win::PluginKind::Wcx:
+        typePatterns = QStringLiteral("*.wcx *.wcx64 *.dll");
+        break;
+    case win::PluginKind::Wfx:
+        typePatterns = QStringLiteral("*.wfx *.wfx64 *.dll");
+        break;
+    }
+    const QString filter =
+        tr("Total Commander plugins (*.wlx *.wlx64 *.wdx *.wdx64 *.wcx *.wcx64 *.wfx *.wfx64 *.dll);;"
+           "%1 plugins (%2);;pluginst.inf (pluginst.inf);;All files (*.*)")
+            .arg(win::pluginKindName(pageKind), typePatterns);
+    const QString path = QFileDialog::getOpenFileName(this, tr("Add plugin"), QString{}, filter);
     if (path.isEmpty())
     {
         return;
     }
+
+    const QFileInfo info(path);
+    if (info.fileName().compare(QStringLiteral("pluginst.inf"), Qt::CaseInsensitive) == 0
+        || info.suffix().compare(QStringLiteral("inf"), Qt::CaseInsensitive) == 0)
+    {
+        installPluginFromPluginstInf(path);
+        return;
+    }
+
+    // Reject a DLL built for another architecture before writing anything
+    // to settings; when an x64/x86 sibling next to it fits this process,
+    // offer that sibling instead.
+    QString hostError;
+    const QString usablePath = win::pluginFileForHost(path, &hostError);
+    if (usablePath.isEmpty())
+    {
+        QMessageBox::warning(
+            this, tr("Add plugin"),
+            tr("This plugin cannot be loaded into this process:\n%1\n\n%2")
+                .arg(QDir::toNativeSeparators(path),
+                     hostError.isEmpty() ? tr("No compatible build was found.") : hostError));
+        return;
+    }
+    QString effectivePath = usablePath;
+    if (!samePluginPath(usablePath, path))
+    {
+        const auto answer = QMessageBox::question(
+            this, tr("Add plugin"),
+            tr("'%1' cannot be loaded into this process:\n%2\n\nUse the compatible version next to it "
+               "instead?\n%3")
+                .arg(info.fileName(), hostError, QDir::toNativeSeparators(usablePath)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
+    const QFileInfo effectiveInfo(effectivePath);
+
+    std::optional<win::PluginKind> detected = win::detectPluginKindFromExports(effectivePath);
+    if (!detected)
+    {
+        detected = pluginKindFromExtension(effectivePath);
+    }
+    if (!detected)
+    {
+        QMessageBox::warning(
+            this, tr("Add plugin"),
+            tr("Could not determine the plugin type of:\n%1\n\nThe file is not a recognised Total Commander "
+               "plugin DLL (.wlx, .wdx, .wcx, .wfx or .dll) and no pluginst.inf manifest describes it.")
+                .arg(QDir::toNativeSeparators(effectivePath)));
+        return;
+    }
+
+    const win::PluginKind kind = *detected;
+    if (kind != pageKind)
+    {
+        const auto answer = QMessageBox::question(
+            this, tr("Plugin type"),
+            tr("'%1' looks like a %2 plugin, not a %3 plugin.\nAdd it as a %2 plugin?")
+                .arg(effectiveInfo.fileName(), win::pluginKindName(kind), win::pluginKindName(pageKind)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer != QMessageBox::Yes)
+        {
+            return;
+        }
+    }
+
     win::PluginManager& manager = win::sharedPluginManager();
-    manager.addPluginPath(kind, path, true);
+    manager.addPluginPath(kind, effectivePath, true);
     QString error;
-    if (!manager.setPluginEnabledAndApply(kind, path, true, &error))
+    if (!manager.setPluginEnabledAndApply(kind, effectivePath, true, &error))
     {
         QMessageBox::warning(this, tr("Plugins"),
                              tr("Plugin added but could not be loaded:\n%1").arg(error));
     }
-    refreshPluginList();
-    for (int row = 0; row < m_pluginList->count(); ++row)
+    const QString description = win::pluginDescription(effectivePath);
+    if (!description.isEmpty())
     {
-        if (m_pluginList->item(row)->data(Qt::UserRole).toString() == path)
+        m_pluginDescriptions.insert(effectivePath, description);
+    }
+    showPluginInList(static_cast<int>(kind), effectivePath);
+}
+
+void SettingsDialog::installPluginFromFolder()
+{
+    const QString directory = QFileDialog::getExistingDirectory(this, tr("Install plugin from folder"), QString{});
+    if (directory.isEmpty())
+    {
+        return;
+    }
+    installPluginFromPluginstInf(directory);
+}
+
+void SettingsDialog::installPluginFromPluginstInf(const QString& path)
+{
+    const auto inf = win::readPluginstInf(path);
+    if (!inf.has_value())
+    {
+        QMessageBox::warning(this, tr("Install plugin"),
+                             tr("Cannot read pluginst.inf:\n%1").arg(inf.error()));
+        return;
+    }
+
+    const QFileInfo manifestInfo(path);
+    const QString directory = manifestInfo.isDir() ? manifestInfo.absoluteFilePath() : manifestInfo.absolutePath();
+    const QDir dir(directory);
+
+    QString dllPath;
+    const bool manifestNamesFile = !inf->file.trimmed().isEmpty() || !inf->file64.trimmed().isEmpty()
+                                   || !inf->file32.trimmed().isEmpty();
+    if (manifestNamesFile)
+    {
+        // Choose the DLL for this process bitness: file64= wins on x64;
+        // an x86 file=/file32= falls back to an x64 sibling next to it.
+        QString selectionError;
+        const auto chosen = win::chosenPluginFile(*inf, directory, &selectionError);
+        if (!chosen.has_value())
         {
-            m_pluginList->setCurrentRow(row);
-            break;
+            QMessageBox::warning(
+                this, tr("Install plugin"),
+                selectionError.isEmpty()
+                    ? tr("pluginst.inf names no plugin file and no 64-bit plugin DLL was found in:\n%1")
+                          .arg(QDir::toNativeSeparators(directory))
+                    : tr("Cannot install the plugin from:\n%1\n\n%2")
+                          .arg(QDir::toNativeSeparators(directory), selectionError));
+            return;
+        }
+        dllPath = *chosen;
+    }
+    else
+    {
+        // No file= listed: scan the folder but only accept a DLL whose PE
+        // bitness matches this process (skips x86-only plugins).
+        const QFileInfoList entries = dir.entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase);
+        QString firstCandidate;
+        QString firstCandidateError;
+        for (const QFileInfo& entry : entries)
+        {
+            const QString suffix = entry.suffix().toLower();
+            if (suffix == QStringLiteral("wlx") || suffix == QStringLiteral("wlx64") || suffix == QStringLiteral("wdx")
+                || suffix == QStringLiteral("wdx64") || suffix == QStringLiteral("wcx")
+                || suffix == QStringLiteral("wcx64") || suffix == QStringLiteral("wfx")
+                || suffix == QStringLiteral("wfx64") || suffix == QStringLiteral("dll")
+                || suffix == QStringLiteral("dll64"))
+            {
+                if (firstCandidate.isEmpty())
+                {
+                    firstCandidate = entry.absoluteFilePath();
+                    (void)win::checkPluginBitness(firstCandidate, &firstCandidateError);
+                }
+                if (win::checkPluginBitness(entry.absoluteFilePath(), nullptr))
+                {
+                    dllPath = entry.absoluteFilePath();
+                    break;
+                }
+            }
+        }
+        if (dllPath.isEmpty())
+        {
+            if (!firstCandidate.isEmpty())
+            {
+                QMessageBox::warning(
+                    this, tr("Install plugin"),
+                    tr("No plugin DLL in:\n%1 can be loaded into this process:\n%2")
+                        .arg(QDir::toNativeSeparators(directory),
+                             firstCandidateError.isEmpty() ? firstCandidate : firstCandidateError));
+            }
+            else
+            {
+                QMessageBox::warning(
+                    this, tr("Install plugin"),
+                    tr("pluginst.inf does not name a plugin file and no plugin DLL was found in:\n%1")
+                        .arg(QDir::toNativeSeparators(directory)));
+            }
+            return;
         }
     }
+
+    std::optional<win::PluginKind> kind = pluginKindFromManifestType(inf->type);
+    if (!kind)
+    {
+        kind = win::detectPluginKindFromExports(dllPath);
+    }
+    if (!kind)
+    {
+        kind = pluginKindFromExtension(dllPath);
+    }
+    if (!kind)
+    {
+        QMessageBox::warning(
+            this, tr("Install plugin"),
+            tr("Cannot determine the plugin type of '%1' (pluginst.inf type='%2').")
+                .arg(QDir::toNativeSeparators(dllPath), inf->type));
+        return;
+    }
+
+    win::PluginManager& manager = win::sharedPluginManager();
+    manager.addPluginPath(*kind, dllPath, true);
+    QString error;
+    const bool loaded = manager.setPluginEnabledAndApply(*kind, dllPath, true, &error);
+    if (!inf->description.isEmpty())
+    {
+        m_pluginDescriptions.insert(dllPath, inf->description);
+    }
+    if (!loaded)
+    {
+        QMessageBox::warning(this, tr("Plugins"),
+                             tr("Plugin installed but could not be loaded:\n%1").arg(error));
+    }
+    showPluginInList(static_cast<int>(*kind), dllPath);
 }
 
 void SettingsDialog::removeSelectedPlugin()
@@ -3308,6 +3634,7 @@ void SettingsDialog::removeSelectedPlugin()
         return;
     }
     win::sharedPluginManager().removePluginPath(pluginKindOf(item), dllPath);
+    m_pluginDescriptions.remove(dllPath);
     refreshPluginList();
 }
 

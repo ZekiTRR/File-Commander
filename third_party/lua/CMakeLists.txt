@@ -13,6 +13,8 @@ add_library(fclua STATIC
     src/lundump.c src/lvm.c src/lzio.c src/lauxlib.c src/lbaselib.c
     src/lcorolib.c src/ldblib.c src/liolib.c src/lmathlib.c src/loadlib.c
     src/loslib.c src/lstrlib.c src/ltablib.c src/lutf8lib.c src/linit.c)
+# Plain C vendored library: never run Qt autogen on it.
+set_target_properties(fclua PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(fclua PUBLIC src)
 target_compile_definitions(fclua PRIVATE LUA_USE_WINDOWS)
 set_target_properties(fclua PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON OUTPUT_NAME lua)

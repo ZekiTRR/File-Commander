@@ -1,93 +1,52 @@
 #pragma once
 
+#include "fcwin/TcPluginApi.h"
+
 #include <QList>
 #include <QString>
 #include <QVariant>
 
 #include <expected>
 
-// Host loader for Total Commander (TC) WDX content plugins, step 1: load a
-// 64-bit plugin DLL, enumerate its supported fields, and fetch one field
-// value for one file. This is intentionally a thin, synchronous wrapper
-// around the plugin's C exports; no caching, threading, or unit handling
-// beyond passing the requested unit index through.
+// Host loader for Total Commander / Double Commander WDX content plugins
+// using the official content-plugin ABI (contplug.h):
 //
-// TC WDX entry points used here:
-//   ContentGetSupportedFieldW / ContentGetSupportedField (field enumeration)
-//   ContentGetValueW / ContentGetValue                   (value lookup)
-//   ContentSetDefaultParams                              (optional, best effort)
+//   ContentGetSupportedFieldW / ContentGetSupportedField  (field enumeration)
+//   ContentGetValueW / ContentGetValue                    (value lookup)
+//   ContentSetDefaultParams                              (called after load)
+//   ContentGetDetectString                               (detect string)
+//   ContentGetSupportedFieldFlags
+//   ContentGetDefaultSortOrder
+//   ContentSetValueW / ContentSetValue
+//   ContentEditValue, ContentPluginUnloading
+//   ContentStopGetValueW / ContentStopGetValue
+//   ContentSendStateInformationW / ContentSendStateInformation
 //
-// FT_* result codes returned by ContentGetValue(W). These are the values
-// from TC's plugin documentation as given for this implementation:
-//   FT_NOSUCHFIELD   field index does not exist          -> error
-//   FT_NO_SUCH_VALUE field exists, no value for this file -> error
-//   FT_NUMERIC       buffer holds a qint64
-//   FT_STRING        buffer holds inline NUL-terminated text (see below)
-//   FT_FILESIZ       buffer holds a qint64 (file size)
-//   FT_DATE          buffer holds a FILETIME (see below)
-//   FT_TIME          buffer holds a FILETIME
-//   FT_DATETIME      buffer holds a FILETIME
-//   FT_UNICODE       buffer holds inline wide (WCHAR) text
+// Field types returned by ContentGetValue(W) follow contplug.h:
+//   ft_numeric_32 (1)      buffer holds an int32       -> QVariant(int)
+//   ft_numeric_64 (2)      buffer holds an int64       -> QVariant(qlonglong)
+//   ft_numeric_floating (3) buffer holds a double      -> QVariant(double)
+//   ft_date (4)            tdateformat (3 x uint16)    -> QVariant(QDate)
+//   ft_time (5)            ttimeformat (3 x uint16)    -> QVariant(QTime)
+//   ft_boolean (6)         buffer holds an int32       -> QVariant(bool)
+//   ft_multiplechoice (7)  ANSI C string               -> QVariant(QString)
+//   ft_string (8)          ANSI C string               -> QVariant(QString)
+//   ft_fulltext (9)        ANSI C string               -> QVariant(QString)
+//   ft_datetime (10)       FILETIME (UTC)              -> QVariant(QDateTime, UTC)
+//   ft_stringw (11)        wide C string               -> QVariant(QString)
+//   ft_fulltextw (12)      wide C string               -> QVariant(QString)
+// Negative results are errors: ft_nosuchfield (-1), ft_fileerror (-2),
+// ft_fieldempty (-3), ft_ondemand (-4), ft_notsupported (-5), ft_setcancel
+// (-6). ft_delayed (0) is retried once with flags = 0.
 //
-// IMPORTANT - uncertainty: these FT_* codes are not verified against a live TC
-// installation or an authoritative SDK header. FT_FILESIZ (4) and
-// FT_UNICODE (8) in particular are the least certain (some TC versions do
-// not document them the same way). The numeric/string/date codes 0-3 and
-// 5-7 are the widely documented ones. Treat the constants below as the
-// contract this host implements and re-check them against real plugins
-// before relying on FT_FILESIZ / FT_UNICODE in production paths.
-//
-// Encoding contract chosen for FT_STRING(3): the FieldValue buffer holds
-// the text inline, NUL-terminated, in the native encoding of the entry
-// point that was called (WCHAR for the W variants, ANSI/local8Bit for the
-// A variants). For ContentGetValueW several real plugins return FT_STRING
-// with a wide string in the buffer; that is the behaviour implemented
-// here. FT_UNICODE(8) always means wide text regardless of entry point.
-//
-// maxlen contract: the host allocates a wide-capacity buffer and passes
-// maxlen = 4096. That value is safe under both readings found in the wild
-// (maxlen in characters for the W entry point, maxlen in bytes): a plugin
-// treating it as bytes writes at most 4096 bytes, one treating it as
-// wchar_t count writes at most 4096 wchars, which is exactly the buffer
-// capacity. The ANSI entry point is passed the same 4096 (bytes == chars).
-//
-// FILETIME results (FT_DATE / FT_TIME / FT_DATETIME) are returned as
-// QDateTime in UTC. Callers that want local time should call
-// QDateTime::toLocalTime() themselves; FT_DATE callers can use
-// QDateTime::date().
+// maxlen contract: the host passes 8192 (bytes) to ContentGetValue(W) and
+// allocates an 8192-byte buffer; wide strings are read up to 4096 wchar_t.
 //
 // Thread safety: load()/destruction must not race supportedFields() or
-// valueForFile(). The plugin calls themselves are unsynchronized; whether
-// a given plugin tolerates concurrent calls is unknown, so serialize
+// valueForFile(). The plugin calls themselves are unsynchronized; serialize
 // access externally when using one host from multiple threads.
 
 namespace fc::win {
-
-// FT_* codes returned by ContentGetValue / ContentGetValueW (see header
-// comment for the uncertainty note, especially FT_FILESIZ / FT_UNICODE).
-inline constexpr int kWdxFtNoSuchField = 0;
-inline constexpr int kWdxFtNoSuchValue = 1;
-inline constexpr int kWdxFtNumeric = 2;
-inline constexpr int kWdxFtString = 3;
-inline constexpr int kWdxFtFileSize = 4;
-inline constexpr int kWdxFtDate = 5;
-inline constexpr int kWdxFtTime = 6;
-inline constexpr int kWdxFtDateTime = 7;
-inline constexpr int kWdxFtUnicode = 8;
-
-// pluginInterfaceVersion reported to ContentSetDefaultParams.
-// 0x00020000 (interface 2.0) is what many WDX hosts pass: the W entry
-// points (ContentGetValueW / ContentGetSupportedFieldW) appeared with the
-// 2.x interface. Encoded as (major << 16) | minor.
-inline constexpr quint32 kWdxPluginInterfaceVersion = 0x00020000u;
-
-// Mirrors TC's ContentDefaultParamStruct passed to ContentSetDefaultParams.
-struct WdxContentDefaultParamStruct
-{
-    int size = 0;
-    quint32 pluginInterfaceVersion = 0;
-    char defaultIniName[1024]{};
-};
 
 struct WdxField
 {
@@ -97,6 +56,11 @@ struct WdxField
     // string by newer plugins ("name;units;type" or "name;type"); 0 when
     // the plugin did not provide one.
     int typeHint = 0;
+    // Official field type returned by ContentGetSupportedField(W) (ft_*).
+    int type = ft_nomorefields;
+    // Flags from ContentGetSupportedFieldFlags(fieldIndex), 0 if not
+    // exported or not available.
+    int flags = 0;
 };
 
 class WdxPluginHost final
@@ -122,17 +86,18 @@ public:
     // LoadLibraryExW runs any plugin code, so a 32-bit plugin in this
     // 64-bit process is rejected with a plain reason instead of a raw
     // ERROR_BAD_EXE_FORMAT. On success returns true and, when exported,
-    // ContentSetDefaultParams has been called once with
-    // kWdxPluginInterfaceVersion and `iniPath` (an empty iniPath means
-    // "<dll base name>.ini" next to the DLL; pass an exe-local path to
-    // keep the plugin portable when its folder is read-only). A plugin
-    // exporting neither ContentGetValueW nor ContentGetValue is
-    // rejected. Blocking: runs arbitrary plugin DllMain / init code.
+    // ContentSetDefaultParams has been called once with interface version
+    // Hi = 2, Low = 0 and `iniPath` (an empty iniPath means "<dll base
+    // name>.ini" next to the DLL). ContentGetDetectString is queried with a
+    // 2048-byte buffer. A plugin exporting neither ContentGetValueW nor
+    // ContentGetValue is rejected. Blocking: runs arbitrary plugin DllMain
+    // / init code.
     [[nodiscard]] bool load(const QString& dllPath, const QString& iniPath, QString* error = nullptr);
 
-    // Unloads the plugin (FreeLibrary) and forgets its exports. This is
-    // the disable path for PluginManager; the destructor calls it too.
-    // Must not race supportedFields()/valueForFile() calls.
+    // Calls ContentPluginUnloading (when exported) and unloads the plugin
+    // (FreeLibrary), forgetting its exports and cached fields. This is the
+    // disable path for PluginManager; the destructor calls it too. Must not
+    // race supportedFields()/valueForFile() calls.
     void unload();
 
     [[nodiscard]] bool isLoaded() const noexcept
@@ -151,40 +116,86 @@ public:
         return m_getValueW != nullptr;
     }
 
-    // Enumerates fields by probing indices 0..63 until the supported-field
-    // export reports no more fields (or an empty name). Returns an empty
-    // list when nothing is loaded or the plugin exports no supported-field
-    // function. Field names of the form "name;units;type" (or "name;type"
-    // when the second segment is numeric) are split into WdxField parts;
-    // the separate Units buffer, when non-empty, wins over an embedded
-    // units segment. Blocking: calls plugin code on this thread.
+    // Detect string returned by ContentGetDetectString, or empty when the
+    // plugin exports none (empty detect string matches every file).
+    [[nodiscard]] QString detectString() const
+    {
+        return m_detectString;
+    }
+
+    // Evaluates the plugin's detect string against `filePath`.
+    [[nodiscard]] bool matchesFile(const QString& filePath, int showFlags = 0, bool force = false) const;
+
+    // Enumerates fields by probing indices starting at 0 until
+    // ContentGetSupportedField(W) returns ft_nomorefields (0). Results are
+    // cached; the separate Units buffer, when non-empty, wins over an
+    // embedded units segment. Blocking: calls plugin code on this thread.
     [[nodiscard]] QList<WdxField> supportedFields() const;
 
+    // Invalidates the field cache and re-enumerates immediately.
+    [[nodiscard]] QList<WdxField> refreshFields();
+
     // Fetches field `fieldIndex` (unit `unit`, passed through verbatim) for
-    // `filePath`. The plugin receives a null file handle (TC semantics:
-    // the file name is authoritative). Returns a QVariant holding qint64,
-    // QString, or QDateTime (UTC) depending on the FT_* code, or an error
-    // string for FT_NOSUCHFIELD / FT_NO_SUCH_VALUE / unknown codes / when
-    // no plugin is loaded. Blocking: calls plugin code on this thread.
+    // `filePath` with flags = 0. ContentGetValue(W) takes the native file
+    // name as its first argument (the official ABI has no file handle
+    // parameter; the file name is authoritative). Returns a QVariant with
+    // the type matching the ft_* result code, or an error string.
     [[nodiscard]] std::expected<QVariant, QString> valueForFile(const QString& filePath, int fieldIndex,
-                                                               int unit = 0) const;
+                                                                int unit = 0) const;
+
+    // Same as above, with explicit ContentGetValue(W) flags (e.g.
+    // CONTENT_DELAYIFSLOW or CONTENT_PASSTHROUGH). If the plugin returns
+    // ft_delayed (0), the call is retried once with flags = 0; a second
+    // ft_delayed is reported as an error.
+    [[nodiscard]] std::expected<QVariant, QString> valueForFile(const QString& filePath, int fieldIndex, int unit,
+                                                                int flags) const;
+
+    // ContentGetSupportedFieldFlags(fieldIndex). Pass fieldIndex = -1 to
+    // query plugin-wide flags (TC convention). Returns 0 when unavailable.
+    [[nodiscard]] int supportedFieldFlags(int fieldIndex = -1) const;
+
+    // ContentGetDefaultSortOrder(fieldIndex); 0 when unavailable.
+    [[nodiscard]] int defaultSortOrder(int fieldIndex) const;
+
+    // ContentSetValue(W)(filePath, fieldIndex, unit, fieldType, value,
+    // flags). Encodes `value` according to `fieldType` (ft_*). Returns the
+    // plugin's result code; ft_notsupported (-5) when not loaded/exported
+    // or when the field type/value cannot be encoded.
+    [[nodiscard]] int setValue(const QString& filePath, int fieldIndex, int unit, int fieldType,
+                               const QVariant& value, int flags = 0) const;
+
+    // ContentStopGetValue(W)(filePath); no-op when unavailable.
+    void stopGetValue(const QString& filePath) const;
+
+    // ContentSendStateInformation(W)(state, path); no-op when unavailable.
+    void sendStateInformation(int state, const QString& path) const;
 
 private:
-    using SupportedFieldWFn = int(__stdcall*)(int fieldIndex, wchar_t* fieldName, wchar_t* units, int maxLen);
-    using SupportedFieldAFn = int(__stdcall*)(int fieldIndex, char* fieldName, char* units, int maxLen);
-    using GetValueWFn = int(__stdcall*)(void* fileHandle, const wchar_t* fileName, int field, int unit,
-                                        void* fieldValue, int maxLen, int flags);
-    using GetValueAFn = int(__stdcall*)(void* fileHandle, const char* fileName, int field, int unit,
-                                        void* fieldValue, int maxLen, int flags);
-    using SetDefaultParamsFn = void(__stdcall*)(WdxContentDefaultParamStruct* params);
+    void clearFieldCache();
+
+    [[nodiscard]] QList<WdxField> enumerateFields() const;
 
     void* m_module = nullptr; // HMODULE, kept void* to avoid <windows.h> here
-    SupportedFieldWFn m_supportedFieldW = nullptr;
-    SupportedFieldAFn m_supportedFieldA = nullptr;
-    GetValueWFn m_getValueW = nullptr;
-    GetValueAFn m_getValueA = nullptr;
-    SetDefaultParamsFn m_setDefaultParams = nullptr;
+    TcContentGetSupportedFieldWFn m_supportedFieldW = nullptr;
+    TcContentGetSupportedFieldFn m_supportedFieldA = nullptr;
+    TcContentGetValueWFn m_getValueW = nullptr;
+    TcContentGetValueFn m_getValueA = nullptr;
+    TcContentSetDefaultParamsFn m_setDefaultParams = nullptr;
+    TcContentGetDetectStringFn m_getDetectString = nullptr;
+    TcContentGetSupportedFieldFlagsFn m_getSupportedFieldFlags = nullptr;
+    TcContentGetDefaultSortOrderFn m_getDefaultSortOrder = nullptr;
+    TcContentSetValueWFn m_setValueW = nullptr;
+    TcContentSetValueFn m_setValueA = nullptr;
+    TcContentEditValueFn m_editValue = nullptr;
+    TcContentPluginUnloadingFn m_pluginUnloading = nullptr;
+    TcContentStopGetValueWFn m_stopGetValueW = nullptr;
+    TcContentStopGetValueFn m_stopGetValueA = nullptr;
+    TcContentSendStateInformationWFn m_sendStateInformationW = nullptr;
+    TcContentSendStateInformationFn m_sendStateInformationA = nullptr;
     QString m_dllPath;
+    QString m_detectString;
+    mutable QList<WdxField> m_fields;
+    mutable bool m_fieldsValid = false;
 };
 
 } // namespace fc::win

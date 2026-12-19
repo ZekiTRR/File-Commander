@@ -2,7 +2,9 @@
 #include "fcui/DirectorySizeService.h"
 #include "fcui/FileTableModel.h"
 
+#include <QElapsedTimer>
 #include <QHeaderView>
+#include <QSignalSpy>
 #include <QTableView>
 #include <QTest>
 
@@ -77,6 +79,11 @@ private slots:
     void sortMapsPersistentIndexWithUpRow();
     void directoryBrackets();
     void dateCenturyToggle();
+    void smartNameFilterFiltersFilesAndFolders();
+    void nameFilterOptions();
+    void nameFilterEmptyEqualityAndIncrementalReset();
+    void nameFilterFlatLeafAndSmartModes();
+    void nameFilterRedosTimeout();
 };
 
 void FileTableModelTest::filtersByName()
@@ -253,9 +260,11 @@ void FileTableModelTest::filtersByExtensionAndAttributes()
     fc::FileTableModel model;
     model.setSnapshot(makeSnapshot(sampleItems()));
 
+    // Extension filters apply to files only: folders stay visible.
     model.setExtensionFilter({QStringLiteral("log")});
-    QCOMPARE(model.rowCount(), 1);
-    QCOMPARE(nameAt(model, 0), QStringLiteral("gamma.log"));
+    QCOMPARE(model.rowCount(), 2);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("subdir"));
+    QCOMPARE(nameAt(model, 1), QStringLiteral("gamma.log"));
 
     model.setExtensionFilter({});
     QCOMPARE(model.rowCount(), 6);
@@ -449,6 +458,228 @@ void FileTableModelTest::dateCenturyToggle()
 
     model.setShowCentury(true);
     QCOMPARE(modified.data().toString(), withCentury);
+}
+
+void FileTableModelTest::smartNameFilterFiltersFilesAndFolders()
+{
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot({{u"asm", true, 0},
+                                    {u"free", true, 0},
+                                    {u"lol", true, 0},
+                                    {u"cool", true, 0},
+                                    {u"file.exe", false, 10},
+                                    {u"file.dll", false, 10},
+                                    {u"youaregood.exe", false, 10}}));
+    const auto visibleNames = [&model] {
+        QStringList names;
+        for (int row = 0; row < model.rowCount(); ++row)
+        {
+            names.append(nameAt(model, row));
+        }
+        names.sort();
+        return names;
+    };
+
+    QCOMPARE(model.rowCount(), 7);
+
+    // Plain text is a prefix match: "a" leaves only the asm folder (not
+    // youaregood.exe, which merely contains an "a").
+    model.setNameFilter(fc::NameFilter(QStringLiteral("a")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("asm")}));
+
+    // "f" matches both the folder and the files starting with f.
+    model.setNameFilter(fc::NameFilter(QStringLiteral("f")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("file.dll"), QStringLiteral("file.exe"),
+                                          QStringLiteral("free")}));
+
+    // *ext selects by extension (wildcard mode).
+    model.setNameFilter(fc::NameFilter(QStringLiteral("*exe")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("file.exe"), QStringLiteral("youaregood.exe")}));
+    model.setNameFilter(fc::NameFilter(QStringLiteral("*dll")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("file.dll")}));
+
+    // Full regex: anchored alternation and suffix expression.
+    model.setNameFilter(fc::NameFilter(QStringLiteral("^file\\.(exe|dll)$")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("file.dll"), QStringLiteral("file.exe")}));
+    model.setNameFilter(fc::NameFilter(QStringLiteral("\\.exe$")));
+    QCOMPARE(visibleNames(), QStringList({QStringLiteral("file.exe"), QStringLiteral("youaregood.exe")}));
+
+    // Invalid regex matches nothing and reports the error.
+    const fc::NameFilter broken(QStringLiteral("(unterminated"));
+    QVERIFY(!broken.isValid());
+    QVERIFY(!broken.errorString().isEmpty());
+    model.setNameFilter(broken);
+    QCOMPARE(model.rowCount(), 0);
+
+    // Clearing the filter shows everything again.
+    model.setNameFilter(fc::NameFilter());
+    QCOMPARE(model.rowCount(), 7);
+}
+
+void FileTableModelTest::nameFilterOptions()
+{
+    const auto matches = [](const QString& pattern, const fc::NameFilterOptions& options, const QString& name) {
+        return fc::NameFilter(pattern, options).matches(name);
+    };
+
+    // Case sensitivity.
+    fc::NameFilterOptions options;
+    QVERIFY(matches(QStringLiteral("ASM"), options, QStringLiteral("asm")));
+    options.caseSensitive = true;
+    QVERIFY(!matches(QStringLiteral("ASM"), options, QStringLiteral("asm")));
+    QVERIFY(matches(QStringLiteral("asm"), options, QStringLiteral("asm")));
+
+    // Whole-name mode (partial off) for plain text and regex.
+    options = {};
+    options.partial = false;
+    QVERIFY(matches(QStringLiteral("asm"), options, QStringLiteral("asm")));
+    QVERIFY(!matches(QStringLiteral("as"), options, QStringLiteral("asm")));
+    options.regex = true;
+    QVERIFY(matches(QStringLiteral("a.m"), options, QStringLiteral("asm")));
+    QVERIFY(!matches(QStringLiteral("a.m"), options, QStringLiteral("asm.txt")));
+
+    // Explicit regex mode treats plain text as a substring regex.
+    options = {};
+    options.regex = true;
+    QVERIFY(matches(QStringLiteral("are"), options, QStringLiteral("youaregood.exe")));
+
+    // Wildcards are anchored globs.
+    options = {};
+    options.wildcards = true;
+    QVERIFY(matches(QStringLiteral("file.*"), options, QStringLiteral("file.exe")));
+    QVERIFY(!matches(QStringLiteral("file.*"), options, QStringLiteral("profile.exe")));
+
+    // Any word: any whitespace-separated token may match.
+    options = {};
+    options.anyWord = true;
+    QVERIFY(matches(QStringLiteral("dll exe"), options, QStringLiteral("file.dll")));
+    QVERIFY(matches(QStringLiteral("dll exe"), options, QStringLiteral("file.exe")));
+    QVERIFY(!matches(QStringLiteral("dll exe"), options, QStringLiteral("asm")));
+
+    // Ignore diacritics.
+    options = {};
+    options.ignoreDiacritics = true;
+    QVERIFY(matches(QStringLiteral("cafe"), options, QStringLiteral("caf\u00e9.txt")));
+    QVERIFY(!matches(QStringLiteral("cafe"), fc::NameFilterOptions{}, QStringLiteral("caf\u00e9.txt")));
+
+    // toRegexPattern mirrors the matcher for the search engine.
+    const fc::NameFilter prefix(QStringLiteral("file"));
+    QCOMPARE(prefix.toRegexPattern(), QStringLiteral("\\A(?:file)"));
+    const fc::NameFilter glob(QStringLiteral("*exe"));
+    QVERIFY(QRegularExpression(glob.toRegexPattern()).match(QStringLiteral("file.exe")).hasMatch());
+    QVERIFY(!QRegularExpression(glob.toRegexPattern()).match(QStringLiteral("file.exe.bak")).hasMatch());
+}
+
+void FileTableModelTest::nameFilterEmptyEqualityAndIncrementalReset()
+{
+    fc::NameFilterOptions options;
+    options.regex = true;
+    options.caseSensitive = true;
+    QVERIFY(fc::NameFilter() == fc::NameFilter(QString(), options));
+    QVERIFY(fc::NameFilter(QString(), options) == fc::NameFilter());
+    QVERIFY(fc::NameFilter(QStringLiteral("a")) != fc::NameFilter());
+    QVERIFY(fc::NameFilter(QString(), options).isEmpty());
+
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot(sampleItems()));
+    QSignalSpy resets(&model, &QAbstractItemModel::modelReset);
+    QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+
+    // Applying a live filter never resets the model; narrowing removes rows.
+    model.setNameFilter(fc::NameFilter(QStringLiteral("a")));
+    QCOMPARE(resets.count(), 0);
+    QCOMPARE(model.rowCount(), 3); // alpha.txt, Alpha2.txt, alpha10.txt
+    QVERIFY(removed.count() > 0);
+
+    const qsizetype removedAfterFirst = removed.count();
+    const qsizetype insertedAfterFirst = inserted.count();
+    model.setNameFilter(fc::NameFilter(QStringLiteral("a")));
+    QCOMPARE(resets.count(), 0);
+    QCOMPARE(removed.count(), removedAfterFirst);
+    QCOMPARE(inserted.count(), insertedAfterFirst);
+
+    // Clearing restores rows incrementally too.
+    model.setNameFilter(fc::NameFilter());
+    QCOMPARE(model.rowCount(), 6);
+    QCOMPARE(resets.count(), 0);
+    QVERIFY(inserted.count() > insertedAfterFirst);
+
+    // An empty pattern is the match-all filter regardless of mode options:
+    // repeating it with different flags must be a no-op.
+    const qsizetype removedAfterClear = removed.count();
+    const qsizetype insertedAfterClear = inserted.count();
+    model.setNameFilter(fc::NameFilter(QString(), options));
+    QCOMPARE(model.rowCount(), 6);
+    QCOMPARE(resets.count(), 0);
+    QCOMPARE(removed.count(), removedAfterClear);
+    QCOMPARE(inserted.count(), insertedAfterClear);
+}
+
+void FileTableModelTest::nameFilterFlatLeafAndSmartModes()
+{
+    const auto matches = [](const QString& pattern, const fc::NameFilterOptions& options, const QString& name) {
+        return fc::NameFilter(pattern, options).matches(name);
+    };
+
+    // Smart literal mode is a prefix match and treats dots literally.
+    QVERIFY(matches(QStringLiteral("file.txt"), {}, QStringLiteral("file.txt.bak")));
+    QVERIFY(!matches(QStringLiteral("file.txt"), {}, QStringLiteral("fileXtxt")));
+    // Anchors switch the smart mode to regex.
+    QVERIFY(matches(QStringLiteral("^file"), {}, QStringLiteral("file.txt")));
+    QVERIFY(!matches(QStringLiteral("^file"), {}, QStringLiteral("myfile.txt")));
+    QVERIFY(matches(QStringLiteral("exe$"), {}, QStringLiteral("file.exe")));
+    QVERIFY(!matches(QStringLiteral("exe$"), {}, QStringLiteral("file.exe.bak")));
+    // Leading/trailing wildcards.
+    QVERIFY(matches(QStringLiteral("*dll"), {}, QStringLiteral("file.dll")));
+    QVERIFY(!matches(QStringLiteral("*dll"), {}, QStringLiteral("file.dll.bak")));
+    QVERIFY(matches(QStringLiteral("file*"), {}, QStringLiteral("file.exe")));
+    QVERIFY(!matches(QStringLiteral("file*"), {}, QStringLiteral("profile.exe")));
+
+    // Explicit wildcards: ? is one char and regex metacharacters are escaped.
+    fc::NameFilterOptions options;
+    options.wildcards = true;
+    QVERIFY(matches(QStringLiteral("file?.txt"), options, QStringLiteral("file1.txt")));
+    QVERIFY(!matches(QStringLiteral("file?.txt"), options, QStringLiteral("file12.txt")));
+    QVERIFY(matches(QStringLiteral("a+b.txt"), options, QStringLiteral("a+b.txt")));
+    QVERIFY(!matches(QStringLiteral("a+b.txt"), options, QStringLiteral("aab.txt")));
+
+    // Flat leaf matching: files match by leaf name, folders also keep their
+    // full relative path match so they do not disappear unexpectedly.
+    const fc::NameFilter leafFilter(QStringLiteral("alpha"));
+    QVERIFY(leafFilter.matches(QStringLiteral("sub/alpha.txt"), QStringLiteral("alpha.txt"), false));
+    QVERIFY(!leafFilter.matches(QStringLiteral("sub/beta.txt"), QStringLiteral("beta.txt"), false));
+    const fc::NameFilter dirFilter(QStringLiteral("sub"));
+    QVERIFY(dirFilter.matches(QStringLiteral("sub/nested"), QStringLiteral("nested"), true));
+    QVERIFY(!dirFilter.matches(QStringLiteral("sub/nested"), QStringLiteral("nested"), false));
+
+    fc::FileTableModel model;
+    model.setSnapshot(makeSnapshot({{u"sub/alpha.txt", false, 10},
+                                    {u"sub/beta.dll", false, 10},
+                                    {u"sub/nested", true, 0}}));
+    model.setNameFilter(fc::NameFilter(QStringLiteral("alpha")));
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("sub/alpha.txt"));
+    model.setNameFilter(fc::NameFilter(QStringLiteral("*dll")));
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("sub/beta.dll"));
+    model.setNameFilter(fc::NameFilter(QStringLiteral("sub")));
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("sub/nested"));
+}
+
+void FileTableModelTest::nameFilterRedosTimeout()
+{
+    // Catastrophic backtracking pattern: must abort after the match timeout
+    // and report "no match" instead of hanging the UI thread.
+    const fc::NameFilter pathological(QStringLiteral("(a+)+$"));
+    QVERIFY(pathological.isValid());
+    QString name(64, u'a');
+    name += u'b';
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY(!pathological.matches(name));
+    QVERIFY2(timer.elapsed() < 2000, qPrintable(QStringLiteral("match took %1 ms").arg(timer.elapsed())));
 }
 
 QTEST_MAIN(FileTableModelTest)

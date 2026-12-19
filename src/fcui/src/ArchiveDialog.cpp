@@ -1,5 +1,7 @@
 #include "fcui/ArchiveDialog.h"
 
+#include "fcwin/WcxHost.h"
+
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
@@ -12,9 +14,64 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QStringList>
 #include <QVBoxLayout>
+#include <QVariant>
+
+#include <vector>
 
 namespace fc {
+
+namespace {
+
+CreateArchiveOptions::Format formatFromCombo(const QComboBox* combo)
+{
+    return static_cast<CreateArchiveOptions::Format>(combo->currentData().toInt());
+}
+
+QString wcxPluginFromCombo(const QComboBox* combo)
+{
+    return combo->currentData(Qt::UserRole + 1).toString();
+}
+
+QStringList wcxExtensionsFromCombo(const QComboBox* combo)
+{
+    return combo->currentData(Qt::UserRole + 2).toStringList();
+}
+
+// File dialog filter for the currently selected format. Built-in formats keep
+// the historical all-archive filter; a WCX plugin gets its manifest
+// extensions (or "All files" when the plugin declares none).
+QString archiveFileFilter(const QComboBox* combo)
+{
+    QStringList patterns;
+    switch (formatFromCombo(combo))
+    {
+    case CreateArchiveOptions::Format::Zip:
+    case CreateArchiveOptions::Format::Tar:
+    case CreateArchiveOptions::Format::TarGz:
+    case CreateArchiveOptions::Format::SevenZip:
+        patterns = {QStringLiteral("*.zip"), QStringLiteral("*.tar"), QStringLiteral("*.tar.gz"),
+                    QStringLiteral("*.7z")};
+        break;
+    case CreateArchiveOptions::Format::Wcx:
+        for (const QString& extension : wcxExtensionsFromCombo(combo))
+        {
+            if (!extension.isEmpty())
+            {
+                patterns.append(QStringLiteral("*.") + extension);
+            }
+        }
+        break;
+    }
+    if (patterns.isEmpty())
+    {
+        return QCoreApplication::translate("ArchiveDialog", "All files (*)");
+    }
+    return QCoreApplication::translate("ArchiveDialog", "Archives (%1)").arg(patterns.join(u' '));
+}
+
+}  // namespace
 
 ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     : QDialog(parent)
@@ -27,8 +84,64 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     m_formatCombo->addItem(tr("TAR archive (.tar)"), static_cast<int>(CreateArchiveOptions::Format::Tar));
     m_formatCombo->addItem(tr("TAR.GZ archive (.tar.gz)"), static_cast<int>(CreateArchiveOptions::Format::TarGz));
     m_formatCombo->addItem(tr("7Z archive (.7z, stored)"), static_cast<int>(CreateArchiveOptions::Format::SevenZip));
-    connect(m_formatCombo, &QComboBox::currentIndexChanged, this, [this](int) {
-        const auto format = static_cast<CreateArchiveOptions::Format>(m_formatCombo->currentData().toInt());
+    // WCX packer plugins that support creating new archives (PK_CAPS_NEW).
+    // Loading failures or missing plugins simply yield no extra items.
+    const std::vector<fc::win::WcxPackFormat> wcxFormats = fc::win::wcxPackFormats();
+    for (const fc::win::WcxPackFormat& wcxFormat : wcxFormats)
+    {
+        if (wcxFormat.dllPath.trimmed().isEmpty())
+        {
+            continue;
+        }
+        const QString name = wcxFormat.displayName.trimmed().isEmpty()
+                                 ? QFileInfo(wcxFormat.dllPath).completeBaseName()
+                                 : wcxFormat.displayName.trimmed();
+        const QString extensionText = wcxFormat.extensions.isEmpty()
+                                          ? QString()
+                                          : QStringLiteral(" (.%1)").arg(wcxFormat.extensions.join(QStringLiteral(", .")));
+        m_formatCombo->addItem(tr("WCX plugin: %1%2").arg(name, extensionText),
+                               static_cast<int>(CreateArchiveOptions::Format::Wcx));
+        const int index = m_formatCombo->count() - 1;
+        m_formatCombo->setItemData(index, wcxFormat.dllPath, Qt::UserRole + 1);
+        m_formatCombo->setItemData(index, QVariant::fromValue(wcxFormat.extensions), Qt::UserRole + 2);
+    }
+
+    // Known suffixes for path-extension stripping, longest first (so
+    // ".tar.gz" wins over ".tar"); includes every WCX manifest extension.
+    QStringList knownSuffixes{QStringLiteral(".tar.gz"), QStringLiteral(".tgz"), QStringLiteral(".zip"),
+                              QStringLiteral(".tar"), QStringLiteral(".7z")};
+    for (int index = 0; index < m_formatCombo->count(); ++index)
+    {
+        for (const QString& extension : m_formatCombo->itemData(index, Qt::UserRole + 2).toStringList())
+        {
+            if (!extension.isEmpty())
+            {
+                const QString suffix = QStringLiteral(".") + extension;
+                if (!knownSuffixes.contains(suffix))
+                {
+                    knownSuffixes.append(suffix);
+                }
+            }
+        }
+    }
+    if (knownSuffixes.size() > 1)
+    {
+        // Simple insertion sort: longest suffix first.
+        for (qsizetype i = 1; i < knownSuffixes.size(); ++i)
+        {
+            const QString current = knownSuffixes.at(i);
+            qsizetype j = i;
+            while (j > 0 && knownSuffixes.at(j - 1).size() < current.size())
+            {
+                knownSuffixes[j] = knownSuffixes.at(j - 1);
+                --j;
+            }
+            knownSuffixes[j] = current;
+        }
+    }
+
+    connect(m_formatCombo, &QComboBox::currentIndexChanged, this, [this, knownSuffixes](int) {
+        const auto format = formatFromCombo(m_formatCombo);
         // Only ZIP supports password protection (the 7z writer would ignore it).
         const bool passwordFormat = format == CreateArchiveOptions::Format::Zip;
         if (m_passwordEdit != nullptr)
@@ -41,30 +154,37 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
         }
         // Keep the file extension in sync with the chosen format, so a
         // 7z payload is never saved under a ".zip" name (which the
-        // suffix-based opener would then misread).
-        if (m_pathEdit != nullptr)
+        // suffix-based opener would then misread). A WCX format without a
+        // declared extension leaves the path unchanged.
+        QString suffix;
+        switch (format)
         {
-            QString suffix;
-            switch (format)
+        case CreateArchiveOptions::Format::Zip:
+            suffix = QStringLiteral(".zip");
+            break;
+        case CreateArchiveOptions::Format::Tar:
+            suffix = QStringLiteral(".tar");
+            break;
+        case CreateArchiveOptions::Format::TarGz:
+            suffix = QStringLiteral(".tar.gz");
+            break;
+        case CreateArchiveOptions::Format::SevenZip:
+            suffix = QStringLiteral(".7z");
+            break;
+        case CreateArchiveOptions::Format::Wcx: {
+            const QStringList extensions = wcxExtensionsFromCombo(m_formatCombo);
+            if (!extensions.isEmpty())
             {
-            case CreateArchiveOptions::Format::Zip:
-                suffix = QStringLiteral(".zip");
-                break;
-            case CreateArchiveOptions::Format::Tar:
-                suffix = QStringLiteral(".tar");
-                break;
-            case CreateArchiveOptions::Format::TarGz:
-                suffix = QStringLiteral(".tar.gz");
-                break;
-            case CreateArchiveOptions::Format::SevenZip:
-                suffix = QStringLiteral(".7z");
-                break;
+                suffix = QStringLiteral(".") + extensions.first();
             }
+            break;
+        }
+        }
+        if (m_pathEdit != nullptr && !suffix.isEmpty())
+        {
             QString current = m_pathEdit->text().trimmed();
             const QString lower = current.toLower();
-            for (const QString& known : {QStringLiteral(".tar.gz"), QStringLiteral(".tgz"),
-                                         QStringLiteral(".zip"), QStringLiteral(".tar"),
-                                         QStringLiteral(".7z")})
+            for (const QString& known : knownSuffixes)
             {
                 if (lower.endsWith(known))
                 {
@@ -91,7 +211,7 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     auto* browseButton = new QPushButton(tr("Browse..."), this);
     connect(browseButton, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getSaveFileName(this, tr("Archive file"), m_pathEdit->text(),
-                                                          tr("Archives (*.zip *.tar *.tar.gz *.7z)"));
+                                                          archiveFileFilter(m_formatCombo));
         if (!path.isEmpty())
         {
             m_pathEdit->setText(path);
@@ -108,8 +228,8 @@ ArchiveDialog::ArchiveDialog(const QString& suggestedPath, QWidget* parent)
     m_passwordConfirmEdit->setEnabled(false);
     connect(m_passwordEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
         m_passwordConfirmEdit->setEnabled(
-            !text.isEmpty() && m_formatCombo->currentData().toInt()
-                                   == static_cast<int>(CreateArchiveOptions::Format::Zip));
+            !text.isEmpty()
+            && formatFromCombo(m_formatCombo) == CreateArchiveOptions::Format::Zip);
     });
 
     m_formatCombo->setAccessibleName(tr("Archive format"));
@@ -157,10 +277,16 @@ QString ArchiveDialog::archivePath() const
 CreateArchiveOptions ArchiveDialog::options() const
 {
     CreateArchiveOptions options;
-    options.format = static_cast<CreateArchiveOptions::Format>(m_formatCombo->currentData().toInt());
+    const auto format = formatFromCombo(m_formatCombo);
+    options.format = format;
     options.compressionLevel = m_levelCombo->currentData().toInt();
     options.password = m_passwordEdit->text();
     options.recursive = true;
+    if (format == CreateArchiveOptions::Format::Wcx)
+    {
+        options.wcxPlugin = wcxPluginFromCombo(m_formatCombo);
+        options.password.clear();
+    }
     return options;
 }
 

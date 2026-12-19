@@ -46,9 +46,13 @@ From a Visual Studio 2022 shell (Qt 6.8+ `msvc2022_64` and Ninja on `PATH`;
 
 Then copy the contents of `build\msvc-release\apps\filecommander\` to a new
 folder, drop a `FileCommander.ini` next to `filecommander.exe`, and run it.
-GitHub Actions (`msvc-ci` preset) publishes the same folder as a
-`FileCommander-portable.zip` artifact, but note that CI builds the Debug
-configuration - use a local Release build for everyday use.
+GitHub Actions publishes the same folder as a `FileCommander-portable.zip`
+artifact from the `msvc-release` job (Release, `/O2`, no LTO). The Debug
+`msvc-ci` job (`/WX`) runs the same full test suite but does not publish the
+bundle; use a local Release build (or the Release artifact) for everyday use.
+The experimental LTO build (`msvc-release-lto`) runs in its own workflow
+(nightly, version tags and manual dispatch) and is not part of the regular
+push/PR builds.
 
 ## Updating
 

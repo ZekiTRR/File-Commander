@@ -9,6 +9,7 @@
 #include "fcwin/FileSecurityInfo.h"
 #include "fcwin/IconLibrary.h"
 #include "fcwin/PeInspector.h"
+#include "fcwin/PluginSdk.h"
 #include "fcwin/RegistryProvider.h"
 #include "fcwin/ShellIcons.h"
 #include "fcwin/ShellShortcut.h"
@@ -18,6 +19,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QMetaType>
 #include <QRandomGenerator>
 #include <QGuiApplication>
 #include <QImage>
@@ -104,6 +106,7 @@ private slots:
     void directoryWatcherReportsChanges();
     void jumpListUpdateIsSafe();
     void wdxHostLoadsStubPlugin();
+    void pluginstInfSelectsHostPluginFile();
     void masterPasswordStoreRoundtrip();
     void vfsSchemeAndAuthorityParsing();
     void serializedVfsProviderSerializesCalls();
@@ -825,14 +828,22 @@ void FcwinTest::wdxHostLoadsStubPlugin()
     QCOMPARE(fields.size(), static_cast<qsizetype>(2));
     QCOMPARE(fields.at(0).name, QStringLiteral("Author"));
     QCOMPARE(fields.at(0).units, QStringLiteral(""));
+    QCOMPARE(fields.at(0).type, fc::win::ft_string);
     QCOMPARE(fields.at(1).name, QStringLiteral("Size"));
     QCOMPARE(fields.at(1).units, QStringLiteral("bytes"));
+    QCOMPARE(fields.at(1).type, fc::win::ft_numeric_64);
+
+    // The stub exports no ContentGetDetectString, so the empty detect
+    // string must match every file.
+    QVERIFY(host.detectString().isEmpty());
+    QVERIFY(host.matchesFile(stubPath));
 
     const auto author = host.valueForFile(stubPath, 0);
     if (!author)
     {
         QFAIL(qPrintable(QStringLiteral("valueForFile(field 0) failed: %1").arg(author.error())));
     }
+    QCOMPARE(author->typeId(), static_cast<int>(QMetaType::QString));
     QCOMPARE(author->toString(), QStringLiteral("Stub Author"));
 
     const auto size = host.valueForFile(stubPath, 1);
@@ -840,10 +851,60 @@ void FcwinTest::wdxHostLoadsStubPlugin()
     {
         QFAIL(qPrintable(QStringLiteral("valueForFile(field 1) failed: %1").arg(size.error())));
     }
+    QCOMPARE(size->typeId(), static_cast<int>(QMetaType::LongLong));
     QCOMPARE(size->toLongLong(), 4242LL);
 
     // The stub reports FT_NOSUCHFIELD for unknown indices.
     QVERIFY(!host.valueForFile(stubPath, 99).has_value());
+}
+
+void FcwinTest::pluginstInfSelectsHostPluginFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString stubPath =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("wdx_stub.dll"));
+    QVERIFY2(QFileInfo::exists(stubPath),
+             qPrintable(QStringLiteral("wdx stub plugin not found at '%1'").arg(stubPath)));
+
+    const QString manifestPath = QDir(temp.path()).filePath(QStringLiteral("pluginst.inf"));
+    {
+        QFile manifest(manifestPath);
+        QVERIFY(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        manifest.write("[plugininstall]\n"
+                       "description=Test plugin\n"
+                       "type=wlx\n"
+                       "file=Sample.wlx\n"
+                       "file64=Sample.wlx64\n"
+                       "version=1.0\n");
+    }
+
+    const auto inf = fc::win::readPluginstInf(temp.path());
+    QVERIFY2(inf.has_value(), qPrintable(inf.error()));
+    QCOMPARE(inf->file, QStringLiteral("Sample.wlx"));
+    QCOMPARE(inf->file64, QStringLiteral("Sample.wlx64"));
+    QVERIFY(inf->file32.isEmpty());
+
+    const QString pluginPath = QDir(temp.path()).filePath(QStringLiteral("Sample.wlx"));
+    const QString plugin64Path = QDir(temp.path()).filePath(QStringLiteral("Sample.wlx64"));
+    QVERIFY(QFile::copy(stubPath, pluginPath));
+    QVERIFY(QFile::copy(stubPath, plugin64Path));
+
+    QString error;
+    const auto chosen = fc::win::chosenPluginFile(*inf, temp.path(), &error);
+    QVERIFY2(chosen.has_value(), qPrintable(error));
+    QVERIFY(samePath(*chosen, plugin64Path));
+
+    // A DLL whose bitness already matches the process is returned unchanged.
+    QVERIFY(samePath(fc::win::pluginFileForHost(plugin64Path, &error), plugin64Path));
+
+    // A manifest naming a missing file fails with a human-readable error
+    // instead of silently picking something else.
+    fc::win::PluginstInf missing;
+    missing.file = QStringLiteral("Missing.wlx");
+    QString missingError;
+    QVERIFY(!fc::win::chosenPluginFile(missing, temp.path(), &missingError).has_value());
+    QVERIFY(!missingError.isEmpty());
 }
 
 void FcwinTest::masterPasswordStoreRoundtrip()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fccore/DirectorySnapshot.h"
+#include "fcui/NameFilter.h"
 
 #include <QAbstractTableModel>
 #include <QBrush>
@@ -147,8 +148,25 @@ public:
     void refreshHashes();
     void setFilter(const QString& filter);
     [[nodiscard]] QString filter() const;
+    // Live name filter (smart regex / wildcard / prefix matcher): applied to
+    // every entry, files and folders alike, on top of the legacy substring
+    // filter above. An empty NameFilter matches everything.
+    void setNameFilter(const NameFilter& filter);
+    [[nodiscard]] const NameFilter& nameFilter() const;
     void setShowHidden(bool show);
     [[nodiscard]] bool showHidden() const;
+    // True when the current snapshot holds an entry with this exact full path
+    // (filters are ignored). Used by pending-select to tell "missing" from
+    // "hidden".
+    [[nodiscard]] bool hasEntry(const QString& fullPath) const;
+    // Temporarily shows the entry at fullPath even when a base filter
+    // (extension/attribute/hidden/legacy substring) or the live name filter
+    // would hide it; returns false (without changing anything) when the entry
+    // is not in the current snapshot. An empty path clears the reveal. A new
+    // directory clears it automatically; the caller clears it on filter
+    // changes.
+    bool setTransientRevealPath(const QString& fullPath);
+    [[nodiscard]] QString transientRevealPath() const;
     [[nodiscard]] QStringView nameView(const QModelIndex& index) const noexcept;
     [[nodiscard]] const Entry* entryAt(const QModelIndex& index) const noexcept;
 
@@ -181,35 +199,6 @@ public:
     void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override;
 
 private:
-    [[nodiscard]] const Entry& entryForRow(int row) const noexcept;
-    [[nodiscard]] std::uint32_t entryIndexForRow(int row) const noexcept;
-    [[nodiscard]] std::string_view nameKey(std::uint32_t entryIndex) const noexcept;
-    [[nodiscard]] int compareEntries(std::uint32_t lhs, std::uint32_t rhs, int column) const noexcept;
-    [[nodiscard]] bool matchesFilter(std::uint32_t entryIndex) const;
-    void buildNameKeys();
-    // Per-entry full path key (rowIndexKey of directory/name), rebuilt once
-    // per snapshot/directory change; rowIndex, cut highlighting
-    // and tag lookup all reuse it instead of re-joining paths per row.
-    void rebuildEntryKeys();
-    // First matching file-color rule / tag color per entry (index into
-    // m_entryStyles), rebuilt on snapshot or rule changes.
-    void rebuildEntryStyles();
-    void rebuildCutFlags();
-    void updateRecentHighlights(quint64 now, int maxAgeHours);
-    void fillOrder();
-    void sortOrder();
-    void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
-    void buildDisplayRows();
-    // Rebuilds m_rowByPath from the current display rows + directory.
-    // Called by buildDisplayRows() (snapshot/filter/sort changes) and by
-    // setDirectory(), so async-result lookups never use a stale index.
-    void rebuildRowIndex();
-    void scheduleChangeFlush();
-    void flushPendingChanges();
-    [[nodiscard]] QString groupTitleFor(std::uint32_t entryIndex) const;
-    [[nodiscard]] int groupBucketFor(std::uint32_t entryIndex) const;
-    [[nodiscard]] int compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept;
-
     // One display row: either a snapshot entry, a grouping header row,
     // or the synthetic ".." up row (isUp).
     struct DisplayRow
@@ -220,15 +209,61 @@ private:
         bool isUp = false;
     };
 
+    [[nodiscard]] const Entry& entryForRow(int row) const noexcept;
+    [[nodiscard]] std::uint32_t entryIndexForRow(int row) const noexcept;
+    [[nodiscard]] std::string_view nameKey(std::uint32_t entryIndex) const noexcept;
+    [[nodiscard]] int compareEntries(std::uint32_t lhs, std::uint32_t rhs, int column) const noexcept;
+    [[nodiscard]] bool matchesBaseFilter(std::uint32_t entryIndex) const;
+    [[nodiscard]] bool matchesNameFilter(std::uint32_t entryIndex) const;
+    [[nodiscard]] bool isRevealedEntry(std::uint32_t entryIndex) const;
+    [[nodiscard]] int entryIndexForPath(const QString& fullPath) const;
+    void buildNameKeys();
+    // Per-entry full path key (rowIndexKey of directory/name), rebuilt once
+    // per snapshot/directory change; rowIndex, cut highlighting
+    // and tag lookup all reuse it instead of re-joining paths per row.
+    void rebuildEntryKeys();
+    // First matching file-color rule / tag color per entry (index into
+    // m_entryStyles), rebuilt on snapshot or rule changes.
+    void rebuildEntryStyles();
+    void rebuildCutFlags();
+    void updateRecentHighlights(quint64 now, int maxAgeHours);
+    // Sorted order of entries matching every filter except the live name
+    // filter. The name filter is applied as a cheap pass over this already
+    // sorted list, so typing never re-sorts the directory.
+    void fillBaseOrder();
+    void filterNameOrder();
+    void sortOrder();
+    void rebuildUnsafe(); // fill + sort + group rows, without emitting change signals (inside a reset)
+    void buildDisplayRows();
+    void buildDisplayRowsFor(const std::vector<std::uint32_t>& order, QList<DisplayRow>& rows,
+                             ListingTotals& totals) const;
+    // Emits minimal row insert/remove signals for a live name-filter change
+    // and updates the display-row mapping, order and totals in place.
+    void applyDisplayRows(QList<DisplayRow>&& newRows, std::vector<std::uint32_t>&& newOrder,
+                          const ListingTotals& totals);
+    void clearPendingRowWork();
+    // Rebuilds m_rowByPath from the current display rows + directory.
+    // Called by buildDisplayRows() (snapshot/filter/sort changes) and by
+    // setDirectory(), so async-result lookups never use a stale index.
+    void rebuildRowIndex();
+    void scheduleChangeFlush();
+    void flushPendingChanges();
+    [[nodiscard]] QString groupTitleFor(std::uint32_t entryIndex) const;
+    [[nodiscard]] int groupBucketFor(std::uint32_t entryIndex) const;
+    [[nodiscard]] int compareGroupKeys(std::uint32_t lhs, std::uint32_t rhs) const noexcept;
+
     DirectorySnapshotPtr m_snapshot;
     QString m_directory;
     QString m_filter;
+    NameFilter m_nameFilter;
+    QString m_revealPathKey; // rowIndexKey of a transiently revealed entry (empty = none)
     bool m_showHidden = false;
     DirectorySizeService* m_directorySizes = nullptr;
     QSet<QString> m_cutPaths; // lowercased cleaned absolute paths
     class EntryInfoService* m_entryInfos = nullptr;
     class GitStatusService* m_gitStatuses = nullptr;
-    std::vector<std::uint32_t> m_order; // filtered+sorted entry indices (no group rows)
+    std::vector<std::uint32_t> m_baseOrder; // sorted entries matching all filters except the name filter
+    std::vector<std::uint32_t> m_order;     // filtered+sorted entry indices (no group rows)
     QList<DisplayRow> m_displayRows; // m_order expanded with group header rows when grouping
     QHash<QString, int> m_rowByPath; // joined absolute path -> display row (async result lookup)
     QSet<int> m_dirtySizeRows;

@@ -29,6 +29,10 @@ class QTableView;
 class QTimer;
 class QToolButton;
 
+namespace fc::win {
+class WdxPluginHost;
+}
+
 namespace fc {
 
 // One row of the live preview. `conflict` is empty when the rename can be
@@ -93,8 +97,8 @@ private:
 // separate name/extension masks with case styles, token insertion menus,
 // find & replace options, counter settings, named presets with persistence,
 // live (and directly editable) preview, rename logging, and the engine's
-// [=...] file functions backed by an internal EXIF/shell property cache
-// (external wdx plugins can plug into the same resolver later).
+// [=...] file functions backed by an internal EXIF/shell property cache and
+// external WDX content plugins (PluginManager::wdxHost()).
 class MultiRenameDialog final : public QDialog
 {
     Q_OBJECT
@@ -146,6 +150,18 @@ private:
     // [=...] file functions: resolves against the prefetched property cache.
     [[nodiscard]] QString resolveFileFunction(const QString& path, const QString& expr) const;
     void ensureFileProperties(const MultiRenamePreset& preset);
+
+    // External WDX plugins (plugin:<name>.<field> tokens). Hosts and field
+    // indices are resolved once per preview pass and cached in
+    // m_wdxLookupCache, which refreshPreview() clears so a plugin reload can
+    // never leave a dangling host pointer behind.
+    struct WdxPluginLookup
+    {
+        win::WdxPluginHost* host = nullptr;
+        QHash<QString, int> fieldIndex; // lowercased field name -> field index
+    };
+    mutable QHash<QString, WdxPluginLookup> m_wdxLookupCache;
+    [[nodiscard]] QString resolveWdxField(const QString& path, const QString& plugin, const QString& field) const;
 
     void writeRenameLog(const QList<RenameOp>& ops, bool undo);
 

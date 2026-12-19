@@ -47,6 +47,17 @@ struct MetadataPredicate
 //   excludeExtensions lists lowercase extensions without dot, excludeNameMask
 //   is a semicolon-separated wildcard list like nameMask.
 // - metadataPredicates are evaluated against shell/version file properties.
+// - includeFiles/includeDirectories choose what is reported: files only
+//   (default), folders only (includeFiles=false, includeDirectories=true) or
+//   both. Directories never match size/content/hash filters.
+// - skipSystemDirectories prunes directories carrying FILE_ATTRIBUTE_SYSTEM
+//   (protected system folders that would trigger UAC prompts when read).
+// - contentRegex treats contentText as a QRegularExpression instead of a
+//   literal substring; contentUtf8Only restricts content decoding to UTF-8
+//   (otherwise UTF-16LE is tried as a fallback); contentWholeMatch requires
+//   the whole file text (trimmed) to equal the literal needle.
+// - timeAfterSeconds/timeBeforeSeconds (-1 = disabled) bound the local
+//   time of day of the modification timestamp, independent of the date.
 struct SearchQuery
 {
     QString rootPath;
@@ -56,8 +67,15 @@ struct SearchQuery
     std::uint64_t maxSize = 0;
     QString contentText;
     bool contentIsHex = false;
+    bool contentRegex = false;
+    bool contentUtf8Only = false;
+    bool contentIgnoreDiacritics = false;
+    bool contentWholeMatch = false; // literal content must equal the whole file text (trimmed)
     bool caseSensitive = false;
     bool includeSubdirectories = true;
+    bool includeFiles = true;
+    bool includeDirectories = false;
+    bool skipSystemDirectories = false;
     bool findDuplicates = false;
     bool emptyFilesOnly = false;
     bool emptyDirectoriesOnly = false;
@@ -68,6 +86,8 @@ struct SearchQuery
 
     QDateTime modifiedAfter; // invalid = no lower bound
     QDateTime modifiedBefore; // invalid = no upper bound
+    int timeAfterSeconds = -1; // local time of day, -1 = disabled
+    int timeBeforeSeconds = -1;
     std::uint32_t attributeRequired = 0;
     std::uint32_t attributeForbidden = 0;
 

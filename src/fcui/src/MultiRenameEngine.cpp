@@ -597,7 +597,8 @@ ExpectedString handleToken(const QString& token, const MultiRenameItem& item, co
         }
         // Plugin(name).Field{unit} — resolved by the caller's provider
         // registry (built-in Exif/AudioInfo-style providers in the dialog,
-        // external wdx plugins later). Normalized to "plugin:<name>.<field>".
+        // external wdx plugins later). Normalized to "plugin:<name>.<field>"
+        // with an optional "{unit}" suffix when the parameter is non-empty.
         if (expr.size() > 7 && expr.left(7).compare(QStringLiteral("Plugin("), Qt::CaseInsensitive) == 0)
         {
             const qsizetype closeParen = expr.indexOf(u')', 7);
@@ -614,9 +615,14 @@ ExpectedString handleToken(const QString& token, const MultiRenameItem& item, co
                     field.removeFirst();
                 }
                 const auto [fieldName, param] = splitFunctionParam(field);
-                (void)param; // unit/format parameter: providers decide
-                return replaceBadChars(
-                    viaCallback(u"plugin:" + pluginName.toLower() + u'.' + fieldName.trimmed()));
+                QString normalized =
+                    u"plugin:" + pluginName.toLower() + u'.' + fieldName.trimmed();
+                const QString unit = param.trimmed();
+                if (!unit.isEmpty())
+                {
+                    normalized += u'{' + unit + u'}';
+                }
+                return replaceBadChars(viaCallback(normalized));
             }
         }
         // Legacy FileCommander provider syntax, e.g. [=exif.make].

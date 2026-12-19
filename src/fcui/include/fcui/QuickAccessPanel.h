@@ -62,6 +62,7 @@ private:
     void populateSystem();
     void populateRemote();
     void populateVirtual();
+    void loadWfxPlaces();
     void activateItem(QTreeWidgetItem* item);
     void showContextMenu(const QPoint& position);
     void removeBookmark(const QString& path);
@@ -94,6 +95,10 @@ private:
     bool m_volumesCacheValid = false;
     QStringList m_mtpNamesCache;
     bool m_mtpCacheValid = false;
+    QStringList m_wfxNamesCache;
+    QStringList m_wfxPathsCache;
+    bool m_wfxCacheValid = false;
+    bool m_wfxLoadScheduled = false;
 };
 
 } // namespace fc

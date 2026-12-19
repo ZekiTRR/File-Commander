@@ -15,9 +15,21 @@ set(FC_MINIZ_SOURCES
     "${FC_MINIZ_DIR}/miniz_tinfl.c"
     "${FC_MINIZ_DIR}/miniz_zip.c")
 
+# Vendored miniz lives in its own static library so the experimental LTO
+# profile never applies /GL to third-party code (IPO is set on fpfs only).
+add_library(miniz_static STATIC ${FC_MINIZ_SOURCES})
+# Plain C vendored library: no Qt autogen.
+set_target_properties(miniz_static PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(miniz_static PUBLIC "${FC_MINIZ_DIR}")
+if(MSVC)
+    # Vendored code is not held to the project warning level.
+    target_compile_options(miniz_static PRIVATE /W0)
+endif()
+
 add_library(fpfs STATIC
     include/fpfs/ArchivePath.h
     include/fpfs/ArchiveProvider.h
+    include/fpfs/PackerPluginBridge.h
     src/ArchiveBackend.h
     src/ExternalArchiverBackend.h
     src/ArchivePath.cpp
@@ -29,18 +41,19 @@ add_library(fpfs STATIC
     src/GzBackend.cpp
     src/IsoBackend.cpp
     src/LibarchiveBackend.cpp
+    src/PackerPluginBridge.cpp
     src/RarBackend.cpp
     src/SevenZipBackend.cpp
     src/TarBackend.cpp
     src/TarWriter.cpp
+    src/WcxBackend.cpp
     src/ZipBackend.cpp
-    src/ZipWriter.cpp
-    ${FC_MINIZ_SOURCES})
+    src/ZipWriter.cpp)
 
 target_include_directories(fpfs
     PUBLIC include
     PRIVATE "${FC_MINIZ_DIR}")
-target_link_libraries(fpfs PUBLIC fccore Qt6::Core)
+target_link_libraries(fpfs PUBLIC fccore Qt6::Core PRIVATE miniz_static)
 
 # CAB support uses the Windows FDI API from cabinet.dll.
 if(WIN32)
@@ -70,7 +83,8 @@ add_library(zlib_static STATIC
     ${ZLIB_DIR}/zutil.c)
 target_include_directories(zlib_static PUBLIC ${ZLIB_DIR})
 set_target_properties(zlib_static PROPERTIES OUTPUT_NAME z DEBUG_POSTFIX d
-                                             ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+                                             ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+                                             AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 set(ZLIB_INCLUDE_DIR ${ZLIB_DIR} CACHE PATH "" FORCE)
 set(ZLIB_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/$<IF:$<CONFIG:Debug>,zd.lib,z.lib>" CACHE FILEPATH "" FORCE)
 set(ZLIB_FOUND TRUE CACHE BOOL "" FORCE)
@@ -103,7 +117,8 @@ add_library(bz2_static STATIC
     ${BZIP2_DIR}/huffman.c
     ${BZIP2_DIR}/randtable.c)
 target_include_directories(bz2_static PUBLIC ${BZIP2_DIR} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/bz2-gen)
-set_target_properties(bz2_static PROPERTIES OUTPUT_NAME bz2 ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_target_properties(bz2_static PROPERTIES OUTPUT_NAME bz2 ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+                                           AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 set(BZIP2_INCLUDE_DIR ${BZIP2_DIR} CACHE PATH "" FORCE)
 set(BZIP2_LIBRARY ${CMAKE_CURRENT_BINARY_DIR}/bz2.lib CACHE FILEPATH "" FORCE)
 set(BZIP2_FOUND TRUE CACHE BOOL "" FORCE)
@@ -167,8 +182,9 @@ elseif(TARGET archive)
 endif()
 
 # Vendored code is not held to the project warning level.
-if(MSVC)
-    set_source_files_properties(${FC_MINIZ_SOURCES} PROPERTIES COMPILE_OPTIONS "/W0")
-endif()
+# (miniz_static uses /W0 above.)
+
+# fpfs has no Q_OBJECT/Q_GADGET/Q_NAMESPACE headers, no .ui and no .qrc.
+set_target_properties(fpfs PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 
 fc_set_project_options(fpfs)

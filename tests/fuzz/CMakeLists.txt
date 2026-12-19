@@ -28,4 +28,6 @@ endif()
 
 # AddressSanitizer and LTO/IPO do not mix; the ASan preset is a Debug build
 # (IPO off there), but never let a Release+ASan combination enable it.
-set_target_properties(fuzz_parsers PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+# The harness has no Q_OBJECT/.moc/.ui/.qrc of its own: no Qt autogen.
+set_target_properties(fuzz_parsers PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE
+                                              AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

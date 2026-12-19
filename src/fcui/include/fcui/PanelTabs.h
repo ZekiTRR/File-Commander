@@ -199,6 +199,17 @@ public:
     void adoptTab(const QString& path, int index);
     void removeTabByPath(const QString& path);
     [[nodiscard]] QString tabPathAt(int index) const;
+    // Finds the tab showing `path`: local paths are cleaned and compared
+    // case-insensitively (Windows), scheme paths ("archive://", VFS, virtual
+    // folders) are compared with trailing slashes trimmed and without
+    // collapsing the scheme. Lazy restored tabs report their pending path.
+    // Returns the tab index or -1 when no tab shows the location.
+    [[nodiscard]] int indexOfPath(const QString& path) const;
+    // Makes the tab at index current (loading a lazy restored tab through
+    // activatePanel). Returns false for an invalid index. When the index is
+    // already current no currentPanelChanged is emitted (the panel is still
+    // caught up like a tab activation).
+    bool activateTab(int index);
     // Visible tab text (QTabWidget tabText); empty string for an invalid index.
     [[nodiscard]] QString tabTitleAt(int index) const;
 

@@ -74,13 +74,24 @@ fccore               Entry, DirectorySnapshot (UTF-16 арена),
 
 ```powershell
 .\scripts\build.ps1 -Preset msvc-debug -Test   # Debug + тесты
-.\scripts\build.ps1 -Preset msvc-release       # Release + LTO
+.\scripts\build.ps1 -Preset msvc-release       # Release (/O2, без LTO), только приложение
+.\scripts\build.ps1 -Preset msvc-release -Test # Release + все тесты
+.\scripts\build.ps1 -Preset msvc-release-lto   # экспериментальный Release + LTO (app-only)
 .\scripts\tidy.ps1                            # clang-tidy
 .\scripts\fuzz.ps1                            # ASan fuzz парсеров
 ```
 
-Пресеты: `msvc-debug`, `msvc-release`, `msvc-ci` (warnings as errors),
-`msvc-asan`. Подробно о командах и скриптах — [COMMANDS.md](COMMANDS.md).
+Пресеты: `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release` (Release без
+LTO), `msvc-release-lto` (экспериментальный LTO, отдельная
+`build/msvc-release-lto`, `BUILD_TESTING=OFF`, без бенчмарков и fuzz),
+`msvc-ci` (warnings as errors), `msvc-asan`. Ключевые опции CMake:
+`BUILD_TESTING` (по умолчанию `ON`), `FC_BUILD_BENCHMARKS` (`ON`),
+`FC_ENABLE_PCH` (`ON`, PCH только для `fcui`/`fcwin`), `FC_ENABLE_LTO`
+(`OFF`). Тесты (`fc_tests`) и бенчмарки (`fc_benchmarks`) собираются
+отдельными целями (`EXCLUDE_FROM_ALL`) и помечены CTest labels (`unit`, `gui`,
+`integration`, `external`, `slow`), что позволяет запускать быстрое
+подмножество через `ctest --preset msvc-release -LE "slow|external"`.
+Подробно о командах и скриптах — [COMMANDS.md](COMMANDS.md).
 
 ## Расширяемость
 

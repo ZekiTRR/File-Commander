@@ -30,13 +30,19 @@ add_library(fcwin STATIC
     include/fcwin/VfsProvider.h
     include/fcwin/VolumeWatcher.h
     include/fcwin/WebDavProvider.h
+    include/fcwin/TcPluginApi.h
+    include/fcwin/DetectString.h
+    include/fcwin/WcxHost.h
     include/fcwin/WdxHost.h
+    include/fcwin/WfxHost.h
+    include/fcwin/WfxVfsProvider.h
     include/fcwin/WinKeyHook.h
     include/fcwin/WlxHost.h
     include/fcwin/WslProvider.h
     include/fcwin/WicImage.h
     src/ClipboardFiles.cpp
     src/CrashDump.cpp
+    src/DetectString.cpp
     src/DirectoryChangeWatcher.cpp
     src/ExplorerIntegration.cpp
     src/FileDialogMonitor.cpp
@@ -70,7 +76,10 @@ add_library(fcwin STATIC
     src/VolumeWatcher.cpp
     src/WicImage.cpp
     src/WebDavProvider.cpp
+    src/WcxHost.cpp
     src/WdxHost.cpp
+    src/WfxHost.cpp
+    src/WfxVfsProvider.cpp
     src/WinKeyHook.cpp
     src/WlxHost.cpp
     src/WslProvider.cpp)
@@ -122,3 +131,54 @@ if(FCWIN_HAVE_MTP)
 endif()
 
 fc_set_project_options(fcwin)
+
+# Q_OBJECT in DirectoryChangeWatcher.h, FileDialogMonitor.h, VolumeWatcher.h
+# and WinKeyHook.h requires moc; no .ui or .qrc files.
+set_target_properties(fcwin PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+
+# Managed PRIVATE precompiled header for the heavy Qt Core/Gui and STL
+# headers shared by the fcwin translation units. Only external stable
+# headers: no project headers and no <windows.h>/Win32/COM headers
+# (windows.h in a forced PCH would be included before winsock2.h in
+# LanTransfer/SftpProvider and leak Win32 macros into every TU).
+# fcwin links Qt6::Core/Qt6::Gui only (no QtWidgets). Skip with
+# -DFC_ENABLE_PCH=OFF.
+if(FC_ENABLE_PCH)
+    target_precompile_headers(fcwin PRIVATE
+        # Qt Core / Gui
+        <QString>
+        <QStringList>
+        <QByteArray>
+        <QDir>
+        <QFileInfo>
+        <QFile>
+        <QDateTime>
+        <QJsonDocument>
+        <QJsonObject>
+        <QJsonArray>
+        <QHash>
+        <QSet>
+        <QList>
+        <QMap>
+        <QVector>
+        <QObject>
+        <QVariant>
+        <QTimeZone>
+        <QUuid>
+        <QImage>
+        <QCoreApplication>
+        # STL
+        <vector>
+        <memory>
+        <cstdint>
+        <utility>
+        <expected>
+        <array>
+        <optional>
+        <algorithm>
+        <string>
+        <mutex>
+        <atomic>
+        <limits>
+    )
+endif()

@@ -10,10 +10,12 @@
 #include <QAbstractTableModel>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDateTimeEdit>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
@@ -30,6 +32,7 @@
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStringView>
 #include <QTableView>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -69,6 +72,21 @@ qint64 ticksFromDateTime(const QDateTime& time)
 bool hasWildcard(const QString& text)
 {
     return text.contains(u'*') || text.contains(u'?') || text.contains(u'[');
+}
+
+bool regexMatchesView(const QRegularExpression& expression, QStringView view)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    return expression.matchView(view).hasMatch();
+#else
+    return expression.match(view).hasMatch();
+#endif
+}
+
+QStringView leafNameView(QStringView path)
+{
+    const qsizetype slash = std::max(path.lastIndexOf(u'/'), path.lastIndexOf(u'\\'));
+    return slash >= 0 ? path.mid(slash + 1) : path;
 }
 
 // Maps the parts of a SearchQuery the light index can serve; anything else
@@ -180,12 +198,14 @@ bool tryMapToIndexQuery(const SearchQuery& query, FileIndexQuery& out, QString& 
 
 // Post-filter for indexed results: exclusions and the non-recursive option
 // are not part of the FileIndexQuery. The masks are compiled once per search
-// instead of once per match.
+// instead of once per match; path inspection works on views without
+// splitting every path into a QStringList.
 class IndexedExclusionFilter
 {
 public:
     explicit IndexedExclusionFilter(const SearchQuery& query)
         : m_root(QDir::fromNativeSeparators(query.rootPath))
+        , m_rootWithSlash(m_root + u'/')
         , m_includeSubdirectories(query.includeSubdirectories)
     {
         for (const QString& rawExtension : query.excludeExtensions)
@@ -226,9 +246,15 @@ public:
 
     [[nodiscard]] bool excludes(const QString& path) const
     {
-        const QString normalizedPath = QDir::fromNativeSeparators(path);
-        QString relative = normalizedPath;
-        if (normalizedPath.size() > m_root.size() && normalizedPath.startsWith(m_root + u'/'))
+        QString normalizedStorage;
+        QStringView normalizedPath = path;
+        if (path.contains(u'\\'))
+        {
+            normalizedStorage = QDir::fromNativeSeparators(path);
+            normalizedPath = normalizedStorage;
+        }
+        QStringView relative = normalizedPath;
+        if (normalizedPath.size() > m_root.size() && normalizedPath.startsWith(m_rootWithSlash))
         {
             relative = normalizedPath.mid(m_root.size() + 1);
         }
@@ -236,36 +262,96 @@ public:
         {
             return true;
         }
-        const QStringList segments = relative.split(u'/', Qt::SkipEmptyParts);
-        if (!m_includeSubdirectories && segments.size() > 1)
+
+        // Count non-empty '/' segments and remember the last one.
+        qsizetype segmentCount = 0;
+        qsizetype lastStart = 0;
+        qsizetype lastEnd = 0;
+        for (qsizetype start = 0, i = 0; i <= relative.size(); ++i)
+        {
+            if (i == relative.size() || relative.at(i) == u'/')
+            {
+                if (i > start)
+                {
+                    ++segmentCount;
+                    lastStart = start;
+                    lastEnd = i;
+                }
+                start = i + 1;
+            }
+        }
+        if (!m_includeSubdirectories && segmentCount > 1)
         {
             return true;
         }
-        const QString leaf = segments.isEmpty() ? QString{} : segments.last();
-        const QString suffix = QFileInfo(leaf).suffix().toLower();
-        if (m_extensions.contains(suffix))
+        const QStringView leaf = segmentCount > 0 ? relative.mid(lastStart, lastEnd - lastStart) : QStringView();
+        if (!m_extensions.isEmpty())
         {
-            return true;
+            const qsizetype dot = leaf.lastIndexOf(u'.');
+            if (dot >= 0)
+            {
+                const QStringView suffix = leaf.mid(dot + 1);
+                for (const QString& extension : m_extensions)
+                {
+                    if (suffix.compare(extension, Qt::CaseInsensitive) == 0)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         for (const QRegularExpression& expression : m_nameMasks)
         {
-            if (expression.match(leaf).hasMatch())
+            if (regexMatchesView(expression, leaf))
             {
                 return true;
             }
         }
-        const QString relativeDirectory = segments.size() > 1 ? segments.first(segments.size() - 1).join(u'/') : QString{};
-        for (const QRegularExpression& expression : m_directoryMasks)
+        if (!m_directoryMasks.isEmpty())
         {
-            if (expression.match(relativeDirectory).hasMatch())
+            QString relativeDirectory;
+            if (segmentCount > 1)
             {
-                return true;
+                relativeDirectory.reserve(lastStart);
+                qsizetype seen = 0;
+                for (qsizetype start = 0, i = 0; i <= relative.size() && seen + 1 < segmentCount; ++i)
+                {
+                    if (i == relative.size() || relative.at(i) == u'/')
+                    {
+                        if (i > start)
+                        {
+                            if (!relativeDirectory.isEmpty())
+                            {
+                                relativeDirectory.append(u'/');
+                            }
+                            relativeDirectory.append(relative.mid(start, i - start));
+                            ++seen;
+                        }
+                        start = i + 1;
+                    }
+                }
             }
-            for (qsizetype index = 0; index + 1 < segments.size(); ++index)
+            for (const QRegularExpression& expression : m_directoryMasks)
             {
-                if (expression.match(segments.at(index)).hasMatch())
+                if (regexMatchesView(expression, segmentCount > 1 ? QStringView(relativeDirectory) : QStringView()))
                 {
                     return true;
+                }
+                qsizetype seen = 0;
+                for (qsizetype start = 0, i = 0; i <= relative.size() && seen + 1 < segmentCount; ++i)
+                {
+                    if (i == relative.size() || relative.at(i) == u'/')
+                    {
+                        if (i > start)
+                        {
+                            if (regexMatchesView(expression, relative.mid(start, i - start)))
+                            {
+                                return true;
+                            }
+                            ++seen;
+                        }
+                        start = i + 1;
+                    }
                 }
             }
         }
@@ -274,6 +360,7 @@ public:
 
 private:
     QString m_root;
+    QString m_rootWithSlash;
     bool m_includeSubdirectories = true;
     QSet<QString> m_extensions;
     QList<QRegularExpression> m_nameMasks;
@@ -315,7 +402,12 @@ public:
         }
         const int first = static_cast<int>(m_rows.size());
         beginInsertRows(QModelIndex(), first, first + static_cast<int>(matches.size()) - 1);
-        m_rows.reserve(m_rows.size() + matches.size());
+        const std::size_t newSize = m_rows.size() + static_cast<std::size_t>(matches.size());
+        if (newSize > m_rows.capacity())
+        {
+            const std::size_t newCapacity = std::max(newSize, std::max<std::size_t>(m_rows.capacity() * 2, 64));
+            m_rows.reserve(newCapacity);
+        }
         for (const SearchMatchRecord& match : matches)
         {
             Row row;
@@ -420,13 +512,51 @@ private:
 FindDialog::~FindDialog()
 {
     m_closing = true;
-    m_indexSearchToken = 0;
-    // The indexed query runs in QtConcurrent::run, which cannot be cancelled.
-    // m_index is a child of this dialog, so wait for the worker before the
-    // dialog is destroyed and the worker dereferences a dangling pointer.
-    if (m_indexWatcher != nullptr && !m_indexWatcher->isFinished())
+    ++m_indexSearchToken;
+    if (m_flushTimer != nullptr)
     {
-        m_indexWatcher->waitForFinished();
+        m_flushTimer->stop();
+    }
+    m_pendingMatches.clear();
+    discardIndexChunks();
+    if (m_indexCancelFlag)
+    {
+        *m_indexCancelFlag = true;
+    }
+    if (m_indexWatcher != nullptr)
+    {
+        // Never block the GUI and never destroy the watcher or the index
+        // while the worker may still dereference them. The cancel flag makes
+        // the SQLite query stop early; both objects stay alive (detached from
+        // this dialog) until the finished signal arrives.
+        auto* watcher = std::exchange(m_indexWatcher, nullptr);
+        FileIndex* index = std::exchange(m_index, nullptr);
+        watcher->disconnect(this);
+        watcher->cancel();
+        watcher->setParent(nullptr);
+        if (index != nullptr)
+        {
+            index->setParent(nullptr);
+        }
+        const auto cleanup = [watcher, index] {
+            watcher->deleteLater();
+            if (index != nullptr)
+            {
+                index->deleteLater();
+            }
+        };
+        if (watcher->isFinished())
+        {
+            cleanup();
+        }
+        else
+        {
+            QObject::connect(watcher, &QFutureWatcherBase::finished, watcher, cleanup);
+        }
+    }
+    if (m_engine != nullptr)
+    {
+        m_engine->cancel();
     }
 }
 
@@ -681,8 +811,15 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     header->setStretchLastSection(false);
     header->setSectionResizeMode(ResultsModel::NameColumn, QHeaderView::Stretch);
     header->setSectionResizeMode(ResultsModel::FolderColumn, QHeaderView::Stretch);
-    header->setSectionResizeMode(ResultsModel::SizeColumn, QHeaderView::ResizeToContents);
-    header->setSectionResizeMode(ResultsModel::ModifiedColumn, QHeaderView::ResizeToContents);
+    // Interactive + fixed widths instead of ResizeToContents: the latter
+    // rescans every row whenever a batch is inserted.
+    header->setSectionResizeMode(ResultsModel::SizeColumn, QHeaderView::Interactive);
+    header->setSectionResizeMode(ResultsModel::ModifiedColumn, QHeaderView::Interactive);
+    const QFontMetrics metrics = fontMetrics();
+    header->resizeSection(ResultsModel::SizeColumn,
+                          std::max(72, metrics.horizontalAdvance(QStringLiteral("9999.9 MB")) + 24));
+    header->resizeSection(ResultsModel::ModifiedColumn,
+                          std::max(124, metrics.horizontalAdvance(QStringLiteral("2026-12-18 23:59")) + 24));
 
     m_directoryEdit->setAccessibleName(tr("Search directory"));
     m_maskEdit->setAccessibleName(tr("File mask"));
@@ -772,6 +909,10 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
     m_flushTimer->setSingleShot(true);
     m_flushTimer->setInterval(50);
     connect(m_flushTimer, &QTimer::timeout, this, &FindDialog::flushPendingMatches);
+    m_indexChunkTimer = new QTimer(this);
+    m_indexChunkTimer->setSingleShot(true);
+    m_indexChunkTimer->setInterval(0);
+    connect(m_indexChunkTimer, &QTimer::timeout, this, &FindDialog::processIndexChunk);
     connect(m_engine, &SearchEngine::matchesFound, this,
             [this](const QList<SearchMatchRecord>& batch) {
                 if (m_closing)
@@ -786,10 +927,16 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
                 {
                     return;
                 }
-                m_progressLabel->setText(tr("Scanning %1 - %2 files, %3 matches")
-                                             .arg(currentDirectory)
-                                             .arg(scannedFiles)
-                                             .arg(matches));
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                if (now - m_lastProgressMsec < 100)
+                {
+                    return;
+                }
+                m_lastProgressMsec = now;
+                setProgressText(tr("Scanning %1 - %2 files, %3 matches")
+                                    .arg(currentDirectory)
+                                    .arg(scannedFiles)
+                                    .arg(matches));
             });
     connect(m_engine, &SearchEngine::finished, this,
             [this](int scannedFiles, int matches, bool cancelled) {
@@ -801,12 +948,12 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
                 updateRunningState(false);
                 if (cancelled)
                 {
-                    m_progressLabel->setText(
+                    setProgressText(
                         tr("Search stopped: %1 files scanned, %2 matches").arg(scannedFiles).arg(matches));
                 }
                 else
                 {
-                    m_progressLabel->setText(
+                    setProgressText(
                         tr("Finished: %1 files scanned, %2 matches").arg(scannedFiles).arg(matches));
                 }
             });
@@ -815,10 +962,16 @@ FindDialog::FindDialog(const QString& initialDirectory, QWidget* parent)
         m_closing = true;
         discardPendingMatches();
         ++m_indexSearchToken;
+        if (m_indexCancelFlag)
+        {
+            *m_indexCancelFlag = true;
+        }
         if (m_indexWatcher != nullptr)
         {
             m_indexWatcher->cancel();
         }
+        discardIndexChunks();
+        updateRunningState(false);
         m_engine->cancel();
     });
     connect(browseButton, &QPushButton::clicked, this, &FindDialog::browseDirectory);
@@ -911,6 +1064,10 @@ void FindDialog::discardPendingMatches()
 
 void FindDialog::startSearch()
 {
+    if (m_searchRunning || m_indexWorkerActive || indexQueryActive())
+    {
+        return;
+    }
     const SearchQuery query = buildQuery();
     if (query.rootPath.isEmpty())
     {
@@ -936,23 +1093,48 @@ void FindDialog::startSearch()
 
     discardPendingMatches(); // leftovers of a previous search must not land in the cleared model
     m_model->clear();
-    m_progressLabel->setText(tr("Searching..."));
+    m_lastProgressMsec = 0;
+    setProgressText(tr("Searching..."));
     updateRunningState(true);
     m_engine->start(query);
 }
 
 void FindDialog::stopSearch()
 {
-    if (m_indexWatcher != nullptr && m_indexWatcher->isRunning())
+    if (!m_searchRunning)
+    {
+        return;
+    }
+    if (m_indexChunkTimer != nullptr && m_indexChunkTimer->isActive())
     {
         ++m_indexSearchToken;
-        m_indexWatcher->cancel();
+        discardIndexChunks();
         updateRunningState(false);
-        m_progressLabel->setText(tr("Search stopped (index)"));
+        setProgressText(tr("Search stopped (index)"));
+        return;
+    }
+    if (m_indexWorkerActive)
+    {
+        // QtConcurrent cannot cancel the SQLite query in place. Invalidate
+        // its generation, ask the post-filter to stop early and keep the
+        // search UI locked until the watcher actually finishes, so a new
+        // search can never call FileIndex::open() concurrently with it.
+        ++m_indexSearchToken;
+        ++m_indexChunkToken;
+        if (m_indexCancelFlag)
+        {
+            *m_indexCancelFlag = true;
+        }
+        if (m_indexWatcher != nullptr)
+        {
+            m_indexWatcher->cancel();
+        }
+        m_stopButton->setEnabled(false);
+        setProgressText(tr("Stopping..."));
         return;
     }
     m_stopButton->setEnabled(false);
-    m_progressLabel->setText(tr("Stopping..."));
+    setProgressText(tr("Stopping..."));
     m_engine->cancel();
 }
 
@@ -999,6 +1181,11 @@ void FindDialog::rebuildIndex()
     {
         return;
     }
+    if (m_index->isBusy() || indexQueryActive())
+    {
+        m_indexStatusLabel->setText(tr("Index is busy..."));
+        return;
+    }
     const QString root = indexRootPath();
     if (root.isEmpty() || !ensureIndexOpen(root))
     {
@@ -1020,6 +1207,11 @@ void FindDialog::updateIndex()
 {
     if (!Settings::instance().value(QLatin1String(settingsKey::behaviorIndexFiles), true).toBool())
     {
+        return;
+    }
+    if (m_index->isBusy() || indexQueryActive())
+    {
+        m_indexStatusLabel->setText(tr("Index is busy..."));
         return;
     }
     const QString root = indexRootPath();
@@ -1048,55 +1240,97 @@ bool FindDialog::startIndexedSearch(const SearchQuery& query)
         m_indexStatusLabel->setText(tr("Index cannot serve %1 - live search").arg(whyNot));
         return false;
     }
-    if (!QFileInfo::exists(FileIndex::databasePathForRoot(query.rootPath)))
+    if (m_indexWorkerActive || indexQueryActive())
+    {
+        m_indexStatusLabel->setText(tr("Index unavailable or busy - live search"));
+        return false;
+    }
+    const QString cleanedRoot = QDir::cleanPath(QDir::fromNativeSeparators(query.rootPath));
+    if (!QFileInfo::exists(FileIndex::databasePathForRoot(cleanedRoot)))
     {
         m_indexStatusLabel->setText(tr("No index for this folder yet - live search"));
         return false;
     }
-    if (!ensureIndexOpen(query.rootPath) || m_index->isBusy())
+    if (!ensureIndexOpen(cleanedRoot) || m_index->isBusy())
     {
         m_indexStatusLabel->setText(tr("Index unavailable or busy - live search"));
         return false;
     }
 
-    ++m_indexSearchToken;
+    const quint64 token = ++m_indexSearchToken;
     if (m_indexWatcher != nullptr)
     {
         m_indexWatcher->deleteLater();
         m_indexWatcher = nullptr;
     }
     discardPendingMatches();
+    discardIndexChunks();
     m_model->clear();
+    m_lastProgressMsec = 0;
     updateRunningState(true);
-    m_progressLabel->setText(tr("Searching index..."));
+    setProgressText(tr("Searching index..."));
 
+    m_indexCancelFlag = std::make_shared<std::atomic_bool>(false);
+    m_indexWorkerActive = true;
     auto* watcher = new QFutureWatcher<QList<IndexedMatch>>(this);
     m_indexWatcher = watcher;
-    const quint64 token = m_indexSearchToken;
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, token] {
-        if (m_closing || token != m_indexSearchToken)
+        if (watcher != m_indexWatcher)
         {
             return;
         }
-        const QList<IndexedMatch> matches = watcher->result();
-        // One batched insert for the whole result set (was one
-        // begin/endInsertRows pair per match via addMatch()).
-        QList<SearchMatchRecord> records;
-        records.reserve(matches.size());
+        m_indexWatcher = nullptr;
+        m_indexWorkerActive = false;
+        if (m_closing)
+        {
+            watcher->deleteLater();
+            return;
+        }
+        const bool stale = token != m_indexSearchToken || watcher->isCanceled();
+        if (stale)
+        {
+            watcher->deleteLater();
+            discardIndexChunks();
+            updateRunningState(false);
+            setProgressText(tr("Search stopped (index)"));
+            return;
+        }
+        m_indexPendingMatches = watcher->result();
+        watcher->deleteLater();
+        m_indexPendingPos = 0;
+        m_indexChunkToken = token;
+        if (m_indexPendingMatches.isEmpty())
+        {
+            updateRunningState(false);
+            setProgressText(tr("Finished (index, files only): 0 matches"));
+            return;
+        }
+        m_lastProgressMsec = QDateTime::currentMSecsSinceEpoch();
+        setProgressText(tr("Adding results..."));
+        m_indexChunkTimer->start(0);
+    });
+    const std::shared_ptr<std::atomic_bool> cancelFlag = m_indexCancelFlag;
+    watcher->setFuture(QtConcurrent::run([index = m_index, indexQuery, query, cancelFlag] {
+        QList<IndexedMatch> kept;
+        if (cancelFlag->load(std::memory_order_relaxed))
+        {
+            return kept;
+        }
+        const IndexedExclusionFilter exclusion(query);
+        const QList<IndexedMatch> matches = index->query(indexQuery, cancelFlag.get());
+        if (cancelFlag->load(std::memory_order_relaxed))
+        {
+            return kept;
+        }
+        kept.reserve(matches.size());
+        qsizetype counter = 0;
         for (const IndexedMatch& match : matches)
         {
-            records.append(SearchMatchRecord{QDir::fromNativeSeparators(match.path), match.size,
-                                             match.modifiedTicks});
-        }
-        m_model->addMatches(records);
-        updateRunningState(false);
-        m_progressLabel->setText(tr("Finished (index, files only): %1 matches").arg(matches.size()));
-    });
-    watcher->setFuture(QtConcurrent::run([index = m_index, indexQuery, query] {
-        const IndexedExclusionFilter exclusion(query);
-        QList<IndexedMatch> kept;
-        for (const IndexedMatch& match : index->query(indexQuery))
-        {
+            if ((++counter & 0xff) == 0 && cancelFlag->load(std::memory_order_relaxed))
+            {
+                kept.clear();
+                return kept;
+            }
             if (!exclusion.excludes(match.path))
             {
                 kept.append(match);
@@ -1107,8 +1341,90 @@ bool FindDialog::startIndexedSearch(const SearchQuery& query)
     return true;
 }
 
+void FindDialog::processIndexChunk()
+{
+    if (m_closing)
+    {
+        return;
+    }
+    if (m_indexChunkToken != m_indexSearchToken)
+    {
+        discardIndexChunks();
+        updateRunningState(false);
+        setProgressText(tr("Search stopped (index)"));
+        return;
+    }
+    const int total = static_cast<int>(m_indexPendingMatches.size());
+    if (m_indexPendingPos >= total)
+    {
+        discardIndexChunks();
+        updateRunningState(false);
+        setProgressText(tr("Finished (index, files only): %1 matches").arg(total));
+        return;
+    }
+    constexpr int kChunkSize = 512;
+    const int first = static_cast<int>(m_indexPendingPos);
+    const int end = std::min(total, first + kChunkSize);
+    QList<SearchMatchRecord> records;
+    records.reserve(end - first);
+    for (int i = first; i < end; ++i)
+    {
+        const IndexedMatch& match = m_indexPendingMatches.at(i);
+        records.append(SearchMatchRecord{QDir::fromNativeSeparators(match.path), match.size, match.modifiedTicks});
+    }
+    m_model->addMatches(records);
+    m_indexPendingPos = end;
+    if (m_indexPendingPos >= total)
+    {
+        discardIndexChunks();
+        updateRunningState(false);
+        setProgressText(tr("Finished (index, files only): %1 matches").arg(total));
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_lastProgressMsec >= 100)
+    {
+        m_lastProgressMsec = now;
+        setProgressText(tr("Adding results... %1 / %2").arg(m_indexPendingPos).arg(total));
+    }
+    m_indexChunkTimer->start(0);
+}
+
+void FindDialog::discardIndexChunks()
+{
+    if (m_indexChunkTimer != nullptr)
+    {
+        m_indexChunkTimer->stop();
+    }
+    m_indexPendingMatches.clear();
+    m_indexPendingPos = 0;
+    m_indexChunkToken = 0;
+}
+
+bool FindDialog::indexQueryActive() const
+{
+    if (m_indexWorkerActive)
+    {
+        return true;
+    }
+    if (m_indexChunkTimer != nullptr && m_indexChunkTimer->isActive())
+    {
+        return true;
+    }
+    return m_indexWatcher != nullptr && m_indexWatcher->isRunning();
+}
+
+void FindDialog::setProgressText(const QString& text)
+{
+    if (m_progressLabel != nullptr && m_progressLabel->text() != text)
+    {
+        m_progressLabel->setText(text);
+    }
+}
+
 void FindDialog::updateRunningState(bool running)
 {
+    m_searchRunning = running;
     m_searchButton->setEnabled(!running);
     m_stopButton->setEnabled(running);
 }

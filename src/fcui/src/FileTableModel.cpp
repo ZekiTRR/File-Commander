@@ -110,6 +110,60 @@ QString rowIndexKey(const QString& path)
     return QDir::cleanPath(QDir::fromNativeSeparators(path));
 }
 
+// Local path keys are compared case-insensitively on Windows (the normal
+// spelling difference between shell and panel paths); scheme paths keep
+// their case verbatim.
+bool pathKeysEqual(const QString& lhs, const QString& rhs)
+{
+    if (lhs == rhs)
+    {
+        return true;
+    }
+    if (lhs.contains(QStringLiteral("://")) || rhs.contains(QStringLiteral("://")))
+    {
+        return false;
+    }
+#ifdef Q_OS_WIN
+    return lhs.compare(rhs, Qt::CaseInsensitive) == 0;
+#else
+    return false;
+#endif
+}
+
+// Structural equality of two immutable snapshots: same entries in the same
+// order with identical names, sizes, timestamps, attributes and kinds.
+// Pointers equal short-circuits; a reload of an unchanged folder compares
+// equal so setListing() can skip the model reset.
+bool snapshotsEqual(const DirectorySnapshotPtr& lhs, const DirectorySnapshotPtr& rhs)
+{
+    if (lhs == rhs)
+    {
+        return true;
+    }
+    if (!lhs || !rhs || lhs->size() != rhs->size())
+    {
+        return false;
+    }
+    const std::span<const Entry> left = lhs->entries();
+    const std::span<const Entry> right = rhs->entries();
+    for (std::size_t i = 0; i < left.size(); ++i)
+    {
+        const Entry& a = left[i];
+        const Entry& b = right[i];
+        if (a.size != b.size || a.attributes != b.attributes || a.kind != b.kind
+            || a.times.modified != b.times.modified || a.times.creation != b.times.creation
+            || a.times.accessed != b.times.accessed)
+        {
+            return false;
+        }
+        if (lhs->nameAt(i) != rhs->nameAt(i))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 recent::Age recentAge(const Entry& entry, QStringView name, quint64 now, int maxAgeHours)
 {
     if (maxAgeHours == 0 || entry.times.modified <= 0 || name == u"..")
@@ -144,14 +198,26 @@ void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
 void FileTableModel::setListing(const QString& directory, const DirectorySnapshotPtr& snapshot,
                                 bool showUpEntry)
 {
-    if (m_directory == directory && m_snapshot == snapshot && m_showUpEntry == showUpEntry)
+    if (m_directory == directory && m_showUpEntry == showUpEntry && m_snapshot == snapshot)
     {
         return;
     }
+    if (m_directory == directory && m_showUpEntry == showUpEntry
+        && snapshotsEqual(m_snapshot, snapshot))
+    {
+        // Same folder, same visible content (e.g. a watcher reload with no
+        // actual change): keep the old snapshot/model reset untouched.
+        return;
+    }
+    const bool directoryChanged = m_directory != directory;
     beginResetModel();
     m_directory = directory;
     m_snapshot = snapshot;
     m_showUpEntry = showUpEntry;
+    if (directoryChanged)
+    {
+        m_revealPathKey.clear();
+    }
     buildNameKeys();
     rebuildEntryKeys();
     rebuildUnsafe(); // one filter pass, one sort, one display-row/row-index build
@@ -173,6 +239,7 @@ void FileTableModel::setDirectory(const QString& directory)
         return;
     }
     m_directory = directory;
+    m_revealPathKey.clear();
     // The row index keys are joined paths; a directory change alone (no new
     // snapshot yet) would leave them pointing at the old directory.
     rebuildEntryKeys();
@@ -407,6 +474,7 @@ void FileTableModel::setExtensionFilter(const QStringList& extensions)
     }
     beginResetModel();
     m_extensionFilter = std::move(normalized);
+    m_revealPathKey.clear();
     rebuildUnsafe();
     endResetModel();
 }
@@ -425,6 +493,7 @@ void FileTableModel::setAttributeFilter(std::uint32_t required, std::uint32_t fo
     beginResetModel();
     m_attributeRequired = required;
     m_attributeForbidden = forbidden;
+    m_revealPathKey.clear();
     rebuildUnsafe();
     endResetModel();
 }
@@ -584,6 +653,7 @@ void FileTableModel::setFilter(const QString& filter)
     }
     beginResetModel();
     m_filter = filter;
+    m_revealPathKey.clear();
     rebuildUnsafe();
     endResetModel();
 }
@@ -591,6 +661,56 @@ void FileTableModel::setFilter(const QString& filter)
 QString FileTableModel::filter() const
 {
     return m_filter;
+}
+
+void FileTableModel::setNameFilter(const NameFilter& filter)
+{
+    if (m_nameFilter == filter)
+    {
+        return;
+    }
+    const NameFilter previous = m_nameFilter;
+    m_nameFilter = filter;
+    // Any filter change ends a transient pending-select reveal.
+    m_revealPathKey.clear();
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    // Narrowing (the usual case while typing: a longer literal prefix, or
+    // the first pattern applied over the match-all filter) only needs to
+    // check the rows already visible. Widening / mode changes scan the
+    // pre-sorted base order, so the directory is never re-sorted here.
+    const auto collect = [this](const std::vector<std::uint32_t>& source,
+                                std::vector<std::uint32_t>& destination) {
+        destination.clear();
+        destination.reserve(source.size());
+        for (const std::uint32_t entryIndex : source)
+        {
+            if (matchesNameFilter(entryIndex))
+            {
+                destination.push_back(entryIndex);
+            }
+        }
+    };
+    std::vector<std::uint32_t> newOrder;
+    if (filter.isRefinementOf(previous))
+    {
+        collect(m_order, newOrder);
+    }
+    else
+    {
+        collect(m_baseOrder, newOrder);
+    }
+    QList<DisplayRow> newRows;
+    ListingTotals totals;
+    buildDisplayRowsFor(newOrder, newRows, totals);
+    applyDisplayRows(std::move(newRows), std::move(newOrder), totals);
+}
+
+const NameFilter& FileTableModel::nameFilter() const
+{
+    return m_nameFilter;
 }
 
 void FileTableModel::setShowHidden(bool show)
@@ -601,6 +721,7 @@ void FileTableModel::setShowHidden(bool show)
     }
     beginResetModel();
     m_showHidden = show;
+    m_revealPathKey.clear();
     rebuildUnsafe();
     endResetModel();
 }
@@ -610,14 +731,115 @@ bool FileTableModel::showHidden() const
     return m_showHidden;
 }
 
-bool FileTableModel::matchesFilter(std::uint32_t entryIndex) const
+bool FileTableModel::isRevealedEntry(std::uint32_t entryIndex) const
 {
+    if (m_revealPathKey.isEmpty() || m_snapshot == nullptr)
+    {
+        return false;
+    }
+    if (entryIndex >= m_snapshot->size())
+    {
+        return false;
+    }
+    if (entryIndex < m_entryKeys.size() && pathKeysEqual(m_entryKeys[entryIndex], m_revealPathKey))
+    {
+        return true;
+    }
+    // Virtual folders store the full local path as the entry name, so the
+    // joined directory key above is not the path the caller passed.
+    const QStringView name = m_snapshot->nameAt(entryIndex);
+    if (name.contains(u'/') || name.contains(u'\\') || name.contains(u':'))
+    {
+        return pathKeysEqual(rowIndexKey(name.toString()), m_revealPathKey);
+    }
+    return false;
+}
+
+int FileTableModel::entryIndexForPath(const QString& fullPath) const
+{
+    if (m_snapshot == nullptr || fullPath.trimmed().isEmpty())
+    {
+        return -1;
+    }
+    const QString key = rowIndexKey(QDir::fromNativeSeparators(fullPath));
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(m_entryKeys.size()); ++index)
+    {
+        if (pathKeysEqual(m_entryKeys[index], key))
+        {
+            return static_cast<int>(index);
+        }
+    }
+    const std::span<const Entry> entries = m_snapshot->entries();
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(entries.size()); ++index)
+    {
+        const QStringView name = m_snapshot->name(entries[index]);
+        if ((name.contains(u'/') || name.contains(u'\\') || name.contains(u':'))
+            && pathKeysEqual(rowIndexKey(name.toString()), key))
+        {
+            return static_cast<int>(index);
+        }
+    }
+    return -1;
+}
+
+bool FileTableModel::hasEntry(const QString& fullPath) const
+{
+    return entryIndexForPath(fullPath) >= 0;
+}
+
+QString FileTableModel::transientRevealPath() const
+{
+    return m_revealPathKey;
+}
+
+bool FileTableModel::setTransientRevealPath(const QString& fullPath)
+{
+    const QString key =
+        fullPath.trimmed().isEmpty() ? QString{} : rowIndexKey(QDir::fromNativeSeparators(fullPath));
+    if (key.isEmpty())
+    {
+        if (m_revealPathKey.isEmpty())
+        {
+            return true;
+        }
+        m_revealPathKey.clear();
+        if (m_snapshot != nullptr)
+        {
+            beginResetModel();
+            rebuildUnsafe();
+            endResetModel();
+        }
+        return true;
+    }
+    if (entryIndexForPath(fullPath) < 0)
+    {
+        return false; // not in the current listing: leave everything untouched
+    }
+    if (pathKeysEqual(m_revealPathKey, key))
+    {
+        return true;
+    }
+    m_revealPathKey = key;
+    beginResetModel();
+    rebuildUnsafe();
+    endResetModel();
+    return true;
+}
+
+bool FileTableModel::matchesBaseFilter(std::uint32_t entryIndex) const
+{
+    if (isRevealedEntry(entryIndex))
+    {
+        return true;
+    }
     const Entry& entry = m_snapshot->entries()[entryIndex];
     if (!m_showHidden && (entry.attributes & attributeHidden) != 0)
     {
         return false;
     }
-    if (!m_extensionFilter.isEmpty())
+    // Extension filters apply to files only: like Total Commander, folders
+    // stay visible so the user can still browse into them.
+    if (!m_extensionFilter.isEmpty() && !entry.isDirectory())
     {
         // Flat listings store relative paths; the extension belongs to the
         // leaf name after the last separator.
@@ -641,19 +863,51 @@ bool FileTableModel::matchesFilter(std::uint32_t entryIndex) const
     return m_snapshot->name(entry).contains(QStringView(m_filter), Qt::CaseInsensitive);
 }
 
-void FileTableModel::fillOrder()
+bool FileTableModel::matchesNameFilter(std::uint32_t entryIndex) const
+{
+    if (m_nameFilter.isEmpty() || isRevealedEntry(entryIndex))
+    {
+        return true;
+    }
+    const Entry& entry = m_snapshot->entries()[entryIndex];
+    const QStringView fullName = m_snapshot->name(entry);
+    // Flat listings store relative paths ("sub/file.txt"): match the leaf
+    // name instead of trying to prefix-match the whole relative path.
+    const qsizetype slash = fullName.lastIndexOf(u'/');
+    const QStringView leaf = slash >= 0 ? fullName.sliced(slash + 1) : fullName;
+    return m_nameFilter.matches(fullName, leaf, entry.isDirectory());
+}
+
+void FileTableModel::fillBaseOrder()
+{
+    m_baseOrder.clear();
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    m_baseOrder.reserve(m_snapshot->size());
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(m_snapshot->size()); ++index)
+    {
+        if (matchesBaseFilter(index))
+        {
+            m_baseOrder.push_back(index);
+        }
+    }
+}
+
+void FileTableModel::filterNameOrder()
 {
     m_order.clear();
     if (m_snapshot == nullptr)
     {
         return;
     }
-    m_order.reserve(m_snapshot->size());
-    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(m_snapshot->size()); ++index)
+    m_order.reserve(m_baseOrder.size());
+    for (const std::uint32_t entryIndex : m_baseOrder)
     {
-        if (matchesFilter(index))
+        if (matchesNameFilter(entryIndex))
         {
-            m_order.push_back(index);
+            m_order.push_back(entryIndex);
         }
     }
 }
@@ -687,7 +941,7 @@ std::string_view FileTableModel::nameKey(std::uint32_t entryIndex) const noexcep
 
 void FileTableModel::sortOrder()
 {
-    if (m_snapshot == nullptr || m_order.size() < 2)
+    if (m_snapshot == nullptr || m_baseOrder.size() < 2)
     {
         return;
     }
@@ -718,7 +972,7 @@ void FileTableModel::sortOrder()
     {
         if (m_groupMode == GroupMode::Size)
         {
-            for (const std::uint32_t entryIndex : m_order)
+            for (const std::uint32_t entryIndex : m_baseOrder)
             {
                 groupBucket[entryIndex] = groupBucketFor(entryIndex);
             }
@@ -726,7 +980,7 @@ void FileTableModel::sortOrder()
         else
         {
             QHash<QString, std::uint32_t> titleIndex;
-            for (const std::uint32_t entryIndex : m_order)
+            for (const std::uint32_t entryIndex : m_baseOrder)
             {
                 const QString title = groupTitleFor(entryIndex);
                 auto it = titleIndex.constFind(title);
@@ -752,7 +1006,7 @@ void FileTableModel::sortOrder()
     if (needsColumn(SizeColumn))
     {
         sizeKeys.assign(entryCount, 0);
-        for (const std::uint32_t entryIndex : m_order)
+        for (const std::uint32_t entryIndex : m_baseOrder)
         {
             const Entry& entry = m_snapshot->entries()[entryIndex];
             sizeKeys[entryIndex] = !entry.isDirectory()
@@ -766,7 +1020,7 @@ void FileTableModel::sortOrder()
     if (needsColumn(CountColumn))
     {
         countKeys.assign(entryCount, 0);
-        for (const std::uint32_t entryIndex : m_order)
+        for (const std::uint32_t entryIndex : m_baseOrder)
         {
             const Entry& entry = m_snapshot->entries()[entryIndex];
             if (entry.isDirectory() && m_entryInfos != nullptr)
@@ -779,7 +1033,7 @@ void FileTableModel::sortOrder()
 
     const auto buildNaturalKeys = [&](int column) {
         std::vector<std::string> keys(entryCount);
-        for (const std::uint32_t entryIndex : m_order)
+        for (const std::uint32_t entryIndex : m_baseOrder)
         {
             const Entry& entry = m_snapshot->entries()[entryIndex];
             const QStringView name = m_snapshot->name(entry);
@@ -813,7 +1067,7 @@ void FileTableModel::sortOrder()
     };
     const auto buildRawKeys = [&](int column) {
         std::vector<std::string> keys(entryCount);
-        for (const std::uint32_t entryIndex : m_order)
+        for (const std::uint32_t entryIndex : m_baseOrder)
         {
             const Entry& entry = m_snapshot->entries()[entryIndex];
             const QString path = pathOf(entry);
@@ -949,59 +1203,64 @@ void FileTableModel::sortOrder()
 
     // Parallel sort for big directories; the comparator only reads the
     // precomputed immutable vectors, so concurrent execution is safe.
-    if (m_order.size() >= parallelSortThreshold)
+    if (m_baseOrder.size() >= parallelSortThreshold)
     {
-        std::sort(std::execution::par_unseq, m_order.begin(), m_order.end(), compare);
+        std::sort(std::execution::par_unseq, m_baseOrder.begin(), m_baseOrder.end(), compare);
     }
     else
     {
-        std::ranges::sort(m_order, compare);
+        std::ranges::sort(m_baseOrder, compare);
     }
 }
 
 void FileTableModel::rebuildUnsafe()
 {
-    fillOrder();
+    fillBaseOrder();
     sortOrder();
+    filterNameOrder();
     buildDisplayRows();
 }
 
-void FileTableModel::buildDisplayRows()
+void FileTableModel::buildDisplayRowsFor(const std::vector<std::uint32_t>& order,
+                                         QList<DisplayRow>& rows, ListingTotals& totals) const
 {
-    m_displayRows.clear();
-    m_displayRows.reserve(static_cast<qsizetype>(m_order.size()) + 8);
-    m_listingTotals = {};
+    rows.clear();
+    rows.reserve(static_cast<qsizetype>(order.size()) + 8);
+    totals = {};
     if (m_showUpEntry && m_snapshot != nullptr)
     {
-        m_displayRows.append(DisplayRow{false, 0, {}, true});
+        rows.append(DisplayRow{false, 0, {}, true});
     }
     QString lastTitle;
     bool haveLast = false;
-    for (const std::uint32_t entryIndex : m_order)
+    for (const std::uint32_t entryIndex : order)
     {
         if (m_groupMode != GroupMode::None)
         {
             QString title = groupTitleFor(entryIndex);
             if (!haveLast || title != lastTitle)
             {
-                m_displayRows.append(DisplayRow{true, 0, title});
+                rows.append(DisplayRow{true, 0, title});
                 lastTitle = std::move(title);
                 haveLast = true;
             }
         }
-        m_displayRows.append(DisplayRow{false, entryIndex, {}});
+        rows.append(DisplayRow{false, entryIndex, {}});
         const Entry& entry = m_snapshot->entries()[entryIndex];
         if (entry.isDirectory())
         {
-            ++m_listingTotals.dirCount;
+            ++totals.dirCount;
         }
         else
         {
-            ++m_listingTotals.fileCount;
-            m_listingTotals.fileBytes += entry.size;
+            ++totals.fileCount;
+            totals.fileBytes += entry.size;
         }
     }
+}
 
+void FileTableModel::clearPendingRowWork()
+{
     // Pending async notifications referred to the previous display rows.
     m_dirtySizeRows.clear();
     m_dirtyInfoRows.clear();
@@ -1011,7 +1270,215 @@ void FileTableModel::buildDisplayRows()
     {
         m_changeFlushTimer->stop();
     }
+}
+
+void FileTableModel::buildDisplayRows()
+{
+    QList<DisplayRow> rows;
+    ListingTotals totals;
+    buildDisplayRowsFor(m_order, rows, totals);
+    m_displayRows = std::move(rows);
+    m_listingTotals = totals;
+    clearPendingRowWork();
     rebuildRowIndex();
+}
+
+void FileTableModel::applyDisplayRows(QList<DisplayRow>&& newRows, std::vector<std::uint32_t>&& newOrder,
+                                      const ListingTotals& totals)
+{
+    const QList<DisplayRow> oldRows = m_displayRows;
+    const auto sameRow = [](const DisplayRow& lhs, const DisplayRow& rhs) {
+        if (lhs.isUp != rhs.isUp || lhs.isGroup != rhs.isGroup)
+        {
+            return false;
+        }
+        if (lhs.isUp)
+        {
+            return true;
+        }
+        if (lhs.isGroup)
+        {
+            return lhs.groupTitle == rhs.groupTitle;
+        }
+        return lhs.entryIndex == rhs.entryIndex;
+    };
+
+    // Identify which new rows already existed (same entry / same group header
+    // / ".." row). Both sequences keep the underlying sorted order, so shared
+    // rows stay in the same relative order. A group header is identified by
+    // the entry that starts the group (the same title can appear twice: once
+    // for directories, once for files), so filtering out a directory group
+    // never moves its header next to the file group of the same title.
+    const auto groupOwner = [](const QList<DisplayRow>& rows) {
+        std::vector<std::uint32_t> owner(static_cast<std::size_t>(rows.size()), 0);
+        int pending = -1;
+        for (int row = 0; row < rows.size(); ++row)
+        {
+            const DisplayRow& displayRow = rows.at(row);
+            if (displayRow.isGroup)
+            {
+                pending = row;
+                continue;
+            }
+            if (pending >= 0 && !displayRow.isUp)
+            {
+                owner[static_cast<std::size_t>(pending)] = displayRow.entryIndex;
+            }
+            pending = -1;
+        }
+        return owner;
+    };
+    const std::vector<std::uint32_t> oldGroupOwner = groupOwner(oldRows);
+    const std::vector<std::uint32_t> newGroupOwner = groupOwner(newRows);
+    QHash<std::uint32_t, int> newEntryRows;
+    QHash<std::uint32_t, int> newGroupRows;
+    int newUpRow = -1;
+    newEntryRows.reserve(newRows.size());
+    for (int row = 0; row < newRows.size(); ++row)
+    {
+        const DisplayRow& displayRow = newRows.at(row);
+        if (displayRow.isUp)
+        {
+            newUpRow = row;
+        }
+        else if (displayRow.isGroup)
+        {
+            newGroupRows.insert(newGroupOwner[static_cast<std::size_t>(row)], row);
+        }
+        else
+        {
+            newEntryRows.insert(displayRow.entryIndex, row);
+        }
+    }
+    std::vector<char> newMatched(static_cast<std::size_t>(newRows.size()), 0);
+    QList<int> removedOldRows;
+    for (int row = 0; row < oldRows.size(); ++row)
+    {
+        const DisplayRow& displayRow = oldRows.at(row);
+        int newIndex = -1;
+        if (displayRow.isUp)
+        {
+            newIndex = newUpRow;
+        }
+        else if (displayRow.isGroup)
+        {
+            const auto it = newGroupRows.constFind(oldGroupOwner[static_cast<std::size_t>(row)]);
+            if (it != newGroupRows.cend())
+            {
+                newIndex = *it;
+            }
+        }
+        else
+        {
+            const auto it = newEntryRows.constFind(displayRow.entryIndex);
+            if (it != newEntryRows.cend())
+            {
+                newIndex = *it;
+            }
+        }
+        if (newIndex >= 0 && newMatched[static_cast<std::size_t>(newIndex)] == 0)
+        {
+            newMatched[static_cast<std::size_t>(newIndex)] = 1;
+        }
+        else
+        {
+            removedOldRows.append(row);
+        }
+    }
+
+    // Contiguous ranges of removed old rows and inserted new rows.
+    QList<QPair<int, int>> removeRanges;
+    for (const int row : removedOldRows)
+    {
+        if (!removeRanges.isEmpty() && removeRanges.last().second + 1 == row)
+        {
+            removeRanges.last().second = row;
+        }
+        else
+        {
+            removeRanges.append({row, row});
+        }
+    }
+    QList<QPair<int, int>> insertRanges;
+    for (int row = 0; row < newRows.size(); ++row)
+    {
+        if (newMatched[static_cast<std::size_t>(row)] != 0)
+        {
+            continue;
+        }
+        if (!insertRanges.isEmpty() && insertRanges.last().second + 1 == row)
+        {
+            insertRanges.last().second = row;
+        }
+        else
+        {
+            insertRanges.append({row, row});
+        }
+    }
+
+    if (removeRanges.isEmpty() && insertRanges.isEmpty())
+    {
+        // Same visible set (e.g. an invalid or equivalent filter): keep the
+        // selection, row index and pending async row work untouched.
+        m_order = std::move(newOrder);
+        m_listingTotals = totals;
+        return;
+    }
+
+    // Remove from the bottom so earlier indices stay stable during emission.
+    for (int index = removeRanges.size() - 1; index >= 0; --index)
+    {
+        const auto [first, last] = removeRanges.at(index);
+        beginRemoveRows({}, first, last);
+        m_displayRows.erase(m_displayRows.begin() + first, m_displayRows.begin() + last + 1);
+        endRemoveRows();
+    }
+    // Insert unmatched new rows in ascending order; the current prefix before
+    // each range already equals the new layout. QList has no iterator-range
+    // insert, so the intermediate list is rebuilt once per range.
+    for (const auto& [first, last] : insertRanges)
+    {
+        beginInsertRows({}, first, last);
+        QList<DisplayRow> merged;
+        merged.reserve(m_displayRows.size() + (last - first + 1));
+        merged.append(m_displayRows.constBegin(), m_displayRows.constBegin() + first);
+        merged.append(newRows.constBegin() + first, newRows.constBegin() + last + 1);
+        merged.append(m_displayRows.constBegin() + first, m_displayRows.constEnd());
+        m_displayRows = std::move(merged);
+        endInsertRows();
+    }
+
+    // Drop paths of removed entries and refresh only the row indices that
+    // changed (the unchanged prefix keeps its mapping). No path join or hash
+    // rebuild is needed: the keys come from m_entryKeys.
+    for (const int oldRow : removedOldRows)
+    {
+        const DisplayRow& displayRow = oldRows.at(oldRow);
+        if (!displayRow.isUp && !displayRow.isGroup && displayRow.entryIndex < m_entryKeys.size())
+        {
+            m_rowByPath.remove(m_entryKeys[displayRow.entryIndex]);
+        }
+    }
+    const int commonPrefix = std::min(static_cast<int>(oldRows.size()),
+                                      static_cast<int>(newRows.size()));
+    int firstChanged = 0;
+    while (firstChanged < commonPrefix
+           && sameRow(oldRows.at(firstChanged), newRows.at(firstChanged)))
+    {
+        ++firstChanged;
+    }
+    for (int row = firstChanged; row < newRows.size(); ++row)
+    {
+        const DisplayRow& displayRow = newRows.at(row);
+        if (!displayRow.isUp && !displayRow.isGroup && displayRow.entryIndex < m_entryKeys.size())
+        {
+            m_rowByPath.insert(m_entryKeys[displayRow.entryIndex], row);
+        }
+    }
+
+    m_order = std::move(newOrder);
+    m_listingTotals = totals;
+    clearPendingRowWork();
 }
 
 void FileTableModel::rebuildEntryKeys()
@@ -1908,7 +2375,7 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     // The Qt view calls this for plain header clicks: a single sort key.
     // (Multi-key sorting goes through setSortKeys.)
     m_sortKeys = {{column, order}};
-    if (m_snapshot == nullptr || m_order.size() < 2)
+    if (m_snapshot == nullptr || m_baseOrder.size() < 2)
     {
         return;
     }
@@ -1929,6 +2396,7 @@ void FileTableModel::sort(int column, Qt::SortOrder order)
     const QList<DisplayRow> oldDisplayRows = m_displayRows;
 
     sortOrder();
+    filterNameOrder();
     buildDisplayRows();
 
     std::vector<std::uint32_t> newPosition(m_snapshot->size());

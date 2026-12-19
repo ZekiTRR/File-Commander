@@ -10,18 +10,16 @@ File Commander загружает внешние DLL-плагины в стил�
 | Тип | Назначение | Хост в File Commander | Статус |
 |-----|------------|----------------------|--------|
 | WDX | Поля содержимого файлов (метаданные) | `fc::win::WdxPluginHost` | **Работает**: загрузка, перечисление полей, получение значений |
-| WLX | Просмотрщик (Lister) | `fc::win::WlxPluginHost` | **Работает (подмножество ABI)**: загрузка, показ файла во вложенном окне, следующий файл, закрытие. Точка подключения в `ViewerWindow` — API менеджера, само окно не тронуто |
+| WLX | Просмотрщик (Lister) | `fc::win::WlxPluginHost` | **Работает**: загрузка, `ListSetDefaultParams`, detect-строки, показ файла и каталога, следующий файл, закрытие, команды/поиск/печать. Интегрирован во встроенный просмотрщик (`ViewerWindow`, F3 и Ctrl+Q) |
 | WCX | Упаковщик (Packer) | — | **Только probe**: проверка разрядности и экспортов без загрузки (`probePlugin()`), рантайм-хоста нет |
 | WFX | Файловая система (FS-плагин для панелей) | — | **Только probe**: проверка разрядности и экспортов без загрузки, рантайм-хоста нет |
 | DSX | — | — | Отдельного хоста и ABI в проекте нет и не существовало; как самостоятельный тип плагинов не поддерживается. Файловодоступные плагины TC — это WFX |
 
-Честно про потребителей: `WdxPluginHost` существует давно (с тестом
-`wdxHostLoadsStubPlugin` и заглушкой `wdx_stub.dll`), но **ни один
-потребитель в `src/` его до этого не вызывал**: в Multi-Rename токен
-`[=plugin:...]` обрабатывался только для встроенных `exif`/`audioinfo`
-(строка «external wdx plugins are not hosted yet»). Подключение
-осуществляется через `PluginManager` (см. «API для интегратора» ниже) —
-сами окна Multi-Rename/Viewer эта волна не меняет.
+Потребители в `src/` подключаются через `PluginManager` (см. «API для
+интегратора» ниже): встроенный просмотрщик (`ViewerWindow` — WLX по
+detect-строке, ручному режиму Plugin и для каталогов), Multi-Rename
+(WDX-поля), настройки плагинов. Для установки из `pluginst.inf` см.
+раздел «Установка плагинов (pluginst.inf)».
 
 ## Общие правила загрузки (все типы)
 
@@ -185,21 +183,78 @@ void WINAPI ListCloseWindow(HWND pluginWin)
 }
 ```
 
-Ограничения подмножества:
+Нюансы хоста и интеграции:
 
-- `ListSetDefaultParams` **не вызывается** (структура менялась между
-  версиями TC; угадывать раскладку хуже, чем не звать).
-- Строки обнаружения (detect string вида `EXT="PDF"`) хостом не парсятся:
-  соответствие «плагин ↔ файл» решает сам плагин, вернув null из
-  `ListLoad`. Менеджер пробует плагины по порядку настроек.
-- Команды `ListSendCommand`, `ListSearchText` и пр. не поддерживаются.
+- `ListSetDefaultParams` вызывается сразу после загрузки DLL (до любого
+  `ListLoad`) со структурой `ListDefaultParamStruct` (272 байта, версия
+  интерфейса 2.0) и `DefaultIniName` = `<база DLL>.ini` рядом с DLL или
+  явный `iniPath`.
+- `ListGetDetectString` (если экспортируется) вызывается с буфером 2048
+  байт; строка сохраняется и вычисляется `detectStringMatches()`
+  (`DetectString.h`). Хост менеджера сначала пробует хосты с непустой
+  detect-строкой, подходящей файлу (pass 1). Хосты **без** detect-строки
+  (match-all) предлагаются только существующим каталогам (pass 2), чтобы
+  catch-all плагины вроде VisualSpace не перехватывали обычные файлы.
+- `ViewerWindow` даёт detect-подходящему плагину приоритет над
+  встроенными страницами Text/Hex/Image/Media; если `ListLoad` вернул
+  NULL, работает обычный встроенный конвейер (fallback для PDF, media и
+  недекодируемых бинарников сохранён). Ручной выбор режима `Plugin`
+  запускает `tryShowPluginViewer()`; каталоги предлагаются WLX-хостам
+  (и detect, и catch-all) до попытки чтения файла.
+- `ListSendCommand`, `ListSearchText(W)`, `ListSearchDialog`,
+  `ListPrint(W)`, `ListNotificationReceived`, `ListGetPreviewBitmap(W)`
+  поддерживаются хостом (методы `sendCommand()`, `searchText()`,
+  `searchDialog()`, `print()`, `notificationReceived()`,
+  `previewBitmap()`).
+- `ListLoad(W)` получает `lcp_wraptext` (когда `showBorder=true`) и
+  `lcp_darkmode` при тёмной теме приложения.
+- `ListLoadNext(W)` переиспользует существующее окно плагина только при
+  коде `LISTPLUGIN_OK`; если detect-строка плагина не принимает новый
+  файл или экспорта нет, просмотрщик закрывает плагин и загружает файл
+  обычным путём.
+- `closeViewer()` хоста и `PluginManager::closeViewer()`/`openViewers()`
+  проверяют `IsWindow(HWND)`: мёртвые окна (плагин уничтожил своё окно
+  сам) не передаются в `ListCloseWindow`/`DestroyWindow`, а
+  `PluginManager::forgetViewer(hwnd)` убирает такую запись из учёта.
+- Пока плагин встроен в `ViewerWindow`, на `qApp` установлен
+  `QAbstractNativeEventFilter`: `Esc`, `F3` и `Ctrl+Q`, пришедшие в
+  дочернее окно плагина (или его потомка), закрывают просмотрщик
+  (`closeEvent()`/`closedByUser()`); остальные клавиши уходят плагину без
+  изменений. Фильтр снимается при закрытии/деактивации плагина и в
+  деструкторе окна.
 
 Подключение в просмотрщик (для интегратора `ViewerWindow`, здесь только
 API): создать пустой родительский виджет-контейнер, вызвать
-`PluginManager::loadViewerWithPlugins((void*)container->winId(), path)`,
-полученный child-HWND встроить `QWidget::fromWinId((WId)child)` /
-`createWindowContainer`, при закрытии/навигации — `manager.closeViewer(child)`
-до уничтожения контейнера. См. «API для интегратора».
+`PluginManager::loadViewerWithPlugins((void*)container->winId(), path,
+true, &host, &error, darkMode)`, полученный child-HWND встроить
+`QWindow::fromWinId((WId)child)` / `createWindowContainer`, при
+закрытии/навигации — `manager.closeViewer(child)` до уничтожения
+контейнера.
+
+## Установка плагинов (pluginst.inf)
+
+`readPluginstInf()` / `parsePluginstText()` разбирают секцию
+`[plugininstall]`: `description`, `type`, `file`, `file64`, `file32`,
+`defaultdir`, `defaultextension`/`extension`, `version` (ключи
+регистронезависимы).
+
+`chosenPluginFile(inf, baseDirectory, &error)` выбирает DLL под
+разрядность текущего процесса:
+
+- 64-битный хост: приоритет у `file64=`; если его нет, проверяется PE
+  `file=`/`file32=`; для 32-битного DLL ищется x64-сосед в той же папке
+  (`X.wlx64` — «64» добавляется к расширению, `X64.wlx`, `X.dll64`,
+  `X64.dll` — для любых расширений), и кандидат проверяется PE-заголовком.
+- 32-битный хост: `file32=`/`file=`.
+- Если подходящего DLL нет — возвращается `nullopt` с понятной ошибкой
+  (x86-плагин на x64 не включается).
+
+`pluginFileForHost(dllPath, &error)` делает то же для вручную выбранного
+файла (возвращает сам файл, если разрядность совпадает, иначе x64/x86
+соседа). `SettingsDialog` использует обе функции при установке из
+`pluginst.inf` и при «Add...». `manifestNamesDll()` учитывает
+`file`/`file64`/`file32` и их x64/x86-соседей (например, `sqlite-wlx.wlx64`
+для `file=sqlite-wlx.wlx`).
 
 ## WCX — упаковщик (только probe)
 
@@ -230,8 +285,8 @@ int WINAPI UnpackFiles(char*Files, char*DstPath, char*DstName, int mode);
 ## API для интегратора
 
 Вся точка подключения — `fc::win::PluginManager` (`PluginSdk.h`)
-и свободные probe-функции. Окна (Multi-Rename/Viewer/Settings) этой
-волной не меняются; интегратор вызывает:
+и свободные probe-функции. Потребители (Viewer, Multi-Rename, настройки)
+вызывают:
 
 ```cpp
 fc::win::PluginManager plugins;
@@ -245,10 +300,12 @@ auto v = plugins.wdxValueForFile(QStringLiteral("exif"), // имя = база DL
 // Пустое имя плагина = поиск по всем загруженным WDX по порядку.
 // Поле ищется регистронезависимо по supportedFields() (каждый вызов плагина!).
 
-// Viewer: первый WLX, который согласился показать файл:
+// Viewer: первый WLX, который согласился показать файл (каталоги также
+// предлагаются catch-all хостам без detect-строки):
 void* child = plugins.loadViewerWithPlugins(parentHwnd, filePath, /*border=*/true,
-                                            &usedHost, &error);
+                                            &usedHost, &error, /*darkMode=*/false);
 // ...
+if (!::IsWindow((HWND)child)) plugins.forgetViewer(child); // плагин сам закрыл окно
 plugins.closeViewer(child);                // перед уничтожением родителя
 ```
 
@@ -262,10 +319,11 @@ plugins.removePluginPath(fc::win::PluginKind::Wdx, dllPath);                  //
 auto probe = fc::win::probePlugin(dllPath, fc::win::PluginKind::Wcx);        // безопасно, без загрузки
 ```
 
-`PluginManager` не потокобезопасен; `unloadAll()` (и деструктор) сначала
-закрывает просмотрщики, открытые через него, потом выгружает DLL.
-Просмотрщик, открытый напрямую через `WlxPluginHost`, менеджер не видит —
-закрывайте его владельцем.
+Поиск/загрузка/выгрузка хостов сериализованы внутренним рекурсивным
+мьютексом менеджера; `unloadAll()` (и деструктор) сначала закрывает
+просмотрщики, открытые через него (проверяя `IsWindow`), потом выгружает
+DLL. Просмотрщик, открытый напрямую через `WlxPluginHost`, менеджер не
+видит — закрывайте его владельцем.
 
 ## Ограничения и риски
 
@@ -274,7 +332,11 @@ auto probe = fc::win::probePlugin(dllPath, fc::win::PluginKind::Wcx);        // 
 - WDX: `flags` всегда 0, `fileHandle` всегда null (имя файла
   авторитетно); максимум 64 поля; значения дней `FT_DATE` — UTC,
   локализацию делает вызывающий.
-- WLX: нет `ListSetDefaultParams`, нет detect-строк, нет команд плагину.
+- WLX: `ListSetDefaultParams` (2.0, 272 байта) вызывается; detect-строки
+  парсятся; `ListSendCommand`/`ListSearchText(W)`/`ListSearchDialog`/
+  `ListPrint(W)`/`ListNotificationReceived`/`ListGetPreviewBitmap(W)`
+  поддерживаются. Catch-all хосты (без detect-строки) предлагаются только
+  каталогам.
 - WCX/WFX: хостов нет, есть только probe — не выдавать их за работающие
   сценарии в UI.
 - Плагинный код выполняется в процессе приложения; падение/зависание

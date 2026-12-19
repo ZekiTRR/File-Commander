@@ -17,7 +17,9 @@
 #include "fcwin/SignatureVerifier.h"
 #include "fcwin/WicImage.h"
 
+#include <QAbstractNativeEventFilter>
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
@@ -28,13 +30,17 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMap>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QWindow>
@@ -65,6 +71,7 @@
 #include <algorithm>
 #include <climits>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -80,6 +87,149 @@ struct LoadedFile
 };
 
 using LoadResult = std::expected<LoadedFile, QString>;
+
+// WLX plugin viewer state is kept in a side table keyed by the window
+// instead of ViewerWindow data members: ViewerWindow's class layout (and
+// therefore sizeof(ViewerWindow)) must stay unchanged so every translation
+// unit that includes ViewerWindow.h remains ABI-compatible even when an
+// incremental build does not recompile it after a header edit.
+struct WlxViewerState;
+
+// Native keyboard filter installed on qApp while a WLX viewer is embedded.
+// The plugin's child HWND has its own window procedure (inside the plugin
+// DLL), so Qt shortcuts (Esc/F3/Ctrl+Q) do not fire while focus is in the
+// plugin window. This filter sees the thread's Win32 messages, consumes
+// only Esc, F3 and Ctrl+Q addressed to the embedded plugin window (or its
+// children) and lets every other key reach the plugin untouched.
+class WlxNativeKeyFilter final : public QAbstractNativeEventFilter
+{
+public:
+    explicit WlxNativeKeyFilter(ViewerWindow* window) noexcept
+        : m_window(window)
+    {
+    }
+
+    void setTargetHwnd(void* hwnd) noexcept
+    {
+        m_targetHwnd = hwnd;
+    }
+
+    bool nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result) override
+    {
+        if (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG")
+        {
+            return false;
+        }
+        if (message == nullptr || m_window == nullptr || m_targetHwnd == nullptr)
+        {
+            return false;
+        }
+        auto* const msg = static_cast<MSG*>(message);
+        if (msg->message != WM_KEYDOWN && msg->message != WM_SYSKEYDOWN)
+        {
+            return false;
+        }
+        const HWND pluginWindow = static_cast<HWND>(m_targetHwnd);
+        if (!::IsWindow(pluginWindow) || (msg->hwnd != pluginWindow && !::IsChild(pluginWindow, msg->hwnd)))
+        {
+            return false;
+        }
+        const bool ctrlDown = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool altDown = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool shiftDown = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const UINT key = static_cast<UINT>(msg->wParam);
+        const bool plainModifiers = !ctrlDown && !altDown && !shiftDown;
+        const bool closeKey = (key == VK_ESCAPE && plainModifiers)
+            || (key == VK_F3 && plainModifiers)
+            || (key == static_cast<UINT>('Q') && ctrlDown && !altDown && !shiftDown);
+        if (!closeKey)
+        {
+            return false; // every other key belongs to the plugin
+        }
+        if (result != nullptr)
+        {
+            *result = 0;
+        }
+        ViewerWindow* const window = m_window;
+        // Defer the close to the event loop: close() runs the same
+        // closeEvent()/closedByUser() path as the Qt-side shortcuts.
+        QTimer::singleShot(0, window, [window] { window->close(); });
+        return true; // consumed: the plugin must not also handle it
+    }
+
+private:
+    ViewerWindow* m_window = nullptr;
+    void* m_targetHwnd = nullptr;
+};
+
+struct WlxViewerState
+{
+    win::WlxPluginHost* host = nullptr; // host that owns m_pluginChildHwnd
+    // True while built-in pages are refreshed in the background after a
+    // successful ListLoadNext(): keeps the Plugin page visible.
+    bool pinned = false;
+    // True while tryShowPluginViewer() is running: guards setMode(Plugin)
+    // from re-entering plugin activation.
+    bool activating = false;
+    WlxNativeKeyFilter* keyFilter = nullptr; // installed on qApp while active
+    QString lastSearch;
+    QList<QAction*> actions; // toolbar actions shown only in Plugin mode
+};
+
+QHash<const ViewerWindow*, WlxViewerState>& wlxViewerStates()
+{
+    static QHash<const ViewerWindow*, WlxViewerState> states;
+    return states;
+}
+
+WlxViewerState& wlxViewerState(const ViewerWindow* window)
+{
+    return wlxViewerStates()[window];
+}
+
+void installPluginKeyFilter(ViewerWindow* window, void* childHwnd)
+{
+    if (qApp == nullptr || window == nullptr || childHwnd == nullptr)
+    {
+        return;
+    }
+    WlxViewerState& state = wlxViewerState(window);
+    if (state.keyFilter == nullptr)
+    {
+        state.keyFilter = new WlxNativeKeyFilter(window);
+        qApp->installNativeEventFilter(state.keyFilter);
+    }
+    state.keyFilter->setTargetHwnd(childHwnd);
+}
+
+void removePluginKeyFilter(WlxViewerState* state)
+{
+    if (state == nullptr || state->keyFilter == nullptr)
+    {
+        return;
+    }
+    if (qApp != nullptr)
+    {
+        qApp->removeNativeEventFilter(state->keyFilter);
+    }
+    delete state->keyFilter;
+    state->keyFilter = nullptr;
+}
+
+bool pluginViewerDarkMode()
+{
+    // Approximate the active theme the same way the app palette does: a
+    // dark window background means dark mode (covers Dark/System/Custom).
+    const QColor windowColor = QApplication::palette().color(QPalette::Window);
+    return windowColor.isValid() && windowColor.lightness() < 128;
+}
+
+const WlxViewerState* findWlxViewerState(const ViewerWindow* window)
+{
+    const auto& states = wlxViewerStates();
+    const auto it = states.constFind(window);
+    return it == states.constEnd() ? nullptr : &it.value();
+}
 
 constexpr qint64 maxFileBytes = 64 * 1024 * 1024;
 constexpr qsizetype maxTextBytes = 8 * 1024 * 1024;
@@ -417,6 +567,32 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_saveImageAction->setEnabled(false);
     toolbar->addAction(m_saveImageAction);
 
+    // WLX plugin action group: visible only while a plugin viewer is
+    // embedded and the Plugin page is current. Their shortcuts do not clash
+    // with the built-in pages because the actions are disabled there.
+    toolbar->addSeparator();
+    const auto addPluginAction = [this, toolbar](const QString& text, const QKeySequence& shortcut, auto&& slot) {
+        auto* action = new QAction(text, this);
+        if (!shortcut.isEmpty())
+        {
+            action->setShortcut(shortcut);
+            action->setShortcutContext(Qt::WindowShortcut);
+        }
+        action->setVisible(false);
+        action->setEnabled(false);
+        connect(action, &QAction::triggered, this, slot);
+        toolbar->addAction(action);
+        wlxViewerState(this).actions.append(action);
+        return action;
+    };
+    addPluginAction(tr("Find in Plugin..."), QKeySequence(Qt::CTRL | Qt::Key_F), [this] { pluginFind(false); });
+    addPluginAction(tr("Find Next in Plugin"), QKeySequence(Qt::CTRL | Qt::Key_G), [this] { pluginFind(true); });
+    addPluginAction(tr("Copy from Plugin"), QKeySequence(Qt::CTRL | Qt::Key_C),
+                    [this] { pluginSendCommand(win::lc_copy); });
+    addPluginAction(tr("Select All in Plugin"), QKeySequence(Qt::CTRL | Qt::Key_A),
+                    [this] { pluginSendCommand(win::lc_selectall); });
+    addPluginAction(tr("Print..."), QKeySequence(Qt::CTRL | Qt::Key_P), [this] { pluginPrint(); });
+
     toolbar->addSeparator();
     const auto addViewAction = [this, toolbar](const QString& text) {
         auto* action = new QAction(text, this);
@@ -660,8 +836,8 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
     m_pluginPageLayout->setContentsMargins(0, 0, 0, 0);
     m_pluginPageLayout->setSpacing(0);
     m_pluginPlaceholderLabel = new QLabel(
-        tr("No WLX plugin is showing this file. Plugins are offered only for files the built-in "
-           "viewer cannot render (PDF, audio/video and undecoded binary files)."),
+        tr("No WLX plugin is showing this file. Select Plugin to try opening it with a WLX plugin, or "
+           "install/enable WLX plugins in Settings."),
         m_pluginPage);
     m_pluginPlaceholderLabel->setWordWrap(true);
     m_pluginPlaceholderLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
@@ -678,11 +854,32 @@ ViewerWindow::ViewerWindow(const QString& path, QWidget* parent)
         }
         else if (key == QStringLiteral("viewer/wordWrap"))
         {
-            applyTextWordWrap(Settings::instance().value(key, false).toBool());
+            const bool wrap = Settings::instance().value(key, false).toBool();
+            applyTextWordWrap(wrap);
+            notifyPluginViewer(win::itm_wrap, wrap ? 1 : 0, 0);
         }
         else if (key == QStringLiteral("viewer/marginsPx"))
         {
             applyTextMargins(Settings::instance().value(key, 0).toInt());
+        }
+        else if (key == QStringLiteral("view/fontZoom"))
+        {
+            // ListSendCommand(lc_setpercent) passes TC's zoom percent to
+            // the active viewer; itm_percent mirrors TC's notification.
+            const int percent = qBound(50, Settings::instance().value(key, 100).toInt(), 250);
+            pluginSendCommand(win::lc_setpercent, percent);
+            notifyPluginViewer(win::itm_percent, percent, 0);
+            pluginSendCommand(win::lc_newparams, 0);
+        }
+        else if (key == QLatin1String(settingsKey::appearanceTheme)
+                 || key == QLatin1String(settingsKey::appearanceFontFamily)
+                 || key == QLatin1String(settingsKey::appearanceFontSize))
+        {
+            // Plugins have no direct colour/font feed; ListNotificationReceived
+            // (itm_fontstyle) plus ListSendCommand(lc_newparams) asks the active
+            // viewer to reload its display settings after a theme/font change.
+            notifyPluginViewer(win::itm_fontstyle, 0, 0);
+            pluginSendCommand(win::lc_newparams, 0);
         }
     });
     connect(m_imageView, &ImageViewerWidget::transformModifiedChanged, this, [this](bool modified) {
@@ -779,14 +976,76 @@ ViewerWindow::~ViewerWindow()
     // The shared PluginManager itself is not unloaded here -- other
     // viewer windows may still have plugin viewers open.
     closePluginViewer();
+    // Drop the side-table entry for this window (the window pointer may be
+    // reused by a later ViewerWindow).
+    wlxViewerStates().remove(this);
 }
 
 void ViewerWindow::load()
 {
-    m_syntax->setPath({});
+    wlxViewerState(this).pinned = false;
     closePluginViewer(); // previous file's plugin viewer, if any
+    loadContent();
+}
+
+void ViewerWindow::loadContent()
+{
+    m_syntax->setPath({});
     const quint64 generation = ++m_loadGeneration;
     m_peAnalysisDone = false;
+    if (QFileInfo(m_path).isDir())
+    {
+        // A directory is never read through QFile: folder-capable WLX
+        // plugins (detect-matching hosts and catch-all hosts such as
+        // VisualSpace) get first claim; otherwise show an explanatory
+        // page instead of a "Could not read file" error.
+        if (tryShowPluginViewer())
+        {
+            return;
+        }
+        if (m_imageView != nullptr)
+        {
+            m_imageView->clearImage();
+        }
+        m_imageError.clear();
+        m_imageModified = false;
+        refreshImageEditState();
+        if (m_imageInfoLabel != nullptr)
+        {
+            m_imageInfoLabel->clear();
+        }
+        if (m_mediaInfoLabel != nullptr)
+        {
+            m_mediaInfoLabel->clear();
+        }
+        if (m_mediaOpenButton != nullptr)
+        {
+            m_mediaOpenButton->setEnabled(false);
+        }
+        m_hexEditor->setData(QByteArray(), m_path);
+        m_loadTruncated = false;
+        m_loadContentSize = 0;
+        m_loadIsPdf = false;
+        m_hexEditor->setReadOnly(true);
+        m_saveButton->setEnabled(false);
+        m_textLoaded = false;
+        m_textEditable = false;
+        {
+            const QSignalBlocker blocker(m_text);
+            m_text->setPlainText(tr("This is a folder:\n%1\n\nNo WLX plugin that can display folders is "
+                                    "installed or enabled. Enable a folder-capable WLX plugin (such as "
+                                    "VisualSpace) in Settings to view folders here.")
+                                     .arg(QDir::toNativeSeparators(m_path)));
+        }
+        m_savedText = m_text->toPlainText();
+        m_text->setReadOnly(true);
+        refreshSaveState();
+        applyPeSections({{QStringLiteral("Headers"), tr("Not a PE file.")}},
+                        tr("Not a PE file: this is a folder."));
+        m_peAnalysisDone = true;
+        setMode(Mode::Text);
+        return;
+    }
     auto* watcher = new QFutureWatcher<LoadResult>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
         const LoadResult result = watcher->result();
@@ -797,6 +1056,11 @@ void ViewerWindow::load()
         }
         if (!result)
         {
+            if (wlxViewerState(this).pinned)
+            {
+                wlxViewerState(this).pinned = false;
+                closePluginViewer();
+            }
             m_text->setPlainText(tr("Could not read file:\n%1").arg(result.error()));
             applyPeSections({{QStringLiteral("Headers"), tr("Not a PE file.")}},
                             tr("Could not read file:\n%1").arg(result.error()));
@@ -948,10 +1212,35 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
     const bool isPdf = looksLikePdf(m_path, content);
     m_loadIsPdf = isPdf;
     const bool isMedia = looksLikeMedia(m_path);
+    // A pinned plugin viewer means ListLoadNext() just reused the existing
+    // plugin window for this file: refresh the built-in pages underneath
+    // without switching away from the Plugin page or closing the viewer.
+    const bool keepPluginView = wlxViewerState(this).pinned && pluginViewerActive();
+    // Detect-string priority: when a loaded WLX host claims this file via
+    // its detect string (pass 1 only, never a catch-all), it wins over
+    // Text/Hex/Image/Media. PDFs and media already offer plugins first in
+    // their branches below, so only the other files are tried here. If
+    // ListLoad declines, the normal built-in pipeline still runs.
+    if (!keepPluginView && !isPdf && !isMedia && sharedPluginManager().hasViewerPluginForPath(m_path))
+    {
+        wlxViewerState(this).pinned = false;
+        if (tryShowPluginViewer())
+        {
+            return;
+        }
+    }
     if (isPdf)
     {
-        applyTextOrHex(content, true, truncated, true);
-        (void)tryShowPluginViewer();
+        applyTextOrHex(content, true, truncated, !keepPluginView);
+        wlxViewerState(this).pinned = false;
+        if (keepPluginView)
+        {
+            setMode(Mode::Plugin);
+        }
+        else
+        {
+            (void)tryShowPluginViewer();
+        }
         return;
     }
     if (isMedia)
@@ -960,8 +1249,16 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
         // Fill the stub page first (it stays meaningful if a plugin
         // takes over the current view), then give a configured WLX
         // plugin first claim on showing the file.
-        showMediaPage();
-        (void)tryShowPluginViewer();
+        showMediaPage(!keepPluginView);
+        wlxViewerState(this).pinned = false;
+        if (keepPluginView)
+        {
+            setMode(Mode::Plugin);
+        }
+        else
+        {
+            (void)tryShowPluginViewer();
+        }
         return;
     }
 
@@ -981,7 +1278,12 @@ void ViewerWindow::applyContent(const QByteArray& content, const QList<QPair<QSt
         return;
     }
 
-    applyTextOrHex(content, isPdf, truncated);
+    applyTextOrHex(content, isPdf, truncated, !keepPluginView);
+    wlxViewerState(this).pinned = false;
+    if (keepPluginView)
+    {
+        setMode(Mode::Plugin);
+    }
 }
 
 void ViewerWindow::applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated, bool switchToMode)
@@ -1099,7 +1401,7 @@ QStringList ViewerWindow::externalInfoLines(const QMap<QString, QString>& proper
     return lines;
 }
 
-void ViewerWindow::showMediaPage()
+void ViewerWindow::showMediaPage(bool switchToMode)
 {
     if (m_mediaInfoLabel != nullptr)
     {
@@ -1109,7 +1411,10 @@ void ViewerWindow::showMediaPage()
     {
         m_mediaOpenButton->setEnabled(true);
     }
-    setMode(Mode::Media);
+    if (switchToMode)
+    {
+        setMode(Mode::Media);
+    }
     startExternalInfoLoad();
 }
 
@@ -1157,36 +1462,63 @@ void ViewerWindow::openExternally()
     }
 }
 
-bool ViewerWindow::tryShowPluginViewer()
+bool ViewerWindow::tryShowPluginViewer(bool keepPluginPageOnFailure)
 {
     if (m_pluginPage == nullptr || m_path.isEmpty())
     {
         return false;
     }
+    WlxViewerState& state = wlxViewerState(this);
+    if (state.pinned && pluginViewerActive())
+    {
+        return true; // ListLoadNext() already owns the plugin page
+    }
+    if (state.activating)
+    {
+        return false; // re-entry from setMode(Mode::Plugin)
+    }
     win::PluginManager& manager = sharedPluginManager();
+    (void)manager.ensurePluginsLoaded(win::PluginKind::Wlx, nullptr);
     if (manager.wlxHosts().empty())
     {
         return false; // no WLX plugin configured/loaded: behaviour unchanged
+    }
+    if (pluginViewerActive())
+    {
+        return true; // a plugin viewer is already embedded
     }
 
     closePluginViewer(); // defensive: at most one plugin viewer per window
     // Show the (still empty) plugin page first so the plugin creates
     // its child in a visible, sized parent window.
     const int previousMode = m_stack != nullptr ? m_stack->currentIndex() : -1;
+    state.activating = true;
+    const auto resetActivating = qScopeGuard([&state] { state.activating = false; });
     setMode(Mode::Plugin);
     void* const parentHwnd = reinterpret_cast<void*>(m_pluginPage->winId());
-    void* const childHwnd = manager.loadViewerWithPlugins(parentHwnd, m_path, true);
-    if (childHwnd == nullptr)
+    win::WlxPluginHost* usedHost = nullptr;
+    void* const childHwnd =
+        manager.loadViewerWithPlugins(parentHwnd, m_path, true, &usedHost, nullptr, pluginViewerDarkMode());
+    if (childHwnd == nullptr || !::IsWindow(static_cast<HWND>(childHwnd)))
     {
+        if (childHwnd != nullptr)
+        {
+            manager.forgetViewer(childHwnd);
+        }
         // Every host declined: restore the page that was current
-        // (stub page for media, caller's fallback otherwise).
-        if (previousMode >= 0 && previousMode < static_cast<int>(Mode::Plugin))
+        // (stub page for media, caller's fallback otherwise) unless the
+        // user explicitly picked Mode::Plugin (keep the placeholder).
+        state.host = nullptr;
+        if (!keepPluginPageOnFailure && previousMode >= 0 && previousMode < static_cast<int>(Mode::Plugin))
         {
             setMode(static_cast<Mode>(previousMode));
         }
         return false;
     }
     m_pluginChildHwnd = childHwnd;
+    state.host = usedHost;
+    state.pinned = false;
+    installPluginKeyFilter(this, childHwnd);
     auto* pluginWindow = QWindow::fromWinId(reinterpret_cast<WId>(childHwnd));
     m_pluginContainer = QWidget::createWindowContainer(pluginWindow, m_pluginPage);
     if (m_pluginPageLayout != nullptr)
@@ -1197,20 +1529,190 @@ bool ViewerWindow::tryShowPluginViewer()
     {
         m_pluginPlaceholderLabel->hide();
     }
+    updatePluginActions();
     return true;
+}
+
+bool ViewerWindow::pluginViewerActive() const
+{
+    // Const lookup: never create a side-table entry just to query state.
+    const WlxViewerState* const state = findWlxViewerState(this);
+    if (m_pluginChildHwnd == nullptr || state == nullptr || state->host == nullptr)
+    {
+        return false;
+    }
+    // A dead HWND means the plugin destroyed its own window behind our
+    // back: drop the stale tracking record so no later closeViewer()/
+    // unloadAll() hands the dead handle to ListCloseWindow.
+    if (!::IsWindow(static_cast<HWND>(m_pluginChildHwnd)))
+    {
+        sharedPluginManager().forgetViewer(m_pluginChildHwnd);
+        return false;
+    }
+    // Check the manager tracking map before touching the host pointer: a
+    // manager unloadAll() closes viewers and frees hosts, so a stale host
+    // pointer must never be dereferenced.
+    if (!sharedPluginManager().openViewers().contains(m_pluginChildHwnd))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool ViewerWindow::switchPluginViewerToFile(const QString& path)
+{
+    if (!pluginViewerActive() || m_pluginPage == nullptr || path.isEmpty())
+    {
+        return false;
+    }
+    // Never call ListLoadNext for a file the plugin's detect string
+    // rejects: close it and let the normal load path pick a plugin/view.
+    if (!wlxViewerState(this).host->matchesFile(path, win::lcp_wraptext))
+    {
+        return false;
+    }
+    // ListLoadNext(W) expects the same parent HWND ListLoad received.
+    void* const parentHwnd = reinterpret_cast<void*>(m_pluginPage->winId());
+    QString error;
+    void* const child = wlxViewerState(this).host->loadNextViewer(parentHwnd, m_pluginChildHwnd, path, true, &error,
+                                                                 pluginViewerDarkMode());
+    // The host returns the existing child window only for LISTPLUGIN_OK;
+    // nullptr means the plugin declined/failed and the caller falls back
+    // to closing this viewer and loading through the manager.
+    return child != nullptr && child == m_pluginChildHwnd;
+}
+
+void ViewerWindow::pluginFind(bool findNext)
+{
+    if (!pluginViewerActive())
+    {
+        return;
+    }
+    // Total Commander semantics: ListSearchDialog shows the plugin's own
+    // search dialog (findNext=0 opens it, 1 repeats the last search).
+    if (wlxViewerState(this).host->searchDialog(m_pluginChildHwnd, findNext ? 1 : 0) == win::LISTPLUGIN_OK)
+    {
+        return;
+    }
+    // Fallback for plugins without ListSearchDialog: use ListSearchText(W)
+    // with a query prompted here (the previous query is reused for Find
+    // Next).
+    QString query = wlxViewerState(this).lastSearch;
+    if (!findNext || query.isEmpty())
+    {
+        bool ok = false;
+        query = QInputDialog::getText(this, tr("Find in plugin"), tr("Search for:"), QLineEdit::Normal,
+                                      wlxViewerState(this).lastSearch, &ok);
+        if (!ok || query.isEmpty())
+        {
+            return;
+        }
+        wlxViewerState(this).lastSearch = query;
+    }
+    QString error;
+    const int result = wlxViewerState(this).host->searchText(m_pluginChildHwnd, query, win::lcs_findfirst, &error);
+    if (result == win::LISTPLUGIN_ERROR && statusBar() != nullptr)
+    {
+        statusBar()->showMessage(
+            error.isEmpty() ? tr("The plugin could not search this file.") : error, 5000);
+    }
+}
+
+void ViewerWindow::pluginSendCommand(int command, int parameter)
+{
+    if (!pluginViewerActive())
+    {
+        return;
+    }
+    (void)wlxViewerState(this).host->sendCommand(m_pluginChildHwnd, command, parameter);
+}
+
+void ViewerWindow::pluginPrint()
+{
+    if (!pluginViewerActive() || m_path.isEmpty())
+    {
+        return;
+    }
+    const int result = wlxViewerState(this).host->print(m_pluginChildHwnd, m_path, QString{}, 0, nullptr);
+    if (result == win::LISTPLUGIN_ERROR && statusBar() != nullptr)
+    {
+        statusBar()->showMessage(tr("The plugin could not print this file."), 5000);
+    }
+}
+
+void ViewerWindow::notifyPluginViewer(int message, int wParam, int lParam)
+{
+    if (!pluginViewerActive())
+    {
+        return;
+    }
+    (void)wlxViewerState(this).host->notificationReceived(m_pluginChildHwnd, message, wParam, lParam);
+}
+
+void ViewerWindow::updatePluginActions()
+{
+    const bool pluginMode = m_stack != nullptr
+        && static_cast<Mode>(m_stack->currentIndex()) == Mode::Plugin;
+    const bool show = pluginMode && pluginViewerActive();
+    for (QAction* action : std::as_const(wlxViewerState(this).actions))
+    {
+        if (action != nullptr)
+        {
+            action->setVisible(show);
+            action->setEnabled(show);
+        }
+    }
 }
 
 void ViewerWindow::closePluginViewer()
 {
+    WlxViewerState& state = wlxViewerState(this);
+    removePluginKeyFilter(&state);
     if (m_pluginChildHwnd != nullptr)
     {
-        // ListCloseWindow on the owning host, while the container and
-        // its parent window still exist. The shared manager (and its
-        // loaded plugin DLLs) deliberately stays loaded for other
-        // viewer windows.
-        sharedPluginManager().closeViewer(m_pluginChildHwnd);
+        win::PluginManager& manager = sharedPluginManager();
+        const bool tracked = manager.openViewers().contains(m_pluginChildHwnd);
+        const bool alive = ::IsWindow(static_cast<HWND>(m_pluginChildHwnd)) != FALSE;
+        if (!alive)
+        {
+            // A dead handle means the plugin already destroyed its own
+            // window (e.g. a WM_CLOSE handled inside the plugin): never
+            // call ListCloseWindow with a stale HWND, just drop the
+            // manager's tracking entry and our own state.
+            manager.forgetViewer(m_pluginChildHwnd);
+        }
+        else if (tracked)
+        {
+            // ListCloseWindow on the owning host, while the container and
+            // its parent window still exist. closeViewer() drops the handle
+            // from the manager before calling the plugin, so the viewer is
+            // never closed twice. The shared manager (and its loaded plugin
+            // DLLs) deliberately stays loaded for other windows.
+            manager.closeViewer(m_pluginChildHwnd);
+        }
+        else if (state.host != nullptr)
+        {
+            // Not tracked (e.g. the manager unloaded its host already):
+            // only close through the host if it is still loaded, to avoid
+            // dereferencing a freed plugin object.
+            bool hostLoaded = false;
+            for (const std::unique_ptr<win::WlxPluginHost>& host : manager.wlxHosts())
+            {
+                if (host.get() == state.host)
+                {
+                    hostLoaded = true;
+                    break;
+                }
+            }
+            if (hostLoaded)
+            {
+                state.host->closeViewer(m_pluginChildHwnd);
+            }
+        }
         m_pluginChildHwnd = nullptr;
     }
+    state.host = nullptr;
+    state.pinned = false;
     if (m_pluginContainer != nullptr)
     {
         if (m_pluginPageLayout != nullptr)
@@ -1224,6 +1726,7 @@ void ViewerWindow::closePluginViewer()
     {
         m_pluginPlaceholderLabel->show();
     }
+    updatePluginActions();
 }
 
 void ViewerWindow::startImageDecode(bool keepViewState)
@@ -1248,10 +1751,19 @@ void ViewerWindow::startImageDecode(bool keepViewState)
 void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteArray& fallbackContent,
                                   bool fallbackIsPdf, bool fallbackTruncated)
 {
+    const bool keepPluginView = wlxViewerState(this).pinned && pluginViewerActive();
     if (!result.ok)
     {
         m_imageError = tr("Could not decode this image (unsupported format or missing codec):\n%1")
                            .arg(QDir::toNativeSeparators(m_path));
+        if (keepPluginView)
+        {
+            // A ListLoadNext() plugin window stays visible; the built-in
+            // pages were refreshed/cleared underneath.
+            wlxViewerState(this).pinned = false;
+            setMode(Mode::Plugin);
+            return;
+        }
         if (looksLikeImage(m_path))
         {
             // No built-in decoder accepted it: a WLX plugin may still
@@ -1294,7 +1806,15 @@ void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteAr
     m_imageError.clear();
     updateImageInfo(result);
     refreshImageEditState();
-    setMode(Mode::Image);
+    if (keepPluginView)
+    {
+        wlxViewerState(this).pinned = false;
+        setMode(Mode::Plugin);
+    }
+    else
+    {
+        setMode(Mode::Image);
+    }
     prefetchNeighbors();
 }
 
@@ -1360,11 +1880,37 @@ void ViewerWindow::setPath(const QString& path)
     {
         return;
     }
+    switchToPath(path, m_navigationPaths.indexOf(path));
+}
+
+void ViewerWindow::switchToPath(const QString& path, int navigationIndex)
+{
     hideFindBar();
     resetFindState();
-    m_path = path;
-    m_navigationIndex = m_navigationPaths.indexOf(path);
     m_currentFrame = 0;
+    if (pluginViewerActive() && switchPluginViewerToFile(path))
+    {
+        // ListLoadNext(W) reused the plugin window: keep the Plugin page
+        // visible and refresh the built-in pages for the new file in the
+        // background.
+        wlxViewerState(this).pinned = true;
+        m_path = path;
+        m_navigationIndex = navigationIndex;
+        setWindowTitle(QDir::toNativeSeparators(m_path));
+        loadContent();
+        return;
+    }
+    if (m_pluginChildHwnd != nullptr || wlxViewerState(this).host != nullptr)
+    {
+        // Detect mismatch, no ListLoadNext export, or ListLoadNext()
+        // failed: close the old viewer and load the new file normally (the
+        // manager tries plugins again, and the built-in viewer takes over
+        // if none claims the file). Never leave an empty Plugin page.
+        wlxViewerState(this).pinned = false;
+        closePluginViewer();
+    }
+    m_path = path;
+    m_navigationIndex = navigationIndex;
     setWindowTitle(QDir::toNativeSeparators(m_path));
     load();
 }
@@ -1414,13 +1960,7 @@ void ViewerWindow::navigateToIndex(int index)
     {
         return;
     }
-    hideFindBar();
-    resetFindState();
-    m_navigationIndex = index;
-    m_path = m_navigationPaths.at(index);
-    m_currentFrame = 0;
-    setWindowTitle(QDir::toNativeSeparators(m_path));
-    load();
+    switchToPath(m_navigationPaths.at(index), index);
 }
 
 bool ViewerWindow::confirmDiscardChanges()
@@ -1504,8 +2044,27 @@ void ViewerWindow::setMode(Mode mode)
     {
         ensurePeAnalysis();
     }
+    // Manual Plugin selection: if no plugin viewer is embedded yet, try to
+    // start one now (detect-matching hosts for files, also catch-all hosts
+    // for folders). On failure the Plugin page stays visible with its
+    // placeholder text. The activating flag prevents tryShowPluginViewer()
+    // -> setMode(Mode::Plugin) recursion.
+    if (mode == Mode::Plugin && !pluginViewerActive() && !wlxViewerState(this).activating)
+    {
+        (void)tryShowPluginViewer(true);
+    }
+    // Leaving the Plugin page closes the embedded WLX viewer (ListCloseWindow
+    // via the manager) before the page is hidden. Programmatic page switches
+    // during a ListLoadNext() refresh never call setMode(non-Plugin).
+    if (mode != Mode::Plugin && m_stack != nullptr
+        && m_stack->currentIndex() == static_cast<int>(Mode::Plugin) && m_pluginChildHwnd != nullptr)
+    {
+        wlxViewerState(this).pinned = false;
+        closePluginViewer();
+    }
     m_stack->setCurrentIndex(static_cast<int>(mode));
     applyImageActionVisibility();
+    updatePluginActions();
     if (m_lineNumbersAction != nullptr)
     {
         m_lineNumbersAction->setVisible(mode == Mode::Text);

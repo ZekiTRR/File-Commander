@@ -99,12 +99,30 @@ public:
     [[nodiscard]] virtual std::expected<void, QString> removePath(const QString& path, bool recursive) = 0;
     [[nodiscard]] virtual std::expected<void, QString> renamePath(const QString& from, const QString& to) = 0;
 
+    // Invokes a provider-specific verb on `path` (WFX: FsExecuteFile).
+    // `path` is provider-relative like every other method; `verb` is the
+    // plugin verb ("open", "properties", ...; an empty verb means "open" for
+    // WFX). `mainWindowHwnd` is an opaque native parent window handle (HWND
+    // on Windows), may be nullptr.
+    //
+    // Return contract (uniform across providers):
+    //   true  - the provider handled the request; *error cleared;
+    //   false - *error set: the request failed or the operation is not
+    //           supported (the default implementation reports "not
+    //           supported");
+    //   false - *error cleared: the provider did not handle the request and
+    //           the caller should perform its normal open/navigation action
+    //           (WFX FS_EXEC_YOURSELF / FS_EXEC_SYMLINK).
+    // Providers that have nothing to execute keep the default implementation.
+    [[nodiscard]] virtual bool execute(const QString& path, const QString& verb, void* mainWindowHwnd,
+                                       QString* error = nullptr);
+
 protected:
     VfsProvider() = default;
 };
 
 // Schemes handled by openVfsProvider: webdav://, ftp://, ftps://, sftp://,
-// mtp://, registry://. Returns false for local paths and archive:// paths.
+// mtp://, registry://, wfx://. Returns false for local paths and archive:// paths.
 [[nodiscard]] bool isVfsPath(const QString& path);
 [[nodiscard]] QString vfsSchemeOf(const QString& path); // lowercased scheme without "://", empty when not VFS
 

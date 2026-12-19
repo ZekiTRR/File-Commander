@@ -1,29 +1,35 @@
 // Fake Total Commander WDX content plugin used only by
 // tst_fcwin's wdxHostLoadsStubPlugin slot. It is a plain Win32 DLL with no
-// Qt dependency, deliberately implementing the contract documented in
-// fcwin/WdxHost.h:
-//   * FT_STRING(3):  buffer receives inline wide text (for the W entry
-//     point), NUL-terminated; maxlen is treated as a wchar_t count.
-//   * FT_NUMERIC(2): buffer receives an int64.
-//   * Two fields: 0 = "Author" (string "Stub Author"),
-//                 1 = "Size"   (numeric 4242, units "bytes").
-// FT_* constants mirror WdxHost.h (see the uncertainty note there).
+// Qt dependency, implementing the official contplug.h ABI:
+//   * ContentGetSupportedFieldW returns the official ft_* field types:
+//       index 0: "Author" -> ft_string (8)
+//       index 1: "Size" (units "bytes") -> ft_numeric_64 (2)
+//     anything else -> ft_nomorefields (0)
+//   * ContentGetValueW uses the official 6-argument content ABI (no file
+//     handle parameter; the file name identifies the target) and treats
+//     maxlen as a byte count (as TC does):
+//       field 0: writes a wide NUL-terminated string and returns ft_stringw (11)
+//       field 1: writes an int64 and returns ft_numeric_64 (2)
+//       other fields: returns ft_nosuchfield (-1)
+//   * ContentSetDefaultParams is exported with the official
+//     ContentDefaultParamStruct* signature (not inspected here).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
 #include <windows.h>
 
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace {
 
-constexpr int kFtNoSuchField = 0;
-constexpr int kFtNoSuchValue = 1;
-constexpr int kFtNumeric = 2;
-constexpr int kFtString = 3;
+constexpr int kFtNoMoreFields = 0;
+constexpr int kFtNumeric64 = 2;
+constexpr int kFtString = 8;
+constexpr int kFtStringW = 11;
+constexpr int kFtNoSuchField = -1;
+constexpr int kFtFieldEmpty = -3;
 
 constexpr std::int64_t kStubSizeValue = 4242;
 
@@ -48,61 +54,67 @@ bool copyWideText(void* destination, int maxLenChars, const wchar_t* text)
 
 extern "C" {
 
-__declspec(dllexport) BOOL WINAPI ContentGetSupportedFieldW(int fieldIndex, WCHAR* fieldName, WCHAR* units,
+__declspec(dllexport) int WINAPI ContentGetSupportedFieldW(int fieldIndex, WCHAR* fieldName, WCHAR* units,
                                                             int maxLen)
 {
     if (fieldName == nullptr || units == nullptr || maxLen <= 0)
     {
-        return FALSE;
+        return kFtNoMoreFields;
     }
 
     const wchar_t* name = nullptr;
     const wchar_t* fieldUnits = L"";
+    int fieldType = kFtNoMoreFields;
     switch (fieldIndex)
     {
     case 0:
         name = L"Author";
+        fieldType = kFtString;
         break;
     case 1:
         name = L"Size";
         fieldUnits = L"bytes";
+        fieldType = kFtNumeric64;
         break;
     default:
-        return FALSE;
+        return kFtNoMoreFields;
     }
 
-    if (!copyWideText(fieldName, maxLen, name) || !copyWideText(units, maxLen, fieldUnits))
+    // TC passes maxlen in bytes for the W entry point, but some hosts pass
+    // characters; dividing by sizeof(WCHAR) is safe in both cases.
+    const int maxChars = maxLen / static_cast<int>(sizeof(WCHAR));
+    if (!copyWideText(fieldName, maxChars, name) || !copyWideText(units, maxChars, fieldUnits))
     {
-        return FALSE;
+        return kFtNoMoreFields;
     }
-    return TRUE;
+    return fieldType;
 }
 
-__declspec(dllexport) int WINAPI ContentGetValueW(HANDLE /*hFile*/, const WCHAR* /*fileName*/, int field, int /*unit*/,
+__declspec(dllexport) int WINAPI ContentGetValueW(WCHAR* /*fileName*/, int field, int /*unit*/,
                                                   void* fieldValue, int maxLen, int /*flags*/)
 {
     if (fieldValue == nullptr || maxLen <= 0)
     {
-        return kFtNoSuchValue;
+        return kFtFieldEmpty;
     }
 
     switch (field)
     {
     case 0: {
-        if (!copyWideText(fieldValue, maxLen, L"Stub Author"))
+        const int maxChars = maxLen / static_cast<int>(sizeof(WCHAR));
+        if (!copyWideText(fieldValue, maxChars, L"Stub Author"))
         {
-            return kFtNoSuchValue;
+            return kFtFieldEmpty;
         }
-        return kFtString;
+        return kFtStringW;
     }
     case 1: {
-        const int neededChars = static_cast<int>(sizeof(kStubSizeValue) / sizeof(wchar_t));
-        if (maxLen < neededChars)
+        if (maxLen < static_cast<int>(sizeof(kStubSizeValue)))
         {
-            return kFtNoSuchValue;
+            return kFtFieldEmpty;
         }
         std::memcpy(fieldValue, &kStubSizeValue, sizeof(kStubSizeValue));
-        return kFtNumeric;
+        return kFtNumeric64;
     }
     default:
         return kFtNoSuchField;
@@ -111,7 +123,7 @@ __declspec(dllexport) int WINAPI ContentGetValueW(HANDLE /*hFile*/, const WCHAR*
 
 __declspec(dllexport) void WINAPI ContentSetDefaultParams(void* /*params*/)
 {
-    // Records nothing; the host's best-effort call is exercised by loading.
+    // Records nothing; the host's call is exercised by loading.
 }
 
 } // extern "C"

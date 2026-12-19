@@ -154,7 +154,11 @@ struct ArchiveInfo
 // Options for archive creation.
 struct CreateArchiveOptions
 {
-    enum class Format { Zip, Tar, TarGz, SevenZip };
+    // Wcx routes creation through the packer-plugin bridge (WCX PackFiles).
+    // It is also selected implicitly when wcxPlugin is non-empty, or as a
+    // fallback for suffixes that match no built-in format or external
+    // archiver definition and are claimed by a WCX plugin with PK_CAPS_NEW.
+    enum class Format { Zip, Tar, TarGz, SevenZip, Wcx };
     Format format = Format::Zip;
     // -1 = default (ZIP: the configured "archives/zipCompressionLevel", 0..9,
     // default 6; other formats: the writer default), 0 = store, 1..9
@@ -169,6 +173,10 @@ struct CreateArchiveOptions
     // written). Ignored by other formats (libarchive cannot write split
     // 7z volumes).
     std::uint64_t volumeSizeBytes = 0;
+    // WCX plugin selector (DLL path, file name, base name or display name),
+    // used when format == Format::Wcx or when set explicitly. Empty means
+    // "pick the plugin that handles the target archive extension".
+    QString wcxPlugin;
 };
 
 // Archive browser for ZIP, TAR, GZIP, ISO9660, CAB, RAR, 7Z, XZ and BZIP2
@@ -226,12 +234,22 @@ public:
     // creation goes through its "add" command instead (options.format and
     // options.recursive then have no effect) and fails as read-only when the
     // definition has no "add" command. When the suffix is not built-in and
-    // matches no definition, an explicit error is returned. ZIP creation at
-    // the default compression level (-1) uses "archives/zipCompressionLevel"
-    // (0..9, default 6); when "archives/verifyAfterCreate" is enabled, a
-    // successfully created archive is reopened and verified before this
-    // returns (a verification failure is reported as an error, the archive
-    // file itself is kept).
+    // matches no definition, an explicit error is returned.
+    //
+    // WCX (packer plugin) creation: an explicit options.format ==
+    // Format::Wcx or a non-empty options.wcxPlugin takes precedence over
+    // external archivers and built-in formats and calls the plugin bridge's
+    // packFiles hook (PackFilesW/PackFiles). For suffixes that are neither
+    // built-in nor claimed by an external archiver definition, a WCX plugin
+    // supporting PK_CAPS_NEW is used as a fallback. WCX creation rejects a
+    // non-empty options.password (encryption is not wired) and fails with a
+    // clear error when no plugin can pack the target.
+    //
+    // ZIP creation at the default compression level (-1) uses
+    // "archives/zipCompressionLevel" (0..9, default 6); when
+    // "archives/verifyAfterCreate" is enabled, a successfully created
+    // archive is reopened and verified before this returns (a verification
+    // failure is reported as an error, the archive file itself is kept).
     static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                       const CreateArchiveOptions& options = {});
 
@@ -311,6 +329,13 @@ public:
     // or whole subtrees; every named entry must exist. renameEntry()
     // renames one file/subtree inside the archive; the new path must be a
     // safe archive-relative path and must not already exist.
+    //
+    // WCX archives: deleteEntries() calls the plugin's DeleteFiles hook when
+    // a WCX plugin handling the path supports PK_CAPS_DELETE (the delete list
+    // is built from the normalized archive-relative paths; directories carry
+    // a trailing '/'); without PK_CAPS_DELETE it fails with an explicit
+    // "not supported" error. addFiles() and renameEntry() are not supported
+    // for WCX archives and return an explicit error instead of rewriting.
     [[nodiscard]] static std::expected<void, QString> addFiles(const QString& archivePath,
                                                                const QStringList& sourcePaths,
                                                                const CancelToken& cancel = {},

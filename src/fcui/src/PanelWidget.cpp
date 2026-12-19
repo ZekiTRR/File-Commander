@@ -22,6 +22,7 @@
 #include "fcui/FilterDialog.h"
 #include "fcui/Formatting.h"
 #include "fcui/IconService.h"
+#include "fcui/UiStyle.h"
 #include "fcui/PreviewPane.h"
 #include "fcui/VfsCredentialsDialog.h"
 #include "fcui/VirtualFolders.h"
@@ -126,6 +127,56 @@ QString normalizePath(const QString& raw)
     return QDir::cleanPath(path);
 }
 
+// Compares two local paths after separator/cleanPath normalisation, ignoring
+// case on Windows. Scheme paths (archive://, ftp://, virtual://) keep their
+// exact spelling because their authority/case is significant.
+bool sameLocationPath(const QString& lhs, const QString& rhs)
+{
+    if (lhs == rhs)
+    {
+        return true;
+    }
+    if (lhs.isEmpty() || rhs.isEmpty())
+    {
+        return false;
+    }
+    if (lhs.contains(QStringLiteral("://")) || rhs.contains(QStringLiteral("://")))
+    {
+        return false;
+    }
+    const QString left = QDir::cleanPath(QDir::fromNativeSeparators(lhs));
+    const QString right = QDir::cleanPath(QDir::fromNativeSeparators(rhs));
+#ifdef Q_OS_WIN
+    return left.compare(right, Qt::CaseInsensitive) == 0;
+#else
+    return left == right;
+#endif
+}
+
+qint64 recycledDeletedTicks(const win::RecycledItem& item)
+{
+    return item.dateDeleted.isValid()
+               ? (item.dateDeleted.toUTC().toMSecsSinceEpoch() + 11644473600000LL) * 10000LL
+               : 0;
+}
+
+// Blocking drive enumeration (QStorageInfo::mountedVolumes()/isReady() can
+// stall for seconds on a disconnected share): call it on a worker thread,
+// except when a menu is opened explicitly and there is no cached list yet.
+QStringList enumerateDriveRoots()
+{
+    QStringList roots;
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (!storage.isValid() || !storage.isReady())
+        {
+            continue;
+        }
+        roots.append(QDir::fromNativeSeparators(storage.rootPath()));
+    }
+    return roots;
+}
+
 // Virtual paths inside archives: "archive://<local archive file>/<inner path>".
 // Parsing lives in fpfs/ArchivePath.h.
 const QString archiveScheme = QStringLiteral("archive://");
@@ -176,6 +227,18 @@ QString normalizeInput(const QString& raw)
     return normalizePath(path);
 }
 
+// Normalizes a select target the same way navigation normalizes input so
+// scheme paths (archive://, VFS, virtual folders) keep their scheme intact
+// instead of being mangled by QDir::cleanPath. Returns empty for blank input.
+QString normalizeSelectTarget(const QString& raw)
+{
+    if (raw.trimmed().isEmpty())
+    {
+        return {};
+    }
+    return normalizeInput(raw);
+}
+
 struct ArchiveListing
 {
     std::shared_ptr<ArchiveProvider> provider;
@@ -207,6 +270,9 @@ struct VirtualListing
     QList<VirtualRecord> records;
     int missingCount = 0;
     QString error;
+    // Populated for recyclebin://: the shell items matching records by
+    // originalPath/dateDeleted/size (selectedRecycledItems maps rows back).
+    QList<win::RecycledItem> recycledItems;
 };
 
 void applyDetailsMetrics(QTableView* view, int overridePx, int zoom)
@@ -960,14 +1026,6 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_filterButton->setAccessibleName(accessibleNameFromToolTip(tr("Filter files by extension and attributes")));
     connect(m_filterButton, &QToolButton::clicked, this, &PanelWidget::showFilterDialog);
 
-    m_filterEdit = new QLineEdit(this);
-    m_filterEdit->setProperty("fcAppearanceId", QStringLiteral("filterEdit"));
-    m_filterEdit->setPlaceholderText(tr("Filter by name..."));
-    m_filterEdit->setToolTip(tr("Quick name filter (Ctrl+F): Enter/Down to browse, Esc to clear"));
-    m_filterEdit->setAccessibleName(tr("Quick filter"));
-    m_filterEdit->setClearButtonEnabled(true);
-    m_filterEdit->hide();
-
     m_headerBar = new QWidget(this);
     m_headerBar->setObjectName(QStringLiteral("fcHeaderBar"));
     m_headerLayout = new QHBoxLayout(m_headerBar);
@@ -1374,6 +1432,33 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_emptyStateLabel->hide();
     m_viewStack->installEventFilter(this); // keep the hint aligned with the view
 
+    // Badge showing the direct type-to-filter pattern while the file view
+    // has focus. It never takes focus itself: keystrokes stay on the list.
+    m_typeFilterBadge = new QLabel(m_viewStack);
+    m_typeFilterBadge->setObjectName(QStringLiteral("fcTypeFilterBadge"));
+    m_typeFilterBadge->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_typeFilterBadge->setContentsMargins(8, 3, 8, 3);
+    m_typeFilterBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_typeFilterBadge->setFocusPolicy(Qt::NoFocus);
+    m_typeFilterBadge->hide();
+
+    // Direct type-to-filter runs before the item view's own keyboard search
+    // (which selects/activates folders). Only plain printable keys are
+    // consumed; navigation, hotkeys and selection keys keep working.
+    for (QAbstractItemView* view : {qobject_cast<QAbstractItemView*>(m_view),
+                                    qobject_cast<QAbstractItemView*>(m_listView),
+                                    qobject_cast<QAbstractItemView*>(m_treeListView)})
+    {
+        if (view != nullptr)
+        {
+            view->installEventFilter(this);
+            if (view->viewport() != nullptr)
+            {
+                view->viewport()->installEventFilter(this);
+            }
+        }
+    }
+
     m_previewPane = new PreviewPane(this);
     m_previewPane->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_previewPane->hide();
@@ -1398,7 +1483,6 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_headerBar);
-    layout->addWidget(m_filterEdit);
     layout->addWidget(m_contentSplitter, 1);
     // Bottom row: TC status line left, drive free space right.
     auto* bottomRow = new QHBoxLayout();
@@ -1536,28 +1620,8 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     addressEscape->setContext(Qt::WidgetShortcut);
     connect(addressEscape, &QShortcut::activated, this, &PanelWidget::hideAddressEdit);
 
-    // Quick filter: debounce the full model rebuild (filter -> sort ->
-    // display rows) so typing in a large directory does not reset the model
-    // on every keystroke.
-    auto* filterDebounce = new QTimer(this);
-    filterDebounce->setSingleShot(true);
-    filterDebounce->setInterval(120);
-    connect(m_filterEdit, &QLineEdit::textChanged, filterDebounce, [filterDebounce](const QString& text) {
-        filterDebounce->setProperty("pendingText", text);
-        filterDebounce->start();
-    });
-    connect(filterDebounce, &QTimer::timeout, this, [this, filterDebounce] {
-        m_model->setFilter(filterDebounce->property("pendingText").toString());
-        updateEmptyState();
-    });
-    connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { focusView(); });
-    m_filterEdit->installEventFilter(this);
-    auto* filterShortcut = new QShortcut(QKeySequence::Find, this);
-    filterShortcut->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(filterShortcut, &QShortcut::activated, this, &PanelWidget::showQuickFilter);
-    auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), m_filterEdit);
-    escapeShortcut->setContext(Qt::WidgetShortcut);
-    connect(escapeShortcut, &QShortcut::activated, this, &PanelWidget::hideQuickFilter);
+    // Ctrl+F is a MainWindow action now: it shows the Find panel, whose Name
+    // field drives setNameFilter() live (no debounce, immediate rebuild).
 
     // Ctrl+B (Flat view) is a MainWindow hotkey action ("flatView",
     // rebindable in Settings > Hotkeys), not a panel-local shortcut.
@@ -1590,17 +1654,68 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     m_reloadTimer->setSingleShot(true);
     m_reloadTimer->setInterval(300);
     connect(m_reloadTimer, &QTimer::timeout, this, [this] {
-        // The watcher may still fire for a folder we just left; reloading an
-        // archive/VFS listing because a local directory changed is wrong.
-        if (!m_currentPath.isEmpty() && !isArchivePath() && !win::isVfsPath(m_currentPath)
-            && !isVirtualFolderPath())
+        const bool stampPrevalidated = std::exchange(m_reloadStampPrevalidated, false);
+        const QString requested = std::exchange(m_reloadRequestedPath, QString{});
+        // Never reload while another read is in flight or debounced (the
+        // in-flight listing will include the change), and never trust a
+        // stale event for a folder we already left.
+        if (m_navInFlight || m_watcher != nullptr
+            || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive()))
         {
-            loadDirectory(m_currentPath);
+            return;
         }
+        if (m_currentPath.isEmpty() || isArchivePath() || win::isVfsPath(m_currentPath)
+            || isVirtualFolderPath())
+        {
+            return;
+        }
+        if (!requested.isEmpty() && !sameLocationPath(requested, m_currentPath))
+        {
+            return;
+        }
+        if (m_watchedPath.isEmpty() || !sameLocationPath(m_watchedPath, m_currentPath))
+        {
+            return;
+        }
+        if (!stampPrevalidated && supportsDirectoryChangePolling(m_currentPath))
+        {
+            // Watcher events can repeat or be coalesced; reload only when the
+            // directory's change stamp actually moved since the last listing.
+            const quint64 stamp = win::directoryChangeStamp(m_currentPath);
+            if (stamp == m_directoryStamp)
+            {
+                return;
+            }
+            m_directoryStamp = stamp;
+        }
+        loadDirectory(m_currentPath);
     });
-    connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
-        m_reloadTimer->start();
-    });
+    connect(m_directoryWatcher, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString& changedPath) {
+                if (m_watchedPath.isEmpty() || m_currentPath.isEmpty())
+                {
+                    return;
+                }
+                // Ignore events for a folder we are no longer showing (the
+                // watch of the previous directory may still be alive while a
+                // navigation is in flight).
+                if (!changedPath.isEmpty() && !sameLocationPath(changedPath, m_watchedPath))
+                {
+                    return;
+                }
+                if (!sameLocationPath(m_watchedPath, m_currentPath))
+                {
+                    return;
+                }
+                if (m_navInFlight || m_watcher != nullptr
+                    || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive()))
+                {
+                    return;
+                }
+                m_reloadRequestedPath = m_watchedPath;
+                m_reloadStampPrevalidated = false;
+                m_reloadTimer->start();
+            });
     // Watcher fallback: ReadDirectoryChangesW can miss events (buffer
     // overflow, network shares, a watch dropped while the folder was briefly
     // locked). Poll the directory's last-write stamp once a second instead;
@@ -1626,6 +1741,20 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
         }
     });
 
+    // Type-to-filter coalescing: a lone keystroke is applied immediately;
+    // while the user keeps typing rapidly only the timer applies the latest
+    // pattern. Clearing, Enter, mode changes and Find-panel updates are
+    // flushed synchronously instead (see setNameFilter / flushPendingNameFilter).
+    m_filterDebounceTimer = new QTimer(this);
+    m_filterDebounceTimer->setSingleShot(true);
+    m_filterDebounceTimer->setInterval(130);
+    connect(m_filterDebounceTimer, &QTimer::timeout, this, &PanelWidget::flushPendingNameFilter);
+
+    m_pendingSelectRetryTimer = new QTimer(this);
+    m_pendingSelectRetryTimer->setSingleShot(true);
+    m_pendingSelectRetryTimer->setInterval(50);
+    connect(m_pendingSelectRetryTimer, &QTimer::timeout, this, &PanelWidget::retryPendingSelection);
+
     m_iconSizeUserSet = Settings::instance().value(QStringLiteral("view/iconSizePx")).isValid();
     m_iconPixelSize =
         std::clamp(Settings::instance().value(QStringLiteral("view/iconSizePx"), 48).toInt(), 16, 256);
@@ -1639,7 +1768,19 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     updateNavigationButtons();
 }
 
-PanelWidget::~PanelWidget() = default;
+PanelWidget::~PanelWidget()
+{
+    // Drop any queued type-to-filter burst: a timer tick must never reach a
+    // half-destroyed panel.
+    if (m_filterDebounceTimer != nullptr)
+    {
+        m_filterDebounceTimer->stop();
+    }
+    if (m_pendingSelectRetryTimer != nullptr)
+    {
+        m_pendingSelectRetryTimer->stop();
+    }
+}
 
 QString PanelWidget::currentPath() const
 {
@@ -1765,6 +1906,89 @@ QStringList PanelWidget::selectedOrCursorPaths() const
     }
     const QString path = currentItemPath();
     return path.isEmpty() ? QStringList{} : QStringList{path};
+}
+
+QList<win::RecycledItem> PanelWidget::selectedRecycledItems() const
+{
+    QList<win::RecycledItem> result;
+    if (!isRecycleBinFolderPath(m_currentPath) || m_model == nullptr || m_view == nullptr
+        || m_view->selectionModel() == nullptr || m_recycledItems.isEmpty())
+    {
+        return result;
+    }
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        return result;
+    }
+    QModelIndexList rows = m_view->selectionModel()->selectedRows();
+    if (rows.isEmpty())
+    {
+        const QModelIndex current = m_view->currentIndex();
+        if (current.isValid() && m_model->entryAt(current) != nullptr)
+        {
+            rows.append(current);
+        }
+    }
+    if (rows.isEmpty())
+    {
+        return result;
+    }
+    std::sort(rows.begin(), rows.end(), [](const QModelIndex& lhs, const QModelIndex& rhs) {
+        return lhs.row() < rhs.row();
+    });
+    QList<bool> used(m_recycledItems.size(), false);
+    for (const QModelIndex& index : rows)
+    {
+        const Entry* entry = m_model->entryAt(index);
+        if (entry == nullptr)
+        {
+            continue;
+        }
+        const QString rowName = QDir::cleanPath(
+            QDir::fromNativeSeparators(m_model->nameView(index).toString()));
+        int best = -1;
+        int bestScore = -1;
+        for (int i = 0; i < static_cast<int>(m_recycledItems.size()); ++i)
+        {
+            if (used.at(i))
+            {
+                continue;
+            }
+            const win::RecycledItem& item = m_recycledItems.at(i);
+            const QString itemPath = QDir::cleanPath(QDir::fromNativeSeparators(item.originalPath));
+            if (itemPath.compare(rowName, Qt::CaseInsensitive) != 0)
+            {
+                continue;
+            }
+            // Several deleted items can share an original path: prefer the one
+            // whose deletion date/size/directory flag match the displayed row
+            // (times.modified carries dateDeleted, see loadVirtualDirectory).
+            int score = 0;
+            if (recycledDeletedTicks(item) == entry->times.modified)
+            {
+                score += 2;
+            }
+            if (item.isDirectory == entry->isDirectory())
+            {
+                score += 1;
+            }
+            if ((item.isDirectory ? 0ULL : item.size) == entry->size)
+            {
+                score += 2;
+            }
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = i;
+            }
+        }
+        if (best >= 0)
+        {
+            used[best] = true;
+            result.append(m_recycledItems.at(best));
+        }
+    }
+    return result;
 }
 
 void PanelWidget::toggleCurrentSelection(bool advance)
@@ -2225,6 +2449,10 @@ void PanelWidget::resizeEvent(QResizeEvent* event)
         }
         fitNameColumn();
     }
+    if (m_typeFilterBadge != nullptr && m_typeFilterBadge->isVisible())
+    {
+        m_typeFilterBadge->setGeometry(0, 0, m_viewStack->width(), m_typeFilterBadge->sizeHint().height());
+    }
 }
 
 void PanelWidget::showEvent(QShowEvent* event)
@@ -2254,6 +2482,29 @@ void PanelWidget::showEvent(QShowEvent* event)
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    const bool fileViewKey = watched == m_view || watched == m_listView || watched == m_treeListView
+                             || (m_view != nullptr && watched == m_view->viewport())
+                             || (m_listView != nullptr && watched == m_listView->viewport())
+                             || (m_treeListView != nullptr && watched == m_treeListView->viewport());
+    // The panel has WidgetShortcut bindings for Escape/Backspace (goUp).
+    // Accept their ShortcutOverride while a typed filter is active so the
+    // key reaches our KeyPress handler instead of navigating away.
+    if (fileViewKey && event->type() == QEvent::ShortcutOverride && !m_typedFilter.isEmpty())
+    {
+        const auto* keyEvent = static_cast<const QKeyEvent*>(event);
+        if (keyEvent->key() == Qt::Key_Backspace || keyEvent->key() == Qt::Key_Escape)
+        {
+            event->accept();
+            return true;
+        }
+    }
+    if (fileViewKey && event->type() == QEvent::KeyPress)
+    {
+        if (handleTypeFilterKey(static_cast<QKeyEvent*>(event)))
+        {
+            return true;
+        }
+    }
     if (watched == m_breadcrumbBar && event->type() == QEvent::Resize)
     {
         scheduleBreadcrumbUpdate();
@@ -2261,20 +2512,6 @@ bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
     if (watched == m_viewStack && event->type() == QEvent::Resize)
     {
         updateEmptyState();
-    }
-    // Quick filter: Up/Down return keyboard focus to the file list (and
-    // step the cursor), keeping the filter active. Enter does the same
-    // via the returnPressed connection in the constructor. Escape still
-    // clears and hides the filter.
-    if (watched == m_filterEdit && event->type() == QEvent::KeyPress)
-    {
-        const auto* keyEvent = static_cast<const QKeyEvent*>(event);
-        if (keyEvent->key() == Qt::Key_Down || keyEvent->key() == Qt::Key_Up)
-        {
-            focusView();
-            moveCurrentIndex(keyEvent->key() == Qt::Key_Down ? 1 : -1);
-            return true;
-        }
     }
     // Mouse side buttons (XButton1/XButton2): back/forward navigation,
     // like the toolbar buttons and Alt+Left/Right.
@@ -2780,11 +3017,15 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     // panel aimed at a folder that never opened.
     m_navPreviousHistory = m_history;
     m_navPreviousHistoryPos = m_historyPos;
-    m_navPreviousFilter = m_filterEdit->text();
-    m_navPreviousFilterVisible = m_filterEdit->isVisible();
+    m_navPreviousFilter = m_nameFilter;
+    m_navPreviousTypedFilter = m_typedFilter;
     m_navPreviousFlatActive = m_flatActive;
     m_navPreviousFlatRoot = m_flatRoot;
     m_navPreviousViewMode = m_currentViewMode;
+    m_navPreviousWatchedPath.clear();
+    m_reloadTimer->stop();
+    m_reloadRequestedPath.clear();
+    m_reloadStampPrevalidated = false;
     m_navInFlight = true;
     if (m_flatActive)
     {
@@ -2814,10 +3055,13 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     emit navigationStarted(path);
     const bool schemeNavigation =
         win::isVfsPath(path) || fc::isVirtualFolderPath(path) || path.startsWith(archiveScheme);
-    if (schemeNavigation && m_directoryWatcher != nullptr && !m_watchedPath.isEmpty())
+    if (m_directoryWatcher != nullptr && !m_watchedPath.isEmpty()
+        && (schemeNavigation || !sameLocationPath(m_watchedPath, path)))
     {
-        // Stop watching the local folder we are leaving: its changes must
-        // not reload an archive/VFS listing.
+        // Stop watching the local folder we are leaving right away: its
+        // pending change events must not reload the folder we are opening.
+        // The watch is restored by rollbackFailedNavigation() if the load fails.
+        m_navPreviousWatchedPath = m_watchedPath;
         m_directoryWatcher->removePath(m_watchedPath);
         m_watchedPath.clear();
     }
@@ -2828,8 +3072,8 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
     m_breadcrumbBar->show();
     updateBreadcrumbs();
     updateDriveSelection();
-    m_filterEdit->clear(); // resets the model filter through textChanged
-    m_filterEdit->hide();
+    clearTypedFilter();
+    setNameFilter(NameFilter()); // navigating clears the live filter
     // Keyboard focus returns to the file list after navigation (the
     // address edit was hidden above; without this, focus lands on an
     // unrelated widget and arrows/F-keys stop driving the panel).
@@ -2848,6 +3092,7 @@ void PanelWidget::navigateImpl(const QString& rawPath, bool recordHistory, qsize
 
 void PanelWidget::rollbackFailedNavigation()
 {
+    m_loadingPath.clear(); // a failed pre-watcher dispatch never reaches a finish handler
     if (!m_navInFlight)
     {
         return;
@@ -2855,6 +3100,22 @@ void PanelWidget::rollbackFailedNavigation()
     m_navInFlight = false;
     m_pendingToggleAfterLoad = false; // navigation failed: drop deferred Space
     m_pendingSelectPath.clear();
+    if (m_pendingSelectRetryTimer != nullptr)
+    {
+        m_pendingSelectRetryTimer->stop();
+    }
+    m_pendingSelectRetryCount = 0;
+    if (!m_navPreviousWatchedPath.isEmpty() && m_watchedPath.isEmpty()
+        && m_directoryWatcher != nullptr)
+    {
+        m_watchedPath = m_navPreviousWatchedPath;
+        if (!m_directoryWatcher->directories().contains(m_watchedPath))
+        {
+            m_directoryWatcher->addPath(m_watchedPath);
+        }
+    }
+    m_navPreviousWatchedPath.clear();
+    m_loadingPath.clear();
     m_history = m_navPreviousHistory;
     m_historyPos = m_navPreviousHistoryPos;
     // Undo a Flat exit that navigate() already applied optimistically.
@@ -2890,16 +3151,14 @@ void PanelWidget::rollbackFailedNavigation()
         updateBreadcrumbs();
         updateDriveSelection();
     }
-    // Restore the quick filter navigate() cleared (setText re-applies it to
-    // the still-displayed snapshot through textChanged).
-    if (m_filterEdit->text() != m_navPreviousFilter)
+    // Restore the live filter navigate() cleared (setNameFilter re-applies
+    // it to the still-displayed snapshot).
+    if (!(m_nameFilter == m_navPreviousFilter))
     {
-        m_filterEdit->setText(m_navPreviousFilter);
+        setNameFilter(m_navPreviousFilter);
     }
-    if (m_navPreviousFilterVisible)
-    {
-        m_filterEdit->show();
-    }
+    m_typedFilter = m_navPreviousTypedFilter;
+    updateTypeFilterBadge();
     updateNavigationButtons();
     updateEmptyState();
 }
@@ -3000,7 +3259,7 @@ void PanelWidget::invalidateArchiveCache()
 void PanelWidget::refreshIfDirectoryChanged()
 {
     if (isHidden() || m_currentPath.isEmpty() || isArchivePath() || win::isVfsPath(m_currentPath)
-        || isVirtualFolderPath() || !supportsDirectoryChangePolling(m_currentPath)
+        || isVirtualFolderPath() || !supportsDirectoryChangePolling(m_currentPath) || m_navInFlight
         || m_loadDebounceTimer->isActive() || m_reloadTimer->isActive() || m_watcher != nullptr)
     {
         return;
@@ -3013,6 +3272,8 @@ void PanelWidget::refreshIfDirectoryChanged()
     // Remember the new stamp before reloading: if the reload fails (folder
     // removed/unreachable) the next poll will not spin on the same change.
     m_directoryStamp = stamp;
+    m_reloadRequestedPath = m_currentPath;
+    m_reloadStampPrevalidated = true;
     m_reloadTimer->start();
 }
 
@@ -3397,20 +3658,406 @@ void PanelWidget::selectAll()
     m_view->selectAll();
 }
 
-void PanelWidget::showQuickFilter()
+void PanelWidget::setNameFilter(const NameFilter& filter)
 {
-    m_filterEdit->show();
-    m_filterEdit->setFocus(Qt::ShortcutFocusReason);
-    m_filterEdit->selectAll();
-    updateEmptyState();
+    // Programmatic calls (Find panel, navigation, rollback) are never
+    // debounced: drop any queued typed pattern and apply right away.
+    if (m_filterDebounceTimer != nullptr)
+    {
+        m_filterDebounceTimer->stop();
+    }
+    m_hasPendingNameFilter = false;
+    m_pendingNameFilter = NameFilter();
+    // The Find panel (or any other external editor) took over the filter:
+    // a stale type-to-filter badge would describe a pattern that is no longer
+    // applied, so drop it unless it names the same pattern.
+    if (!m_typedFilter.isEmpty() && m_typedFilter != filter.pattern())
+    {
+        m_typedFilter.clear();
+        if (m_typeFilterBadge != nullptr)
+        {
+            m_typeFilterBadge->hide();
+        }
+    }
+    applyNameFilter(filter);
 }
 
-void PanelWidget::hideQuickFilter()
+void PanelWidget::flushPendingNameFilter()
 {
-    m_filterEdit->clear();
-    m_filterEdit->hide();
-    focusView();
+    if (m_filterDebounceTimer != nullptr)
+    {
+        m_filterDebounceTimer->stop();
+    }
+    if (!m_hasPendingNameFilter)
+    {
+        return;
+    }
+    m_hasPendingNameFilter = false;
+    const NameFilter filter = std::exchange(m_pendingNameFilter, NameFilter());
+    applyNameFilter(filter);
+    updateTypeFilterBadge();
+}
+
+QAbstractItemView* PanelWidget::activeFilterView() const
+{
+    if (m_viewStack != nullptr)
+    {
+        if (m_viewStack->currentWidget() == m_treeListView && m_treeListView != nullptr)
+        {
+            return m_treeListView;
+        }
+        if (m_viewStack->currentWidget() == m_listView && m_listView != nullptr)
+        {
+            return m_listView;
+        }
+    }
+    return m_view;
+}
+
+void PanelWidget::restoreFilterViewState(const QStringList& selectedPaths, const QString& cursorPath,
+                                         int previousRow, int scrollValue, QAbstractItemView* activeView)
+{
+    if (m_view == nullptr || m_model == nullptr || m_view->selectionModel() == nullptr)
+    {
+        return;
+    }
+    if (!selectedPaths.isEmpty())
+    {
+        selectPathsExact(selectedPaths);
+    }
+    bool cursorRestored = false;
+    if (!cursorPath.isEmpty())
+    {
+        // The model's path index also covers flat listings, whose row names
+        // are relative paths ("sub/file.txt") that a leaf-name search misses.
+        const int cursorRow = m_model->rowForPath(cursorPath);
+        if (cursorRow >= 0 && cursorRow < m_model->rowCount())
+        {
+            const QModelIndex cursorIndex = m_model->index(cursorRow, FileTableModel::NameColumn);
+            if (m_model->entryAt(cursorIndex) != nullptr)
+            {
+                m_view->selectionModel()->setCurrentIndex(cursorIndex, QItemSelectionModel::NoUpdate);
+                cursorRestored = true;
+            }
+        }
+        if (!cursorRestored)
+        {
+            cursorRestored = selectPathRow(cursorPath);
+        }
+    }
+    if (!cursorRestored)
+    {
+        // The previous cursor row was filtered out: move the cursor to the
+        // nearest visible entry instead of leaving it dangling or jumping to
+        // the top.
+        const int count = m_model->rowCount();
+        if (count > 0)
+        {
+            const int start = previousRow >= 0 ? std::clamp(previousRow, 0, count - 1) : 0;
+            int chosen = -1;
+            for (int row = start; row < count; ++row)
+            {
+                if (m_model->entryAt(m_model->index(row, FileTableModel::NameColumn)) != nullptr)
+                {
+                    chosen = row;
+                    break;
+                }
+            }
+            if (chosen < 0)
+            {
+                for (int row = start - 1; row >= 0; --row)
+                {
+                    if (m_model->entryAt(m_model->index(row, FileTableModel::NameColumn)) != nullptr)
+                    {
+                        chosen = row;
+                        break;
+                    }
+                }
+            }
+            if (chosen >= 0)
+            {
+                m_view->selectionModel()->setCurrentIndex(
+                    m_model->index(chosen, FileTableModel::NameColumn), QItemSelectionModel::NoUpdate);
+            }
+        }
+    }
+    if (activeView != nullptr && scrollValue >= 0 && activeView->verticalScrollBar() != nullptr)
+    {
+        // Keep the scroll position (clamped if the filtered list is shorter).
+        activeView->verticalScrollBar()->setValue(
+            qMin(scrollValue, activeView->verticalScrollBar()->maximum()));
+    }
+}
+
+void PanelWidget::applyNameFilter(const NameFilter& filter)
+{
+    if (m_nameFilter == filter)
+    {
+        updateTypeFilterBadge();
+        return;
+    }
+    if (m_navInFlight)
+    {
+        // Navigation clears the live filter while the old listing is still
+        // displayed: only remember the new pattern (badge/Find sync) and let
+        // the load finish apply it to the freshly installed snapshot in one
+        // pass. Rebroadening the old rows here made the old list flash.
+        m_nameFilter = filter;
+        updateTypeFilterBadge();
+        emit nameFilterChanged(m_nameFilter.pattern());
+        return;
+    }
+    const bool valid = filter.isValid();
+    const bool treeActive = m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView;
+    const bool pendingSelect = !m_pendingSelectPath.isEmpty();
+    const bool canCapture = valid && m_model != nullptr && !pendingSelect && m_view != nullptr
+                            && m_view->selectionModel() != nullptr
+                            && !isRecycleBinFolderPath(m_currentPath);
+
+    QStringList preservedSelection;
+    QString preservedCursor;
+    int previousRow = -1;
+    int scrollValue = -1;
+    QAbstractItemView* activeView = nullptr;
+    if (canCapture && treeActive)
+    {
+        preservedSelection = selectedPaths();
+        preservedCursor = currentItemPath();
+        activeView = activeFilterView();
+        if (activeView != nullptr && activeView->verticalScrollBar() != nullptr)
+        {
+            scrollValue = activeView->verticalScrollBar()->value();
+        }
+    }
+    else if (canCapture)
+    {
+        preservedSelection = selectedPaths();
+        const QModelIndex current = m_view->currentIndex();
+        if (current.isValid() && !m_model->isUpRow(current.row()) && !m_model->isGroupRow(current.row())
+            && !m_model->nameView(current).isEmpty())
+        {
+            preservedCursor = currentItemPath();
+            previousRow = current.row();
+        }
+        activeView = activeFilterView();
+        if (activeView != nullptr && activeView->verticalScrollBar() != nullptr)
+        {
+            scrollValue = activeView->verticalScrollBar()->value();
+        }
+    }
+
+    m_nameFilter = filter;
+    if (m_model != nullptr && valid)
+    {
+        // A manual/Find filter change ends any transient reveal of a
+        // pending-select target (the user is filtering on purpose now).
+        if (!m_model->transientRevealPath().isEmpty())
+        {
+            m_model->setTransientRevealPath(QString{});
+        }
+        // An invalid regex/wildcard is never applied to the model: the
+        // previous visible listing stays in place while the badge reports the
+        // error. Direct model callers still see NameFilter's match-nothing
+        // semantics.
+        m_model->setNameFilter(m_nameFilter);
+        if (treeActive)
+        {
+            // The tree-in-list model is built from the filtered display rows:
+            // resync its top level so the tree does not show filtered-out
+            // entries. Nested children are loaded on demand from disk and are
+            // not filtered (outside the model's filtered scope).
+            refreshTreeListIfVisible();
+            if (!pendingSelect)
+            {
+                if (!preservedCursor.isEmpty())
+                {
+                    selectTargetRow(preservedCursor, false);
+                }
+                if (!preservedSelection.isEmpty())
+                {
+                    (void)selectPaths(preservedSelection, false);
+                }
+                if (activeView != nullptr && scrollValue >= 0 && activeView->verticalScrollBar() != nullptr)
+                {
+                    activeView->verticalScrollBar()->setValue(
+                        qMin(scrollValue, activeView->verticalScrollBar()->maximum()));
+                }
+            }
+        }
+        else if (canCapture)
+        {
+            restoreFilterViewState(preservedSelection, preservedCursor, previousRow, scrollValue, activeView);
+        }
+    }
+    updateStatusSelection();
     updateEmptyState();
+    updateTypeFilterBadge();
+    emit nameFilterChanged(m_nameFilter.pattern());
+}
+
+const NameFilter& PanelWidget::nameFilter() const noexcept
+{
+    return m_nameFilter;
+}
+
+bool PanelWidget::handleTypeFilterKey(QKeyEvent* event)
+{
+    if (event == nullptr || (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) != 0)
+    {
+        return false; // hotkeys belong to the window/shortcuts
+    }
+    switch (event->key())
+    {
+    case Qt::Key_Enter:
+    case Qt::Key_Return:
+        if (!m_hasPendingNameFilter)
+        {
+            return false; // nothing queued: let Enter open the selected entry
+        }
+        flushPendingNameFilter(); // apply the burst at once, consume the key
+        return true;
+    case Qt::Key_Escape:
+        if (m_typedFilter.isEmpty())
+        {
+            return false;
+        }
+        setTypedFilter(QString());
+        return true;
+    case Qt::Key_Backspace:
+        if (m_typedFilter.isEmpty())
+        {
+            return false;
+        }
+        setTypedFilter(m_typedFilter.chopped(1));
+        return true;
+    default:
+        break;
+    }
+    const QString text = event->text();
+    if (text.isEmpty())
+    {
+        return false; // arrows, Enter, Tab, F-keys keep their normal meaning
+    }
+    const QChar first = text.at(0);
+    if (!first.isPrint() || first.isSpace())
+    {
+        return false; // Space toggles selection, as before
+    }
+    setTypedFilter(m_typedFilter + text);
+    return true;
+}
+
+void PanelWidget::setTypedFilter(const QString& pattern)
+{
+    if (m_typedFilter == pattern)
+    {
+        return;
+    }
+    m_typedFilter = pattern;
+    const NameFilter filter(pattern);
+    if (pattern.isEmpty())
+    {
+        // Clearing is always immediate and drops queued work.
+        if (m_filterDebounceTimer != nullptr)
+        {
+            m_filterDebounceTimer->stop();
+        }
+        m_hasPendingNameFilter = false;
+        m_pendingNameFilter = NameFilter();
+        applyNameFilter(filter);
+        updateTypeFilterBadge();
+        return;
+    }
+    if (m_filterDebounceTimer != nullptr && m_filterDebounceTimer->isActive())
+    {
+        // Fast typing burst: coalesce; the timer applies the latest pattern.
+        m_pendingNameFilter = filter;
+        m_hasPendingNameFilter = true;
+        m_filterDebounceTimer->start();
+        updateTypeFilterBadge();
+        return;
+    }
+    // Leading edge: a single keystroke is applied at once, then the timer
+    // coalesces any following burst.
+    applyNameFilter(filter);
+    if (m_filterDebounceTimer != nullptr)
+    {
+        m_filterDebounceTimer->start();
+    }
+    updateTypeFilterBadge();
+}
+
+void PanelWidget::clearTypedFilter()
+{
+    if (m_filterDebounceTimer != nullptr)
+    {
+        m_filterDebounceTimer->stop();
+    }
+    m_hasPendingNameFilter = false;
+    m_pendingNameFilter = NameFilter();
+    if (m_typedFilter.isEmpty())
+    {
+        return;
+    }
+    m_typedFilter.clear();
+    if (m_typeFilterBadge != nullptr)
+    {
+        m_typeFilterBadge->hide();
+    }
+}
+
+void PanelWidget::updateTypeFilterBadge()
+{
+    if (m_typeFilterBadge == nullptr)
+    {
+        return;
+    }
+    if (m_typedFilter.isEmpty())
+    {
+        m_typeFilterBadge->hide();
+        return;
+    }
+    const NameFilter& shownFilter =
+        (m_hasPendingNameFilter && m_pendingNameFilter.pattern() == m_typedFilter) ? m_pendingNameFilter
+                                                                                 : m_nameFilter;
+    const bool invalid = !shownFilter.isValid() && shownFilter.pattern() == m_typedFilter;
+    const int errorState = invalid ? 1 : 0;
+    if (m_typeFilterErrorState != errorState)
+    {
+        // Restyle only when the validity flips, never on every keystroke.
+        m_typeFilterErrorState = errorState;
+        const uistyle::Tokens t = uistyle::tokens();
+        if (invalid)
+        {
+            m_typeFilterBadge->setStyleSheet(
+                QStringLiteral("QLabel#fcTypeFilterBadge { background: %1; color: %2; border: 1px solid %3; border-radius: 3px; }")
+                    .arg(t.dangerSoft.name(), t.danger.name(), t.danger.name()));
+        }
+        else
+        {
+            m_typeFilterBadge->setStyleSheet(
+                QStringLiteral("QLabel#fcTypeFilterBadge { background: %1; color: %2; border: 1px solid %3; border-radius: 3px; }")
+                    .arg(t.surface.name(), t.text.name(), t.line.name()));
+        }
+    }
+    if (invalid)
+    {
+        m_typeFilterBadge->setText(
+            tr("Filter: %1  — invalid: %2  (Esc to reset)").arg(m_typedFilter, shownFilter.errorString()));
+        m_typeFilterBadge->setToolTip(shownFilter.errorString());
+    }
+    else
+    {
+        m_typeFilterBadge->setText(tr("Filter: %1  (Esc to reset)").arg(m_typedFilter));
+        m_typeFilterBadge->setToolTip(QString());
+    }
+    m_typeFilterBadge->setGeometry(0, 0, m_viewStack->width(), m_typeFilterBadge->sizeHint().height());
+    m_typeFilterBadge->show();
+    if (m_emptyStateLabel != nullptr)
+    {
+        m_emptyStateLabel->raise();
+    }
+    m_typeFilterBadge->raise();
 }
 
 void PanelWidget::setTreeVisible(bool visible)
@@ -3718,6 +4365,9 @@ bool PanelWidget::handleWheelScroll(QWheelEvent* event, QAbstractItemView* view)
 
 void PanelWidget::setViewMode(int mode)
 {
+    // A queued type-to-filter burst is applied before the view mode changes
+    // so the tree/list switch sees the final filter.
+    flushPendingNameFilter();
     mode = std::clamp(mode, static_cast<int>(DetailsMode), static_cast<int>(BranchMode));
     if ((mode == ThumbnailsMode || mode == GalleryMode)
         && !Settings::instance().value(QStringLiteral("behavior/thumbnails"), true).toBool())
@@ -3759,7 +4409,12 @@ void PanelWidget::setViewMode(int mode)
             }
             else
             {
-                m_pendingSelectPath = flatCursorPath;
+                // Keep an externally queued pending select (openPathSelecting/
+                // /select, target): it takes priority over the flat cursor item.
+                if (m_pendingSelectPath.isEmpty())
+                {
+                    m_pendingSelectPath = flatCursorPath;
+                }
                 navigateTo(info.absolutePath());
             }
         }
@@ -3840,6 +4495,19 @@ void PanelWidget::setViewMode(int mode)
     updateStatusSelection();
     updateEmptyState(); // re-raise/re-align the hint over the new view page
 
+    // A pending select queued before the mode switch (or while the tree list
+    // was being populated) gets another chance in the newly active view: a
+    // TreeList sync above may have only now made the target row visible.
+    const bool loading = m_navInFlight || m_watcher != nullptr
+                         || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive());
+    if (!m_pendingSelectPath.isEmpty() && !loading)
+    {
+        if (!applyPendingSelection())
+        {
+            schedulePendingSelectionRetry();
+        }
+    }
+
     Settings::instance().setValue(QStringLiteral("view/modeV2"), requested);
     Settings::instance().setValue(QStringLiteral("view/mode"), requested); // legacy key mirror
 }
@@ -3916,9 +4584,299 @@ void PanelWidget::placeCursorOnFirstEntry(bool clearSelection)
     }
 }
 
+bool PanelWidget::selectTargetRow(const QString& targetPath, bool clearHiddenFilter)
+{
+    if (m_viewStack == nullptr || m_view == nullptr || m_model == nullptr)
+    {
+        return false;
+    }
+    const QString target = normalizeSelectTarget(targetPath);
+    if (target.isEmpty())
+    {
+        return false;
+    }
+    // Drop a reveal left over from a previous, different target before
+    // searching (this resets the model, so it happens before indexes exist).
+    const QString previousReveal = m_model->transientRevealPath();
+    if (!previousReveal.isEmpty() && !sameLocationPath(previousReveal, target))
+    {
+        m_model->setTransientRevealPath(QString{});
+    }
+    const bool treeListActive = m_treeListView != nullptr && m_treeListModel != nullptr
+                                && m_viewStack->currentWidget() == m_treeListView;
+    const auto findTreeMatch = [&]() -> QModelIndex {
+        if (m_treeListView == nullptr || m_treeListModel == nullptr)
+        {
+            return {};
+        }
+        // Tree-list nodes carry their full path; top-level entries of the
+        // loaded folder are always present, nested ones after expansion.
+        QModelIndex exactMatch;
+        QModelIndex looseMatch;
+        std::function<void(const QModelIndex&)> searchTree;
+        searchTree = [&](const QModelIndex& parent) {
+            const int rows = m_treeListModel->rowCount(parent);
+            for (int row = 0; row < rows && !exactMatch.isValid(); ++row)
+            {
+                const QModelIndex index = m_treeListModel->index(row, 0, parent);
+                if (!index.isValid())
+                {
+                    continue;
+                }
+                const QString candidate =
+                    normalizeSelectTarget(m_treeListModel->pathForIndex(index));
+                if (!candidate.isEmpty())
+                {
+                    if (candidate.compare(target, Qt::CaseSensitive) == 0)
+                    {
+                        exactMatch = index;
+                        return;
+                    }
+                    if (!looseMatch.isValid()
+                        && candidate.compare(target, Qt::CaseInsensitive) == 0)
+                    {
+                        looseMatch = index;
+                    }
+                }
+                searchTree(index);
+            }
+        };
+        searchTree({});
+        return exactMatch.isValid() ? exactMatch : looseMatch;
+    };
+    const auto findFlatMatch = [&]() -> QModelIndex {
+        // Match by full path built from the current directory so a pending
+        // target from another folder never selects a same-named entry here.
+        // Exact case wins; a single case-insensitive match covers Windows
+        // path spellings (and /select, targets normalized by the shell). Flat
+        // listings store relative names ("sub/file.txt") which joinPath()
+        // turns into the absolute target path.
+        const bool virtualFolder = isVirtualFolderPath();
+        QModelIndex exactMatch;
+        QModelIndex looseMatch;
+        for (int row = 0; row < m_model->rowCount(); ++row)
+        {
+            const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+            if (m_model->entryAt(index) == nullptr)
+            {
+                continue;
+            }
+            const QStringView name = m_model->nameView(index);
+            if (name.isEmpty())
+            {
+                continue;
+            }
+            const QString candidate = normalizeSelectTarget(
+                virtualFolder ? name.toString() : joinPath(m_currentPath, name.toString()));
+            if (candidate.isEmpty())
+            {
+                continue;
+            }
+            if (candidate.compare(target, Qt::CaseSensitive) == 0)
+            {
+                exactMatch = index;
+                break;
+            }
+            if (!looseMatch.isValid() && candidate.compare(target, Qt::CaseInsensitive) == 0)
+            {
+                looseMatch = index;
+            }
+        }
+        return exactMatch.isValid() ? exactMatch : looseMatch;
+    };
+
+    if (treeListActive)
+    {
+        if (m_treeListView->selectionModel() == nullptr)
+        {
+            return false;
+        }
+        QModelIndex match = findTreeMatch();
+        if (!match.isValid() && clearHiddenFilter && !m_nameFilter.isEmpty() && m_model->hasEntry(target))
+        {
+            // Hidden by the live name filter: clear it (what Escape does in
+            // type-to-filter; Find panel stays in sync) and repopulate the
+            // tree from the resulting rows.
+            setNameFilter(NameFilter());
+            refreshTreeListIfVisible();
+            match = findTreeMatch();
+        }
+        if (!match.isValid() && clearHiddenFilter && m_model->setTransientRevealPath(target))
+        {
+            // Hidden by a base filter (extension/attribute/hidden): reveal
+            // this single entry temporarily, without touching persisted
+            // filter settings.
+            refreshTreeListIfVisible();
+            match = findTreeMatch();
+        }
+        if (!match.isValid())
+        {
+            return false;
+        }
+        QItemSelectionModel* selection = m_treeListView->selectionModel();
+        selection->select(match, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        selection->setCurrentIndex(match, QItemSelectionModel::NoUpdate);
+        m_treeListView->scrollTo(match, QAbstractItemView::EnsureVisible);
+        return true;
+    }
+
+    QItemSelectionModel* selection = m_view->selectionModel();
+    if (selection == nullptr)
+    {
+        return false;
+    }
+    QModelIndex match = findFlatMatch();
+    if (!match.isValid() && clearHiddenFilter && !m_nameFilter.isEmpty() && m_model->hasEntry(target))
+    {
+        setNameFilter(NameFilter());
+        match = findFlatMatch();
+    }
+    if (!match.isValid() && clearHiddenFilter && m_model->setTransientRevealPath(target))
+    {
+        match = findFlatMatch();
+    }
+    if (!match.isValid())
+    {
+        return false;
+    }
+    selection->select(match, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    selection->setCurrentIndex(match, QItemSelectionModel::NoUpdate);
+    QAbstractItemView* activeView = m_view;
+    if (m_listView != nullptr && m_viewStack->currentWidget() == m_listView)
+    {
+        activeView = m_listView;
+    }
+    activeView->scrollTo(match, QAbstractItemView::EnsureVisible);
+    return true;
+}
+
+bool PanelWidget::applyPendingSelection()
+{
+    if (m_pendingSelectPath.isEmpty())
+    {
+        return false;
+    }
+    // Keep the pending path until the target row was actually selected: a
+    // failed attempt (listing not ready yet, deferred tree populate) retries
+    // instead of silently losing the /select, target.
+    const QString target = m_pendingSelectPath;
+    if (!selectTargetRow(target))
+    {
+        return false;
+    }
+    m_pendingSelectPath.clear();
+    m_pendingSelectRetryCount = 0;
+    if (m_pendingSelectRetryTimer != nullptr)
+    {
+        m_pendingSelectRetryTimer->stop();
+    }
+    return true;
+}
+
+void PanelWidget::schedulePendingSelectionRetry()
+{
+    if (m_pendingSelectPath.isEmpty() || m_pendingSelectRetryTimer == nullptr)
+    {
+        return;
+    }
+    if (m_pendingSelectRetryTimer->isActive() || m_pendingSelectRetryCount >= 5)
+    {
+        return;
+    }
+    m_pendingSelectRetryTimer->start();
+}
+
+void PanelWidget::retryPendingSelection()
+{
+    if (m_pendingSelectPath.isEmpty())
+    {
+        m_pendingSelectRetryCount = 0;
+        return;
+    }
+    if (m_navInFlight || m_watcher != nullptr
+        || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive()))
+    {
+        // A read is still in flight: its finish will apply the pending target.
+        return;
+    }
+    if (applyPendingSelection())
+    {
+        m_pendingSelectRetryCount = 0;
+        if (property("fcPanelActive").toBool())
+        {
+            focusView();
+        }
+        return;
+    }
+    ++m_pendingSelectRetryCount;
+    if (m_pendingSelectRetryCount < 5)
+    {
+        m_pendingSelectRetryTimer->start();
+    }
+}
+
+bool PanelWidget::selectAndFocusPath(const QString& path)
+{
+    const bool loading = m_navInFlight || m_watcher != nullptr
+                         || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive());
+    if (loading)
+    {
+        return false;
+    }
+    const QString target = normalizeSelectTarget(path);
+    if (target.isEmpty())
+    {
+        return false;
+    }
+    if (!selectTargetRow(target))
+    {
+        return false;
+    }
+    m_pendingSelectPath.clear();
+    m_pendingSelectRetryCount = 0;
+    if (m_pendingSelectRetryTimer != nullptr)
+    {
+        m_pendingSelectRetryTimer->stop();
+    }
+    focusView();
+    return true;
+}
+
 void PanelWidget::queueSelectPath(const QString& path)
 {
-    m_pendingSelectPath = QDir::cleanPath(path);
+    const QString target = normalizeSelectTarget(path);
+    if (target.isEmpty())
+    {
+        m_pendingSelectPath.clear();
+        m_pendingSelectRetryCount = 0;
+        if (m_pendingSelectRetryTimer != nullptr)
+        {
+            m_pendingSelectRetryTimer->stop();
+        }
+        return;
+    }
+    m_pendingSelectPath = target;
+    m_pendingSelectRetryCount = 0;
+    if (m_pendingSelectRetryTimer != nullptr)
+    {
+        m_pendingSelectRetryTimer->stop();
+    }
+    // Already loaded on the target folder: apply immediately (opening a file
+    // in the folder currently displayed). While a load is in flight or
+    // debounced, keep it pending for the load finish.
+    const bool loading = m_navInFlight || m_watcher != nullptr
+                         || (m_loadDebounceTimer != nullptr && m_loadDebounceTimer->isActive());
+    if (!loading)
+    {
+        if (selectTargetRow(target))
+        {
+            m_pendingSelectPath.clear();
+            return;
+        }
+        // Not present yet (newly created file, filter, deferred populate):
+        // keep the target pending and retry instead of dropping it.
+        schedulePendingSelectionRetry();
+    }
 }
 
 void PanelWidget::selectPathsExact(const QStringList& paths)
@@ -4120,6 +5078,19 @@ bool PanelWidget::selectPathRow(const QString& path)
     {
         return false;
     }
+    // Exact full-path lookup first: covers flat listings whose row names are
+    // relative ("sub/file.txt") and scheme paths.
+    const int indexedRow = m_model->rowForPath(path);
+    if (indexedRow >= 0)
+    {
+        const QModelIndex index = m_model->index(indexedRow, FileTableModel::NameColumn);
+        if (m_model->entryAt(index) != nullptr)
+        {
+            m_view->selectionModel()->setCurrentIndex(index, QItemSelectionModel::NoUpdate);
+            m_view->scrollTo(index, QAbstractItemView::EnsureVisible);
+            return true;
+        }
+    }
     const QString targetName = QFileInfo(path).fileName();
     for (int row = 0; row < m_model->rowCount(); ++row)
     {
@@ -4137,6 +5108,149 @@ bool PanelWidget::selectPathRow(const QString& path)
         }
     }
     return false;
+}
+
+bool PanelWidget::placeCursorOnPath(const QString& path)
+{
+    const QString target = normalizeSelectTarget(path);
+    if (target.isEmpty())
+    {
+        return false;
+    }
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        if (m_treeListView == nullptr || m_treeListModel == nullptr
+            || m_treeListView->selectionModel() == nullptr)
+        {
+            return false;
+        }
+        QModelIndex exactMatch;
+        QModelIndex looseMatch;
+        std::function<void(const QModelIndex&)> searchTree;
+        searchTree = [&](const QModelIndex& parent) {
+            const int rows = m_treeListModel->rowCount(parent);
+            for (int row = 0; row < rows && !exactMatch.isValid(); ++row)
+            {
+                const QModelIndex index = m_treeListModel->index(row, 0, parent);
+                if (!index.isValid())
+                {
+                    continue;
+                }
+                const QString candidate =
+                    normalizeSelectTarget(m_treeListModel->pathForIndex(index));
+                if (!candidate.isEmpty())
+                {
+                    if (candidate.compare(target, Qt::CaseSensitive) == 0)
+                    {
+                        exactMatch = index;
+                        return;
+                    }
+                    if (!looseMatch.isValid()
+                        && candidate.compare(target, Qt::CaseInsensitive) == 0)
+                    {
+                        looseMatch = index;
+                    }
+                }
+                searchTree(index);
+            }
+        };
+        searchTree({});
+        const QModelIndex match = exactMatch.isValid() ? exactMatch : looseMatch;
+        if (!match.isValid())
+        {
+            return false;
+        }
+        m_treeListView->selectionModel()->setCurrentIndex(match, QItemSelectionModel::NoUpdate);
+        m_treeListView->scrollTo(match, QAbstractItemView::EnsureVisible);
+        return true;
+    }
+    return selectPathRow(path);
+}
+
+QString PanelWidget::cursorPathForRestore() const
+{
+    if (m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView)
+    {
+        if (m_treeListView == nullptr)
+        {
+            return {};
+        }
+        const QModelIndex current = m_treeListView->currentIndex();
+        if (!current.isValid())
+        {
+            return {};
+        }
+        const QString path = currentItemPath();
+        if (path.isEmpty() || sameLocationPath(QDir::cleanPath(path), QDir::cleanPath(m_currentPath)))
+        {
+            return {}; // tree-list root represents the directory itself
+        }
+        return path;
+    }
+    if (m_view == nullptr || m_model == nullptr || m_view->selectionModel() == nullptr)
+    {
+        return {};
+    }
+    // The list view modes share this selection model (and its current index).
+    const QModelIndex current = m_view->currentIndex();
+    if (!current.isValid() || m_model->isUpRow(current.row()) || m_model->isGroupRow(current.row())
+        || m_model->nameView(current).isEmpty())
+    {
+        return {};
+    }
+    return currentItemPath();
+}
+
+void PanelWidget::restoreSelectionAfterLoad(const QStringList& selectedPaths,
+                                            const QString& cursorPath)
+{
+    const bool treeActive = m_viewStack != nullptr && m_viewStack->currentWidget() == m_treeListView;
+    if (!selectedPaths.isEmpty())
+    {
+        if (treeActive)
+        {
+            (void)selectPaths(selectedPaths, false);
+        }
+        else
+        {
+            selectPathsExact(selectedPaths);
+        }
+        if (!cursorPath.isEmpty() && !placeCursorOnPath(cursorPath))
+        {
+            placeCursorOnFirstEntry(false);
+        }
+        return;
+    }
+    if (!cursorPath.isEmpty())
+    {
+        if (!placeCursorOnPath(cursorPath))
+        {
+            selectFirstEntryRow();
+        }
+        return;
+    }
+    // Fresh folder: TC initial state (cursor on first entry, nothing marked)
+    // so the first Space marks immediately.
+    selectFirstEntryRow();
+}
+
+void PanelWidget::syncModelNameFilterAfterLoad()
+{
+    if (m_model == nullptr)
+    {
+        return;
+    }
+    if (!m_model->transientRevealPath().isEmpty())
+    {
+        m_model->setTransientRevealPath(QString{});
+    }
+    // Navigation cleared m_nameFilter without touching the old snapshot; now
+    // apply it (usually empty) to the freshly installed listing.
+    const NameFilter effective = m_nameFilter.isValid() ? m_nameFilter : NameFilter{};
+    if (!(m_model->nameFilter() == effective))
+    {
+        m_model->setNameFilter(effective);
+    }
 }
 
 void PanelWidget::enterFlatListing(const QString& rootPath)
@@ -4353,7 +5467,7 @@ void PanelWidget::updateEmptyState()
         m_emptyStateLabel->hide();
         return;
     }
-    const bool filterActive = (m_filterEdit != nullptr && !m_filterEdit->text().isEmpty())
+    const bool filterActive = !m_model->nameFilter().isEmpty()
                               || (m_filterButton != nullptr && m_filterButton->isChecked())
                               || !m_model->filter().isEmpty()
                               || !m_model->extensionFilter().isEmpty()
@@ -4415,24 +5529,45 @@ void PanelWidget::previewCurrent()
 
 void PanelWidget::populateDrives()
 {
-    m_driveCombo->clear();
-    const QIcon driveIcon = style()->standardIcon(QStyle::SP_DriveHDIcon);
-    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    // QStorageInfo::mountedVolumes()/isReady() can block for many seconds on
+    // a disconnected network share, so the enumeration runs in a worker and
+    // only the resulting roots cross back to the GUI thread. A cached list
+    // fills the combo immediately while the refresh is in flight.
+    const auto applyRoots = [this](const QStringList& roots, bool selectCurrent) {
+        const QIcon driveIcon = style()->standardIcon(QStyle::SP_DriveHDIcon);
+        m_driveCombo->clear();
+        for (const QString& root : roots)
+        {
+            // TC drive combo caption: the drive letter only ("c:"); the
+            // volume name lives in the volume label next to the combo.
+            QString itemText = QDir::toNativeSeparators(root);
+            if (root.size() >= 2 && root.at(1) == u':')
+            {
+                itemText = root.left(2).toLower();
+            }
+            m_driveCombo->addItem(driveIcon, itemText, root);
+        }
+        if (selectCurrent)
+        {
+            updateDriveSelection();
+        }
+    };
+    if (!m_driveRoots.isEmpty())
     {
-        if (!storage.isValid() || !storage.isReady())
-        {
-            continue;
-        }
-        const QString root = QDir::fromNativeSeparators(storage.rootPath());
-        // TC drive combo caption: the drive letter only ("c:"); the
-        // volume name lives in the volume label next to the combo.
-        QString itemText = QDir::toNativeSeparators(root);
-        if (root.size() >= 2 && root.at(1) == u':')
-        {
-            itemText = root.left(2).toLower();
-        }
-        m_driveCombo->addItem(driveIcon, itemText, root);
+        applyRoots(m_driveRoots, true);
     }
+    const quint64 requestId = ++m_driveRequestId;
+    auto* watcher = new QFutureWatcher<QStringList>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, requestId, applyRoots] {
+        watcher->deleteLater();
+        if (requestId != m_driveRequestId)
+        {
+            return; // superseded by a newer refresh
+        }
+        m_driveRoots = watcher->result();
+        applyRoots(m_driveRoots, true);
+    });
+    watcher->setFuture(QtConcurrent::run([] { return enumerateDriveRoots(); }));
 }
 
 void PanelWidget::restoreViewMode(int mode)
@@ -4448,6 +5583,14 @@ void PanelWidget::refreshDrives()
 
 void PanelWidget::showDriveMenu()
 {
+    if (m_driveRoots.isEmpty())
+    {
+        // The async enumeration has not finished yet (menu opened right
+        // after startup): seed the cache synchronously so the menu is never
+        // empty; populateDrives() then applies it and refreshes in the
+        // background.
+        m_driveRoots = enumerateDriveRoots();
+    }
     populateDrives();
 
     QMenu menu(this);
@@ -4696,6 +5839,20 @@ void PanelWidget::updateNavigationButtons()
 
 void PanelWidget::loadDirectory(const QString& path)
 {
+    const bool busy = m_watcher != nullptr || m_loadDebounceTimer->isActive();
+    if (busy)
+    {
+        // A read for exactly this path is already in flight (or debounced):
+        // cancelling and re-reading the same folder would only reset the
+        // listing to an interim state (flash) for no benefit.
+        const bool sameAsLoading = !m_loadingPath.isEmpty() && sameLocationPath(path, m_loadingPath);
+        const bool sameAsPending = m_loadDebounceTimer->isActive() && !m_pendingLoadPath.isEmpty()
+                                   && sameLocationPath(path, m_pendingLoadPath);
+        if (sameAsLoading || sameAsPending)
+        {
+            return;
+        }
+    }
     const quint64 generation = ++m_loadGeneration;
     m_loadCancelSource.cancel();
     m_loadCancelSource = CancelSource{};
@@ -4706,7 +5863,6 @@ void PanelWidget::loadDirectory(const QString& path)
         m_virtualSearchCancel->store(true, std::memory_order_relaxed);
         m_virtualSearchCancel.reset();
     }
-    const bool busy = m_watcher != nullptr || m_loadDebounceTimer->isActive();
     if (m_watcher != nullptr)
     {
         // Superseded read: cancelling the future frees a still-queued task and
@@ -4725,10 +5881,12 @@ void PanelWidget::loadDirectory(const QString& path)
         // path is read once the burst settles. The 60 ms settle means a
         // single navigation is never delayed - it takes this branch only
         // when a read is already running.
+        m_loadingPath.clear();
         m_pendingLoadPath = path;
         m_loadDebounceTimer->start();
         return;
     }
+    m_loadingPath = path;
 
     if (path.startsWith(archiveScheme))
     {
@@ -4757,6 +5915,7 @@ void PanelWidget::loadDirectory(const QString& path)
         if (m_watcher == watcher)
         {
             m_watcher = nullptr;
+            m_loadingPath.clear();
         }
         watcher->deleteLater();
         if (generation != m_loadGeneration)
@@ -4769,27 +5928,23 @@ void PanelWidget::loadDirectory(const QString& path)
             m_loadedPath = path;
             m_loadedFlat = flat;
             m_navInFlight = false;
+            m_recycledItems.clear();
             // Capture the outgoing selection by path so a reload of
             // the same folder (watcher refresh after creating a file,
             // operation finished, ...) keeps it instead of dropping
             // to whatever row the reset model picks. An explicit
             // pending select (create-file flow) takes precedence.
-            const QStringList previouslySelected =
-                (m_pendingSelectPath.isEmpty() && m_viewStack != nullptr
-                 && m_viewStack->currentWidget() == m_view)
-                    ? selectedPaths()
-                    : QStringList{};
+            // Both the shared details/list selection and the tree-list
+            // selection are captured (all view modes, not only the
+            // details view).
+            const bool hasPendingSelect = !m_pendingSelectPath.isEmpty();
+            const bool flatCursorToTop = m_flatCursorToTopPending && !hasPendingSelect;
+            const bool restorePrevious = !hasPendingSelect && !flatCursorToTop;
+            const QStringList previouslySelected = restorePrevious ? selectedPaths() : QStringList{};
             // Previous cursor row (by path, never the ".." row) so a reload
             // restores the cursor where it was instead of forcing it onto
             // the first preserved-selected row.
-            QString previouslyCursorPath;
-            if (m_pendingSelectPath.isEmpty() && m_view != nullptr && m_model != nullptr
-                && m_viewStack != nullptr && m_viewStack->currentWidget() == m_view
-                && m_view->currentIndex().isValid() && !m_model->isUpRow(m_view->currentIndex().row())
-                && !m_model->nameView(m_view->currentIndex()).isEmpty())
-            {
-                previouslyCursorPath = currentItemPath();
-            }
+            const QString previouslyCursorPath = restorePrevious ? cursorPathForRestore() : QString{};
             // ".." row: always in Flat view (it marks the flat root),
             // otherwise everywhere except at a drive root. The listing is
             // applied atomically: one model reset for all three states.
@@ -4799,6 +5954,7 @@ void PanelWidget::loadDirectory(const QString& path)
             // Defer so startup layout (restored window geometry,
             // splitter/dock settlement) reaches its final width first.
             scheduleAutoFitColumns(!m_autoFitApplied);
+            syncModelNameFilterAfterLoad();
             refreshTreeListIfVisible();
             updateStatusSelection();
             updateEmptyState();
@@ -4816,35 +5972,25 @@ void PanelWidget::loadDirectory(const QString& path)
             if (m_flatCursorToTopPending)
             {
                 m_flatCursorToTopPending = false;
-                selectFirstEntryRow();
-                m_flatAtTop = true;
+                if (m_pendingSelectPath.isEmpty())
+                {
+                    selectFirstEntryRow();
+                    m_flatAtTop = true;
+                }
             }
             if (!m_pendingSelectPath.isEmpty())
             {
-                const QString target = m_pendingSelectPath;
-                m_pendingSelectPath.clear();
-                selectPathRow(target);
-            }
-            else if (!previouslySelected.isEmpty())
-            {
-                selectPathsExact(previouslySelected);
-                if (!previouslyCursorPath.isEmpty() && !selectPathRow(previouslyCursorPath))
+                if (!applyPendingSelection())
                 {
-                    placeCursorOnFirstEntry(false);
+                    // Target not visible/present yet (hidden by a filter or
+                    // still syncing): keep it pending and retry instead of
+                    // dropping the selection to the first row.
+                    schedulePendingSelectionRetry();
                 }
             }
-            else if (!previouslyCursorPath.isEmpty())
+            else if (restorePrevious)
             {
-                if (!selectPathRow(previouslyCursorPath))
-                {
-                    selectFirstEntryRow();
-                }
-            }
-            else
-            {
-                // Fresh folder: TC initial state (cursor on first entry,
-                // nothing marked) so the first Space marks immediately.
-                selectFirstEntryRow();
+                restoreSelectionAfterLoad(previouslySelected, previouslyCursorPath);
             }
 
             // Re-assert keyboard focus at load finish (transient focus
@@ -4917,6 +6063,7 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         if (m_watcher == watcher)
         {
             m_watcher = nullptr;
+            m_loadingPath.clear();
         }
         watcher->deleteLater();
         if (generation != m_loadGeneration)
@@ -4959,6 +6106,7 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
         m_archiveFile = location.archiveFile;
         m_loadedPath = path;
         m_navInFlight = false;
+        m_recycledItems.clear();
 
         std::vector<Entry> entries;
         std::vector<char16_t> names;
@@ -4976,18 +6124,33 @@ void PanelWidget::loadArchiveDirectory(const QString& path, quint64 generation)
             entries.push_back(entry);
         }
 
+        const bool hasPendingSelect = !m_pendingSelectPath.isEmpty();
+        const QStringList previouslySelected = hasPendingSelect ? QStringList{} : selectedPaths();
+        const QString previouslyCursorPath = hasPendingSelect ? QString{} : cursorPathForRestore();
         m_model->setListing(path,
                             std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)),
                             false);
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
+        syncModelNameFilterAfterLoad();
         refreshTreeListIfVisible();
         updateStatusSelection();
         updateEmptyState();
         const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
         emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
-        selectFirstEntryRow(); // TC initial cursor state (see local finish)
+        // Pending select (Explorer/CLI launch) wins over the initial cursor.
+        if (!m_pendingSelectPath.isEmpty())
+        {
+            if (!applyPendingSelection())
+            {
+                schedulePendingSelectionRetry();
+            }
+        }
+        else
+        {
+            restoreSelectionAfterLoad(previouslySelected, previouslyCursorPath);
+        }
         if (property("fcPanelActive").toBool())
         {
             focusView();
@@ -5042,6 +6205,7 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                 if (m_watcher == watcher)
                 {
                     m_watcher = nullptr;
+                    m_loadingPath.clear();
                 }
                 watcher->deleteLater();
                 if (generation != m_loadGeneration)
@@ -5059,6 +6223,7 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                 m_vfsAuthority = authority;
                 m_loadedPath = path;
                 m_navInFlight = false;
+                m_recycledItems.clear();
 
                 std::vector<Entry> entries;
                 std::vector<char16_t> names;
@@ -5077,17 +6242,34 @@ void PanelWidget::loadVfsDirectory(const QString& path, quint64 generation)
                     entries.push_back(entry);
                 }
 
+                const bool hasPendingSelect = !m_pendingSelectPath.isEmpty();
+                const QStringList previouslySelected =
+                    hasPendingSelect ? QStringList{} : selectedPaths();
+                const QString previouslyCursorPath =
+                    hasPendingSelect ? QString{} : cursorPathForRestore();
                 m_model->setListing(
                     path, std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)), false);
                 m_firstSnapshotLoaded = true;
                 m_autoFitViewportWidth = -1;
                 scheduleAutoFitColumns(!m_autoFitApplied);
+                syncModelNameFilterAfterLoad();
                 refreshTreeListIfVisible();
                 updateStatusSelection();
                 updateEmptyState();
                 const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
                 emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
-                selectFirstEntryRow(); // TC initial cursor state (see local finish)
+                // Pending select (Explorer/CLI launch) wins over the initial cursor.
+                if (!m_pendingSelectPath.isEmpty())
+                {
+                    if (!applyPendingSelection())
+                    {
+                        schedulePendingSelectionRetry();
+                    }
+                }
+                else
+                {
+                    restoreSelectionAfterLoad(previouslySelected, previouslyCursorPath);
+                }
                 if (property("fcPanelActive").toBool())
                 {
                     focusView();
@@ -5162,6 +6344,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
         if (m_watcher == watcher)
         {
             m_watcher = nullptr;
+            m_loadingPath.clear();
         }
         watcher->deleteLater();
         if (generation != m_loadGeneration)
@@ -5193,18 +6376,36 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
 
         m_loadedPath = path;
         m_navInFlight = false;
+        // Remember the recyclebin:// shell items before the model takes the
+        // listing: selectedRecycledItems() maps selected rows back to them.
+        m_recycledItems = isRecycleBinFolderPath(path) ? listing.recycledItems : QList<win::RecycledItem>{};
+        const bool hasPendingSelect = !m_pendingSelectPath.isEmpty();
+        const QStringList previouslySelected = hasPendingSelect ? QStringList{} : selectedPaths();
+        const QString previouslyCursorPath = hasPendingSelect ? QString{} : cursorPathForRestore();
         m_model->setListing(path,
                             std::make_shared<const DirectorySnapshot>(std::move(entries), std::move(names)),
                             false);
         m_firstSnapshotLoaded = true;
         m_autoFitViewportWidth = -1;
         scheduleAutoFitColumns(!m_autoFitApplied);
+        syncModelNameFilterAfterLoad();
         refreshTreeListIfVisible();
         updateStatusSelection();
         updateEmptyState();
         const FileTableModel::ListingTotals itemTotals = m_model->listingTotals();
         emit pathChanged(path, itemTotals.fileCount + itemTotals.dirCount);
-        selectFirstEntryRow(); // TC initial cursor state (see local finish)
+        // Pending select (Explorer/CLI launch) wins over the initial cursor.
+        if (!m_pendingSelectPath.isEmpty())
+        {
+            if (!applyPendingSelection())
+            {
+                schedulePendingSelectionRetry();
+            }
+        }
+        else
+        {
+            restoreSelectionAfterLoad(previouslySelected, previouslyCursorPath);
+        }
         if (property("fcPanelActive").toBool())
         {
             focusView();
@@ -5242,6 +6443,7 @@ void PanelWidget::loadVirtualDirectory(const QString& path, quint64 generation)
                 listing.records.append(VirtualRecord{
                     QDir::cleanPath(QDir::fromNativeSeparators(item.originalPath)),
                     static_cast<qint64>(item.size), deletedTicks, item.isDirectory});
+                listing.recycledItems.append(item);
             }
             return listing;
         }
@@ -5427,6 +6629,38 @@ void PanelWidget::activateIndex(const QModelIndex& index)
     }
     if (isVfsPath())
     {
+        // WFX plugins get the first chance to hand an entry to the OS
+        // (FsExecuteFile): the remote path is passed without the
+        // scheme/authority prefix and the window handle gives the plugin a
+        // parent. False with an empty error (FS_EXEC_YOURSELF) falls through
+        // to the ordinary download/open path; other VFS schemes never call
+        // execute (their default implementation reports "not supported").
+        if (win::vfsSchemeOf(path) == QStringLiteral("wfx"))
+        {
+            if (std::shared_ptr<win::VfsProvider> provider = currentVfsProvider())
+            {
+                auto [authority, remainder] = win::splitVfsPath(path);
+                Q_UNUSED(authority);
+                void* hwnd = nullptr;
+                if (QWidget* topWindow = window())
+                {
+                    hwnd = reinterpret_cast<void*>(topWindow->winId());
+                }
+                QString error;
+                if (provider->execute(remainder, QStringLiteral("open"), hwnd, &error))
+                {
+                    // The plugin may have changed the remote contents:
+                    // re-list shortly so the panel reflects the result.
+                    QTimer::singleShot(100, this, [this] { refresh(); });
+                    return;
+                }
+                if (!error.isEmpty())
+                {
+                    m_statusLabel->setText(error);
+                    return;
+                }
+            }
+        }
         openVfsEntry(path);
         return;
     }

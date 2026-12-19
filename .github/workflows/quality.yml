@@ -1,11 +1,11 @@
 name: quality
 
-# Complements build.yml (which is intentionally left unchanged): runs
-# clang-tidy over the first-party sources and builds the parser fuzz
-# harness with AddressSanitizer, executing the seed corpus in
-# tests/fuzz/corpus. The corpus run is deterministic (one process per
-# file, like scripts/fuzz.ps1) -- it is a crash/smoke check, not a
-# long-running fuzzing campaign.
+# Complements build.yml (Debug msvc-ci + Release msvc-release jobs) and
+# lto.yml (nightly/tag LTO build): runs clang-tidy over the first-party
+# sources and builds the parser fuzz harness with AddressSanitizer,
+# executing the seed corpus in tests/fuzz/corpus. The corpus run is
+# deterministic (one process per file, like scripts/fuzz.ps1) -- it is a
+# crash/smoke check, not a long-running fuzzing campaign.
 
 "on":
   push:
@@ -75,6 +75,8 @@ jobs:
           # precedence over preset cacheVariables) point at CI installs.
           # CMAKE_EXPORT_COMPILE_COMMANDS=ON is added because clang-tidy
           # needs compile_commands.json and no preset enables it.
+          # FC_ENABLE_PCH=OFF keeps MSVC /Yu /FI PCH flags (cmake_pch.hxx)
+          # out of compile_commands.json: clang-tidy cannot process them.
           $qtPrefix = $env:QT_ROOT_DIR
           if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
             if ($env:Qt6_DIR) {
@@ -86,7 +88,7 @@ jobs:
           }
           Write-Host "Using Qt prefix: $qtPrefix"
           Write-Host "Using Ninja: $env:NINJA_EXE"
-          cmake --preset msvc-ci "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE" "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+          cmake --preset msvc-ci "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE" "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON" "-DFC_ENABLE_PCH=OFF"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
       - name: Ensure clang-tidy

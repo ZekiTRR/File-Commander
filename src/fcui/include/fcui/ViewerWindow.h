@@ -35,9 +35,11 @@ struct ImageDecodeResult;
 // Internal viewer for text, hex, images and PE details (with file info
 // on the PE page's final "Info" sub-tab). PDFs and audio/video files
 // are not rendered/played by the built-in viewer: no C++/WinRT, Qt
-// Multimedia or IPreviewHandler hosting exists in this build. A
-// configured WLX plugin is tried first for those files (Plugin page);
-// failing that they land on an honest metadata stub page with an
+// Multimedia or IPreviewHandler hosting exists in this build. A WLX
+// plugin whose detect string matches is preferred (Plugin page) for any
+// file; PDFs/media/binary files also fall back to any matching WLX
+// plugin, and directories are offered to folder-capable WLX plugins.
+// Failing that they land on an honest metadata stub page with an
 // "Open externally" button, raw bytes still available on Text/Hex.
 // Fully loaded text files open editable (encoding and CRLF style
 // round-trip on save); truncated views stay read-only. Files are read
@@ -104,6 +106,13 @@ private:
     };
 
     void load();
+    // Reads and populates the built-in pages without touching an embedded
+    // WLX viewer (used after ListLoadNext() reused the plugin window).
+    void loadContent();
+    // Switches to another file while a WLX viewer is embedded: reuses the
+    // plugin window through ListLoadNext() when the plugin's detect string
+    // accepts the file, otherwise closes it and falls back to load().
+    void switchToPath(const QString& path, int navigationIndex);
     void applyContent(const QByteArray& content, const QList<QPair<QString, QString>>& peSections,
                       const QString& infoReport, bool analysisSkipped);
     // Image pipeline: async decode via ImageDecodeService (off the UI
@@ -118,22 +127,41 @@ private:
     void applyTextOrHex(const QByteArray& content, bool isPdf, bool truncated, bool switchToMode = true);
     // Media stub page: immediate QFileInfo lines, then an async
     // shell-metadata refresh (startExternalInfoLoad) fills in the rest.
-    void showMediaPage();
+    // switchToMode=false refreshes the page without changing the stacked
+    // page (used while an embedded plugin viewer stays visible).
+    void showMediaPage(bool switchToMode = true);
     void startExternalInfoLoad();
     void openExternally();
     // WLX (Total Commander lister plugins): offered a shared, lazily
-    // loaded fc::win::PluginManager only as a fallback for files the
-    // built-in viewer handles poorly (PDF raw view, media stub page,
-    // and binary files no image decoder accepted) -- plain text (editable!) and
-    // successfully decoded images always stay built-in, so a plugin
-    // cannot hijack them. Returns false (previous behaviour unchanged)
-    // when no WLX plugin is loaded or every host declines the file.
-    bool tryShowPluginViewer();
-    // Closes the open plugin viewer (PluginManager::closeViewer) and
-    // only then deletes its window container. Idempotent; safe before
-    // the first load (touches the shared manager only when a viewer
-    // is actually open).
+    // loaded fc::win::PluginManager. A plugin whose detect string claims
+    // the file gets priority over Text/Hex/Image/Media; PDFs, media, and
+    // binary/image files no decoder accepted keep the plugin as a
+    // fallback. Directories are offered to detect-matching hosts and to
+    // catch-all hosts (e.g. VisualSpace). Returns false when no WLX
+    // plugin is loaded or every host declines the file. With
+    // keepPluginPageOnFailure=true (manual Mode::Plugin selection) a
+    // failed attempt leaves the Plugin page with its placeholder instead
+    // of restoring the previous page.
+    bool tryShowPluginViewer(bool keepPluginPageOnFailure = false);
+    // Closes the open plugin viewer (PluginManager::closeViewer), removes
+    // the native key filter and only then deletes its window container.
+    // Drops stale manager tracking when the plugin already destroyed its
+    // own window. Idempotent; safe before the first load.
     void closePluginViewer();
+    // True when an embedded WLX viewer is alive and still tracked by the
+    // shared manager. Forgets dead HWNDs from the manager tracking map.
+    [[nodiscard]] bool pluginViewerActive() const;
+    // Asks the active plugin host to show `path` in the existing child
+    // window via ListLoadNext(W). Returns false when the plugin's detect
+    // string does not match or the plugin declined/failed.
+    [[nodiscard]] bool switchPluginViewerToFile(const QString& path);
+    // WLX commands: search dialog / text search, ListSendCommand (copy,
+    // select all, new params), ListPrint and ListNotificationReceived.
+    void pluginFind(bool findNext);
+    void pluginSendCommand(int command, int parameter = 0);
+    void pluginPrint();
+    void notifyPluginViewer(int message, int wParam, int lParam = 0);
+    void updatePluginActions();
     // Shared line layout for the Media stub page: shellLoaded=false
     // shows the immediate QFileInfo lines plus a loading note; true
     // adds the shell media properties.

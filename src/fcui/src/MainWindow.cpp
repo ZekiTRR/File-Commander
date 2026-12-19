@@ -14,6 +14,7 @@
 #include "fcui/DialogTabBarController.h"
 #include "fcui/DialogTabBarOverlay.h"
 #include "fcui/FindDialog.h"
+#include "fcui/FindPanel.h"
 #include "fcui/DiskAnalyzerDialog.h"
 #include "fcui/DiskToolsDialog.h"
 #include "fcui/FolderIntelligenceDialog.h"
@@ -30,6 +31,7 @@
 #include "fcui/FileCompareDialog.h"
 #include "fcui/ArchiveDialog.h"
 #include "fcui/CommandLineBar.h"
+#include "fcui/ColumnBrowserWidget.h"
 #include "fcui/VirtualFolders.h"
 #include "fcui/HashDialog.h"
 #include "fcui/IconService.h"
@@ -119,6 +121,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QContextMenuEvent>
+#include <QCursor>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QStorageInfo>
@@ -485,6 +488,38 @@ QString actionShortcutsText(const QAction* action)
     return parts.join(QStringLiteral(", "));
 }
 
+// Compares two panel locations: local paths are cleaned and case-folded
+// (Windows); scheme paths (archive://, VFS, virtual folders) are compared
+// verbatim because QDir::cleanPath would collapse their scheme.
+bool sameLocation(const QString& left, const QString& right)
+{
+    QString a = left.trimmed();
+    QString b = right.trimmed();
+    if (a.isEmpty() || b.isEmpty())
+    {
+        return false;
+    }
+    const auto isSchemePath = [](const QString& path) {
+        return path.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive) || win::isVfsPath(path)
+               || isVirtualFolderPath(path);
+    };
+    if (isSchemePath(a) || isSchemePath(b))
+    {
+        while (a.size() > 1 && a.endsWith(u'/'))
+        {
+            a.chop(1);
+        }
+        while (b.size() > 1 && b.endsWith(u'/'))
+        {
+            b.chop(1);
+        }
+        return a.compare(b, Qt::CaseInsensitive) == 0;
+    }
+    a = QDir::cleanPath(QDir::fromNativeSeparators(a));
+    b = QDir::cleanPath(QDir::fromNativeSeparators(b));
+    return a.compare(b, Qt::CaseInsensitive) == 0;
+}
+
 } // namespace
 
 MainWindow::MainWindow(bool primary, QWidget* parent)
@@ -609,6 +644,7 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
     }
     createOperationsDock();
     createTerminalDock();
+    createFindDock();
     if (m_primary)
     {
         // After the operations dock exists, so restored operations appear in it.
@@ -682,6 +718,10 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             {
                 pane->setTabHeaderVisible(visible);
             }
+        }
+        if (m_columnTabs != nullptr)
+        {
+            m_columnTabs->setTabHeaderVisible(visible);
         }
     };
     applyTabHeaderVisibility();
@@ -960,16 +1000,167 @@ void MainWindow::updateOperationStatus()
     m_operationStatusButton->setVisible(false);
 }
 
-void MainWindow::openPath(const QString& path, bool inOtherPanel)
+bool MainWindow::isValidActivePanel(PanelWidget* panel) const
 {
+    if (panel == nullptr || !isAncestorOf(panel))
+    {
+        return false;
+    }
+    if (m_columnModeActive)
+    {
+        return m_columnTabs != nullptr && tabsForPanel(panel) == m_columnTabs;
+    }
+    // A pane detached by Quick View (parent cleared, hidden) is not a valid
+    // navigation target while the viewer replaced it.
+    PanelTabs* tabs = tabsForPanel(panel);
+    if (m_quickViewActive && tabs != nullptr && m_quickViewHiddenPanes.contains(tabs))
+    {
+        return false;
+    }
+    const int paneIndex = paneIndexOf(tabs);
+    return paneIndex < 0 || paneIndex < m_paneCount;
+}
+
+PanelWidget* MainWindow::fallbackNavigationPanel() const
+{
+    if (m_columnModeActive && m_columnTabs != nullptr)
+    {
+        if (PanelWidget* lower = m_columnTabs->currentPanel())
+        {
+            return lower;
+        }
+    }
+    PanelWidget* fallback = nullptr;
+    for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
+    {
+        PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        if (m_quickViewActive && m_quickViewHiddenPanes.contains(pane))
+        {
+            continue;
+        }
+        PanelWidget* candidate = pane->currentPanel();
+        if (candidate == nullptr)
+        {
+            continue;
+        }
+        if (index < m_paneCount && pane->isVisible())
+        {
+            return candidate;
+        }
+        if (fallback == nullptr)
+        {
+            fallback = candidate;
+        }
+    }
+    return fallback;
+}
+
+void MainWindow::openPath(const QString& path, bool inOtherPanel, bool pathIsFolder)
+{
+    if (path.isEmpty())
+    {
+        return;
+    }
+    // A file path opens its containing folder with the file selected.
+    // Scheme paths (archive://, VFS, virtual folders) are always folders and
+    // pathIsFolder lets callers whose path was already resolved as a folder
+    // (IPC / shell forwarding) skip the synchronous stat.
+    if (!pathIsFolder && !path.contains(QStringLiteral("://")))
+    {
+        const QFileInfo info(path);
+        if (info.exists() && info.isFile())
+        {
+            openPathSelecting(info.absolutePath(), info.absoluteFilePath(), inOtherPanel);
+            return;
+        }
+    }
     PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
+    if (!inOtherPanel && !isValidActivePanel(target))
+    {
+        target = fallbackNavigationPanel();
+        if (target != nullptr)
+        {
+            setActivePanel(target);
+        }
+    }
     if (target == nullptr)
     {
-        target = m_activePanel;
+        target = m_activePanel.data();
     }
     if (target != nullptr)
     {
         target->navigateTo(path);
+    }
+    else
+    {
+        // No panel exists yet (very early launch): open a tab instead of
+        // dropping the path.
+        openPathInNewTab(path, inOtherPanel, {}, true);
+    }
+}
+
+void MainWindow::openPathSelecting(const QString& folder, const QString& selectPath, bool inOtherPanel)
+{
+    PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
+    if (!inOtherPanel && !isValidActivePanel(target))
+    {
+        // The active panel can still be unset before the first focus event
+        // (or detached by Quick View); resolve one so /select and legacy IPC
+        // prompts are not lost.
+        target = fallbackNavigationPanel();
+        if (target != nullptr)
+        {
+            setActivePanel(target);
+        }
+    }
+    if (target == nullptr)
+    {
+        target = m_activePanel.data();
+    }
+    if (target == nullptr)
+    {
+        target = fallbackNavigationPanel();
+    }
+    if (target == nullptr)
+    {
+        openPathInNewTab(folder.isEmpty() && !selectPath.isEmpty() && !selectPath.contains(QStringLiteral("://"))
+                             ? QFileInfo(selectPath).absolutePath()
+                             : folder,
+                         inOtherPanel, selectPath, true);
+        return;
+    }
+    QString targetFolder = folder;
+    if (targetFolder.isEmpty() && !selectPath.isEmpty())
+    {
+        const QFileInfo selectInfo(selectPath);
+        if (!selectPath.contains(QStringLiteral("://")))
+        {
+            targetFolder = selectInfo.absolutePath();
+        }
+    }
+    if (targetFolder.isEmpty())
+    {
+        return;
+    }
+    if (!selectPath.isEmpty() && sameLocation(target->currentPath(), targetFolder))
+    {
+        // Panel already shows the folder: select immediately when loaded,
+        // otherwise queue for the in-flight load (queueSelectPath handles both).
+        target->queueSelectPath(selectPath);
+        target->focusView();
+        return;
+    }
+    target->navigateTo(targetFolder);
+    // A locked tab refuses the navigation: do not leave a pending selection
+    // behind for a folder that never opened.
+    if (!selectPath.isEmpty() && sameLocation(target->currentPath(), targetFolder))
+    {
+        target->queueSelectPath(selectPath);
+        target->focusView();
     }
 }
 
@@ -1298,18 +1489,48 @@ void MainWindow::connectPanel(PanelWidget* panel)
     connect(panel, &PanelWidget::pathChanged, this, [this, panel](const QString& path, int count) {
         m_panelItemCounts.insert(panel, count);
         updateCommandLineContext();
+        if (m_columnModeActive && !m_columnModeSyncing && m_columnTabs != nullptr
+            && m_columnTabs->currentPanel() == panel && m_columnBrowser != nullptr)
+        {
+            // Navigation inside the lower column-mode pane drives the
+            // column browser (single clicks in the browser drive the pane
+            // through the guard, so this never loops).
+            m_columnModeSyncing = true;
+            m_columnBrowser->setCurrentPath(path);
+            m_columnModeSyncing = false;
+        }
+        if (m_columnModeActive && m_columnTabs != nullptr && m_columnTabs->currentPanel() == panel)
+        {
+            // A new folder starts without a row selected: drop the preview of
+            // the old folder's file until currentFileChanged fires again.
+            updateColumnPreview(panel, panel->currentItemPath());
+        }
         if (panel == m_activePanel)
         {
             updateItemCountLabel();
             updateWindowTitle();
             syncTerminalToPanel(panel);
             updateLiveIndexForPath(path);
+            if (m_findPanel != nullptr)
+            {
+                m_findPanel->setActivePanelPath(path);
+            }
             // The panel only tracks the path while it is on screen; a hidden
             // dock catches up when shown (see the visibilityChanged hook).
             if (m_quickAccess != nullptr && m_quickAccess->isVisible())
             {
                 m_quickAccess->setActiveDirectory(panel->currentPath());
             }
+        }
+    });
+    // Live name filter edits originating inside the panel (navigation
+    // clearing the filter, failed-navigation rollback) keep the Find panel's
+    // Name field in sync.
+    connect(panel, &PanelWidget::nameFilterChanged, this, [this, panel](const QString&) {
+        if (panel == m_activePanel && m_findPanel != nullptr && m_findDock != nullptr
+            && m_findDock->isVisible() && !m_findPanelClearing)
+        {
+            m_findPanel->syncNameFilter(panel->nameFilter());
         }
     });
     connect(panel, &PanelWidget::navigationStarted, this, [this, panel](const QString& path) {
@@ -1323,6 +1544,11 @@ void MainWindow::connectPanel(PanelWidget* panel)
         if (panel == m_activePanel)
         {
             updateCommandLineContext();
+        }
+        if (m_columnModeActive && panel == m_activePanel && m_columnTabs != nullptr
+            && m_columnTabs->currentPanel() == panel)
+        {
+            updateColumnPreview(panel, path);
         }
         if (panel != m_activePanel || m_quickView == nullptr)
         {
@@ -1372,6 +1598,20 @@ void MainWindow::connectPanel(PanelWidget* panel)
                 if (directoryPath.compare(recycleBinPath(), Qt::CaseInsensitive) == 0)
                 {
                     QMenu recycleMenu(this);
+                    QList<win::RecycledItem> selectedRecycled = panel->selectedRecycledItems();
+                    QStringList parsingNames;
+                    for (const win::RecycledItem& item : selectedRecycled)
+                    {
+                        if (!item.parsingName.isEmpty())
+                        {
+                            parsingNames.append(item.parsingName);
+                        }
+                    }
+                    QAction* restoreAction = recycleMenu.addAction(tr("Restore"));
+                    restoreAction->setEnabled(!selectedRecycled.isEmpty());
+                    connect(restoreAction, &QAction::triggered, this,
+                            [this, parsingNames] { restoreRecycledItemsInteractive(parsingNames); });
+                    recycleMenu.addSeparator();
                     QAction* emptyAction = recycleMenu.addAction(tr("Empty Recycle Bin..."));
                     connect(emptyAction, &QAction::triggered, this,
                             &MainWindow::emptyRecycleBinInteractive);
@@ -1790,6 +2030,10 @@ void MainWindow::changeEvent(QEvent* event)
     {
         updateTopRuleStyle();
         updateOperationStatus();
+        if (m_columnBrowser != nullptr)
+        {
+            m_columnBrowser->refreshStyle();
+        }
     }
 }
 
@@ -1830,6 +2074,13 @@ void MainWindow::setActivePanel(PanelWidget* panel)
     {
         return;
     }
+    // Focus changes are delivered application-wide; ignore panels that do
+    // not belong to this window (other windows, floating viewers, or the
+    // column-mode pane already scheduled for deletion after leaving).
+    if (!isAncestorOf(panel))
+    {
+        return;
+    }
     const bool panelChanged = m_activePanel.data() != panel;
     m_activePanel = panel;
     m_activeTabs = tabsForPanel(panel);
@@ -1842,8 +2093,16 @@ void MainWindow::setActivePanel(PanelWidget* panel)
             continue;
         }
         // Gray tabs in the non-focused panes (TC), blue tabs in the active one.
-        tabs->setPaneActive(tabs->panels().contains(panel));
+        tabs->setPaneActive(tabs == m_activeTabs);
         for (PanelWidget* panePanel : tabs->panels())
+        {
+            panePanel->setPanelActive(panePanel == panel);
+        }
+    }
+    if (m_columnTabs != nullptr)
+    {
+        m_columnTabs->setPaneActive(m_activeTabs == m_columnTabs);
+        for (PanelWidget* panePanel : m_columnTabs->panels())
         {
             panePanel->setPanelActive(panePanel == panel);
         }
@@ -1853,6 +2112,14 @@ void MainWindow::setActivePanel(PanelWidget* panel)
     if (m_quickAccess != nullptr && panel != nullptr && m_quickAccess->isVisible())
     {
         m_quickAccess->setActiveDirectory(panel->currentPath());
+    }
+    if (m_findPanel != nullptr)
+    {
+        m_findPanel->setActivePanelPath(panel->currentPath());
+        if (m_findDock != nullptr && m_findDock->isVisible())
+        {
+            m_findPanel->syncNameFilter(panel->nameFilter());
+        }
     }
     if (panelChanged)
     {
@@ -1880,9 +2147,16 @@ void MainWindow::updateLiveIndexForPath(const QString& path)
     const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed()));
     // Only existing local directories that already have an index DB are
     // maintained live; FindDialog remains the place that builds indexes.
-    if (cleaned.isEmpty() || cleaned == QStringLiteral(".") || !QFileInfo(cleaned).isDir()
-        || cleaned.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive) || win::isVfsPath(cleaned)
-        || isVirtualFolderPath(cleaned) || !QFileInfo::exists(FileIndex::databasePathForRoot(cleaned)))
+    // The index DB lives under the executable's data directory, so checking
+    // it first avoids stat'ing slow network folders on every navigation.
+    if (cleaned.isEmpty() || cleaned == QStringLiteral(".") || cleaned.startsWith(QStringLiteral("archive://"), Qt::CaseInsensitive)
+        || win::isVfsPath(cleaned) || isVirtualFolderPath(cleaned))
+    {
+        stopLiveIndex();
+        return;
+    }
+    const QString databasePath = FileIndex::databasePathForRoot(cleaned);
+    if (databasePath.isEmpty() || !QFileInfo::exists(databasePath) || !QFileInfo(cleaned).isDir())
     {
         stopLiveIndex();
         return;
@@ -2052,7 +2326,10 @@ void MainWindow::applyDetachedTabState(MainWindow* target, const TabSessionState
 
 void MainWindow::connectPane(PanelTabs* pane)
 {
-    pane->setProperty("fcAppearanceScope", QStringLiteral("pane.%1").arg(paneIndexOf(pane)));
+    const int paneIndex = paneIndexOf(pane);
+    pane->setProperty("fcAppearanceScope",
+                      paneIndex >= 0 ? QStringLiteral("pane.%1").arg(paneIndex)
+                                     : QStringLiteral("pane.column"));
     for (PanelWidget* panel : pane->panels())
     {
         panel->refreshAppearance();
@@ -2137,6 +2414,12 @@ void MainWindow::ensurePane(int index)
 
 void MainWindow::setPaneCount(int count)
 {
+    // Changing the pane layout leaves the OneCommander column mode first so
+    // the saved active panel belongs to a visible pane again.
+    if (m_columnModeActive)
+    {
+        leaveColumnMode();
+    }
     if (m_quickViewActive)
     {
         closeQuickView();
@@ -2177,6 +2460,11 @@ void MainWindow::setPaneCount(int count)
         const QSignalBlocker blocker(m_fourPanesAction);
         m_fourPanesAction->setChecked(count == 4);
     }
+    if (m_columnModeAction != nullptr)
+    {
+        const QSignalBlocker blocker(m_columnModeAction);
+        m_columnModeAction->setChecked(false);
+    }
     if (m_activePanel == nullptr || m_activeTabs == nullptr || paneIndexOf(m_activeTabs) >= m_paneCount)
     {
         if (PanelWidget* panel = m_panes[0]->currentPanel())
@@ -2198,6 +2486,10 @@ void MainWindow::refreshAllPanes()
             pane->refreshAll();
         }
     }
+    if (m_columnTabs != nullptr && m_columnTabs->isVisible())
+    {
+        m_columnTabs->refreshAll();
+    }
 }
 
 void MainWindow::switchPanel(PanelWidget* from)
@@ -2211,6 +2503,18 @@ void MainWindow::switchPanel(PanelWidget* from)
 
 void MainWindow::cyclePanelFocus(int direction)
 {
+    if (m_columnModeActive)
+    {
+        // The column mode has a single working pane: nothing to cycle to.
+        if (m_columnTabs != nullptr)
+        {
+            if (PanelWidget* lower = m_columnTabs->currentPanel())
+            {
+                lower->focusView();
+            }
+        }
+        return;
+    }
     QList<PanelTabs*> visiblePanes;
     for (int index = 0; index < m_paneCount; ++index)
     {
@@ -2695,6 +2999,11 @@ void MainWindow::openNetworkConnect()
 
 void MainWindow::toggleViewer()
 {
+    if (m_columnModeActive)
+    {
+        toggleColumnPreview();
+        return;
+    }
     if (m_quickViewActive)
     {
         closeQuickView();
@@ -3547,18 +3856,57 @@ void MainWindow::applyZoomStep(PanelWidget* target, int direction)
     }
 }
 
+bool MainWindow::columnBrowserHasFocusOrPointer() const
+{
+    if (!m_columnModeActive || m_columnBrowser == nullptr)
+    {
+        return false;
+    }
+    if (QWidget* focus = QApplication::focusWidget())
+    {
+        if (focus == m_columnBrowser || m_columnBrowser->isAncestorOf(focus))
+        {
+            return true;
+        }
+    }
+    if (m_columnBrowser->isVisible())
+    {
+        const QPoint local = m_columnBrowser->mapFromGlobal(QCursor::pos());
+        if (m_columnBrowser->rect().contains(local))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void MainWindow::zoomIn()
 {
+    if (columnBrowserHasFocusOrPointer())
+    {
+        m_columnBrowser->zoomActiveColumn(1);
+        return;
+    }
     applyZoomStep(m_activePanel, 1);
 }
 
 void MainWindow::zoomOut()
 {
+    if (columnBrowserHasFocusOrPointer())
+    {
+        m_columnBrowser->zoomActiveColumn(-1);
+        return;
+    }
     applyZoomStep(m_activePanel, -1);
 }
 
 void MainWindow::zoomReset()
 {
+    if (columnBrowserHasFocusOrPointer())
+    {
+        m_columnBrowser->resetActiveColumnZoom();
+        return;
+    }
     const bool synchronizeZoom =
         Settings::instance().value(QStringLiteral("view/synchronizeZoom"), false).toBool();
     if (synchronizeZoom)
@@ -3696,6 +4044,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             auto* widget = qobject_cast<QWidget*>(watched);
             if (widget != nullptr && widget->window() == this)
             {
+                if (m_columnBrowser != nullptr
+                    && (widget == m_columnBrowser || m_columnBrowser->isAncestorOf(widget)))
+                {
+                    // ColumnBrowserWidget handles Ctrl+wheel itself and zooms
+                    // only the column under the cursor.
+                    return QMainWindow::eventFilter(watched, event);
+                }
                 m_wheelZoomAccum += wheel->angleDelta().y();
                 if (std::abs(m_wheelZoomAccum) >= 120)
                 {
@@ -4162,6 +4517,159 @@ void MainWindow::updateCutMarks()
             }
         }
     }
+}
+
+void MainWindow::createFindDock()
+{
+    m_findDock = new QDockWidget(tr("Find"), this);
+    m_findDock->setObjectName(QStringLiteral("findDock"));
+    m_findDock->setProperty("fcAppearanceId", QStringLiteral("main.findDock"));
+    m_findDock->setAllowedAreas(Qt::BottomDockWidgetArea | Qt::TopDockWidgetArea);
+    m_findPanel = new FindPanel(m_findDock);
+    m_findDock->setWidget(m_findPanel);
+    m_findDock->hide();
+    addDockWidget(Qt::BottomDockWidgetArea, m_findDock);
+
+    connect(m_findPanel, &FindPanel::liveFilterChanged, this, [this](const NameFilter& filter) {
+        if (m_activePanel != nullptr && !m_findPanelClearing)
+        {
+            m_activePanel->setNameFilter(filter);
+        }
+    });
+    connect(m_findPanel, &FindPanel::resultActivated, this, &MainWindow::openSearchResult);
+    connect(m_findPanel, &FindPanel::closeRequested, this, &MainWindow::hideFindPanel);
+    connect(m_findPanel, &FindPanel::floatRequested, this, [this](bool floating) {
+        if (m_findDock == nullptr)
+        {
+            return;
+        }
+        m_findDock->setFloating(floating);
+        if (floating)
+        {
+            m_findDock->resize(1040, m_findPanel->sizeHint().height());
+        }
+    });
+    connect(m_findPanel, &FindPanel::resultsVisibilityChanged, this, [this](bool visible) {
+        if (m_findDock != nullptr && !m_findDock->isFloating() && visible)
+        {
+            resizeDocks({m_findDock}, {qMax(360, m_findPanel->sizeHint().height())}, Qt::Vertical);
+        }
+    });
+    // Closing the dock with its title-bar button also drops the live filter
+    // on the panels, exactly like Ctrl+F / Escape.
+    connect(m_findDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        if (visible || m_findPanelClearing)
+        {
+            return;
+        }
+        m_findPanelClearing = true;
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane == nullptr)
+            {
+                continue;
+            }
+            for (PanelWidget* panel : pane->panels())
+            {
+                if (panel != nullptr && !panel->nameFilter().isEmpty())
+                {
+                    panel->setNameFilter(NameFilter());
+                }
+            }
+        }
+        m_findPanelClearing = false;
+    });
+}
+
+void MainWindow::showFindPanel()
+{
+    if (m_findDock == nullptr || m_findPanel == nullptr)
+    {
+        return;
+    }
+    if (m_activePanel != nullptr)
+    {
+        m_findPanel->setActivePanelPath(m_activePanel->currentPath());
+        m_findPanel->ensureLocation(m_activePanel->currentPath());
+        m_findPanel->syncNameFilter(m_activePanel->nameFilter());
+    }
+    const bool wasVisible = m_findDock->isVisible();
+    m_findDock->show();
+    m_findDock->raise();
+    if (!m_findDock->isFloating() && !wasVisible)
+    {
+        resizeDocks({m_findDock}, {qMax(200, m_findPanel->sizeHint().height())}, Qt::Vertical);
+    }
+    m_findPanel->focusNameField();
+}
+
+void MainWindow::hideFindPanel()
+{
+    if (m_findDock == nullptr)
+    {
+        return;
+    }
+    m_findPanelClearing = true;
+    for (PanelTabs* pane : m_panes)
+    {
+        if (pane == nullptr)
+        {
+            continue;
+        }
+        for (PanelWidget* panel : pane->panels())
+        {
+            if (panel != nullptr && !panel->nameFilter().isEmpty())
+            {
+                panel->setNameFilter(NameFilter());
+            }
+        }
+    }
+    if (m_findPanel != nullptr)
+    {
+        m_findPanel->syncNameFilter(NameFilter());
+    }
+    m_findDock->hide();
+    m_findPanelClearing = false;
+    if (m_activePanel != nullptr)
+    {
+        m_activePanel->focusView();
+    }
+}
+
+void MainWindow::toggleFindPanel()
+{
+    if (m_findDock != nullptr && m_findDock->isVisible())
+    {
+        hideFindPanel();
+    }
+    else
+    {
+        showFindPanel();
+    }
+}
+
+void MainWindow::openSearchResult(const QString& path)
+{
+    if (m_activePanel == nullptr || path.isEmpty())
+    {
+        return;
+    }
+    const QFileInfo info(path);
+    if (info.isDir())
+    {
+        m_activePanel->navigateTo(info.absoluteFilePath());
+        return;
+    }
+    const QString folder = info.absolutePath();
+    if (QDir::cleanPath(m_activePanel->currentPath()).compare(QDir::cleanPath(folder), Qt::CaseInsensitive) == 0)
+    {
+        (void)m_activePanel->selectPaths({info.absoluteFilePath()}, false);
+        m_activePanel->focusView();
+        return;
+    }
+    m_activePanel->navigateTo(folder);
+    m_activePanel->queueSelectPath(info.absoluteFilePath());
+    m_activePanel->focusView();
 }
 
 void MainWindow::openFindDialog()
@@ -5329,7 +5837,7 @@ QHash<QString, QString> toolbarActionCategories()
         }
     };
     add("Navigation", {"back", "forward", "up", "refresh", "address", "driveLeft", "driveRight", "pastePath",
-                      "orientation", "fourPanes", "focusCommandLine", "goToPath"});
+                      "orientation", "columnMode", "fourPanes", "focusCommandLine", "goToPath"});
     add("File Operations", {"copy", "copyMultiple", "move", "delete", "duplicate", "newFolder", "newFile", "rename",
                             "permanentDelete", "createArchive", "testArchive", "archiveProperties", "replaceInArchive",
                             "addFilesToArchive", "deleteFromArchive", "renameInArchive", "export", "wipe", "split",
@@ -7373,6 +7881,7 @@ QIcon MainWindow::toolbarActionIcon(const QString& id) const
         {QStringLiteral("focusCommandLine"), QStyle::SP_ComputerIcon},
         {QStringLiteral("keyboardShortcuts"), QStyle::SP_DialogHelpButton},
         {QStringLiteral("orientation"), QStyle::SP_FileDialogDetailedView},
+        {QStringLiteral("columnMode"), QStyle::SP_FileDialogInfoView},
         {QStringLiteral("fourPanes"), QStyle::SP_FileDialogListView},
         {QStringLiteral("addToCollection"), QStyle::SP_DialogSaveButton},
         {QStringLiteral("toggleViewer"), QStyle::SP_FileDialogContentsView},
@@ -7671,6 +8180,14 @@ void MainWindow::createActions()
     m_fourPanesAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+Q")));
     connect(m_fourPanesAction, &QAction::toggled, this, [this](bool checked) { setPaneCount(checked ? 4 : 2); });
 
+    // OneCommander-style column mode. Qt::Key_QuoteLeft is the physical
+    // backtick key (the Russian "Ё" position reports the same key code), and
+    // shortcuts/columnMode can rebind it from the Settings dialog.
+    m_columnModeAction = new QAction(tr("OneCommander Mode"), this);
+    m_columnModeAction->setCheckable(true);
+    m_columnModeAction->setShortcut(QKeySequence(Qt::Key_QuoteLeft));
+    connect(m_columnModeAction, &QAction::toggled, this, &MainWindow::toggleColumnMode);
+
     auto* copyAction = new QAction(tr("Copy to Other Panel"), this);
     copyAction->setShortcut(QKeySequence(Qt::Key_F5));
     connect(copyAction, &QAction::triggered, this, &MainWindow::copySelected);
@@ -7848,6 +8365,13 @@ void MainWindow::createActions()
     auto* findAction = new QAction(tr("Find Files..."), this);
     findAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F")));
     connect(findAction, &QAction::triggered, this, &MainWindow::openFindDialog);
+
+    // Ctrl+F: DOpus style Find panel (live regex/wildcard name filter +
+    // recursive search). Rebindable in Settings > Hotkeys as "findPanel".
+    auto* findPanelAction = new QAction(tr("Find Panel"), this);
+    findPanelAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+F")));
+    connect(findPanelAction, &QAction::triggered, this, &MainWindow::toggleFindPanel);
+    m_findPanelAction = findPanelAction;
 
     auto* multiRenameAction = new QAction(tr("Multi Rename..."), this);
     multiRenameAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+M")));
@@ -8080,7 +8604,7 @@ void MainWindow::createActions()
     connect(aboutAction, &QAction::triggered, this, [this] {
         QMessageBox::about(this,
                            tr("About FileCommander"),
-                           tr("FileCommander 0.1.0\nA fast native Windows file manager."));
+                           tr("FileCommander 1.0.0\nA fast native Windows file manager."));
     });
 
     auto* keyboardShortcutsAction = new QAction(tr("Keyboard Shortcuts"), this);
@@ -8195,6 +8719,7 @@ void MainWindow::createActions()
     toolsMenu->addAction(indexFilesAction);
     toolsMenu->addAction(folderSizesAction);
     toolsMenu->addSeparator();
+    toolsMenu->addAction(findPanelAction);
     toolsMenu->addAction(findAction);
     toolsMenu->addAction(multiRenameAction);
     toolsMenu->addAction(createArchiveAction);
@@ -8292,6 +8817,7 @@ void MainWindow::createActions()
     navigationMenu->addAction(driveRightAction);
     navigationMenu->addAction(pastePathAction);
     navigationMenu->addAction(orientationAction);
+    navigationMenu->addAction(m_columnModeAction);
     navigationMenu->addAction(m_fourPanesAction);
 
     QMenu* workspacesMenu = menuBar()->addMenu(tr("&Workspaces"));
@@ -8344,6 +8870,7 @@ void MainWindow::createActions()
     registerToolbarAction(QStringLiteral("address"), addressAction);
     registerToolbarAction(QStringLiteral("focusCommandLine"), focusCommandLineAction);
     registerToolbarAction(QStringLiteral("orientation"), orientationAction);
+    registerToolbarAction(QStringLiteral("columnMode"), m_columnModeAction);
     registerToolbarAction(QStringLiteral("fourPanes"), m_fourPanesAction);
     registerToolbarAction(QStringLiteral("addToCollection"), addToCollectionAction);
     registerToolbarAction(QStringLiteral("toggleViewer"), toggleViewerAction);
@@ -8448,6 +8975,7 @@ void MainWindow::createActions()
         {QStringLiteral("rename"), renameAction},
         {QStringLiteral("duplicate"), duplicateAction},
         {QStringLiteral("find"), findAction},
+        {QStringLiteral("findPanel"), findPanelAction},
         {QStringLiteral("refresh"), refreshAction},
         {QStringLiteral("goBack"), backAction},
         {QStringLiteral("goForward"), forwardAction},
@@ -8496,6 +9024,7 @@ void MainWindow::createActions()
         {QStringLiteral("address"), addressAction},
         {QStringLiteral("focusCommandLine"), focusCommandLineAction},
         {QStringLiteral("orientation"), orientationAction},
+        {QStringLiteral("columnMode"), m_columnModeAction},
         {QStringLiteral("fourPanes"), m_fourPanesAction},
         {QStringLiteral("createArchive"), createArchiveAction},
         {QStringLiteral("testArchive"), testArchiveAction},
@@ -8649,7 +9178,7 @@ void MainWindow::showKeyboardShortcuts()
     shortcuts.append({QStringLiteral("Ctrl+Tab"), tr("Next tab in panel")});
     shortcuts.append({QStringLiteral("Ctrl+1..9"), tr("Select tab 1-9 in panel")});
     shortcuts.append({QStringLiteral("Ctrl+Shift+T"), tr("Directory tree")});
-    shortcuts.append({QStringLiteral("Ctrl+F"), tr("Quick filter in panel")});
+    shortcuts.append({QStringLiteral("Ctrl+F"), tr("Find panel (live filter / search)")});
     shortcuts.append({QStringLiteral("Ctrl+D"), tr("Add bookmark")});
     shortcuts.append({QStringLiteral("Space"), tr("Preview current item in panel view")});
     shortcuts.append({QStringLiteral("Backspace"), tr("Up one level (in panels)")});
@@ -8741,6 +9270,7 @@ void MainWindow::applyHotkeys()
         {QStringLiteral("gitBash"), QKeySequence(QStringLiteral("Ctrl+Shift+B"))},
         {QStringLiteral("operationsDock"), QKeySequence(QStringLiteral("Alt+Shift+O"))},
         {QStringLiteral("stagingDock"), QKeySequence(QStringLiteral("Ctrl+Alt+J"))},
+        {QStringLiteral("columnMode"), QKeySequence(Qt::Key_QuoteLeft)},
     };
     for (auto it = m_hotkeyActions.constBegin(); it != m_hotkeyActions.constEnd(); ++it)
     {
@@ -8921,19 +9451,45 @@ void MainWindow::refreshDialogTabBar()
     {
         return;
     }
-    QList<DialogTabEntry> entries;
-    for (int paneIndex = 0; paneIndex < static_cast<int>(m_panes.size()); ++paneIndex)
+    if (m_dialogTabBarRefreshScheduled)
     {
-        // Panes beyond the active pane count stay hidden with stale tabs.
-        if (paneIndex >= m_paneCount)
+        return;
+    }
+    // Coalesce bursts (setActivePanel, IPC forwarding) and run the
+    // isNavigableFolderPath filesystem checks once the current call stack
+    // (possibly a local-socket handler) has returned to the event loop.
+    m_dialogTabBarRefreshScheduled = true;
+    QTimer::singleShot(0, this, [this] {
+        m_dialogTabBarRefreshScheduled = false;
+        refreshDialogTabBarNow();
+    });
+}
+
+void MainWindow::refreshDialogTabBarNow()
+{
+    if (m_dialogTabBarController == nullptr || !m_dialogTabBarController->isEnabled())
+    {
+        return;
+    }
+    QList<PanelTabs*> panes;
+    if (m_columnModeActive && m_columnTabs != nullptr)
+    {
+        panes.append(m_columnTabs);
+    }
+    else
+    {
+        for (int paneIndex = 0; paneIndex < m_paneCount && paneIndex < static_cast<int>(m_panes.size()); ++paneIndex)
         {
-            continue;
+            // Panes beyond the active pane count stay hidden with stale tabs.
+            if (m_panes[static_cast<std::size_t>(paneIndex)] != nullptr)
+            {
+                panes.append(m_panes[static_cast<std::size_t>(paneIndex)]);
+            }
         }
-        PanelTabs* tabs = m_panes[static_cast<std::size_t>(paneIndex)];
-        if (tabs == nullptr)
-        {
-            continue;
-        }
+    }
+    QList<DialogTabEntry> entries;
+    for (PanelTabs* tabs : panes)
+    {
         const QList<PanelWidget*> panels = tabs->panels();
         for (int index = 0; index < static_cast<int>(panels.size()); ++index)
         {
@@ -8978,16 +9534,132 @@ void MainWindow::refreshDialogTabBar()
     m_dialogTabBarController->setTabs(entries);
 }
 
-void MainWindow::openPathInNewTab(const QString& path, bool inOtherPanel)
+bool MainWindow::activateOpenFolder(const QString& folder, const QString& selectPath)
+{
+    if (folder.isEmpty())
+    {
+        return false;
+    }
+    const auto tryPane = [this, &folder, &selectPath](PanelTabs* tabs) -> bool {
+        if (tabs == nullptr)
+        {
+            return false;
+        }
+        const int index = tabs->indexOfPath(folder);
+        if (index < 0)
+        {
+            return false;
+        }
+        if (m_quickViewActive && m_quickViewHiddenPanes.contains(tabs))
+        {
+            // Quick View detached the pane from its splitter; restore the
+            // normal pane layout before activating the tab (abort when the
+            // viewer refused to close because of unsaved changes).
+            closeQuickView();
+            if (m_quickViewActive)
+            {
+                return false;
+            }
+        }
+        tabs->activateTab(index);
+        PanelWidget* panel = tabs->currentPanel();
+        if (panel == nullptr)
+        {
+            return false;
+        }
+        setActivePanel(panel);
+        if (!selectPath.isEmpty())
+        {
+            panel->queueSelectPath(selectPath);
+        }
+        panel->focusView();
+        return true;
+    };
+    if (m_columnModeActive)
+    {
+        return tryPane(m_columnTabs);
+    }
+    for (int index = 0; index < m_paneCount && index < static_cast<int>(m_panes.size()); ++index)
+    {
+        if (tryPane(m_panes[static_cast<std::size_t>(index)]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+MainWindow* MainWindow::windowShowingFolder(const QString& folder, const QString& selectPath)
+{
+    if (folder.isEmpty())
+    {
+        return nullptr;
+    }
+    // Prefer the currently active window, then the other top-level windows.
+    QList<MainWindow*> windows;
+    if (auto* active = qobject_cast<MainWindow*>(QApplication::activeWindow()); active != nullptr)
+    {
+        windows.append(active);
+    }
+    for (QWidget* widget : QApplication::topLevelWidgets())
+    {
+        auto* window = qobject_cast<MainWindow*>(widget);
+        if (window != nullptr && !windows.contains(window))
+        {
+            windows.append(window);
+        }
+    }
+    for (MainWindow* window : windows)
+    {
+        if (window->activateOpenFolder(folder, selectPath))
+        {
+            return window;
+        }
+    }
+    return nullptr;
+}
+
+bool MainWindow::activateExistingFolder(const QString& folder, const QString& selectPath)
+{
+    MainWindow* window = windowShowingFolder(folder, selectPath);
+    if (window == nullptr)
+    {
+        return false;
+    }
+    window->activateFromIntegration();
+    return true;
+}
+
+void MainWindow::openPathInNewTab(const QString& path, bool inOtherPanel, const QString& selectPath,
+                                  bool pathIsFolder)
 {
     if (path.isEmpty())
+    {
+        return;
+    }
+    QString folder = path;
+    QString targetSelect = selectPath;
+    if (targetSelect.isEmpty() && !pathIsFolder && !folder.contains(QStringLiteral("://")))
+    {
+        // A plain file path becomes its folder plus select target.
+        const QFileInfo info(folder);
+        if (info.exists() && info.isFile())
+        {
+            targetSelect = info.absoluteFilePath();
+            folder = info.absolutePath();
+        }
+    }
+    // Re-opening a folder that is already open in any pane of this window
+    // activates the existing tab/panel (with the selection) instead of
+    // creating a duplicate tab.
+    if (activateOpenFolder(folder, targetSelect))
     {
         return;
     }
     PanelWidget* target = inOtherPanel ? otherPanel() : m_activePanel.data();
     if (target == nullptr)
     {
-        target = m_activePanel.data();
+        target = fallbackNavigationPanel();
     }
     PanelTabs* tabs = tabsForPanel(target);
     if (tabs == nullptr)
@@ -9007,23 +9679,50 @@ void MainWindow::openPathInNewTab(const QString& path, bool inOtherPanel)
     }
     if (tabs != nullptr)
     {
-        // addTab() makes the new tab current and starts navigating to path;
-        // a locked active tab does not block a brand-new tab.
-        tabs->addTab(path);
+        // addTab() makes the new tab current and starts navigating to folder;
+        // a locked active tab does not block a brand-new tab. The fresh panel
+        // loads asynchronously, so queueSelectPath() keeps the target pending
+        // until the listing arrives. The select is queued unconditionally
+        // (the old currentPath gate could drop it while the tab was still
+        // loading); queueSelectPath ignores a folder that never loads.
+        PanelWidget* panel = tabs->addTab(folder);
+        if (panel != nullptr)
+        {
+            if (!targetSelect.isEmpty())
+            {
+                panel->queueSelectPath(targetSelect);
+            }
+            panel->focusView();
+        }
     }
     refreshDialogTabBar();
 }
 
 void MainWindow::activateFromIntegration()
 {
-    if (isMinimized())
+    // Minimize-to-tray hides the window without changing its window state;
+    // a minimized window keeps the maximized bit when it was maximized.
+    const Qt::WindowStates states = windowState();
+    if (states.testFlag(Qt::WindowMinimized))
     {
-        showNormal();
+        setWindowState(states & ~Qt::WindowMinimized);
     }
-    else
+    if (!isVisible())
     {
         show();
     }
+#ifdef Q_OS_WIN
+    const HWND hwnd = reinterpret_cast<HWND>(winId());
+    if (hwnd != nullptr)
+    {
+        if (IsIconic(hwnd))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+#endif
     raise();
     activateWindow();
 }
@@ -9047,11 +9746,10 @@ void MainWindow::emptyRecycleBinInteractive()
             return;
         }
         statusBar()->showMessage(tr("Recycle Bin emptied"), 3000);
-        for (PanelTabs* pane : m_panes)
-        {
+        const auto refreshRecycleBinPanels = [](PanelTabs* pane) {
             if (pane == nullptr)
             {
-                continue;
+                return;
             }
             for (PanelWidget* p : pane->panels())
             {
@@ -9060,12 +9758,530 @@ void MainWindow::emptyRecycleBinInteractive()
                     p->refresh();
                 }
             }
+        };
+        for (PanelTabs* pane : m_panes)
+        {
+            refreshRecycleBinPanels(pane);
+        }
+        if (m_columnTabs != nullptr)
+        {
+            refreshRecycleBinPanels(m_columnTabs);
         }
     });
     watcher->setFuture(QtConcurrent::run([]() -> QString {
         const auto result = win::emptyRecycleBin();
         return result ? QString{} : result.error().message;
     }));
+}
+
+void MainWindow::restoreRecycledItemsInteractive(const QStringList& parsingNames)
+{
+    if (parsingNames.isEmpty())
+    {
+        return;
+    }
+    statusBar()->showMessage(tr("Restoring from Recycle Bin..."), 3000);
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        if (!error.isEmpty())
+        {
+            QMessageBox::warning(this, tr("Restore from Recycle Bin"),
+                                 tr("Could not restore the selected item(s) from the Recycle Bin:\n%1").arg(error));
+        }
+        else
+        {
+            statusBar()->showMessage(tr("Restored from Recycle Bin"), 3000);
+        }
+        // Restored items disappear from the Recycle Bin; reload every panel
+        // showing it (outer panes and the column-mode lower pane alike).
+        const auto refreshRecycleBinPanels = [](PanelTabs* pane) {
+            if (pane == nullptr)
+            {
+                return;
+            }
+            for (PanelWidget* p : pane->panels())
+            {
+                if (p != nullptr && p->currentPath().compare(recycleBinPath(), Qt::CaseInsensitive) == 0)
+                {
+                    p->refresh();
+                }
+            }
+        };
+        for (PanelTabs* pane : m_panes)
+        {
+            refreshRecycleBinPanels(pane);
+        }
+        if (m_columnTabs != nullptr)
+        {
+            refreshRecycleBinPanels(m_columnTabs);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([parsingNames]() -> QString {
+        const auto result = win::restoreRecycledItems(parsingNames);
+        return result ? QString{} : result.error().message;
+    }));
+}
+
+void MainWindow::toggleColumnMode(bool enabled)
+{
+    if (enabled)
+    {
+        enterColumnMode();
+        if (!m_columnModeActive && m_columnModeAction != nullptr)
+        {
+            const QSignalBlocker blocker(m_columnModeAction);
+            m_columnModeAction->setChecked(false);
+        }
+    }
+    else
+    {
+        leaveColumnMode();
+    }
+}
+
+void MainWindow::ensureColumnWidgets()
+{
+    if (m_columnModeRoot != nullptr)
+    {
+        return;
+    }
+    QWidget* central = centralWidget();
+    auto* centralLayout = central != nullptr ? qobject_cast<QVBoxLayout*>(central->layout()) : nullptr;
+    m_columnModeRoot = new QWidget(central);
+    m_columnModeRoot->setObjectName(QStringLiteral("columnModeRoot"));
+    auto* rootLayout = new QHBoxLayout(m_columnModeRoot);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(0);
+
+    // Left column-mode area (browser over lower panel) and the optional
+    // full-height preview panel on the right.
+    m_columnMainSplitter = new QSplitter(Qt::Horizontal, m_columnModeRoot);
+    m_columnMainSplitter->setChildrenCollapsible(false);
+    m_columnMainSplitter->setHandleWidth(6);
+    rootLayout->addWidget(m_columnMainSplitter, 1);
+
+    m_columnModeSplitter = new QSplitter(Qt::Vertical, m_columnMainSplitter);
+    m_columnModeSplitter->setChildrenCollapsible(false);
+    m_columnModeSplitter->setHandleWidth(6);
+    m_columnMainSplitter->addWidget(m_columnModeSplitter);
+    m_columnMainSplitter->setStretchFactor(0, 1);
+
+    m_columnBrowser = new ColumnBrowserWidget(m_columnModeSplitter);
+    m_columnBrowser->setIconService(m_icons);
+    m_columnBrowser->setBaseFont(interfaceFont(100));
+    m_columnModeSplitter->addWidget(m_columnBrowser);
+
+    m_columnTabs = new PanelTabs(m_icons, m_columnModeSplitter);
+    m_columnModeSplitter->addWidget(m_columnTabs);
+    connectPane(m_columnTabs);
+    // The lower pane follows the tab header setting like the main panes.
+    m_columnTabs->setTabHeaderVisible(
+        Settings::instance().value(QStringLiteral("layout/tabHeader"), true).toBool());
+
+    m_columnPreviewPanel = new QWidget(m_columnMainSplitter);
+    m_columnPreviewPanel->setObjectName(QStringLiteral("columnPreviewPanel"));
+    auto* previewLayout = new QVBoxLayout(m_columnPreviewPanel);
+    previewLayout->setContentsMargins(0, 0, 0, 0);
+    previewLayout->setSpacing(0);
+
+    m_columnPreviewPlaceholder = new QLabel(tr("Select a file to preview"), m_columnPreviewPanel);
+    m_columnPreviewPlaceholder->setAlignment(Qt::AlignCenter);
+    m_columnPreviewPlaceholder->setWordWrap(true);
+    m_columnPreviewPlaceholder->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    {
+        QPalette placeholderPalette = m_columnPreviewPlaceholder->palette();
+        placeholderPalette.setColor(QPalette::WindowText,
+                                    placeholderPalette.color(QPalette::Disabled, QPalette::WindowText));
+        m_columnPreviewPlaceholder->setPalette(placeholderPalette);
+    }
+    previewLayout->addWidget(m_columnPreviewPlaceholder, 1);
+    m_columnMainSplitter->addWidget(m_columnPreviewPanel);
+    // No preview by default: the lower panel spans the full width.
+    m_columnPreviewPanel->hide();
+    m_columnPreviewVisible = false;
+
+    // A single click in the column browser opens the folder in the lower
+    // pane; navigation inside the lower pane syncs the browser back through
+    // the m_columnModeSyncing guard (see connectPanel).
+    connect(m_columnBrowser, &ColumnBrowserWidget::pathChanged, this, [this](const QString& path) {
+        if (!m_columnModeActive || m_columnModeSyncing || m_columnTabs == nullptr)
+        {
+            return;
+        }
+        PanelWidget* lower = m_columnTabs->currentPanel();
+        if (lower == nullptr || sameLocation(lower->currentPath(), path))
+        {
+            return;
+        }
+        m_columnModeSyncing = true;
+        lower->navigateTo(path);
+        m_columnModeSyncing = false;
+    });
+    connect(m_columnBrowser, &ColumnBrowserWidget::directoryActivated, this, [this](const QString& path) {
+        if (!m_columnModeActive || m_columnTabs == nullptr)
+        {
+            return;
+        }
+        PanelWidget* lower = m_columnTabs->currentPanel();
+        if (lower == nullptr)
+        {
+            return;
+        }
+        if (!sameLocation(lower->currentPath(), path))
+        {
+            m_columnModeSyncing = true;
+            lower->navigateTo(path);
+            m_columnModeSyncing = false;
+        }
+        lower->focusView();
+    });
+
+    if (centralLayout != nullptr)
+    {
+        const int outerIndex = centralLayout->indexOf(m_outerSplitter);
+        centralLayout->insertWidget(outerIndex >= 0 ? outerIndex + 1 : 0, m_columnModeRoot, 1);
+    }
+    m_columnModeRoot->hide();
+}
+
+void MainWindow::enterColumnMode()
+{
+    if (m_columnModeActive)
+    {
+        return;
+    }
+    if (m_quickViewActive)
+    {
+        closeQuickView();
+        if (m_quickViewActive)
+        {
+            return; // viewer has unsaved changes: keep the current layout
+        }
+    }
+    m_columnSavedActivePanel = m_activePanel;
+    m_columnSavedActiveTabs = m_activeTabs;
+    m_columnSavedTabIndex = -1;
+    if (m_columnSavedActiveTabs != nullptr && m_columnSavedActivePanel != nullptr)
+    {
+        m_columnSavedTabIndex = m_columnSavedActiveTabs->panels().indexOf(m_columnSavedActivePanel);
+    }
+
+    ensureColumnWidgets();
+    if (m_columnModeRoot == nullptr || m_columnTabs == nullptr || m_columnModeSplitter == nullptr
+        || m_columnMainSplitter == nullptr || m_columnPreviewPanel == nullptr)
+    {
+        return;
+    }
+
+    QString startPath;
+    if (m_activePanel != nullptr)
+    {
+        startPath = m_activePanel->currentPath();
+    }
+    if (startPath.isEmpty())
+    {
+        startPath = QDir::homePath();
+    }
+
+    m_columnModeSyncing = true;
+    if (m_columnTabs->tabCount() == 0)
+    {
+        m_columnTabs->addTab(startPath);
+    }
+    if (m_columnBrowser != nullptr)
+    {
+        m_columnBrowser->setIconService(m_icons);
+        m_columnBrowser->setBaseFont(interfaceFont(100));
+        m_columnBrowser->setCurrentPath(startPath);
+    }
+    m_columnModeSyncing = false;
+
+    m_columnPreviewVisible = false;
+    if (m_columnPreview != nullptr)
+    {
+        m_columnPreview->hide();
+    }
+    if (m_columnPreviewPlaceholder != nullptr)
+    {
+        m_columnPreviewPlaceholder->show();
+    }
+    m_columnPreviewPanel->hide();
+    m_columnModeActive = true;
+    if (m_outerSplitter != nullptr)
+    {
+        m_outerSplitter->hide();
+    }
+    m_columnModeRoot->show();
+    // Top column browser ~45%, lower panel ~55%; no preview by default.
+    m_columnModeSplitter->setSizes({450, 550});
+
+    if (PanelWidget* lower = m_columnTabs->currentPanel())
+    {
+        setActivePanel(lower);
+        lower->focusView();
+        updateColumnPreview(lower, lower->currentItemPath());
+    }
+    if (m_columnModeAction != nullptr)
+    {
+        const QSignalBlocker blocker(m_columnModeAction);
+        m_columnModeAction->setChecked(true);
+    }
+    refreshDialogTabBar();
+}
+
+void MainWindow::updateColumnPreview(PanelWidget* panel, const QString& path)
+{
+    if (!m_columnModeActive || m_columnTabs == nullptr || m_columnPreviewPanel == nullptr
+        || !m_columnPreviewVisible)
+    {
+        return;
+    }
+    if (panel == nullptr || m_columnTabs->currentPanel() != panel)
+    {
+        return;
+    }
+    // Folders, virtual/scheme paths and an empty selection have nothing to
+    // show: hide the viewer and show the placeholder inside the preview
+    // panel instead of loading a directory into ViewerWindow.
+    const bool previewable =
+        !path.isEmpty() && !path.contains(QStringLiteral("://")) && QFileInfo(path).isFile();
+    if (!previewable)
+    {
+        if (m_columnPreview != nullptr)
+        {
+            m_columnPreview->hide();
+        }
+        if (m_columnPreviewPlaceholder != nullptr)
+        {
+            m_columnPreviewPlaceholder->show();
+        }
+        return;
+    }
+    if (m_columnPreviewPlaceholder != nullptr)
+    {
+        m_columnPreviewPlaceholder->hide();
+    }
+    if (m_columnPreview == nullptr)
+    {
+        auto* viewer = new ViewerWindow(path, m_columnPreviewPanel);
+        // QMainWindow defaults to a top-level window; clear the window flag so
+        // it embeds into the preview panel.
+        viewer->setWindowFlags(Qt::Widget);
+        // Keep the preview alive when its own close shortcut fires:
+        // closedByUser hides the whole right preview panel (Ctrl+Q again
+        // brings it back).
+        viewer->setAttribute(Qt::WA_DeleteOnClose, false);
+        connect(viewer, &ViewerWindow::closedByUser, this, [this, viewer] {
+            if (m_columnPreview != viewer)
+            {
+                return;
+            }
+            if (!m_columnModeActive || m_columnPreviewPanel == nullptr)
+            {
+                return;
+            }
+            hideColumnPreview();
+        });
+        if (auto* previewLayout = qobject_cast<QVBoxLayout*>(m_columnPreviewPanel->layout()))
+        {
+            previewLayout->addWidget(viewer, 1);
+        }
+        else
+        {
+            viewer->setParent(m_columnPreviewPanel);
+        }
+        m_columnPreview = viewer;
+    }
+    ViewerWindow* viewer = m_columnPreview.data();
+    if (viewer == nullptr)
+    {
+        return;
+    }
+    int navigationIndex = -1;
+    viewer->setNavigationContext(imageNavigationPaths(panel, path, &navigationIndex), navigationIndex);
+    viewer->setPath(path);
+    if (!viewer->isVisible())
+    {
+        viewer->show();
+    }
+}
+
+void MainWindow::toggleColumnPreview()
+{
+    if (!m_columnModeActive || m_columnPreviewPanel == nullptr)
+    {
+        return;
+    }
+    if (m_columnPreviewVisible)
+    {
+        hideColumnPreview();
+        return;
+    }
+    m_columnPreviewVisible = true;
+    m_columnPreviewPanel->show();
+    if (m_columnMainSplitter != nullptr)
+    {
+        // Left column-mode area ~2/3, right preview ~1/3.
+        m_columnMainSplitter->setSizes({2, 1});
+    }
+    PanelWidget* lower = m_columnTabs != nullptr ? m_columnTabs->currentPanel() : nullptr;
+    if (lower != nullptr)
+    {
+        const QStringList paths = lower->selectedOrCursorPaths();
+        const QString path = paths.size() == 1 ? paths.first() : QString();
+        updateColumnPreview(lower, path);
+    }
+    else
+    {
+        if (m_columnPreview != nullptr)
+        {
+            m_columnPreview->hide();
+        }
+        if (m_columnPreviewPlaceholder != nullptr)
+        {
+            m_columnPreviewPlaceholder->show();
+        }
+    }
+    if (m_columnPreview != nullptr && m_columnPreview->isVisible())
+    {
+        m_columnPreview->setFocus(Qt::OtherFocusReason);
+    }
+    else if (lower != nullptr)
+    {
+        lower->focusView();
+    }
+}
+
+void MainWindow::hideColumnPreview()
+{
+    m_columnPreviewVisible = false;
+    if (m_columnPreview != nullptr)
+    {
+        m_columnPreview->hide();
+    }
+    if (m_columnPreviewPanel != nullptr)
+    {
+        m_columnPreviewPanel->hide();
+    }
+    if (m_columnModeActive && m_columnTabs != nullptr)
+    {
+        if (PanelWidget* lower = m_columnTabs->currentPanel())
+        {
+            lower->focusView();
+        }
+    }
+}
+
+void MainWindow::disposeColumnWidgets()
+{
+    // Close and dispose the embedded preview and the column-mode widgets.
+    // The root is deleted later so leaving from a signal handler is safe;
+    // pointers are cleared immediately so deferred deletion cannot leave
+    // dangling references behind.
+    m_columnPreviewVisible = false;
+    if (m_columnPreview != nullptr)
+    {
+        ViewerWindow* viewer = m_columnPreview.data();
+        m_columnPreview = nullptr;
+        viewer->close();
+        viewer->hide();
+        viewer->setParent(nullptr);
+        viewer->deleteLater();
+    }
+    if (m_columnModeRoot != nullptr)
+    {
+        m_columnModeRoot->hide();
+        m_columnModeRoot->deleteLater();
+    }
+    m_columnModeRoot = nullptr;
+    m_columnMainSplitter = nullptr;
+    m_columnModeSplitter = nullptr;
+    m_columnBrowser = nullptr;
+    m_columnTabs = nullptr;
+    m_columnPreviewPanel = nullptr;
+    m_columnPreview = nullptr;
+    m_columnPreviewPlaceholder = nullptr;
+}
+
+void MainWindow::leaveColumnMode()
+{
+    if (!m_columnModeActive && m_columnModeRoot == nullptr)
+    {
+        return;
+    }
+    m_columnModeActive = false;
+    QString lowerPath;
+    if (m_columnTabs != nullptr)
+    {
+        if (PanelWidget* lower = m_columnTabs->currentPanel())
+        {
+            lowerPath = lower->currentPath();
+        }
+    }
+    disposeColumnWidgets();
+
+    PanelWidget* restorePanel = m_columnSavedActivePanel.data();
+    PanelTabs* restoreTabs = m_columnSavedActiveTabs;
+    const int restoreIndex = m_columnSavedTabIndex;
+    m_columnSavedActivePanel.clear();
+    m_columnSavedActiveTabs = nullptr;
+    m_columnSavedTabIndex = -1;
+    if (restorePanel == nullptr || !isAncestorOf(restorePanel))
+    {
+        // The outer layout changed while in column mode: pick the first pane.
+        restoreTabs = nullptr;
+        restorePanel = nullptr;
+        for (int index = 0; index < m_paneCount && index < static_cast<int>(m_panes.size()); ++index)
+        {
+            PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+            if (pane != nullptr && pane->currentPanel() != nullptr)
+            {
+                restoreTabs = pane;
+                restorePanel = pane->currentPanel();
+                break;
+            }
+        }
+    }
+    if (!lowerPath.isEmpty() && restorePanel != nullptr && !sameLocation(restorePanel->currentPath(), lowerPath))
+    {
+        PanelTabs* tabs = restoreTabs != nullptr ? restoreTabs : tabsForPanel(restorePanel);
+        const int tabIndex = tabs != nullptr ? tabs->panels().indexOf(restorePanel) : -1;
+        // Keep the lower pane's folder as the restored panel's location, but
+        // only when the restored tab is not locked.
+        if (tabs == nullptr || tabIndex < 0 || !tabs->isTabLocked(tabIndex))
+        {
+            restorePanel->navigateTo(lowerPath);
+        }
+    }
+    if (m_outerSplitter != nullptr)
+    {
+        m_outerSplitter->show();
+    }
+    if (m_columnModeAction != nullptr)
+    {
+        const QSignalBlocker blocker(m_columnModeAction);
+        m_columnModeAction->setChecked(false);
+    }
+    if (restorePanel != nullptr)
+    {
+        if (restoreTabs != nullptr && restoreIndex >= 0 && restoreIndex < restoreTabs->tabCount())
+        {
+            restoreTabs->activateTab(restoreIndex);
+        }
+        setActivePanel(restorePanel);
+        restorePanel->focusView();
+    }
+    else if (m_panes[0] != nullptr)
+    {
+        if (PanelWidget* panel = m_panes[0]->currentPanel())
+        {
+            setActivePanel(panel);
+            panel->focusView();
+        }
+    }
+    refreshDialogTabBar();
 }
 
 void MainWindow::onExplorerWinEPressed()
@@ -9083,7 +10299,32 @@ void MainWindow::onExplorerWinEPressed()
     {
         path = QDir::homePath();
     }
-    openPathInNewTab(path);
+    // Unlike IPC/shell forwarding (openPathInNewTab(), which reuses an
+    // existing tab of the same folder), Win+E always spawns a fresh tab on
+    // the current folder like Ctrl+T does.
+    PanelTabs* tabs = m_columnModeActive && m_columnTabs != nullptr ? m_columnTabs : m_activeTabs;
+    if (tabs == nullptr && m_activePanel != nullptr)
+    {
+        tabs = tabsForPanel(m_activePanel.data());
+    }
+    if (tabs == nullptr)
+    {
+        for (PanelTabs* pane : m_panes)
+        {
+            if (pane != nullptr)
+            {
+                tabs = pane;
+                break;
+            }
+        }
+    }
+    if (tabs != nullptr)
+    {
+        if (PanelWidget* panel = tabs->addTab(path))
+        {
+            panel->focusView();
+        }
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
@@ -9104,6 +10345,45 @@ void MainWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         hide();
         return;
+    }
+    // Drop column mode before persisting the session (without navigating
+    // the outer panels) so the saved layout matches the normal panes.
+    if (m_columnModeActive)
+    {
+        m_columnModeActive = false;
+        disposeColumnWidgets();
+        if (m_columnSavedActivePanel != nullptr && isAncestorOf(m_columnSavedActivePanel.data()))
+        {
+            m_activePanel = m_columnSavedActivePanel;
+            m_activeTabs = m_columnSavedActiveTabs;
+        }
+        else
+        {
+            m_activePanel = nullptr;
+            m_activeTabs = nullptr;
+            for (int index = 0; index < m_paneCount && index < static_cast<int>(m_panes.size()); ++index)
+            {
+                PanelTabs* pane = m_panes[static_cast<std::size_t>(index)];
+                if (pane != nullptr && pane->currentPanel() != nullptr)
+                {
+                    m_activeTabs = pane;
+                    m_activePanel = pane->currentPanel();
+                    break;
+                }
+            }
+        }
+        m_columnSavedActivePanel.clear();
+        m_columnSavedActiveTabs = nullptr;
+        m_columnSavedTabIndex = -1;
+        if (m_outerSplitter != nullptr)
+        {
+            m_outerSplitter->show();
+        }
+        if (m_columnModeAction != nullptr)
+        {
+            const QSignalBlocker blocker(m_columnModeAction);
+            m_columnModeAction->setChecked(false);
+        }
     }
     m_queue->saveQueueSnapshot();
     saveSmartWorkspace();
@@ -9386,7 +10666,12 @@ void MainWindow::saveSmartWorkspace()
     snapshot.geometry = saveGeometry();
     snapshot.splitterState = m_outerSplitter->saveState();
     snapshot.paneCount = m_paneCount;
-    snapshot.activePane = m_activeTabs != nullptr ? paneIndexOf(m_activeTabs) : 0;
+    PanelTabs* activeTabsForSnapshot = m_activeTabs;
+    if (m_columnModeActive && m_columnSavedActiveTabs != nullptr)
+    {
+        activeTabsForSnapshot = m_columnSavedActiveTabs;
+    }
+    snapshot.activePane = activeTabsForSnapshot != nullptr ? paneIndexOf(activeTabsForSnapshot) : 0;
     snapshot.fontZoom = m_fontZoom;
     snapshot.savedAtUtc = QDateTime::currentDateTimeUtc();
     for (int index = 0; index < m_paneCount; ++index)
@@ -9879,6 +11164,12 @@ void MainWindow::refreshAppearance()
     m_fontZoom = std::clamp(settings.value(QStringLiteral("view/fontZoom"), 100).toInt(), 50, 250);
     m_zoomSyncState = settings.value(QStringLiteral("view/synchronizeZoom"), false).toBool();
     setFont(interfaceFont(m_fontZoom));
+    if (m_columnBrowser != nullptr)
+    {
+        // Column zoom is per-column and independent of the window font zoom.
+        m_columnBrowser->setBaseFont(interfaceFont(100));
+        m_columnBrowser->refreshStyle();
+    }
 
     const QVariant iconSizeValue = settings.value(QStringLiteral("view/iconSizePx"));
     const int iconPixels = iconSizeValue.isValid() ? std::clamp(iconSizeValue.toInt(), 16, 256) : -1;
@@ -9899,6 +11190,21 @@ void MainWindow::refreshAppearance()
             if (panel->fontZoomPercent() != zoom)
             {
                 panel->setFontZoomPercent(zoom);
+            }
+            if (iconSizeChanged)
+            {
+                setPanelIconOverride(panel, iconPixels);
+            }
+            panel->refreshAppearance();
+        }
+    }
+    if (m_columnTabs != nullptr)
+    {
+        for (PanelWidget* panel : m_columnTabs->panels())
+        {
+            if (panel->fontZoomPercent() != m_fontZoom)
+            {
+                panel->setFontZoomPercent(m_fontZoom);
             }
             if (iconSizeChanged)
             {
@@ -9933,6 +11239,11 @@ void MainWindow::applySettings()
     if (m_fourPanesAction != nullptr && m_fourPanesAction->isChecked() != (paneCount == 4))
     {
         m_fourPanesAction->setChecked(paneCount == 4);
+    }
+    if (m_columnModeAction != nullptr && m_columnModeAction->isChecked() != m_columnModeActive)
+    {
+        const QSignalBlocker blocker(m_columnModeAction);
+        m_columnModeAction->setChecked(m_columnModeActive);
     }
 
     // The global view/modeV2 is only the default for newly created panels.

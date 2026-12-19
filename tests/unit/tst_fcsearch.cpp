@@ -32,6 +32,7 @@ private slots:
     void updatePathsAsyncAppliesChanges();
     void contentSearchAcrossChunksAndUtf16();
     void secondStartSupersedesFirst();
+    void directoryMatchesContentRegexAndDiacritics();
 };
 
 void FcsearchTest::trigramSubstringQueries()
@@ -347,6 +348,126 @@ void FcsearchTest::secondStartSupersedesFirst()
     QTest::qWait(500);
     QCOMPARE(finishedSpy.count(), 1);
     QCOMPARE(hitNames, QStringList({QStringLiteral("secondhit.txt")}));
+}
+
+void FcsearchTest::directoryMatchesContentRegexAndDiacritics()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/alpha")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/beta")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/sub")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/alpha.txt"), QByteArray("Hello Caf\xc3\xa9 123\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/beta.log"), "nothing here"));
+    QVERIFY(writeTextFile(root + QStringLiteral("/sub/gamma.exe"), "foo 42 bar"));
+
+    // Files and folders are both reported when requested.
+    fc::SearchQuery query;
+    query.rootPath = root;
+    query.nameRegex = QStringLiteral("^(alpha|gamma\\.exe)$");
+    query.includeFiles = true;
+    query.includeDirectories = true;
+    const QList<fc::SearchMatchRecord> both = fc::SearchEngine::runSearchSync(query);
+    QCOMPARE(both.size(), 2);
+    bool sawDirectory = false;
+    bool sawFile = false;
+    for (const fc::SearchMatchRecord& record : both)
+    {
+        if (record.isDirectory)
+        {
+            sawDirectory = true;
+            QVERIFY(record.path.endsWith(QStringLiteral("/alpha")));
+        }
+        else
+        {
+            sawFile = true;
+            QVERIFY(record.path.endsWith(QStringLiteral("/sub/gamma.exe")));
+        }
+    }
+    QVERIFY(sawDirectory);
+    QVERIFY(sawFile);
+
+    // Folders only.
+    fc::SearchQuery folders;
+    folders.rootPath = root;
+    folders.nameRegex = QStringLiteral("^(alpha|beta)$");
+    folders.includeFiles = false;
+    folders.includeDirectories = true;
+    const QList<fc::SearchMatchRecord> dirs = fc::SearchEngine::runSearchSync(folders);
+    QCOMPARE(dirs.size(), 2);
+    for (const fc::SearchMatchRecord& record : dirs)
+    {
+        QVERIFY(record.isDirectory);
+    }
+
+    // Content regex.
+    fc::SearchQuery contentRegex;
+    contentRegex.rootPath = root;
+    contentRegex.contentText = QStringLiteral("caf[e\u00e9]\\s+\\d+");
+    contentRegex.contentRegex = true;
+    contentRegex.contentUtf8Only = true;
+    const QList<fc::SearchMatchRecord> regexMatches = fc::SearchEngine::runSearchSync(contentRegex);
+    QCOMPARE(regexMatches.size(), 1);
+    QVERIFY(regexMatches.first().path.endsWith(QStringLiteral("/alpha.txt")));
+
+    // Inline case flags let the content case option differ from the name
+    // case option (the Find panel uses them for the "Contains" row).
+    fc::SearchQuery caseOff;
+    caseOff.rootPath = root;
+    caseOff.contentText = QStringLiteral("(?-i)hello");
+    caseOff.contentRegex = true;
+    caseOff.contentUtf8Only = true;
+    QVERIFY(fc::SearchEngine::runSearchSync(caseOff).isEmpty());
+    fc::SearchQuery caseOn = caseOff;
+    caseOn.contentText = QStringLiteral("(?i)hello");
+    caseOn.caseSensitive = true;
+    const QList<fc::SearchMatchRecord> caseMatches = fc::SearchEngine::runSearchSync(caseOn);
+    QCOMPARE(caseMatches.size(), 1);
+    QVERIFY(caseMatches.first().path.endsWith(QStringLiteral("/alpha.txt")));
+
+    // "Partial match" off requires the whole (trimmed) content to match.
+    fc::SearchQuery whole;
+    whole.rootPath = root;
+    whole.contentText = QStringLiteral("nothing");
+    whole.contentUtf8Only = true;
+    whole.contentWholeMatch = true;
+    QVERIFY(fc::SearchEngine::runSearchSync(whole).isEmpty());
+    fc::SearchQuery partial = whole;
+    partial.contentWholeMatch = false;
+    const QList<fc::SearchMatchRecord> partialMatches = fc::SearchEngine::runSearchSync(partial);
+    QCOMPARE(partialMatches.size(), 1);
+    QVERIFY(partialMatches.first().path.endsWith(QStringLiteral("/beta.log")));
+
+    // Literal content search ignoring diacritics matches "Café" with "cafe".
+    fc::SearchQuery diacritics;
+    diacritics.rootPath = root;
+    diacritics.contentText = QStringLiteral("cafe");
+    diacritics.contentUtf8Only = true;
+    diacritics.contentIgnoreDiacritics = true;
+    const QList<fc::SearchMatchRecord> accentMatches = fc::SearchEngine::runSearchSync(diacritics);
+    QCOMPARE(accentMatches.size(), 1);
+    QVERIFY(accentMatches.first().path.endsWith(QStringLiteral("/alpha.txt")));
+
+    // JSON round-trip keeps the new options.
+    fc::SearchQuery roundTrip;
+    roundTrip.includeDirectories = true;
+    roundTrip.skipSystemDirectories = true;
+    roundTrip.contentRegex = true;
+    roundTrip.contentUtf8Only = true;
+    roundTrip.contentIgnoreDiacritics = true;
+    roundTrip.contentWholeMatch = true;
+    roundTrip.timeAfterSeconds = 3600;
+    roundTrip.timeBeforeSeconds = 7200;
+    const fc::SearchQuery restored = fc::searchQueryFromJson(fc::searchQueryToJson(roundTrip));
+    QCOMPARE(restored.includeDirectories, true);
+    QCOMPARE(restored.skipSystemDirectories, true);
+    QCOMPARE(restored.contentRegex, true);
+    QCOMPARE(restored.contentUtf8Only, true);
+    QCOMPARE(restored.contentIgnoreDiacritics, true);
+    QCOMPARE(restored.contentWholeMatch, true);
+    QCOMPARE(restored.timeAfterSeconds, 3600);
+    QCOMPARE(restored.timeBeforeSeconds, 7200);
 }
 
 QTEST_GUILESS_MAIN(FcsearchTest)

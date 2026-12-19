@@ -43,35 +43,92 @@ constexpr const wchar_t* kClsidCommandKey =
 constexpr const wchar_t* kBackupKey = L"Software\\FileCommander\\ExplorerIntegrationBackup";
 constexpr const wchar_t* kVerb = L"FileCommander";
 
-// Folder/Directory open and explore verbs: the shell reaches these directly
-// on some folder-opening paths, bypassing the "FileCommander" default verb
-// and launching Windows Explorer next to FileCommander. Redirecting their
-// command and clearing DelegateExecute keeps the shell from falling back to
-// the Explorer COM handler.
+// Backup format versions. Each level only adds fields; older backups are
+// upgraded in place by upgradeBackupWithRedirects() when apply(true) runs.
+//   2: first release with Folder/Directory open+explore verb redirects.
+//   3: adds opennewwindow/opennewprocess/Drive redirects and ddeexec
+//      neutralization for every redirected verb.
+constexpr DWORD kBackupFormatVersionRedirects = 2;
+constexpr DWORD kBackupFormatVersionDde = 3;
+constexpr DWORD kBackupFormatVersionCurrent = kBackupFormatVersionDde;
+
+// Shell verbs the shell reaches directly on some folder-opening paths,
+// bypassing the "FileCommander" default verb and launching Windows Explorer
+// next to FileCommander:
+//   - open/explore: classic double click and context-menu commands.
+//   - opennewwindow/opennewprocess: Windows 11 uses them for "Open in new
+//     window", folder double clicks from Start/desktop and ShellExecute
+//     paths; in HKLM they carry DelegateExecute pointing to Explorer's COM
+//     delegate {11dbb47c-a525-400b-9e80-a54615a090c0}, which starts Explorer
+//     in parallel/with a delay.
+//   - Drive\shell\open/explore: opening a drive root goes through the Drive
+//     verbs rather than the Folder/Directory ones.
+// Redirecting their command and clearing DelegateExecute keeps the shell from
+// falling back to the Explorer COM handler. The matching ddeexec key is also
+// neutralized (see installVerbRedirect) so the merged HKCR view cannot start
+// Explorer through DDE.
 struct VerbRedirectSpec
 {
     const wchar_t* verbKey;
     const wchar_t* commandKey;
     const wchar_t* backupPrefix;
     const wchar_t* label;
+    DWORD introducedVersion; // first backup format version that recorded this verb
 };
 
 constexpr VerbRedirectSpec kVerbRedirects[] = {
     {L"Software\\Classes\\Folder\\shell\\open",
-     L"Software\\Classes\\Folder\\shell\\open\\command", L"FolderOpen", L"Folder\\shell\\open"},
+     L"Software\\Classes\\Folder\\shell\\open\\command", L"FolderOpen", L"Folder\\shell\\open",
+     kBackupFormatVersionRedirects},
     {L"Software\\Classes\\Folder\\shell\\explore",
-     L"Software\\Classes\\Folder\\shell\\explore\\command", L"FolderExplore", L"Folder\\shell\\explore"},
+     L"Software\\Classes\\Folder\\shell\\explore\\command", L"FolderExplore", L"Folder\\shell\\explore",
+     kBackupFormatVersionRedirects},
     {L"Software\\Classes\\Directory\\shell\\open",
-     L"Software\\Classes\\Directory\\shell\\open\\command", L"DirectoryOpen", L"Directory\\shell\\open"},
+     L"Software\\Classes\\Directory\\shell\\open\\command", L"DirectoryOpen", L"Directory\\shell\\open",
+     kBackupFormatVersionRedirects},
     {L"Software\\Classes\\Directory\\shell\\explore",
-     L"Software\\Classes\\Directory\\shell\\explore\\command", L"DirectoryExplore", L"Directory\\shell\\explore"},
+     L"Software\\Classes\\Directory\\shell\\explore\\command", L"DirectoryExplore", L"Directory\\shell\\explore",
+     kBackupFormatVersionRedirects},
+    {L"Software\\Classes\\Folder\\shell\\opennewwindow",
+     L"Software\\Classes\\Folder\\shell\\opennewwindow\\command", L"FolderOpenNewWindow",
+     L"Folder\\shell\\opennewwindow", kBackupFormatVersionDde},
+    {L"Software\\Classes\\Folder\\shell\\opennewprocess",
+     L"Software\\Classes\\Folder\\shell\\opennewprocess\\command", L"FolderOpenNewProcess",
+     L"Folder\\shell\\opennewprocess", kBackupFormatVersionDde},
+    {L"Software\\Classes\\Directory\\shell\\opennewwindow",
+     L"Software\\Classes\\Directory\\shell\\opennewwindow\\command", L"DirectoryOpenNewWindow",
+     L"Directory\\shell\\opennewwindow", kBackupFormatVersionDde},
+    {L"Software\\Classes\\Directory\\shell\\opennewprocess",
+     L"Software\\Classes\\Directory\\shell\\opennewprocess\\command", L"DirectoryOpenNewProcess",
+     L"Directory\\shell\\opennewprocess", kBackupFormatVersionDde},
+    {L"Software\\Classes\\Drive\\shell\\open",
+     L"Software\\Classes\\Drive\\shell\\open\\command", L"DriveOpen", L"Drive\\shell\\open",
+     kBackupFormatVersionDde},
+    {L"Software\\Classes\\Drive\\shell\\explore",
+     L"Software\\Classes\\Drive\\shell\\explore\\command", L"DriveExplore", L"Drive\\shell\\explore",
+     kBackupFormatVersionDde},
 };
 constexpr std::size_t kVerbRedirectCount = sizeof(kVerbRedirects) / sizeof(kVerbRedirects[0]);
+
+// ddeexec paths derived from the redirected verb key (HKCU only).
+std::wstring ddeexecKeyFor(const VerbRedirectSpec& spec)
+{
+    std::wstring key(spec.verbKey);
+    key += L"\\ddeexec";
+    return key;
+}
+
+std::wstring ddeexecChildKeyFor(const VerbRedirectSpec& spec, const wchar_t* child)
+{
+    std::wstring key = ddeexecKeyFor(spec);
+    key += L"\\";
+    key += child;
+    return key;
+}
 
 // Backup value names under HKCU\Software\FileCommander\ExplorerIntegrationBackup.
 constexpr const wchar_t* kBackupValid = L"Valid";
 constexpr const wchar_t* kBackupFormatVersion = L"FormatVersion";
-constexpr DWORD kBackupFormatVersionRedirects = 2;
 constexpr const wchar_t* kBackupDirectoryPresent = L"DirectoryShellDefaultPresent";
 constexpr const wchar_t* kBackupDirectoryValue = L"DirectoryShellDefault";
 constexpr const wchar_t* kBackupFolderPresent = L"FolderShellDefaultPresent";
@@ -273,9 +330,40 @@ bool looksLikeQuotedExecutable(const QString& command)
     return inner.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive);
 }
 
+// Accepts either a bare quoted executable (older installs) or our
+// "--from-shell \"%1\"" command line (quoted executable followed by the
+// shell hand-off switch), so isInstalled()/rollback keep recognizing the
+// CLSID key after the command was changed to forward the folder path.
+bool looksLikeFileCommanderClsidCommand(const QString& command)
+{
+    const QString trimmed = command.trimmed();
+    if (looksLikeQuotedExecutable(trimmed))
+    {
+        return true;
+    }
+    if (!trimmed.startsWith(QLatin1Char('"')))
+    {
+        return false;
+    }
+    const qsizetype closingQuote = trimmed.indexOf(QLatin1Char('"'), 1);
+    if (closingQuote <= 1)
+    {
+        return false;
+    }
+    const QString executable = trimmed.mid(1, closingQuote - 1);
+    if (executable.contains(QLatin1Char('"'))
+        || !executable.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive))
+    {
+        return false;
+    }
+    const QString rest = trimmed.mid(closingQuote + 1).trimmed();
+    return rest.compare(QStringLiteral("--from-shell \"%1\""), Qt::CaseInsensitive) == 0;
+}
+
 // Conservative "is this our CLSID opennewwindow command key?" probe used both
 // for rollback without a backup and by isInstalled(): only a quoted executable
-// command with an empty REG_SZ DelegateExecute counts as FileCommander's.
+// command (optionally with our --from-shell hand-off) with an empty REG_SZ
+// DelegateExecute counts as FileCommander's.
 std::expected<bool, QString> isFileCommanderClsidCommandKey()
 {
     const auto key =
@@ -315,7 +403,7 @@ std::expected<bool, QString> isFileCommanderClsidCommandKey()
     const bool defTypeOk = def.type == REG_SZ || def.type == REG_EXPAND_SZ;
     const bool delTypeOk = del.type == REG_SZ;
     return defTypeOk && delTypeOk && rawValueToString(del).isEmpty()
-           && looksLikeQuotedExecutable(rawValueToString(def));
+           && looksLikeFileCommanderClsidCommand(rawValueToString(def));
 }
 
 // Same conservative probe for one of the redirected folder open/explore
@@ -361,6 +449,80 @@ std::expected<bool, QString> isFileCommanderVerbRedirectCommandKey(const VerbRed
     const bool delTypeOk = del.type == REG_SZ;
     return defTypeOk && delTypeOk && rawValueToString(del).isEmpty()
            && rawValueToString(def).contains(QStringLiteral("--from-shell \"%1\""), Qt::CaseInsensitive);
+}
+
+// Conservative probe for the ddeexec neutralization written by
+// installVerbRedirect(): (Default) is an empty REG_SZ and both the
+// application and topic subkeys exist with empty REG_SZ defaults. Used only
+// by rollback without a backup and isInstalled(); never deletes anything that
+// does not match our exact footprint.
+std::expected<bool, QString> isFileCommanderDdeExecKey(const VerbRedirectSpec& spec)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    const std::wstring ddeKeyName = ddeexecKeyFor(spec);
+    const auto key = openExistingKey(HKEY_CURRENT_USER, ddeKeyName.c_str(), KEY_QUERY_VALUE,
+                                     QStringLiteral("Failed to inspect ") + label
+                                         + QStringLiteral("\\ddeexec"));
+    if (!key)
+    {
+        return std::unexpected(key.error());
+    }
+    if (!key->has_value())
+    {
+        return false;
+    }
+    const auto isEmptyRegSzDefault = [](const UniqueHKey& keyHandle, const QString& context)
+        -> std::expected<bool, QString> {
+        const auto raw = readValue(keyHandle.get(), nullptr, context);
+        if (!raw)
+        {
+            return std::unexpected(raw.error());
+        }
+        if (!raw->has_value())
+        {
+            return false;
+        }
+        const RawValue& value = raw.value().value();
+        return value.type == REG_SZ && rawValueToString(value).isEmpty();
+    };
+    const UniqueHKey& existing = key.value().value();
+    const auto ddeDefault =
+        isEmptyRegSzDefault(existing, label + QStringLiteral("\\ddeexec default value"));
+    if (!ddeDefault)
+    {
+        return std::unexpected(ddeDefault.error());
+    }
+    if (!*ddeDefault)
+    {
+        return false;
+    }
+    const wchar_t* const children[] = {L"application", L"topic"};
+    for (const wchar_t* child : children)
+    {
+        const QString childLabel = label + QStringLiteral("\\ddeexec\\") + QString::fromWCharArray(child);
+        const std::wstring childKeyName = ddeexecChildKeyFor(spec, child);
+        const auto childKey = openExistingKey(HKEY_CURRENT_USER, childKeyName.c_str(), KEY_QUERY_VALUE,
+                                              QStringLiteral("Failed to inspect ") + childLabel);
+        if (!childKey)
+        {
+            return std::unexpected(childKey.error());
+        }
+        if (!childKey->has_value())
+        {
+            return false;
+        }
+        const auto childDefault =
+            isEmptyRegSzDefault(childKey.value().value(), childLabel + QStringLiteral(" default value"));
+        if (!childDefault)
+        {
+            return std::unexpected(childDefault.error());
+        }
+        if (!*childDefault)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::expected<void, QString> setValueBytes(HKEY key,
@@ -651,6 +813,98 @@ std::expected<void, QString> writeBackupRaw(HKEY backup,
     return setValueBytes(backup, name, value.type, value.data.data(), value.data.size(), context);
 }
 
+struct CapturedKeyDefault
+{
+    bool keyExisted = false;
+    bool present = false;
+    RawValue value;
+};
+
+std::expected<CapturedKeyDefault, QString> captureKeyDefault(const wchar_t* subKey, const QString& context)
+{
+    CapturedKeyDefault result;
+    const auto key = openExistingKey(HKEY_CURRENT_USER, subKey, KEY_QUERY_VALUE,
+                                     QStringLiteral("Failed to inspect ") + context);
+    if (!key)
+    {
+        return std::unexpected(key.error());
+    }
+    if (!key->has_value())
+    {
+        return result;
+    }
+    result.keyExisted = true;
+    const UniqueHKey& existing = key.value().value();
+    const auto raw = readValue(existing.get(), nullptr, context + QStringLiteral(" default value"));
+    if (!raw)
+    {
+        return std::unexpected(raw.error());
+    }
+    if (raw->has_value())
+    {
+        result.present = true;
+        result.value = raw.value().value();
+    }
+    return result;
+}
+
+struct CapturedDde
+{
+    bool ddeKeyExisted = false;
+    bool defaultPresent = false;
+    RawValue defaultValue;
+    bool applicationKeyExisted = false;
+    bool applicationPresent = false;
+    RawValue applicationValue;
+    bool topicKeyExisted = false;
+    bool topicPresent = false;
+    RawValue topicValue;
+};
+
+std::expected<CapturedDde, QString> captureDdeExec(const VerbRedirectSpec& spec)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    CapturedDde result;
+    const std::wstring ddeKeyName = ddeexecKeyFor(spec);
+    const auto dde = captureKeyDefault(ddeKeyName.c_str(), label + QStringLiteral("\\ddeexec"));
+    if (!dde)
+    {
+        return std::unexpected(dde.error());
+    }
+    result.ddeKeyExisted = dde->keyExisted;
+    result.defaultPresent = dde->present;
+    if (dde->present)
+    {
+        result.defaultValue = dde->value;
+    }
+    const std::wstring applicationKeyName = ddeexecChildKeyFor(spec, L"application");
+    const auto application =
+        captureKeyDefault(applicationKeyName.c_str(), label + QStringLiteral("\\ddeexec\\application"));
+    if (!application)
+    {
+        return std::unexpected(application.error());
+    }
+    result.applicationKeyExisted = application->keyExisted;
+    result.applicationPresent = application->present;
+    if (application->present)
+    {
+        result.applicationValue = application->value;
+    }
+    const std::wstring topicKeyName = ddeexecChildKeyFor(spec, L"topic");
+    const auto topic = captureKeyDefault(topicKeyName.c_str(), label + QStringLiteral("\\ddeexec\\topic"));
+    if (!topic)
+    {
+        return std::unexpected(topic.error());
+    }
+    result.topicKeyExisted = topic->keyExisted;
+    result.topicPresent = topic->present;
+    if (topic->present)
+    {
+        result.topicValue = topic->value;
+    }
+    return result;
+}
+
 struct CapturedRedirect
 {
     bool verbKeyExisted = false;
@@ -659,6 +913,7 @@ struct CapturedRedirect
     RawValue defaultValue;
     bool delegatePresent = false;
     RawValue delegateValue;
+    CapturedDde dde;
 };
 
 std::wstring redirectBackupName(const VerbRedirectSpec& spec, const wchar_t* field)
@@ -686,35 +941,118 @@ std::expected<CapturedRedirect, QString> captureRedirect(const VerbRedirectSpec&
     {
         return std::unexpected(key.error());
     }
-    if (!key->has_value())
+    if (key->has_value())
+    {
+        result.commandKeyExisted = true;
+        const UniqueHKey& commandKey = key.value().value();
+        const auto defaultValue =
+            readValue(commandKey.get(), nullptr, label + QStringLiteral("\\command default value"));
+        if (!defaultValue)
+        {
+            return std::unexpected(defaultValue.error());
+        }
+        if (defaultValue->has_value())
+        {
+            result.defaultPresent = true;
+            result.defaultValue = defaultValue.value().value();
+        }
+        const auto delegateValue = readValue(commandKey.get(), L"DelegateExecute",
+                                             label + QStringLiteral("\\command DelegateExecute value"));
+        if (!delegateValue)
+        {
+            return std::unexpected(delegateValue.error());
+        }
+        if (delegateValue->has_value())
+        {
+            result.delegatePresent = true;
+            result.delegateValue = delegateValue.value().value();
+        }
+    }
+    auto dde = captureDdeExec(spec);
+    if (!dde)
+    {
+        return std::unexpected(dde.error());
+    }
+    result.dde = std::move(dde.value());
+    return result;
+}
+
+std::expected<void, QString> writeDdeBackup(HKEY backup, const VerbRedirectSpec& spec,
+                                            const CapturedDde& dde)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    const auto writeFlag = [&](const wchar_t* field, bool flag, const QString& what)
+        -> std::expected<void, QString> {
+        return setDwordValue(backup, redirectBackupName(spec, field).c_str(), flag ? DWORD{1} : DWORD{0},
+                             label + QStringLiteral(" backup ") + what);
+    };
+    if (auto result = writeFlag(L"DdeKeyExisted", dde.ddeKeyExisted,
+                                QStringLiteral("ddeexec key existence"));
+        !result)
     {
         return result;
     }
-    result.commandKeyExisted = true;
-    const UniqueHKey& commandKey = key.value().value();
-    const auto defaultValue =
-        readValue(commandKey.get(), nullptr, label + QStringLiteral("\\command default value"));
-    if (!defaultValue)
+    if (auto result = writeFlag(L"DdeDefaultPresent", dde.defaultPresent,
+                                QStringLiteral("ddeexec default presence"));
+        !result)
     {
-        return std::unexpected(defaultValue.error());
+        return result;
     }
-    if (defaultValue->has_value())
+    if (dde.defaultPresent)
     {
-        result.defaultPresent = true;
-        result.defaultValue = defaultValue.value().value();
+        if (auto result = writeBackupRaw(backup, redirectBackupName(spec, L"DdeDefaultValue").c_str(),
+                                         dde.defaultValue,
+                                         label + QStringLiteral(" backup ddeexec default value"));
+            !result)
+        {
+            return result;
+        }
     }
-    const auto delegateValue = readValue(commandKey.get(), L"DelegateExecute",
-                                         label + QStringLiteral("\\command DelegateExecute value"));
-    if (!delegateValue)
+    if (auto result = writeFlag(L"DdeApplicationKeyExisted", dde.applicationKeyExisted,
+                                QStringLiteral("ddeexec\\application key existence"));
+        !result)
     {
-        return std::unexpected(delegateValue.error());
+        return result;
     }
-    if (delegateValue->has_value())
+    if (auto result = writeFlag(L"DdeApplicationPresent", dde.applicationPresent,
+                                QStringLiteral("ddeexec\\application default presence"));
+        !result)
     {
-        result.delegatePresent = true;
-        result.delegateValue = delegateValue.value().value();
+        return result;
     }
-    return result;
+    if (dde.applicationPresent)
+    {
+        if (auto result = writeBackupRaw(backup, redirectBackupName(spec, L"DdeApplicationValue").c_str(),
+                                         dde.applicationValue,
+                                         label + QStringLiteral(" backup ddeexec\\application default value"));
+            !result)
+        {
+            return result;
+        }
+    }
+    if (auto result = writeFlag(L"DdeTopicKeyExisted", dde.topicKeyExisted,
+                                QStringLiteral("ddeexec\\topic key existence"));
+        !result)
+    {
+        return result;
+    }
+    if (auto result = writeFlag(L"DdeTopicPresent", dde.topicPresent,
+                                QStringLiteral("ddeexec\\topic default presence"));
+        !result)
+    {
+        return result;
+    }
+    if (dde.topicPresent)
+    {
+        if (auto result = writeBackupRaw(backup, redirectBackupName(spec, L"DdeTopicValue").c_str(),
+                                         dde.topicValue,
+                                         label + QStringLiteral(" backup ddeexec\\topic default value"));
+            !result)
+        {
+            return result;
+        }
+    }
+    return {};
 }
 
 std::expected<void, QString> writeRedirectBackup(HKEY backup, const VerbRedirectSpec& spec,
@@ -775,7 +1113,7 @@ std::expected<void, QString> writeRedirectBackup(HKEY backup, const VerbRedirect
             return result;
         }
     }
-    return {};
+    return writeDdeBackup(backup, spec, captured.dde);
 }
 
 std::expected<void, QString> writeBackup()
@@ -872,7 +1210,7 @@ std::expected<void, QString> writeBackup()
     {
         record(writeRedirectBackup(backup, kVerbRedirects[i], redirects[i]));
     }
-    record(setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionRedirects,
+    record(setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionCurrent,
                          QStringLiteral("backup format version")));
     // The validity flag is written last so a partial backup is never treated as valid.
     record(setDwordValue(backup, kBackupValid, DWORD{1}, QStringLiteral("backup validity flag")));
@@ -939,15 +1277,65 @@ std::expected<void, QString> installVerbRedirect(const VerbRedirectSpec& spec, c
     {
         return result;
     }
-    return setEmptyStringValue(commandKey->get(), L"DelegateExecute",
-                               label + QStringLiteral(" command DelegateExecute value"));
+    if (auto result = setEmptyStringValue(commandKey->get(), L"DelegateExecute",
+                                           label + QStringLiteral(" command DelegateExecute value"));
+        !result)
+    {
+        return result;
+    }
+
+    // Neutralize shell DDE for this verb. HKCR merges HKLM and HKCU, and the
+    // HKLM verb often carries a ddeexec subkey that activates the running
+    // Explorer through DDE ("Folders" application), opening an Explorer window
+    // with a delay. Writing empty defaults in HKCU overrides the merged values
+    // without touching HKLM: the empty ddeexec message disables DDE activation
+    // and the empty application/topic subkeys make any remaining DDE attempt
+    // unable to reach Explorer. The original HKCU state is saved in backup.
+    const std::wstring ddeKeyName = ddeexecKeyFor(spec);
+    const auto ddeKey = createKey(
+        HKEY_CURRENT_USER, ddeKeyName.c_str(),
+        QStringLiteral("Failed to create the %1 ddeexec key").arg(label));
+    if (!ddeKey)
+    {
+        return std::unexpected(ddeKey.error());
+    }
+    if (auto result = setEmptyStringValue(ddeKey->get(), nullptr,
+                                          label + QStringLiteral(" ddeexec default value"));
+        !result)
+    {
+        return result;
+    }
+    const wchar_t* const ddeChildren[] = {L"application", L"topic"};
+    for (const wchar_t* child : ddeChildren)
+    {
+        const QString childLabel = label + QStringLiteral("\\ddeexec\\") + QString::fromWCharArray(child);
+        const std::wstring childKeyName = ddeexecChildKeyFor(spec, child);
+        const auto childKey = createKey(
+            HKEY_CURRENT_USER, childKeyName.c_str(),
+            QStringLiteral("Failed to create the %1 key").arg(childLabel));
+        if (!childKey)
+        {
+            return std::unexpected(childKey.error());
+        }
+        if (auto result = setEmptyStringValue(childKey->get(), nullptr,
+                                              childLabel + QStringLiteral(" default value"));
+            !result)
+        {
+            return result;
+        }
+    }
+    return {};
 }
 
 std::expected<void, QString> installIntegration(const QString& executablePath)
 {
     const QString exe = QDir::toNativeSeparators(executablePath);
     const QString verbCommand = QLatin1Char('"') + exe + QStringLiteral("\" --from-shell \"%1\"");
-    const QString clsidCommand = QLatin1Char('"') + exe + QLatin1Char('"');
+    // Forward the folder like the verb redirects do: the running instance
+    // then activates the already-open tab/window with the path selected
+    // (instead of either spawning a duplicate window or, without %1, having
+    // no folder to hand to the existing window).
+    const QString clsidCommand = verbCommand;
 
     if (auto result = installShellVerb(kDirectoryShellKey, kDirectoryVerbKey, kDirectoryVerbCommandKey,
                                        verbCommand);
@@ -1025,9 +1413,249 @@ std::expected<RawValue, QString> readBackupRaw(HKEY backup, const wchar_t* name,
     return raw.value().value();
 }
 
-// Backups written before the folder open/explore redirects existed do not
-// contain them. Those keys were untouched by the old version, so capturing
-// their current state now still records the pre-integration values.
+std::expected<CapturedDde, QString> readDdeBackup(HKEY backup, const VerbRedirectSpec& spec)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    CapturedDde captured;
+    const auto readFlag = [&](const wchar_t* field, const QString& what, bool& out)
+        -> std::expected<void, QString> {
+        const auto value = readBackupDword(backup, redirectBackupName(spec, field).c_str(),
+                                           label + QStringLiteral(" backup ") + what);
+        if (!value)
+        {
+            return std::unexpected(value.error());
+        }
+        out = value.value() != 0;
+        return {};
+    };
+    const auto readRawIfPresent = [&](const wchar_t* field, const QString& what, RawValue& out)
+        -> std::expected<void, QString> {
+        auto raw = readBackupRaw(backup, redirectBackupName(spec, field).c_str(),
+                                 label + QStringLiteral(" backup ") + what);
+        if (!raw)
+        {
+            return std::unexpected(raw.error());
+        }
+        out = std::move(raw.value());
+        return {};
+    };
+    if (auto result = readFlag(L"DdeKeyExisted", QStringLiteral("ddeexec key existence"),
+                               captured.ddeKeyExisted);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (auto result = readFlag(L"DdeDefaultPresent", QStringLiteral("ddeexec default presence"),
+                               captured.defaultPresent);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (captured.defaultPresent)
+    {
+        if (auto result = readRawIfPresent(L"DdeDefaultValue", QStringLiteral("ddeexec default value"),
+                                           captured.defaultValue);
+            !result)
+        {
+            return std::unexpected(result.error());
+        }
+    }
+    if (auto result = readFlag(L"DdeApplicationKeyExisted",
+                               QStringLiteral("ddeexec\\application key existence"),
+                               captured.applicationKeyExisted);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (auto result = readFlag(L"DdeApplicationPresent",
+                               QStringLiteral("ddeexec\\application default presence"),
+                               captured.applicationPresent);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (captured.applicationPresent)
+    {
+        if (auto result = readRawIfPresent(L"DdeApplicationValue",
+                                           QStringLiteral("ddeexec\\application default value"),
+                                           captured.applicationValue);
+            !result)
+        {
+            return std::unexpected(result.error());
+        }
+    }
+    if (auto result = readFlag(L"DdeTopicKeyExisted", QStringLiteral("ddeexec\\topic key existence"),
+                               captured.topicKeyExisted);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (auto result = readFlag(L"DdeTopicPresent", QStringLiteral("ddeexec\\topic default presence"),
+                               captured.topicPresent);
+        !result)
+    {
+        return std::unexpected(result.error());
+    }
+    if (captured.topicPresent)
+    {
+        if (auto result = readRawIfPresent(L"DdeTopicValue", QStringLiteral("ddeexec\\topic default value"),
+                                           captured.topicValue);
+            !result)
+        {
+            return std::unexpected(result.error());
+        }
+    }
+    return captured;
+}
+
+std::expected<CapturedRedirect, QString> readRedirectBackup(HKEY backup,
+                                                            const VerbRedirectSpec& spec,
+                                                            bool includeDde)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    CapturedRedirect captured;
+    const auto verbExisted = readBackupDword(
+        backup, redirectBackupName(spec, L"VerbKeyExisted").c_str(),
+        label + QStringLiteral(" backup verb key existence"));
+    if (!verbExisted)
+    {
+        return std::unexpected(verbExisted.error());
+    }
+    const auto commandExisted = readBackupDword(
+        backup, redirectBackupName(spec, L"CommandKeyExisted").c_str(),
+        label + QStringLiteral(" backup command key existence"));
+    if (!commandExisted)
+    {
+        return std::unexpected(commandExisted.error());
+    }
+    captured.verbKeyExisted = verbExisted.value() != 0;
+    captured.commandKeyExisted = commandExisted.value() != 0;
+    if (captured.commandKeyExisted)
+    {
+        const auto defaultPresent = readBackupDword(
+            backup, redirectBackupName(spec, L"DefaultPresent").c_str(),
+            label + QStringLiteral(" backup command default presence"));
+        if (!defaultPresent)
+        {
+            return std::unexpected(defaultPresent.error());
+        }
+        const auto delegatePresent = readBackupDword(
+            backup, redirectBackupName(spec, L"DelegatePresent").c_str(),
+            label + QStringLiteral(" backup command DelegateExecute presence"));
+        if (!delegatePresent)
+        {
+            return std::unexpected(delegatePresent.error());
+        }
+        captured.defaultPresent = defaultPresent.value() != 0;
+        captured.delegatePresent = delegatePresent.value() != 0;
+        if (captured.defaultPresent)
+        {
+            auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DefaultValue").c_str(),
+                                     label + QStringLiteral(" backup command default value"));
+            if (!raw)
+            {
+                return std::unexpected(raw.error());
+            }
+            captured.defaultValue = std::move(raw.value());
+        }
+        if (captured.delegatePresent)
+        {
+            auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DelegateValue").c_str(),
+                                     label + QStringLiteral(" backup command DelegateExecute value"));
+            if (!raw)
+            {
+                return std::unexpected(raw.error());
+            }
+            captured.delegateValue = std::move(raw.value());
+        }
+    }
+    if (includeDde)
+    {
+        auto dde = readDdeBackup(backup, spec);
+        if (!dde)
+        {
+            return std::unexpected(dde.error());
+        }
+        captured.dde = std::move(dde.value());
+    }
+    return captured;
+}
+
+std::expected<void, QString> restoreDdeExec(const VerbRedirectSpec& spec, const CapturedDde& dde)
+{
+    const QString label = QString::fromWCharArray(spec.label);
+    QString firstError;
+    const auto recordError = [&firstError](const QString& message) {
+        if (firstError.isEmpty())
+        {
+            firstError = message;
+        }
+    };
+    const auto record = [&recordError](const std::expected<void, QString>& result) {
+        if (!result)
+        {
+            recordError(result.error());
+        }
+    };
+    const std::wstring ddeKeyName = ddeexecKeyFor(spec);
+    if (!dde.ddeKeyExisted)
+    {
+        record(deleteKeyTree(HKEY_CURRENT_USER, ddeKeyName.c_str(),
+                             QStringLiteral("Failed to remove the FileCommander %1 ddeexec key").arg(label)));
+        if (!firstError.isEmpty())
+        {
+            return std::unexpected(firstError);
+        }
+        return {};
+    }
+    const auto restoreDefault = [&](const wchar_t* subKey, const QString& what, bool present,
+                                    const RawValue& value) {
+        const auto key = createKey(HKEY_CURRENT_USER, subKey,
+                                   QStringLiteral("Failed to restore %1").arg(what));
+        if (!key)
+        {
+            recordError(key.error());
+            return;
+        }
+        if (present)
+        {
+            record(setValueBytes(key->get(), nullptr, value.type, value.data.data(), value.data.size(),
+                                 what + QStringLiteral(" default value")));
+        }
+        else
+        {
+            record(deleteValue(key->get(), nullptr, what + QStringLiteral(" default value")));
+        }
+    };
+    restoreDefault(ddeKeyName.c_str(), label + QStringLiteral("\\ddeexec"), dde.defaultPresent,
+                   dde.defaultValue);
+    const auto restoreChild = [&](const wchar_t* child, bool keyExisted, bool present,
+                                  const RawValue& value) {
+        const QString childLabel = label + QStringLiteral("\\ddeexec\\") + QString::fromWCharArray(child);
+        const std::wstring childKeyName = ddeexecChildKeyFor(spec, child);
+        if (!keyExisted)
+        {
+            record(deleteKeyTree(HKEY_CURRENT_USER, childKeyName.c_str(),
+                                 QStringLiteral("Failed to remove the FileCommander %1 key").arg(childLabel)));
+            return;
+        }
+        restoreDefault(childKeyName.c_str(), childLabel, present, value);
+    };
+    restoreChild(L"application", dde.applicationKeyExisted, dde.applicationPresent, dde.applicationValue);
+    restoreChild(L"topic", dde.topicKeyExisted, dde.topicPresent, dde.topicValue);
+    if (!firstError.isEmpty())
+    {
+        return std::unexpected(firstError);
+    }
+    return {};
+}
+
+// Backups written by older releases do not contain the redirects/ddeexec
+// fields added later. The added keys were untouched by those releases, so
+// capturing their current state now still records the pre-integration values.
+// For redirects already recorded in format version 2 only the new ddeexec
+// fields are captured (re-capturing the command would record our own
+// redirected command). Redirects introduced in version 3 are captured fully.
 std::expected<void, QString> upgradeBackupWithRedirects()
 {
     auto backupKeyResult =
@@ -1047,28 +1675,40 @@ std::expected<void, QString> upgradeBackupWithRedirects()
     {
         return std::unexpected(version.error());
     }
-    if (version.value() >= kBackupFormatVersionRedirects)
+    if (version.value() >= kBackupFormatVersionCurrent)
     {
         return {};
     }
-    std::array<CapturedRedirect, kVerbRedirectCount> redirects{};
+    const DWORD fromVersion = version.value();
     for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
     {
-        auto captured = captureRedirect(kVerbRedirects[i]);
-        if (!captured)
+        const VerbRedirectSpec& spec = kVerbRedirects[i];
+        if (fromVersion < spec.introducedVersion)
         {
-            return std::unexpected(captured.error());
+            auto captured = captureRedirect(spec);
+            if (!captured)
+            {
+                return std::unexpected(captured.error());
+            }
+            if (auto written = writeRedirectBackup(backup, spec, captured.value()); !written)
+            {
+                return std::unexpected(written.error());
+            }
         }
-        redirects[i] = std::move(captured.value());
-    }
-    for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
-    {
-        if (auto written = writeRedirectBackup(backup, kVerbRedirects[i], redirects[i]); !written)
+        else
         {
-            return std::unexpected(written.error());
+            auto dde = captureDdeExec(spec);
+            if (!dde)
+            {
+                return std::unexpected(dde.error());
+            }
+            if (auto written = writeDdeBackup(backup, spec, dde.value()); !written)
+            {
+                return std::unexpected(written.error());
+            }
         }
     }
-    return setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionRedirects,
+    return setDwordValue(backup, kBackupFormatVersion, kBackupFormatVersionCurrent,
                          QStringLiteral("backup format version"));
 }
 
@@ -1116,6 +1756,7 @@ std::expected<void, QString> rollbackWithBackup()
         return std::unexpected(formatVersionResult.error());
     }
     const bool hasRedirects = formatVersionResult.value() >= kBackupFormatVersionRedirects;
+    const bool hasDde = formatVersionResult.value() >= kBackupFormatVersionDde;
 
     std::optional<RawValue> directoryValue;
     if (directoryPresent)
@@ -1188,65 +1829,12 @@ std::expected<void, QString> rollbackWithBackup()
     {
         for (std::size_t i = 0; i < kVerbRedirectCount; ++i)
         {
-            const VerbRedirectSpec& spec = kVerbRedirects[i];
-            const QString label = QString::fromWCharArray(spec.label);
-            CapturedRedirect captured;
-            const auto verbExisted = readBackupDword(
-                backup, redirectBackupName(spec, L"VerbKeyExisted").c_str(),
-                label + QStringLiteral(" backup verb key existence"));
-            if (!verbExisted)
+            auto captured = readRedirectBackup(backup, kVerbRedirects[i], hasDde);
+            if (!captured)
             {
-                return std::unexpected(verbExisted.error());
+                return std::unexpected(captured.error());
             }
-            const auto commandExisted = readBackupDword(
-                backup, redirectBackupName(spec, L"CommandKeyExisted").c_str(),
-                label + QStringLiteral(" backup command key existence"));
-            if (!commandExisted)
-            {
-                return std::unexpected(commandExisted.error());
-            }
-            captured.verbKeyExisted = verbExisted.value() != 0;
-            captured.commandKeyExisted = commandExisted.value() != 0;
-            if (captured.commandKeyExisted)
-            {
-                const auto defaultPresent = readBackupDword(
-                    backup, redirectBackupName(spec, L"DefaultPresent").c_str(),
-                    label + QStringLiteral(" backup command default presence"));
-                if (!defaultPresent)
-                {
-                    return std::unexpected(defaultPresent.error());
-                }
-                const auto delegatePresent = readBackupDword(
-                    backup, redirectBackupName(spec, L"DelegatePresent").c_str(),
-                    label + QStringLiteral(" backup command DelegateExecute presence"));
-                if (!delegatePresent)
-                {
-                    return std::unexpected(delegatePresent.error());
-                }
-                captured.defaultPresent = defaultPresent.value() != 0;
-                captured.delegatePresent = delegatePresent.value() != 0;
-                if (captured.defaultPresent)
-                {
-                    auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DefaultValue").c_str(),
-                                             label + QStringLiteral(" backup command default value"));
-                    if (!raw)
-                    {
-                        return std::unexpected(raw.error());
-                    }
-                    captured.defaultValue = std::move(raw.value());
-                }
-                if (captured.delegatePresent)
-                {
-                    auto raw = readBackupRaw(backup, redirectBackupName(spec, L"DelegateValue").c_str(),
-                                             label + QStringLiteral(" backup command DelegateExecute value"));
-                    if (!raw)
-                    {
-                        return std::unexpected(raw.error());
-                    }
-                    captured.delegateValue = std::move(raw.value());
-                }
-            }
-            redirects[i] = std::move(captured);
+            redirects[i] = std::move(captured.value());
         }
     }
 
@@ -1378,6 +1966,10 @@ std::expected<void, QString> rollbackWithBackup()
                 record(deleteKeyTree(
                     HKEY_CURRENT_USER, spec.commandKey,
                     QStringLiteral("Failed to remove the FileCommander %1 command key").arg(label)));
+                if (hasDde)
+                {
+                    record(restoreDdeExec(spec, captured.dde));
+                }
                 if (!captured.verbKeyExisted)
                 {
                     record(deleteKeyIfEmpty(
@@ -1392,29 +1984,35 @@ std::expected<void, QString> rollbackWithBackup()
             if (!commandKey)
             {
                 recordError(commandKey.error());
-                continue;
-            }
-            if (captured.defaultPresent)
-            {
-                record(setValueBytes(commandKey->get(), nullptr, captured.defaultValue.type,
-                                     captured.defaultValue.data.data(), captured.defaultValue.data.size(),
-                                     label + QStringLiteral(" command default value")));
             }
             else
             {
-                record(deleteValue(commandKey->get(), nullptr,
-                                   label + QStringLiteral(" command default value")));
+                if (captured.defaultPresent)
+                {
+                    record(setValueBytes(commandKey->get(), nullptr, captured.defaultValue.type,
+                                         captured.defaultValue.data.data(), captured.defaultValue.data.size(),
+                                         label + QStringLiteral(" command default value")));
+                }
+                else
+                {
+                    record(deleteValue(commandKey->get(), nullptr,
+                                       label + QStringLiteral(" command default value")));
+                }
+                if (captured.delegatePresent)
+                {
+                    record(setValueBytes(commandKey->get(), L"DelegateExecute", captured.delegateValue.type,
+                                         captured.delegateValue.data.data(), captured.delegateValue.data.size(),
+                                         label + QStringLiteral(" command DelegateExecute value")));
+                }
+                else
+                {
+                    record(deleteValue(commandKey->get(), L"DelegateExecute",
+                                       label + QStringLiteral(" command DelegateExecute value")));
+                }
             }
-            if (captured.delegatePresent)
+            if (hasDde)
             {
-                record(setValueBytes(commandKey->get(), L"DelegateExecute", captured.delegateValue.type,
-                                     captured.delegateValue.data.data(), captured.delegateValue.data.size(),
-                                     label + QStringLiteral(" command DelegateExecute value")));
-            }
-            else
-            {
-                record(deleteValue(commandKey->get(), L"DelegateExecute",
-                                   label + QStringLiteral(" command DelegateExecute value")));
+                record(restoreDdeExec(spec, captured.dde));
             }
         }
     }
@@ -1501,21 +2099,36 @@ std::expected<void, QString> rollbackWithoutBackup()
 
     for (const VerbRedirectSpec& spec : kVerbRedirects)
     {
-        const auto ours = isFileCommanderVerbRedirectCommandKey(spec);
-        if (!ours)
-        {
-            recordError(ours.error());
-            continue;
-        }
-        if (!*ours)
-        {
-            continue;
-        }
         const QString label = QString::fromWCharArray(spec.label);
-        record(deleteKeyTree(HKEY_CURRENT_USER, spec.commandKey,
-                             QStringLiteral("Failed to remove the FileCommander %1 command key").arg(label)));
-        record(deleteKeyIfEmpty(HKEY_CURRENT_USER, spec.verbKey,
-                                QStringLiteral("Failed to remove the empty %1 key").arg(label)));
+        bool changed = false;
+        const auto commandOurs = isFileCommanderVerbRedirectCommandKey(spec);
+        if (!commandOurs)
+        {
+            recordError(commandOurs.error());
+        }
+        else if (*commandOurs)
+        {
+            record(deleteKeyTree(HKEY_CURRENT_USER, spec.commandKey,
+                                 QStringLiteral("Failed to remove the FileCommander %1 command key").arg(label)));
+            changed = true;
+        }
+        const auto ddeOurs = isFileCommanderDdeExecKey(spec);
+        if (!ddeOurs)
+        {
+            recordError(ddeOurs.error());
+        }
+        else if (*ddeOurs)
+        {
+            const std::wstring ddeKeyName = ddeexecKeyFor(spec);
+            record(deleteKeyTree(HKEY_CURRENT_USER, ddeKeyName.c_str(),
+                                 QStringLiteral("Failed to remove the FileCommander %1 ddeexec key").arg(label)));
+            changed = true;
+        }
+        if (changed)
+        {
+            record(deleteKeyIfEmpty(HKEY_CURRENT_USER, spec.verbKey,
+                                    QStringLiteral("Failed to remove the empty %1 key").arg(label)));
+        }
     }
 
     if (!firstError.isEmpty())
@@ -1618,6 +2231,11 @@ bool ExplorerIntegration::isInstalled()
     {
         const auto ours = isFileCommanderVerbRedirectCommandKey(spec);
         if (ours && *ours)
+        {
+            return true;
+        }
+        const auto ddeOurs = isFileCommanderDdeExecKey(spec);
+        if (ddeOurs && *ddeOurs)
         {
             return true;
         }

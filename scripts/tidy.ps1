@@ -13,8 +13,11 @@ Pass --fix to let clang-tidy apply autofixes (default off: report only).
 
 .PARAMETER BuildDir
 Build directory holding compile_commands.json (default build\msvc-ci).
-Run a configure first, e.g. .\scripts\build.ps1 -Preset msvc-ci -ConfigureOnly-ish
-or: cmake --preset msvc-ci (compile_commands is enabled in the base preset).
+The presets do not enable CMAKE_EXPORT_COMPILE_COMMANDS, and MSVC PCH flags
+(/Yu, /FI for cmake_pch.hxx) confuse clang-tidy, so this script configures
+the msvc-ci preset itself with -DFC_ENABLE_PCH=OFF and
+-DCMAKE_EXPORT_COMPILE_COMMANDS=ON whenever compile_commands.json is missing
+or still contains PCH flags.
 #>
 param(
     [switch]$Fix,
@@ -31,11 +34,20 @@ if (-not $tidy) {
 }
 
 $compileDb = Join-Path $root "$BuildDir\compile_commands.json"
-if (-not (Test-Path $compileDb)) {
-    Write-Warning "No compile_commands.json in $BuildDir - configuring first."
+$needConfigure = -not (Test-Path $compileDb)
+if (-not $needConfigure) {
+    # A compile database produced with PCH enabled carries MSVC /Yu and /FI
+    # flags (cmake_pch.hxx) that clang-tidy cannot process; reconfigure the
+    # tree with PCH off instead of feeding those entries to clang-tidy.
+    if (Select-String -Path $compileDb -Pattern 'cmake_pch' -SimpleMatch -Quiet) {
+        Write-Warning "compile_commands.json in $BuildDir contains PCH flags - reconfiguring with FC_ENABLE_PCH=OFF."
+        $needConfigure = $true
+    }
+}
+if ($needConfigure) {
     Push-Location $root
     try {
-        & cmake --preset msvc-ci
+        & cmake --preset msvc-ci "-DFC_ENABLE_PCH=OFF" "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
     } finally { Pop-Location }
 }

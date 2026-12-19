@@ -9,6 +9,9 @@
 #include <QPair>
 #include <QString>
 
+#include <atomic>
+#include <memory>
+
 class QCheckBox;
 class QComboBox;
 class QDateTimeEdit;
@@ -65,6 +68,10 @@ private:
     void updateIndex();
     void applyIndexAvailability();
     bool startIndexedSearch(const SearchQuery& query);
+    void processIndexChunk();
+    void discardIndexChunks();
+    [[nodiscard]] bool indexQueryActive() const;
+    void setProgressText(const QString& text);
     void updateRunningState(bool running);
     void updateFieldStates();
     [[nodiscard]] SearchQuery buildQuery() const;
@@ -113,6 +120,14 @@ private:
     bool m_indexDirtyWhileBusy = false;
     QFutureWatcher<QList<IndexedMatch>>* m_indexWatcher = nullptr;
     quint64 m_indexSearchToken = 0;
+    quint64 m_indexChunkToken = 0;
+    bool m_indexWorkerActive = false;
+    std::shared_ptr<std::atomic_bool> m_indexCancelFlag;
+    QList<IndexedMatch> m_indexPendingMatches;
+    qsizetype m_indexPendingPos = 0;
+    QTimer* m_indexChunkTimer = nullptr;
+    bool m_searchRunning = false;
+    qint64 m_lastProgressMsec = 0;
     QList<QPair<QString, SearchQuery>> m_savedQueries;
     bool m_loadingPreset = false;
     QPushButton* m_searchButton = nullptr;

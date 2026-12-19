@@ -1,7 +1,9 @@
 add_executable(filecommander main.cpp)
 # GUI subsystem: without this the loader uses the console subsystem and a
 # terminal window appears next to the main window on startup.
-set_target_properties(filecommander PROPERTIES WIN32_EXECUTABLE ON)
+# Windows resource (.rc) is not AUTORCC; main.cpp has no Q_OBJECT/.moc/.ui.
+set_target_properties(filecommander PROPERTIES WIN32_EXECUTABLE ON
+                                               AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 if(WIN32)
     target_sources(filecommander PRIVATE file_commander.rc)
 endif()

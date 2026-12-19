@@ -93,12 +93,18 @@ private:
     QSqlDatabase m_database;
 };
 
+bool isCancelRequested(const std::atomic<bool>* cancelled)
+{
+    return cancelled != nullptr && cancelled->load(std::memory_order_relaxed);
+}
+
 // Full recursive snapshot or an error: indexing must never treat the
 // 250k-entry safety cap as a complete tree (the update path would then
 // delete every row missing from the truncated prefix).
-std::expected<DirectorySnapshotPtr, win::WinError> readCompleteTree(const QString& path)
+std::expected<DirectorySnapshotPtr, win::WinError> readCompleteTree(const QString& path,
+                                                                    const CancelToken& cancel = {})
 {
-    auto result = win::readDirectoryRecursiveDetailed(path);
+    auto result = win::readDirectoryRecursiveDetailed(path, cancel);
     if (!result)
     {
         return std::unexpected(result.error());
@@ -499,6 +505,7 @@ struct IndexWorkParams
     QString databasePath;
     bool rebuild = true;
     const std::atomic<bool>* cancelled = nullptr;
+    CancelToken cancelToken; // preferred by directory readers (they poll it while enumerating)
     bool pathsUpdate = false; // runPathsIndexWork() instead of USN/full walk
     QStringList changedPaths; // updatePathsAsync() only
 };
@@ -511,7 +518,7 @@ struct IndexWorkResult
 
 bool isCancelled(const IndexWorkParams& params)
 {
-    return params.cancelled != nullptr && params.cancelled->load(std::memory_order_relaxed);
+    return isCancelRequested(params.cancelled) || params.cancelToken.isCancelled();
 }
 
 bool isImageExtension(const QString& ext)
@@ -549,9 +556,15 @@ int propertyInt(const QMap<QString, QString>& properties, const QString& key)
 // Extension-gated metadata extraction. Only image/audio/video/versioned
 // files pay for a shell/COM or version-resource read; everything else gets
 // no metadata calls and stays fast. Runs on the worker thread --
-// shellFileProperties initializes COM (MTA) per call when needed.
-void extractMetadata(IndexRecord& record)
+// shellFileProperties initializes COM (MTA) per call when needed. The cancel
+// flag is checked before each expensive shell/version call, and a cancelled
+// call leaves the remaining metadata empty (the caller rolls back).
+void extractMetadata(IndexRecord& record, const std::atomic<bool>* cancelled)
 {
+    if (isCancelRequested(cancelled))
+    {
+        return;
+    }
     if (isImageExtension(record.ext))
     {
         const QMap<QString, QString> properties = win::shellFileProperties(record.path);
@@ -575,6 +588,10 @@ void extractMetadata(IndexRecord& record)
     }
     else if (isAudioExtension(record.ext))
     {
+        if (isCancelRequested(cancelled))
+        {
+            return;
+        }
         const QMap<QString, QString> properties = win::shellFileProperties(record.path);
         record.audioTitle = properties.value(QStringLiteral("audio.title"));
         record.audioArtist = properties.value(QStringLiteral("audio.artist"));
@@ -583,6 +600,10 @@ void extractMetadata(IndexRecord& record)
     }
     else if (isVideoExtension(record.ext))
     {
+        if (isCancelRequested(cancelled))
+        {
+            return;
+        }
         const QMap<QString, QString> properties = win::shellFileProperties(record.path);
         record.imgWidth = propertyInt(properties, QStringLiteral("media.width"));
         if (record.imgWidth == 0)
@@ -612,6 +633,10 @@ void extractMetadata(IndexRecord& record)
     }
     else if (isVersionedExtension(record.ext))
     {
+        if (isCancelRequested(cancelled))
+        {
+            return;
+        }
         if (const auto version = win::fileVersion(record.path))
         {
             record.versionCompany = version->company;
@@ -872,7 +897,7 @@ UsnAttemptResult tryUsnIndexUpdate(const IndexWorkParams& params)
         {
             return UsnAttemptResult{true, {}};
         }
-        const auto snapshotResult = readCompleteTree(dir);
+        const auto snapshotResult = readCompleteTree(dir, params.cancelToken);
         if (!snapshotResult)
         {
             return {};
@@ -1016,7 +1041,7 @@ UsnAttemptResult tryUsnIndexUpdate(const IndexWorkParams& params)
             record.size = static_cast<qint64>(entry.size);
             record.mtime = entry.times.modified;
             record.attrs = entry.attributes;
-            extractMetadata(record);
+            extractMetadata(record, params.cancelled);
 
             bindRecord(entryInsertQuery, record);
             if (!entryInsertQuery.exec())
@@ -1092,7 +1117,7 @@ IndexWorkResult runFullIndexWork(const IndexWorkParams& params)
     // Exactly one recursive snapshot per rebuild/update. Names are paths
     // relative to the root with '/' separators. A failed root read aborts
     // before the existing index is touched.
-    const auto snapshotResult = readCompleteTree(params.rootPath);
+    const auto snapshotResult = readCompleteTree(params.rootPath, params.cancelToken);
     if (!snapshotResult || isCancelled(params))
     {
         return {};
@@ -1227,7 +1252,7 @@ IndexWorkResult runFullIndexWork(const IndexWorkParams& params)
         record.size = static_cast<qint64>(entry.size);
         record.mtime = entry.times.modified;
         record.attrs = entry.attributes;
-        extractMetadata(record);
+        extractMetadata(record, params.cancelled);
 
         bindRecord(insertQuery, record);
         if (!insertQuery.exec())
@@ -1367,7 +1392,7 @@ IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
         const QFileInfo info(path);
         if (info.exists() && info.isDir() && !info.isSymLink())
         {
-            const auto snapshotResult = readCompleteTree(path);
+            const auto snapshotResult = readCompleteTree(path, params.cancelToken);
             if (!snapshotResult)
             {
                 return {};
@@ -1382,7 +1407,8 @@ IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
             DirectorySnapshotPtr parentSnapshot = parentSnapshots.value(parent);
             if (!parentSnapshot)
             {
-                const auto snapshotResult = win::readDirectory(parent.isEmpty() ? params.rootPath : parent);
+                const auto snapshotResult =
+                    win::readDirectoryWithCancel(parent.isEmpty() ? params.rootPath : parent, params.cancelToken);
                 if (!snapshotResult)
                 {
                     return {};
@@ -1408,7 +1434,7 @@ IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
                 plan.fileRecord.size = static_cast<qint64>(found->size);
                 plan.fileRecord.mtime = found->times.modified;
                 plan.fileRecord.attrs = found->attributes;
-                extractMetadata(plan.fileRecord);
+                extractMetadata(plan.fileRecord, params.cancelled);
             }
         }
         plans.append(std::move(plan));
@@ -1580,7 +1606,7 @@ IndexWorkResult runPathsIndexWork(const IndexWorkParams& params)
                 record.size = static_cast<qint64>(entry.size);
                 record.mtime = entry.times.modified;
                 record.attrs = entry.attributes;
-                extractMetadata(record);
+                extractMetadata(record, params.cancelled);
 
                 bindRecord(entryInsertQuery, record);
                 if (!entryInsertQuery.exec())
@@ -1669,6 +1695,7 @@ struct FileIndex::TaskState
     FileIndex::Operation operation = FileIndex::Operation::Rebuild;
     QStringList changedPaths;
     std::atomic_bool cancelled{false};
+    CancelSource cancelSource; // shared with directory readers (readDirectoryWithCancel)
     quint64 generation = 0;
 };
 
@@ -1678,7 +1705,7 @@ FileIndex::FileIndex(QObject* parent)
 {
     connect(m_watcher, &win::DirectoryChangeWatcher::changesDetected, this,
             [this](const QString&) {
-                if (m_rootPath.isEmpty())
+                if (stateSnapshot().rootPath.isEmpty())
                 {
                     return;
                 }
@@ -1719,12 +1746,19 @@ QString FileIndex::lastError() const
 
 void FileIndex::onWatcherOperationFinished()
 {
-    if (!m_watchDirty || m_watcher == nullptr || !m_watcher->isWatching() || m_rootPath.isEmpty())
+    if (!m_watchDirty || m_watcher == nullptr || !m_watcher->isWatching()
+        || stateSnapshot().rootPath.isEmpty())
     {
         return;
     }
     m_watchDirty = false;
     updateAsync();
+}
+
+FileIndex::IndexState FileIndex::stateSnapshot() const
+{
+    const std::lock_guard lock(m_stateMutex);
+    return IndexState{m_rootPath, m_databasePath};
 }
 
 bool FileIndex::open(const QString& rootPath)
@@ -1752,8 +1786,16 @@ bool FileIndex::open(const QString& rootPath)
     m_task.reset();
     m_busy.store(false, std::memory_order_relaxed);
 
-    m_rootPath = QDir::cleanPath(QDir::fromNativeSeparators(rootPath.trimmed()));
-    m_databasePath = databasePathForRoot(m_rootPath);
+    // Publish the new root/database atomically: query() workers snapshot this
+    // state under the same mutex, so a query can never observe the new root
+    // with the old database path (or vice versa).
+    const QString cleanRoot = QDir::cleanPath(QDir::fromNativeSeparators(rootPath.trimmed()));
+    const QString databasePath = databasePathForRoot(cleanRoot);
+    {
+        const std::lock_guard lock(m_stateMutex);
+        m_rootPath = cleanRoot;
+        m_databasePath = databasePath;
+    }
 
     if (!QDir().mkpath(indexDirectory()))
     {
@@ -1763,16 +1805,16 @@ bool FileIndex::open(const QString& rootPath)
 
     // Create/open the DB and schema now (tiny, on the calling GUI thread) so
     // open() reports problems the worker would only surface later.
-    SqlConnectionGuard connection(m_databasePath);
+    SqlConnectionGuard connection(databasePath);
     if (!connection.open())
     {
-        setLastError(sqlFailure(QStringLiteral("Cannot open index database %1").arg(m_databasePath),
+        setLastError(sqlFailure(QStringLiteral("Cannot open index database %1").arg(databasePath),
                                 connection.database().lastError()));
         return false;
     }
     if (!ensureSchema(connection.database()))
     {
-        setLastError(sqlFailure(QStringLiteral("Cannot create index schema in %1").arg(m_databasePath),
+        setLastError(sqlFailure(QStringLiteral("Cannot create index schema in %1").arg(databasePath),
                                 connection.database().lastError()));
         return false;
     }
@@ -1781,12 +1823,12 @@ bool FileIndex::open(const QString& rootPath)
 
 QString FileIndex::rootPath() const
 {
-    return m_rootPath;
+    return stateSnapshot().rootPath;
 }
 
 QString FileIndex::databasePath() const
 {
-    return m_databasePath;
+    return stateSnapshot().databasePath;
 }
 
 bool FileIndex::isBusy() const
@@ -1811,11 +1853,12 @@ void FileIndex::updatePathsAsync(const QStringList& changedPaths)
 
 bool FileIndex::startWatching()
 {
-    if (m_watcher == nullptr || m_rootPath.isEmpty())
+    const IndexState state = stateSnapshot();
+    if (m_watcher == nullptr || state.rootPath.isEmpty())
     {
         return false;
     }
-    return m_watcher->startWatching(m_rootPath);
+    return m_watcher->startWatching(state.rootPath);
 }
 
 void FileIndex::stopWatching()
@@ -1869,7 +1912,8 @@ QString FileIndex::databasePathForRoot(const QString& rootPath)
 
 void FileIndex::startOperation(Operation operation, QStringList changedPaths)
 {
-    if (m_rootPath.isEmpty() || m_databasePath.isEmpty())
+    const IndexState state = stateSnapshot();
+    if (state.rootPath.isEmpty() || state.databasePath.isEmpty())
     {
         return;
     }
@@ -1879,14 +1923,14 @@ void FileIndex::startOperation(Operation operation, QStringList changedPaths)
         return;
     }
 
-    auto state = std::make_shared<TaskState>();
-    state->rootPath = m_rootPath;
-    state->databasePath = m_databasePath;
-    state->operation = operation;
-    state->changedPaths = std::move(changedPaths);
-    state->generation = ++m_generation;
-    m_task = state;
-    m_future = QtConcurrent::run(QThreadPool::globalInstance(), [this, state] { runTask(state); });
+    auto task = std::make_shared<TaskState>();
+    task->rootPath = state.rootPath;
+    task->databasePath = state.databasePath;
+    task->operation = operation;
+    task->changedPaths = std::move(changedPaths);
+    task->generation = ++m_generation;
+    m_task = task;
+    m_future = QtConcurrent::run(QThreadPool::globalInstance(), [this, task] { runTask(task); });
 }
 
 void FileIndex::cancelCurrentTask()
@@ -1894,6 +1938,7 @@ void FileIndex::cancelCurrentTask()
     if (m_task != nullptr)
     {
         m_task->cancelled.store(true, std::memory_order_relaxed);
+        m_task->cancelSource.cancel();
     }
 }
 
@@ -1925,16 +1970,29 @@ void FileIndex::postToGui(const std::shared_ptr<TaskState>& state, std::function
 
 void FileIndex::runTask(const std::shared_ptr<TaskState>& state)
 {
-    IndexWorkParams params;
-    params.rootPath = state->rootPath;
-    params.databasePath = state->databasePath;
-    params.rebuild = state->operation == Operation::Rebuild;
-    params.pathsUpdate = state->operation == Operation::UpdatePaths;
-    params.changedPaths = state->changedPaths;
-    params.cancelled = &state->cancelled;
-
-    const IndexWorkResult result = runIndexWork(params);
     const bool rebuild = state->operation == Operation::Rebuild;
+    IndexWorkResult result{0, false};
+    try
+    {
+        IndexWorkParams params;
+        params.rootPath = state->rootPath;
+        params.databasePath = state->databasePath;
+        params.rebuild = rebuild;
+        params.pathsUpdate = state->operation == Operation::UpdatePaths;
+        params.changedPaths = state->changedPaths;
+        params.cancelled = &state->cancelled;
+        params.cancelToken = state->cancelSource.token();
+
+        result = runIndexWork(params);
+    }
+    catch (...)
+    {
+        // An unexpected exception (allocation, SQLite/Qt internals) must
+        // still clear isBusy() and report failure on the GUI thread.
+        state->cancelled.store(true, std::memory_order_relaxed);
+        state->cancelSource.cancel();
+        result = IndexWorkResult{0, false};
+    }
     postToGui(state, [this, result, rebuild] {
         if (rebuild)
         {
@@ -1949,31 +2007,22 @@ void FileIndex::runTask(const std::shared_ptr<TaskState>& state)
     });
 }
 
-QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
+namespace {
+
+// Shared query implementation: SQL is built and executed on the caller's
+// (worker) thread with its own SQLite connection, rows are streamed to
+// onMatch. Returning false from onMatch stops early (success); a set cancel
+// flag stops the row loop and is also reported as success with the partial
+// result. Only open/prepare/exec failures produce an error.
+std::expected<void, QString> runIndexQuery(QSqlDatabase& database,
+                                           const FileIndexQuery& query,
+                                           const std::atomic<bool>* cancelled,
+                                           const std::function<bool(const IndexedMatch&)>& onMatch)
 {
-    const std::expected<QList<IndexedMatch>, QString> checked = queryChecked(query);
-    return checked ? *checked : QList<IndexedMatch>{};
-}
-
-std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIndexQuery& query) const
-{
-    const auto fail = [this](const QString& error) {
-        setLastError(error);
-        return std::unexpected(error);
-    };
-
-    if (m_databasePath.isEmpty())
+    if (isCancelRequested(cancelled))
     {
-        return fail(QStringLiteral("Index query failed: index is not open"));
+        return {};
     }
-
-    SqlConnectionGuard connection(m_databasePath);
-    if (!connection.open())
-    {
-        return fail(sqlFailure(QStringLiteral("Cannot open index database %1").arg(m_databasePath),
-                               connection.database().lastError()));
-    }
-    QSqlDatabase& database = connection.database();
 
     // Normalize extensions: lowercase, no leading dot, de-duplicated.
     QStringList extensions;
@@ -2098,7 +2147,7 @@ std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIn
     QSqlQuery sqlQuery(database);
     if (!sqlQuery.prepare(sql))
     {
-        return fail(sqlFailure(QStringLiteral("Index query prepare failed"), sqlQuery.lastError()));
+        return std::unexpected(sqlFailure(QStringLiteral("Index query prepare failed"), sqlQuery.lastError()));
     }
     for (qsizetype i = 0; i < parameters.size(); ++i)
     {
@@ -2106,20 +2155,94 @@ std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIn
     }
     if (!sqlQuery.exec())
     {
-        return fail(sqlFailure(QStringLiteral("Index query failed"), sqlQuery.lastError()));
+        return std::unexpected(sqlFailure(QStringLiteral("Index query failed"), sqlQuery.lastError()));
     }
 
-    QList<IndexedMatch> results;
     while (sqlQuery.next())
     {
+        if (isCancelRequested(cancelled))
+        {
+            break; // cancellation yields the partial result without an error
+        }
         IndexedMatch match;
         match.path = sqlQuery.value(0).toString();
         match.size = sqlQuery.value(1).toLongLong();
         match.modifiedTicks = sqlQuery.value(2).toLongLong();
+        if (onMatch && !onMatch(match))
+        {
+            break;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query) const
+{
+    return this->query(query, nullptr);
+}
+
+QList<IndexedMatch> FileIndex::query(const FileIndexQuery& query, const std::atomic<bool>* cancelled) const
+{
+    const std::expected<QList<IndexedMatch>, QString> checked = queryChecked(query, cancelled);
+    return checked ? *checked : QList<IndexedMatch>{};
+}
+
+std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIndexQuery& query) const
+{
+    return queryChecked(query, nullptr);
+}
+
+std::expected<QList<IndexedMatch>, QString> FileIndex::queryChecked(const FileIndexQuery& query,
+                                                                     const std::atomic<bool>* cancelled) const
+{
+    QList<IndexedMatch> results;
+    const auto collect = [&results](const IndexedMatch& match) {
         results.append(match);
+        return true;
+    };
+    const std::expected<void, QString> result = queryEach(query, collect, cancelled);
+    if (!result)
+    {
+        return std::unexpected(result.error());
+    }
+    return results;
+}
+
+std::expected<void, QString> FileIndex::queryEach(
+    const FileIndexQuery& query, const std::function<bool(const IndexedMatch&)>& onMatch,
+    const std::atomic<bool>* cancelled) const
+{
+    const auto fail = [this](const QString& error) {
+        setLastError(error);
+        return std::unexpected(error);
+    };
+
+    // Snapshot the DB path under m_stateMutex: open() may be switching roots
+    // on the GUI thread at the same time, and the SQL connection must use one
+    // consistent path for the whole query.
+    const IndexState state = stateSnapshot();
+    if (state.databasePath.isEmpty())
+    {
+        return fail(QStringLiteral("Index query failed: index is not open"));
+    }
+
+    SqlConnectionGuard connection(state.databasePath);
+    if (!connection.open())
+    {
+        return fail(sqlFailure(QStringLiteral("Cannot open index database %1").arg(state.databasePath),
+                               connection.database().lastError()));
+    }
+
+    const std::expected<void, QString> result =
+        runIndexQuery(connection.database(), query, cancelled, onMatch);
+    if (!result)
+    {
+        return fail(result.error());
     }
     setLastError(QString());
-    return results;
+    return {};
 }
 
 } // namespace fc

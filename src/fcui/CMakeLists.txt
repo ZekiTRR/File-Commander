@@ -56,6 +56,7 @@ add_library(fcui STATIC
     include/fcui/FileCompareDialog.h
     include/fcui/FileItemDelegate.h
     include/fcui/FileTableModel.h
+    include/fcui/NameFilter.h
     include/fcui/FileTags.h
     include/fcui/Formatting.h
     include/fcui/UiStyle.h
@@ -63,6 +64,7 @@ add_library(fcui STATIC
     include/fcui/FileColorsDialog.h
     include/fcui/FilterDialog.h
     include/fcui/FindDialog.h
+    include/fcui/FindPanel.h
     include/fcui/HashDialog.h
     include/fcui/HexEditorView.h
     include/fcui/IconService.h
@@ -85,6 +87,7 @@ add_library(fcui STATIC
     include/fcui/DialogTabBarOverlay.h
     include/fcui/DialogTabBarController.h
     include/fcui/CommandLineBar.h
+    include/fcui/ColumnBrowserWidget.h
     include/fcui/PanelWidget.h
     include/fcui/PlaceholderExpander.h
     include/fcui/ProfileDialog.h
@@ -95,6 +98,7 @@ add_library(fcui STATIC
     include/fcui/NetworkConnectDialog.h
     include/fcui/VfsCredentialsDialog.h
     include/fcui/VirtualFolders.h
+    include/fcui/WcxArchiveBridge.h
     include/fcui/ViewerWindow.h
     src/DirectoryTree.cpp
     src/DirectoryTreeModel.cpp
@@ -130,6 +134,7 @@ add_library(fcui STATIC
     src/CompareDialog.cpp
     src/FileCompareDialog.cpp
     src/FileTableModel.cpp
+    src/NameFilter.cpp
     src/FileTags.cpp
     src/Formatting.cpp
     src/UiStyle.cpp
@@ -138,6 +143,7 @@ add_library(fcui STATIC
     src/FilterDialog.cpp
     src/FileItemDelegate.cpp
     src/FindDialog.cpp
+    src/FindPanel.cpp
     src/HashDialog.cpp
     src/HexEditorView.cpp
     src/IconService.cpp
@@ -159,6 +165,7 @@ add_library(fcui STATIC
     src/DialogTabBarOverlay.cpp
     src/DialogTabBarController.cpp
     src/CommandLineBar.cpp
+    src/ColumnBrowserWidget.cpp
     src/PanelWidget.cpp
     src/PlaceholderExpander.cpp
     src/ProfileDialog.cpp
@@ -170,6 +177,7 @@ add_library(fcui STATIC
     src/NetworkConnectDialog.cpp
     src/VfsCredentialsDialog.cpp
     src/VirtualFolders.cpp
+    src/WcxArchiveBridge.cpp
     src/ViewerLex.h
     src/ViewerLex.cpp
     src/ViewerLanguages.h
@@ -195,3 +203,76 @@ add_subdirectory(../../third_party/lua ${CMAKE_CURRENT_BINARY_DIR}/lua-build EXC
 target_link_libraries(fcui PRIVATE fclua fclexilla)
 
 fc_set_project_options(fcui)
+
+# Q_OBJECT/Q_GADGET headers require moc; resources.qrc and tcicons.qrc
+# require rcc. There are no .ui files.
+set_target_properties(fcui PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC ON)
+
+# Managed PRIVATE precompiled header for the heavy Qt/STL headers shared by
+# the fcui translation units. Only external stable headers: no project
+# headers (Q_OBJECT headers must be moc-processed) and no <windows.h> (it
+# would leak Win32 macros into every TU and break include ordering in code
+# that includes winsock2.h first). Skip with -DFC_ENABLE_PCH=OFF.
+if(FC_ENABLE_PCH)
+    target_precompile_headers(fcui PRIVATE
+        # Qt Core
+        <QString>
+        <QStringList>
+        <QByteArray>
+        <QDir>
+        <QFileInfo>
+        <QFile>
+        <QDateTime>
+        <QJsonDocument>
+        <QJsonObject>
+        <QJsonArray>
+        <QRegularExpression>
+        <QSet>
+        <QHash>
+        <QList>
+        <QPointer>
+        <QStandardPaths>
+        <QColor>
+        <QFont>
+        <QTimer>
+        <QCoreApplication>
+        <QApplication>
+        # Qt Gui / Widgets
+        <QWidget>
+        <QDialog>
+        <QLabel>
+        <QPushButton>
+        <QLineEdit>
+        <QCheckBox>
+        <QComboBox>
+        <QMessageBox>
+        <QFileDialog>
+        <QInputDialog>
+        <QDialogButtonBox>
+        <QVBoxLayout>
+        <QHBoxLayout>
+        <QFormLayout>
+        <QHeaderView>
+        <QPainter>
+        <QTableView>
+        <QPlainTextEdit>
+        <QFontMetrics>
+        <QAbstractTableModel>
+        # Qt Concurrent (QtConcurrentRun, as included across fcui)
+        <QFutureWatcher>
+        <QtConcurrentRun>
+        # STL
+        <algorithm>
+        <utility>
+        <memory>
+        <cstdint>
+        <vector>
+        <optional>
+        <functional>
+        <array>
+        <atomic>
+        <expected>
+        <limits>
+        <cmath>
+    )
+endif()

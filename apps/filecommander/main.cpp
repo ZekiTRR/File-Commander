@@ -22,6 +22,7 @@
 #include "fcui/TcUsercmdImport.h"
 #include "fcui/ThemeManager.h"
 #include "fcui/ToolbarDefinitions.h"
+#include "fcui/WcxArchiveBridge.h"
 
 #include <QApplication>
 #include <QCommandLineOption>
@@ -35,6 +36,7 @@
 #include <QLocalSocket>
 #include <QLocale>
 #include <QTextStream>
+#include <QThread>
 #include <QTranslator>
 
 namespace {
@@ -50,7 +52,15 @@ namespace {
 // case-folded on Windows) so equivalent spellings agree.
 QString singleInstanceServerName()
 {
-    QString directoryPath = QDir::cleanPath(QCoreApplication::applicationDirPath());
+    QString directoryPath = QCoreApplication::applicationDirPath();
+    // Resolve junctions/symlinks and 8.3 spellings so two launches of the
+    // same portable folder always hash to the same pipe name.
+    const QString canonical = QFileInfo(directoryPath).canonicalFilePath();
+    if (!canonical.isEmpty())
+    {
+        directoryPath = canonical;
+    }
+    directoryPath = QDir::cleanPath(directoryPath);
 #ifdef Q_OS_WIN
     directoryPath = directoryPath.toLower();
 #endif
@@ -59,38 +69,244 @@ QString singleInstanceServerName()
     return QStringLiteral("FileCommanderSingleInstance-") + QString::fromLatin1(hash);
 }
 
-void openPaths(fc::MainWindow& window, const QStringList& paths)
+void openPaths(fc::MainWindow& window, const QStringList& paths, const QString& selectPath = {})
 {
     if (!paths.isEmpty())
     {
-        window.openPath(paths.at(0));
+        if (!selectPath.isEmpty())
+        {
+            window.openPathSelecting(paths.at(0), selectPath);
+        }
+        else
+        {
+            window.openPath(paths.at(0), false, true);
+        }
+    }
+    else if (!selectPath.isEmpty())
+    {
+        // A select target without an explicit folder: resolve a local item
+        // (file or directory) to its parent folder and select it there.
+        if (selectPath.contains(QStringLiteral("://")))
+        {
+            window.openPath(selectPath, false, true);
+        }
+        else
+        {
+            const QFileInfo info(selectPath);
+            window.openPathSelecting(info.absolutePath(), info.absoluteFilePath());
+        }
     }
     if (paths.size() > 1)
     {
-        window.openPath(paths.at(1), true);
+        window.openPath(paths.at(1), true, true);
     }
+}
+
+// Strips surrounding quotes/whitespace from a path argument. The trailing
+// stray quote case comes from CommandLineToArgvW when a path ends with a
+// backslash escaping the closing quote (see cleanedLaunchPaths()).
+QString cleanPathArgument(QString value)
+{
+    value = value.trimmed();
+    if (value.size() >= 2 && value.startsWith(u'"') && value.endsWith(u'"'))
+    {
+        value = value.mid(1, value.size() - 2);
+    }
+    if (value.endsWith(u'"'))
+    {
+        value.chop(1);
+    }
+    return value.trimmed();
 }
 
 // Cleans positional arguments coming from the Windows shell. A command such
 // as `"<exe>" --from-shell "C:\"` is parsed by CommandLineToArgvW with the
 // trailing backslash escaping the closing quote, yielding `C:"`; the stray
 // quote is chopped here. Unexpanded "%1" placeholders are dropped as well.
+// Explorer switches that slipped through are never counted against the two
+// panel slots.
 QStringList cleanedLaunchPaths(const QStringList& rawPaths)
 {
     QStringList cleaned;
-    for (QString path : rawPaths.mid(0, 2))
+    for (QString path : rawPaths)
     {
         if (path.endsWith(QLatin1Char('"')))
         {
             path.chop(1);
         }
+        path = path.trimmed();
         if (path.isEmpty() || path == QStringLiteral("%1"))
         {
             continue;
         }
+        const QString lower = path.toLower();
+        if (lower == QStringLiteral("/e") || lower == QStringLiteral("/n")
+            || lower == QStringLiteral("/select") || lower.startsWith(QStringLiteral("/select,"))
+            || lower.startsWith(QStringLiteral("/select:")) || lower == QStringLiteral("/root")
+            || lower.startsWith(QStringLiteral("/root,")) || lower.startsWith(QStringLiteral("/root:")))
+        {
+            continue;
+        }
         cleaned.append(path);
+        if (cleaned.size() >= 2)
+        {
+            break;
+        }
     }
     return cleaned;
+}
+
+// Result of pre-parsing the raw command line for Windows Explorer switches
+// (explorer /select,"C:\dir\file.ext" arrives as one "/select,C:\dir\file.ext"
+// argument after CommandLineToArgvW; "/select" "<path>" is two arguments).
+struct ParsedLaunchArguments
+{
+    QStringList parserArguments; // argv[0] + arguments safe for QCommandLineParser
+    QString selectPath;          // target from /select, /select <path>
+    QStringList extraPaths;      // folders from /root,<dir>
+};
+
+ParsedLaunchArguments parseLaunchArguments(const QStringList& rawArguments)
+{
+    ParsedLaunchArguments result;
+    if (rawArguments.isEmpty())
+    {
+        return result;
+    }
+    result.parserArguments.append(rawArguments.first());
+    for (qsizetype i = 1; i < rawArguments.size(); ++i)
+    {
+        const QString original = rawArguments.at(i);
+        QString trimmed = original.trimmed();
+        // Explorer also accepts combined switches such as "/e,/select,...":
+        // peel the leading no-op switch prefixes before classifying.
+        while (true)
+        {
+            const QString lower = trimmed.toLower();
+            if (lower.startsWith(QStringLiteral("/e,")))
+            {
+                trimmed = trimmed.mid(3);
+            }
+            else if (lower.startsWith(QStringLiteral("/n,")))
+            {
+                trimmed = trimmed.mid(3);
+            }
+            else
+            {
+                break;
+            }
+        }
+        const QString lower = trimmed.toLower();
+        bool handled = false;
+        const auto valueAfter = [&](qsizetype prefixLength) {
+            QString value = cleanPathArgument(trimmed.mid(prefixLength));
+            if (value.isEmpty() && i + 1 < rawArguments.size())
+            {
+                value = cleanPathArgument(rawArguments.at(++i));
+            }
+            return value;
+        };
+        if (lower == QStringLiteral("/e") || lower == QStringLiteral("/n")
+            || lower == QStringLiteral("/separate"))
+        {
+            handled = true;
+        }
+        else if (lower.startsWith(QStringLiteral("/select,")) || lower.startsWith(QStringLiteral("/select:")))
+        {
+            const QString value = valueAfter(8); // "/select,"
+            if (!value.isEmpty())
+            {
+                result.selectPath = value;
+            }
+            handled = true;
+        }
+        else if (lower == QStringLiteral("/select"))
+        {
+            const QString value = valueAfter(7);
+            if (!value.isEmpty())
+            {
+                result.selectPath = value;
+            }
+            handled = true;
+        }
+        else if (lower.startsWith(QStringLiteral("/root,")) || lower.startsWith(QStringLiteral("/root:")))
+        {
+            const QString value = valueAfter(6); // "/root,"
+            if (!value.isEmpty())
+            {
+                result.extraPaths.append(value);
+            }
+            handled = true;
+        }
+        else if (lower == QStringLiteral("/root"))
+        {
+            const QString value = valueAfter(5);
+            if (!value.isEmpty())
+            {
+                result.extraPaths.append(value);
+            }
+            handled = true;
+        }
+        if (handled)
+        {
+            continue;
+        }
+        // Keep any other argument for QCommandLineParser (options and
+        // positional paths). A peeled combined switch leaves its payload.
+        result.parserArguments.append(trimmed.isEmpty() ? original : trimmed);
+    }
+    return result;
+}
+
+// Resolves a launch path into the folder to open and an optional row to
+// select there. With selectSemantics (an explicit /select or --select target)
+// any local item — file or directory — selects inside its parent folder
+// (Explorer semantics: /select,<dir> opens the parent and selects <dir>).
+// Without it, only an existing file becomes parent + select; folders keep
+// pointing at themselves.
+struct LaunchLocation
+{
+    QString folder;
+    QString selectPath;
+};
+
+LaunchLocation resolveLaunchTarget(const QString& rawPath, bool selectSemantics)
+{
+    LaunchLocation location;
+    const QString path = cleanPathArgument(rawPath);
+    if (path.isEmpty())
+    {
+        return location;
+    }
+    // An unexpanded shell placeholder ("%1" when Explorer invoked the CLSID
+    // key without a folder) must not be navigated to as a relative path.
+    if (path == QStringLiteral("%1"))
+    {
+        return location;
+    }
+    // Scheme paths (archive://, VFS, virtual folders) are folders for the
+    // panel; there is no local parent folder to select in.
+    if (path.contains(QStringLiteral("://")))
+    {
+        location.folder = path;
+        return location;
+    }
+    const QFileInfo info(path);
+    if (selectSemantics || (info.exists() && info.isFile()))
+    {
+        location.folder = info.absolutePath();
+        location.selectPath = info.absoluteFilePath();
+        // A root directory has itself as parent: there is no row to select.
+        if (QDir::cleanPath(location.folder)
+                .compare(QDir::cleanPath(location.selectPath), Qt::CaseInsensitive)
+            == 0)
+        {
+            location.selectPath.clear();
+        }
+        return location;
+    }
+    location.folder = path;
+    return location;
 }
 
 } // namespace
@@ -110,7 +326,7 @@ int main(int argc, char* argv[])
     app.setWindowIcon(QIcon(QStringLiteral(":/resources/file_commander.png")));
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
 
     // Optional UI translation from <exe>/translations: tries
     // filecommander_<locale>.qm (e.g. ru_RU), then the language-only
@@ -174,15 +390,45 @@ int main(int argc, char* argv[])
         QStringLiteral("With --import-tc/--import-usercmd: write the imported settings (the active profile is "
                        "backed up first)"));
     parser.addOption(importTcApplyOption);
+    const QCommandLineOption selectOption(
+        QStringLiteral("select"),
+        QStringLiteral("Open the folder containing <path> and select it (Explorer's /select,<path> is also "
+                       "accepted)"),
+        QStringLiteral("path"));
+    parser.addOption(selectOption);
     parser.addPositionalArgument(QStringLiteral("path"),
                                  QStringLiteral("Folder to open in the active panel"),
                                  QStringLiteral("[path1] [path2]"));
-    parser.process(app); // exits on --help/--version/parse errors
+
+    // Explorer launches pass switches such as "/select,C:\dir\file.ext" that
+    // QCommandLineParser would reject as unknown options. Extract them from
+    // the raw argument list first and hand only the remaining arguments to
+    // the parser (--help/--version/parse errors still exit from process()).
+    const ParsedLaunchArguments launchArguments = parseLaunchArguments(QCoreApplication::arguments());
+    parser.process(launchArguments.parserArguments);
     QStringList paths = cleanedLaunchPaths(parser.positionalArguments());
+    for (const QString& extraPath : launchArguments.extraPaths)
+    {
+        if (paths.size() >= 2)
+        {
+            break;
+        }
+        const QString cleaned = cleanPathArgument(extraPath);
+        if (!cleaned.isEmpty() && cleaned != QStringLiteral("%1"))
+        {
+            paths.append(cleaned);
+        }
+    }
+    QString selectArgument = launchArguments.selectPath;
+    if (selectArgument.isEmpty())
+    {
+        selectArgument = cleanPathArgument(parser.value(selectOption));
+    }
     const bool wantNewWindow = parser.isSet(newWindowOption);
     const bool fromShell = parser.isSet(fromShellOption);
 
     fc::Settings::instance().initialize();
+    fc::installWcxArchiveBridge();
     fc::placeholders::initializeTemporaryFileCleanup();
 
     // Headless Total Commander settings import (no window is created):
@@ -315,9 +561,83 @@ int main(int argc, char* argv[])
         }
     }
     paths = regularPaths;
-    if (hadShellNamespacePath && paths.isEmpty())
+    if (!selectArgument.isEmpty() && fc::win::ExplorerIntegration::isShellNamespacePath(selectArgument))
+    {
+        hadShellNamespacePath = true;
+        if (!fc::win::ExplorerIntegration::openInSystemExplorer(selectArgument))
+        {
+            qWarning() << "FileCommander: failed to open shell namespace path in explorer:"
+                       << selectArgument;
+        }
+        selectArgument.clear();
+    }
+    if (hadShellNamespacePath && paths.isEmpty() && selectArgument.isEmpty())
     {
         return 0;
+    }
+
+    // Resolve the launch target(s): up to two folder paths for the two panels
+    // plus an optional row to select in the first panel. A positional file
+    // (or an explicit /select/--select target) becomes its folder + select
+    // item and never consumes a second panel slot.
+    QString launchSelectFolder;
+    QString launchSelectPath;
+    QStringList directoryPaths;
+    if (!selectArgument.isEmpty())
+    {
+        const LaunchLocation selected = resolveLaunchTarget(selectArgument, true);
+        launchSelectFolder = selected.folder;
+        launchSelectPath = selected.selectPath;
+        if (launchSelectPath.isEmpty() && !launchSelectFolder.isEmpty())
+        {
+            // A scheme target (archive://, VFS) or a filesystem root has no
+            // parent row to select: just open it as the first folder.
+            directoryPaths.append(launchSelectFolder);
+        }
+    }
+    for (const QString& path : paths)
+    {
+        const LaunchLocation location = resolveLaunchTarget(path, false);
+        if (location.folder.isEmpty())
+        {
+            continue;
+        }
+        if (!location.selectPath.isEmpty() && launchSelectPath.isEmpty())
+        {
+            launchSelectFolder = location.folder;
+            launchSelectPath = location.selectPath;
+            continue;
+        }
+        directoryPaths.append(location.folder);
+    }
+    QStringList launchPaths;
+    if (!launchSelectPath.isEmpty())
+    {
+        launchPaths.append(launchSelectFolder);
+        if (!directoryPaths.isEmpty())
+        {
+            const auto sameFolder = [](const QString& left, const QString& right) {
+                return QDir::cleanPath(QDir::fromNativeSeparators(left))
+                           .compare(QDir::cleanPath(QDir::fromNativeSeparators(right)),
+                                    Qt::CaseInsensitive)
+                       == 0;
+            };
+            if (!sameFolder(launchSelectFolder, directoryPaths.at(0)))
+            {
+                launchPaths.append(directoryPaths.at(0));
+            }
+        }
+    }
+    else
+    {
+        for (const QString& directory : directoryPaths)
+        {
+            if (launchPaths.size() >= 2)
+            {
+                break;
+            }
+            launchPaths.append(directory);
+        }
     }
 
     const bool singleInstanceEnabled =
@@ -329,7 +649,9 @@ int main(int argc, char* argv[])
 
     // Payload protocol (UTF-8 lines): the first line is the command
     // ("new-window", "new-tab" or empty for legacy manual forwarding),
-    // followed by one path per line.
+    // followed by one folder path per line, then an optional
+    // "select:<absolutePath>" line naming the item to select in the first
+    // folder. Older payloads without the select line are still accepted.
     QString command;
     if (fromShell)
     {
@@ -340,9 +662,13 @@ int main(int argc, char* argv[])
         command = QStringLiteral("new-window");
     }
     QString payload = command + u'\n';
-    for (const QString& path : paths)
+    for (const QString& path : launchPaths)
     {
         payload += path + u'\n';
+    }
+    if (!launchSelectPath.isEmpty())
+    {
+        payload += QStringLiteral("select:") + launchSelectPath + u'\n';
     }
 
     // Probe for a running instance before any heavy initialization (crash
@@ -353,11 +679,34 @@ int main(int argc, char* argv[])
     bool hostServer = false;
     {
         const QString serverName = singleInstanceServerName();
+        const bool mayForward = fromShell || singleInstanceEnabled;
+        // A launch racing the primary instance's startup finds no pipe yet
+        // (the host listens only after settings/themes are ready). Retry for
+        // a few seconds before deciding we are the host; without this the
+        // second launch silently became another instance and opened a
+        // duplicate window. Independent manual launches (singleInstance off
+        // and no --from-shell) probe once and keep starting immediately.
+        const int maxAttempts = mayForward ? 6 : 1;
+        constexpr int connectTimeoutMs = 500;
         QLocalSocket probe;
-        probe.connectToServer(serverName);
-        if (probe.waitForConnected(250))
+        bool connected = false;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt)
         {
-            if (fromShell || singleInstanceEnabled)
+            if (attempt > 0)
+            {
+                QThread::msleep(450);
+            }
+            probe.connectToServer(serverName);
+            if (probe.waitForConnected(connectTimeoutMs))
+            {
+                connected = true;
+                break;
+            }
+            probe.abort();
+        }
+        if (connected)
+        {
+            if (mayForward)
             {
 #ifdef Q_OS_WIN
                 // The shell launched us with foreground rights: hand them to
@@ -455,10 +804,16 @@ int main(int argc, char* argv[])
                                          QString::fromUtf8(rawPayload).split(u'\n');
                                      const QString command = lines.value(0);
                                      QStringList forwarded;
+                                     QString selectPath;
                                      for (const QString& line : lines.mid(1))
                                      {
                                          if (line.isEmpty())
                                          {
+                                             continue;
+                                         }
+                                         if (line.startsWith(QStringLiteral("select:")))
+                                         {
+                                             selectPath = line.mid(7);
                                              continue;
                                          }
                                          if (fc::win::ExplorerIntegration::isShellNamespacePath(line))
@@ -473,29 +828,156 @@ int main(int argc, char* argv[])
                                      }
                                      if (command == QStringLiteral("new-tab"))
                                      {
-                                         if (!forwarded.isEmpty())
+                                         if (forwarded.isEmpty())
                                          {
-                                             window.openPathInNewTab(forwarded.at(0));
+                                             // Explorer/CLSID hand-off with no
+                                             // path: just bring the window up.
+                                             window.activateFromIntegration();
+                                         }
+                                         else
+                                         {
+                                             const QString firstFolder = forwarded.at(0);
+                                             fc::MainWindow* target = fc::MainWindow::windowShowingFolder(
+                                                 firstFolder, selectPath);
+                                             if (target != nullptr)
+                                             {
+                                                 // Already open in some window:
+                                                 // activate that tab/window with the
+                                                 // requested selection instead of
+                                                 // opening a duplicate tab.
+                                                 target->activateFromIntegration();
+                                             }
+                                             else
+                                             {
+                                                 window.openPathInNewTab(firstFolder, false, selectPath, true);
+                                                 window.activateFromIntegration();
+                                                 target = &window;
+                                             }
                                              if (forwarded.size() > 1)
                                              {
-                                                 window.openPathInNewTab(forwarded.at(1), true);
+                                                 const QString secondFolder = forwarded.at(1);
+                                                 if (fc::MainWindow* second =
+                                                         fc::MainWindow::windowShowingFolder(secondFolder))
+                                                 {
+                                                     second->activateFromIntegration();
+                                                 }
+                                                 else
+                                                 {
+                                                     target->openPathInNewTab(secondFolder, true, {}, true);
+                                                 }
                                              }
                                          }
-                                         window.activateFromIntegration();
                                      }
                                      else if (command == QStringLiteral("new-window"))
                                      {
-                                         auto* secondary = new fc::MainWindow(false, &window);
-                                         secondary->setAttribute(Qt::WA_DeleteOnClose);
-                                         secondary->show();
-                                         openPaths(*secondary, forwarded);
-                                         secondary->raise();
-                                         secondary->activateWindow();
+                                         if (forwarded.isEmpty())
+                                         {
+                                             window.activateFromIntegration();
+                                         }
+                                         else
+                                         {
+                                             const QString firstFolder = forwarded.at(0);
+                                             if (fc::MainWindow* target = fc::MainWindow::windowShowingFolder(
+                                                     firstFolder, selectPath))
+                                             {
+                                                 // The folder is already open: reuse
+                                                 // that window instead of spawning a
+                                                 // duplicate one.
+                                                 target->activateFromIntegration();
+                                                 if (forwarded.size() > 1)
+                                                 {
+                                                     const QString secondFolder = forwarded.at(1);
+                                                     if (fc::MainWindow* second =
+                                                             fc::MainWindow::windowShowingFolder(secondFolder))
+                                                     {
+                                                         second->activateFromIntegration();
+                                                     }
+                                                     else
+                                                     {
+                                                         target->openPathInNewTab(secondFolder, true, {}, true);
+                                                     }
+                                                 }
+                                             }
+                                             else
+                                             {
+                                                 auto* secondary = new fc::MainWindow(false, &window);
+                                                 secondary->setAttribute(Qt::WA_DeleteOnClose);
+                                                 secondary->show();
+                                                 openPaths(*secondary, forwarded, selectPath);
+                                                 secondary->raise();
+                                                 secondary->activateWindow();
+                                             }
+                                         }
                                      }
                                      else
                                      {
-                                         openPaths(window, forwarded);
-                                         window.activateFromIntegration();
+                                         // Legacy manual forward: reuse the
+                                         // existing window showing the folder,
+                                         // else open a tab in the running
+                                         // window (no locked-tab prompt in the
+                                         // socket handler).
+                                         const auto openSecond = [](fc::MainWindow* target,
+                                                                    const QStringList& folders) {
+                                             if (target == nullptr || folders.size() <= 1)
+                                             {
+                                                 return;
+                                             }
+                                             const QString secondFolder = folders.at(1);
+                                             if (fc::MainWindow* second =
+                                                     fc::MainWindow::windowShowingFolder(secondFolder))
+                                             {
+                                                 second->activateFromIntegration();
+                                             }
+                                             else
+                                             {
+                                                 target->openPathInNewTab(secondFolder, true, {}, true);
+                                             }
+                                         };
+                                         if (!forwarded.isEmpty())
+                                         {
+                                             const QString firstFolder = forwarded.at(0);
+                                             if (fc::MainWindow* target = fc::MainWindow::windowShowingFolder(
+                                                     firstFolder, selectPath))
+                                             {
+                                                 target->activateFromIntegration();
+                                                 openSecond(target, forwarded);
+                                             }
+                                             else
+                                             {
+                                                 window.openPathInNewTab(firstFolder, false, selectPath, true);
+                                                 openSecond(&window, forwarded);
+                                                 window.activateFromIntegration();
+                                             }
+                                         }
+                                         else if (!selectPath.isEmpty())
+                                         {
+                                             QString firstFolder = selectPath;
+                                             QString item = selectPath;
+                                             if (!selectPath.contains(QStringLiteral("://")))
+                                             {
+                                                 const QFileInfo info(selectPath);
+                                                 firstFolder = info.absolutePath();
+                                                 item = info.absoluteFilePath();
+                                             }
+                                             else
+                                             {
+                                                 item.clear();
+                                             }
+                                             if (fc::MainWindow* target = fc::MainWindow::windowShowingFolder(
+                                                     firstFolder, item))
+                                             {
+                                                 target->activateFromIntegration();
+                                             }
+                                             else
+                                             {
+                                                 window.openPathInNewTab(firstFolder, false, item, true);
+                                                 window.activateFromIntegration();
+                                             }
+                                         }
+                                         else
+                                         {
+                                             window.activateFromIntegration();
+                                         }
                                      }
                                  });
             }
@@ -517,19 +999,19 @@ int main(int argc, char* argv[])
 
     if (fromShell)
     {
-        if (!paths.isEmpty())
+        if (!launchPaths.isEmpty())
         {
-            window.openPathInNewTab(paths.at(0));
-            if (paths.size() > 1)
+            window.openPathInNewTab(launchPaths.at(0), false, launchSelectPath, true);
+            if (launchPaths.size() > 1)
             {
-                window.openPathInNewTab(paths.at(1), true);
+                window.openPathInNewTab(launchPaths.at(1), true, {}, true);
             }
         }
         window.activateFromIntegration();
     }
     else
     {
-        openPaths(window, paths);
+        openPaths(window, launchPaths, launchSelectPath);
     }
     return app.exec();
 }

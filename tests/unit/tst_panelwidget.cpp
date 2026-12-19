@@ -15,6 +15,7 @@
 #include "fcui/ImageViewerWidget.h"
 #include "fcui/QuickAccessPanel.h"
 #include "fcui/FileTableModel.h"
+#include "fcui/FindPanel.h"
 #include "fcui/IconService.h"
 #include "fcui/PanelTabs.h"
 #include "fcui/PanelWidget.h"
@@ -38,7 +39,14 @@
 #include <QAction>
 #include <QApplication>
 #include <QBoxLayout>
+#include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
+#include <QDockWidget>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QTableView>
 #include <QSpinBox>
 #include <QPointer>
 #include <QCryptographicHash>
@@ -60,6 +68,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScrollBar>
+#include <QTreeView>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QToolButton>
@@ -248,6 +257,17 @@ private slots:
     void actionIconsDistinct();
     void newTabButtonMatchesTabBarHeight();
     void newTabButtonHidesOnTabOverflow();
+    void newTabButtonNeverCoversScrollArrows();
+    void findPanelLiveFilterAndSearch();
+    void findPanelCtrlFEndToEnd();
+    void typedFilterDoesNotOpenFolders();
+    void typedFilterPreservesSelectionAndCursor();
+    void typedFilterInvalidPatternMarksBadgeOnly();
+    void typedFilterSyncsWithFindPanel();
+    void typedFilterInTreeListMode();
+    void pendingSelectRevealsHiddenTargets();
+    void pendingSelectSurvivesReload();
+    void navigationDoesNotFlashOldFilter();
     void driveComboInHeaderLeftOfTree();
     void topRuleSpansCentralWidth();
     void tabBarTopEdgeErasedOutsideTabs();
@@ -984,41 +1004,43 @@ void PanelWidgetTest::selectedSizeShownInStatus()
 
 void PanelWidgetTest::iconPixelSizeAppliesToListView()
 {
-    fc::IconService icons;
-    fc::PanelWidget panel(&icons);
-    panel.resize(900, 500);
-    panel.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    withTemporaryPanelProfile([] {
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(900, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
 
-    QComboBox* modeCombo = nullptr;
-    for (QComboBox* combo : panel.findChildren<QComboBox*>())
-    {
-        if (combo->count() == 10)
+        QComboBox* modeCombo = nullptr;
+        for (QComboBox* combo : panel.findChildren<QComboBox*>())
         {
-            modeCombo = combo;
-            break;
+            if (combo->count() == 10)
+            {
+                modeCombo = combo;
+                break;
+            }
         }
-    }
-    QVERIFY(modeCombo != nullptr);
-    const int iconsIndex = modeCombo->findData(fc::PanelWidget::IconsMode);
-    QVERIFY(iconsIndex >= 0);
-    modeCombo->setCurrentIndex(iconsIndex);
+        QVERIFY(modeCombo != nullptr);
+        const int iconsIndex = modeCombo->findData(fc::PanelWidget::IconsMode);
+        QVERIFY(iconsIndex >= 0);
+        modeCombo->setCurrentIndex(iconsIndex);
 
-    panel.setIconPixelSize(128);
-    QCOMPARE(panel.iconPixelSize(), 128);
+        panel.setIconPixelSize(128);
+        QCOMPARE(panel.iconPixelSize(), 128);
 
-    QListView* listView = nullptr;
-    for (QListView* candidate : panel.findChildren<QListView*>())
-    {
-        if (candidate->model() == panel.model())
+        QListView* listView = nullptr;
+        for (QListView* candidate : panel.findChildren<QListView*>())
         {
-            listView = candidate;
-            break;
+            if (candidate->model() == panel.model())
+            {
+                listView = candidate;
+                break;
+            }
         }
-    }
-    QVERIFY(listView != nullptr);
-    QCOMPARE(listView->iconSize(), QSize(128, 128));
-    QCOMPARE(listView->gridSize(), QSize(200, 166));
+        QVERIFY(listView != nullptr);
+        QCOMPARE(listView->iconSize(), QSize(128, 128));
+        QCOMPARE(listView->gridSize(), QSize(200, 166));
+    });
 }
 
 void PanelWidgetTest::treeListModelExpandsLazily()
@@ -1103,62 +1125,64 @@ void PanelWidgetTest::iconsAvailableForDllAndShortcut()
 
 void PanelWidgetTest::wheelScrollsByRowsInIconMode()
 {
-    fc::IconService icons;
-    QTemporaryDir tempDir;
-    QVERIFY(tempDir.isValid());
-    for (int i = 0; i < 200; ++i)
-    {
-        QFile file(QDir(tempDir.path()).filePath(QStringLiteral("file%1.txt").arg(i, 3, 10, u'0')));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write("x");
-    }
-
-    fc::PanelWidget panel(&icons);
-    panel.resize(900, 500);
-    panel.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&panel));
-
-    QComboBox* modeCombo = nullptr;
-    for (QComboBox* combo : panel.findChildren<QComboBox*>())
-    {
-        if (combo->count() == 10)
+    withTemporaryPanelProfile([] {
+        fc::IconService icons;
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        for (int i = 0; i < 200; ++i)
         {
-            modeCombo = combo;
-            break;
+            QFile file(QDir(tempDir.path()).filePath(QStringLiteral("file%1.txt").arg(i, 3, 10, u'0')));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("x");
         }
-    }
-    QVERIFY(modeCombo != nullptr);
-    modeCombo->setCurrentIndex(modeCombo->findData(fc::PanelWidget::IconsMode));
 
-    panel.navigateTo(tempDir.path());
-    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 201, 5000); // ".." + 200 files
+        fc::PanelWidget panel(&icons);
+        panel.resize(900, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
 
-    QListView* listView = nullptr;
-    for (QListView* candidate : panel.findChildren<QListView*>())
-    {
-        if (candidate->model() == panel.model())
+        QComboBox* modeCombo = nullptr;
+        for (QComboBox* combo : panel.findChildren<QComboBox*>())
         {
-            listView = candidate;
-            break;
+            if (combo->count() == 10)
+            {
+                modeCombo = combo;
+                break;
+            }
         }
-    }
-    QVERIFY(listView != nullptr);
-    QScrollBar* bar = listView->verticalScrollBar();
-    QVERIFY(bar != nullptr);
-    QTRY_VERIFY_WITH_TIMEOUT(bar->maximum() > 0, 5000);
-    bar->setValue(bar->maximum());
-    const int before = bar->value();
-    const int cellHeight = listView->gridSize().height();
-    QVERIFY(cellHeight > 0);
+        QVERIFY(modeCombo != nullptr);
+        modeCombo->setCurrentIndex(modeCombo->findData(fc::PanelWidget::IconsMode));
 
-    const QPoint pos = listView->viewport()->rect().center();
-    QWheelEvent wheel(QPointF(pos), listView->viewport()->mapToGlobal(pos), QPoint(), QPoint(0, 120),
-                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
-    QApplication::sendEvent(listView->viewport(), &wheel);
+        panel.navigateTo(tempDir.path());
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 201, 5000); // ".." + 200 files
 
-    // One notch must jump by whole rows (at least two cells), not pixels.
-    QVERIFY2(before - bar->value() >= 2 * cellHeight,
-             qPrintable(QStringLiteral("wheel moved %1 px, cell height %2").arg(before - bar->value()).arg(cellHeight)));
+        QListView* listView = nullptr;
+        for (QListView* candidate : panel.findChildren<QListView*>())
+        {
+            if (candidate->model() == panel.model())
+            {
+                listView = candidate;
+                break;
+            }
+        }
+        QVERIFY(listView != nullptr);
+        QScrollBar* bar = listView->verticalScrollBar();
+        QVERIFY(bar != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(bar->maximum() > 0, 5000);
+        bar->setValue(bar->maximum());
+        const int before = bar->value();
+        const int cellHeight = listView->gridSize().height();
+        QVERIFY(cellHeight > 0);
+
+        const QPoint pos = listView->viewport()->rect().center();
+        QWheelEvent wheel(QPointF(pos), listView->viewport()->mapToGlobal(pos), QPoint(), QPoint(0, 120),
+                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(listView->viewport(), &wheel);
+
+        // One notch must jump by whole rows (at least two cells), not pixels.
+        QVERIFY2(before - bar->value() >= 2 * cellHeight,
+                 qPrintable(QStringLiteral("wheel moved %1 px, cell height %2").arg(before - bar->value()).arg(cellHeight)));
+    });
 }
 
 void PanelWidgetTest::fontZoomScalesPanelFont()
@@ -1451,103 +1475,105 @@ void PanelWidgetTest::tabPinAndLock()
 
 void PanelWidgetTest::tabSessionStatesRoundtrip()
 {
-    // Group persistence goes through Settings (see tabPinAndLock).
-    fc::Settings::instance().initialize();
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString dirA = temp.path() + QStringLiteral("/alpha");
-    const QString dirB = temp.path() + QStringLiteral("/beta");
-    QVERIFY(QDir().mkpath(dirA));
-    QVERIFY(QDir().mkpath(dirB));
-    const QStringList expectedPaths{QDir::cleanPath(dirA), QDir::cleanPath(dirB)};
+    withTemporaryPanelProfile([] {
+        // Group persistence goes through Settings (see tabPinAndLock).
+        fc::Settings::instance().initialize();
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString dirA = temp.path() + QStringLiteral("/alpha");
+        const QString dirB = temp.path() + QStringLiteral("/beta");
+        QVERIFY(QDir().mkpath(dirA));
+        QVERIFY(QDir().mkpath(dirB));
+        const QStringList expectedPaths{QDir::cleanPath(dirA), QDir::cleanPath(dirB)};
 
-    fc::IconService icons;
-    fc::PanelTabs tabs(&icons);
-    tabs.resize(800, 500);
-    tabs.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+        fc::IconService icons;
+        fc::PanelTabs tabs(&icons);
+        tabs.resize(800, 500);
+        tabs.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tabs));
 
-    tabs.addTab(dirA);
-    tabs.addTab(dirB);
-    QVERIFY(QTest::qWaitFor([&tabs, &expectedPaths] { return tabs.tabPaths() == expectedPaths; }, 5000));
-    QCOMPARE(tabs.tabCount(), 2);
+        tabs.addTab(dirA);
+        tabs.addTab(dirB);
+        QVERIFY(QTest::qWaitFor([&tabs, &expectedPaths] { return tabs.tabPaths() == expectedPaths; }, 5000));
+        QCOMPARE(tabs.tabCount(), 2);
 
-    // Per-tab view modes: tab A Details (explicit 0), tab B Icons.
-    tabs.panels().at(0)->restoreViewMode(fc::PanelWidget::DetailsMode);
-    tabs.panels().at(1)->restoreViewMode(fc::PanelWidget::IconsMode);
+        // Per-tab view modes: tab A Details (explicit 0), tab B Icons.
+        tabs.panels().at(0)->restoreViewMode(fc::PanelWidget::DetailsMode);
+        tabs.panels().at(1)->restoreViewMode(fc::PanelWidget::IconsMode);
 
-    // Pin tab A; lock, color and group tab B.
-    const QString groupName =
-        QStringLiteral("Group") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
-    const fc::TabGroupDef created = fc::PanelTabs::addTabGroup(groupName, QColor(QStringLiteral("#2471a3")));
-    QCOMPARE(created.name, groupName);
-    tabs.setTabPinned(0, true);
-    tabs.setTabLocked(1, true);
-    tabs.setTabColor(1, QColor(QStringLiteral("#c0392b")));
-    tabs.setTabGroup(1, groupName);
+        // Pin tab A; lock, color and group tab B.
+        const QString groupName =
+            QStringLiteral("Group") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+        const fc::TabGroupDef created = fc::PanelTabs::addTabGroup(groupName, QColor(QStringLiteral("#2471a3")));
+        QCOMPARE(created.name, groupName);
+        tabs.setTabPinned(0, true);
+        tabs.setTabLocked(1, true);
+        tabs.setTabColor(1, QColor(QStringLiteral("#c0392b")));
+        tabs.setTabGroup(1, groupName);
 
-    const QList<fc::TabSessionState> states = tabs.tabSessionStates();
-    QCOMPARE(states.size(), 2);
-    QCOMPARE(states.at(0).path, expectedPaths.at(0));
-    QVERIFY(states.at(0).pinned);
-    QVERIFY(!states.at(0).locked);
-    QVERIFY(states.at(0).color.isEmpty());
-    QVERIFY(states.at(0).group.isEmpty());
-    QCOMPARE(states.at(1).path, expectedPaths.at(1));
-    QVERIFY(!states.at(1).pinned);
-    QVERIFY(states.at(1).locked);
-    QCOMPARE(states.at(1).color, QStringLiteral("#c0392b"));
-    QCOMPARE(states.at(1).group, groupName);
-    QCOMPARE(states.at(0).viewMode, static_cast<int>(fc::PanelWidget::DetailsMode));
-    QCOMPARE(states.at(1).viewMode, static_cast<int>(fc::PanelWidget::IconsMode));
+        const QList<fc::TabSessionState> states = tabs.tabSessionStates();
+        QCOMPARE(states.size(), 2);
+        QCOMPARE(states.at(0).path, expectedPaths.at(0));
+        QVERIFY(states.at(0).pinned);
+        QVERIFY(!states.at(0).locked);
+        QVERIFY(states.at(0).color.isEmpty());
+        QVERIFY(states.at(0).group.isEmpty());
+        QCOMPARE(states.at(1).path, expectedPaths.at(1));
+        QVERIFY(!states.at(1).pinned);
+        QVERIFY(states.at(1).locked);
+        QCOMPARE(states.at(1).color, QStringLiteral("#c0392b"));
+        QCOMPARE(states.at(1).group, groupName);
+        QCOMPARE(states.at(0).viewMode, static_cast<int>(fc::PanelWidget::DetailsMode));
+        QCOMPARE(states.at(1).viewMode, static_cast<int>(fc::PanelWidget::IconsMode));
 
-    const QString serialized = fc::PanelTabs::serializeTabStates(states);
-    // Explicit Details (0) must be written, not omitted like the bools:
-    // absent (-1, legacy) and explicit 0 are different states.
-    QVERIFY(serialized.contains(QStringLiteral("\"viewMode\":0")));
-    QVERIFY(!serialized.isEmpty());
-    const QList<fc::TabSessionState> deserialized = fc::PanelTabs::deserializeTabStates(serialized);
-    QCOMPARE(deserialized.size(), 2);
-    QVERIFY(deserialized.at(0).pinned);
-    QVERIFY(deserialized.at(1).locked);
-    QCOMPARE(deserialized.at(1).color, QStringLiteral("#c0392b"));
-    QCOMPARE(deserialized.at(1).group, groupName);
-    QCOMPARE(deserialized.at(0).viewMode, static_cast<int>(fc::PanelWidget::DetailsMode));
-    QCOMPARE(deserialized.at(1).viewMode, static_cast<int>(fc::PanelWidget::IconsMode));
-    // Legacy states without the key stay absent (-1), never forced to Details.
-    const QList<fc::TabSessionState> legacy =
-        fc::PanelTabs::deserializeTabStates(QStringLiteral("[{\"path\":\"C:/x\",\"pinned\":true}]"));
-    QCOMPARE(legacy.size(), 1);
-    QCOMPARE(legacy.at(0).viewMode, -1);
-    const QList<fc::TabSessionState> clamped =
-        fc::PanelTabs::deserializeTabStates(QStringLiteral("[{\"path\":\"C:/x\",\"viewMode\":99}]"));
-    QCOMPARE(clamped.at(0).viewMode, static_cast<int>(fc::PanelWidget::BranchMode));
+        const QString serialized = fc::PanelTabs::serializeTabStates(states);
+        // Explicit Details (0) must be written, not omitted like the bools:
+        // absent (-1, legacy) and explicit 0 are different states.
+        QVERIFY(serialized.contains(QStringLiteral("\"viewMode\":0")));
+        QVERIFY(!serialized.isEmpty());
+        const QList<fc::TabSessionState> deserialized = fc::PanelTabs::deserializeTabStates(serialized);
+        QCOMPARE(deserialized.size(), 2);
+        QVERIFY(deserialized.at(0).pinned);
+        QVERIFY(deserialized.at(1).locked);
+        QCOMPARE(deserialized.at(1).color, QStringLiteral("#c0392b"));
+        QCOMPARE(deserialized.at(1).group, groupName);
+        QCOMPARE(deserialized.at(0).viewMode, static_cast<int>(fc::PanelWidget::DetailsMode));
+        QCOMPARE(deserialized.at(1).viewMode, static_cast<int>(fc::PanelWidget::IconsMode));
+        // Legacy states without the key stay absent (-1), never forced to Details.
+        const QList<fc::TabSessionState> legacy =
+            fc::PanelTabs::deserializeTabStates(QStringLiteral("[{\"path\":\"C:/x\",\"pinned\":true}]"));
+        QCOMPARE(legacy.size(), 1);
+        QCOMPARE(legacy.at(0).viewMode, -1);
+        const QList<fc::TabSessionState> clamped =
+            fc::PanelTabs::deserializeTabStates(QStringLiteral("[{\"path\":\"C:/x\",\"viewMode\":99}]"));
+        QCOMPARE(clamped.at(0).viewMode, static_cast<int>(fc::PanelWidget::BranchMode));
 
-    // A fresh PanelTabs restored with the same paths takes the state by
-    // index without navigating (the locked tab stays put).
-    fc::PanelTabs restoredTabs(&icons);
-    restoredTabs.resize(800, 500);
-    restoredTabs.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&restoredTabs));
-    restoredTabs.restoreTabs(expectedPaths, 1);
-    QVERIFY(QTest::qWaitFor([&restoredTabs, &expectedPaths] {
-        return restoredTabs.tabPaths() == expectedPaths;
-    }, 5000));
-    restoredTabs.applyTabSessionStates(deserialized);
+        // A fresh PanelTabs restored with the same paths takes the state by
+        // index without navigating (the locked tab stays put).
+        fc::PanelTabs restoredTabs(&icons);
+        restoredTabs.resize(800, 500);
+        restoredTabs.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&restoredTabs));
+        restoredTabs.restoreTabs(expectedPaths, 1);
+        QVERIFY(QTest::qWaitFor([&restoredTabs, &expectedPaths] {
+            return restoredTabs.tabPaths() == expectedPaths;
+        }, 5000));
+        restoredTabs.applyTabSessionStates(deserialized);
 
-    QVERIFY(restoredTabs.isTabPinned(0));
-    QVERIFY(!restoredTabs.isTabPinned(1));
-    QVERIFY(!restoredTabs.isTabLocked(0));
-    QVERIFY(restoredTabs.isTabLocked(1));
-    QVERIFY(!restoredTabs.tabColor(0).isValid());
-    QCOMPARE(restoredTabs.tabColor(1).name(), QStringLiteral("#c0392b"));
-    QVERIFY(restoredTabs.tabGroup(0).isEmpty());
-    QCOMPARE(restoredTabs.tabGroup(1), groupName);
-    QCOMPARE(restoredTabs.tabPaths(), expectedPaths);
-    QCOMPARE(restoredTabs.panels().at(0)->currentViewMode(),
-             static_cast<int>(fc::PanelWidget::DetailsMode));
-    QCOMPARE(restoredTabs.panels().at(1)->currentViewMode(),
-             static_cast<int>(fc::PanelWidget::IconsMode));
+        QVERIFY(restoredTabs.isTabPinned(0));
+        QVERIFY(!restoredTabs.isTabPinned(1));
+        QVERIFY(!restoredTabs.isTabLocked(0));
+        QVERIFY(restoredTabs.isTabLocked(1));
+        QVERIFY(!restoredTabs.tabColor(0).isValid());
+        QCOMPARE(restoredTabs.tabColor(1).name(), QStringLiteral("#c0392b"));
+        QVERIFY(restoredTabs.tabGroup(0).isEmpty());
+        QCOMPARE(restoredTabs.tabGroup(1), groupName);
+        QCOMPARE(restoredTabs.tabPaths(), expectedPaths);
+        QCOMPARE(restoredTabs.panels().at(0)->currentViewMode(),
+                 static_cast<int>(fc::PanelWidget::DetailsMode));
+        QCOMPARE(restoredTabs.panels().at(1)->currentViewMode(),
+                 static_cast<int>(fc::PanelWidget::IconsMode));
+    });
 }
 
 void PanelWidgetTest::minimizeToTrayHidesInsteadOfClosing()
@@ -2603,71 +2629,73 @@ void PanelWidgetTest::cursorFallbackAndToggleSelection()
 
 void PanelWidgetTest::spaceMarksFirstFileImmediately()
 {
-    // Regression: the first Space press after opening a folder was
-    // swallowed (cursor file pre-selected solo by navigation, or the
-    // press never reached the panel), so marking only started on the
-    // second press. TC behavior: cursor on the first file with nothing
-    // marked; first Space marks it and steps down.
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    for (const auto* name : {"a.txt", "b.txt"})
-    {
-        QFile file(QDir(temp.path()).filePath(QString::fromLatin1(name)));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QVERIFY(file.write("x") == 1);
-    }
-    const QString aPath = QDir::cleanPath(temp.path() + QStringLiteral("/a.txt"));
-    const QString bPath = QDir::cleanPath(temp.path() + QStringLiteral("/b.txt"));
-
-    fc::MainWindow window;
-    window.resize(1200, 700);
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-
-    const QList<fc::PanelWidget*> panels = window.findChildren<fc::PanelWidget*>();
-    QVERIFY(!panels.isEmpty());
-    fc::PanelWidget* panel = panels.first();
-    // Real flow: Ctrl+L opens the address bar, paste the path, Enter
-    // navigates. No explicit focusView() afterwards - keyboard input
-    // goes to whatever owns focus after navigation, and the first
-    // Space must already mark the cursor file in that state.
-    panel->focusView();
-    QWidget* initialFocus = QApplication::focusWidget();
-    QVERIFY(initialFocus != nullptr);
-    QTest::keyPress(initialFocus, Qt::Key_L, Qt::ControlModifier);
-    QLineEdit* pathEdit = nullptr;
-    for (QLineEdit* edit : panel->findChildren<QLineEdit*>())
-    {
-        if (edit->accessibleName() == QStringLiteral("Address bar"))
+    withTemporaryPanelProfile([] {
+        // Regression: the first Space press after opening a folder was
+        // swallowed (cursor file pre-selected solo by navigation, or the
+        // press never reached the panel), so marking only started on the
+        // second press. TC behavior: cursor on the first file with nothing
+        // marked; first Space marks it and steps down.
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        for (const auto* name : {"a.txt", "b.txt"})
         {
-            pathEdit = edit;
+            QFile file(QDir(temp.path()).filePath(QString::fromLatin1(name)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write("x") == 1);
         }
-    }
-    QVERIFY(pathEdit != nullptr);
-    QVERIFY(pathEdit->isVisible());
-    QApplication::clipboard()->setText(temp.path());
-    QTest::keyPress(pathEdit, Qt::Key_V, Qt::ControlModifier);
-    QTest::keyPress(pathEdit, Qt::Key_Return);
-    QTRY_COMPARE_WITH_TIMEOUT(panel->model()->rowCount(), 3, 5000); // ".." + a.txt + b.txt
-    QTRY_COMPARE_WITH_TIMEOUT(panel->currentItemPath(), aPath, 5000);
-    QVERIFY(panel->selectedPaths().isEmpty());
+        const QString aPath = QDir::cleanPath(temp.path() + QStringLiteral("/a.txt"));
+        const QString bPath = QDir::cleanPath(temp.path() + QStringLiteral("/b.txt"));
 
-    auto* table = panel->findChild<QTableView*>();
-    QVERIFY(table != nullptr);
-    QWidget* focusWidget = QApplication::focusWidget();
-    QVERIFY2(focusWidget == table || (focusWidget != nullptr && table->isAncestorOf(focusWidget)),
-             qPrintable(QStringLiteral("focus after Ctrl+L navigation is %1, expected the file table")
-                            .arg(focusWidget != nullptr
-                                     ? QString::fromLatin1(focusWidget->metaObject()->className())
-                                     : QStringLiteral("<none>"))));
-    QTest::keyPress(focusWidget, Qt::Key_Space);
-    QCOMPARE(panel->selectedPaths(), QStringList{aPath});
-    QCOMPARE(panel->currentItemPath(), bPath);
+        fc::MainWindow window;
+        window.resize(1200, 700);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
 
-    focusWidget = QApplication::focusWidget();
-    QVERIFY(focusWidget != nullptr);
-    QTest::keyPress(focusWidget, Qt::Key_Space);
-    QCOMPARE(panel->selectedPaths().size(), 2);
+        const QList<fc::PanelWidget*> panels = window.findChildren<fc::PanelWidget*>();
+        QVERIFY(!panels.isEmpty());
+        fc::PanelWidget* panel = panels.first();
+        // Real flow: Ctrl+L opens the address bar, paste the path, Enter
+        // navigates. No explicit focusView() afterwards - keyboard input
+        // goes to whatever owns focus after navigation, and the first
+        // Space must already mark the cursor file in that state.
+        panel->focusView();
+        QWidget* initialFocus = QApplication::focusWidget();
+        QVERIFY(initialFocus != nullptr);
+        QTest::keyPress(initialFocus, Qt::Key_L, Qt::ControlModifier);
+        QLineEdit* pathEdit = nullptr;
+        for (QLineEdit* edit : panel->findChildren<QLineEdit*>())
+        {
+            if (edit->accessibleName() == QStringLiteral("Address bar"))
+            {
+                pathEdit = edit;
+            }
+        }
+        QVERIFY(pathEdit != nullptr);
+        QVERIFY(pathEdit->isVisible());
+        QApplication::clipboard()->setText(temp.path());
+        QTest::keyPress(pathEdit, Qt::Key_V, Qt::ControlModifier);
+        QTest::keyPress(pathEdit, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(panel->model()->rowCount(), 3, 5000); // ".." + a.txt + b.txt
+        QTRY_COMPARE_WITH_TIMEOUT(panel->currentItemPath(), aPath, 5000);
+        QVERIFY(panel->selectedPaths().isEmpty());
+
+        auto* table = panel->findChild<QTableView*>();
+        QVERIFY(table != nullptr);
+        QWidget* focusWidget = QApplication::focusWidget();
+        QVERIFY2(focusWidget == table || (focusWidget != nullptr && table->isAncestorOf(focusWidget)),
+                 qPrintable(QStringLiteral("focus after Ctrl+L navigation is %1, expected the file table")
+                                .arg(focusWidget != nullptr
+                                         ? QString::fromLatin1(focusWidget->metaObject()->className())
+                                         : QStringLiteral("<none>"))));
+        QTest::keyPress(focusWidget, Qt::Key_Space);
+        QCOMPARE(panel->selectedPaths(), QStringList{aPath});
+        QCOMPARE(panel->currentItemPath(), bPath);
+
+        focusWidget = QApplication::focusWidget();
+        QVERIFY(focusWidget != nullptr);
+        QTest::keyPress(focusWidget, Qt::Key_Space);
+        QCOMPARE(panel->selectedPaths().size(), 2);
+    });
 }
 
 void PanelWidgetTest::diskAnalyzerShowsLegendAndTables()
@@ -3121,6 +3149,70 @@ void PanelWidgetTest::newTabButtonHidesOnTabOverflow()
 
     tabs.resize(1600, 160);
     QTRY_VERIFY_WITH_TIMEOUT(button->isVisible(), 5000);
+}
+
+void PanelWidgetTest::newTabButtonNeverCoversScrollArrows()
+{
+    // Regression: when the tabs overflowed and the last tab ended just
+    // before the scroll buttons, the "+" button was placed right on top of
+    // the right scroll arrow. Whenever "+" is visible it must never
+    // intersect a visible scroll button at any pane width.
+    fc::IconService icons;
+    fc::PanelTabs tabs(&icons);
+    tabs.resize(340, 160);
+    tabs.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tabs));
+    for (int i = 0; i < 4; ++i)
+    {
+        tabs.addTab(QDir::tempPath() + QStringLiteral("/folder-%1").arg(i));
+    }
+    QTest::qWait(150);
+
+    auto* tabWidget = tabs.findChild<QTabWidget*>();
+    QVERIFY(tabWidget != nullptr);
+    QTabBar* tabBar = tabWidget->tabBar();
+    QVERIFY(tabBar != nullptr);
+    QToolButton* plus = nullptr;
+    for (QToolButton* candidate : tabs.findChildren<QToolButton*>())
+    {
+        if (candidate->accessibleName() == QStringLiteral("New Tab"))
+        {
+            plus = candidate;
+        }
+    }
+    QVERIFY(plus != nullptr);
+
+    for (const int width : {200, 260, 320, 380, 440, 520})
+    {
+        tabs.resize(width, 160);
+        QCoreApplication::processEvents();
+        QTest::qWait(80);
+        if (!plus->isVisible())
+        {
+            continue;
+        }
+        const QRect plusRect(plus->mapTo(&tabs, QPoint(0, 0)), plus->size());
+        for (QToolButton* candidate : tabBar->findChildren<QToolButton*>())
+        {
+            if (candidate->parentWidget() != tabBar || !candidate->isVisible()
+                || !candidate->accessibleName().startsWith(QStringLiteral("Scroll")))
+            {
+                continue;
+            }
+            const QRect scrollRect(candidate->mapTo(&tabs, QPoint(0, 0)), candidate->size());
+            const QString info = QStringLiteral("width=%1 plus=(%2,%3 %4x%5) scroll=(%6,%7 %8x%9)")
+                                     .arg(width)
+                                     .arg(plusRect.x())
+                                     .arg(plusRect.y())
+                                     .arg(plusRect.width())
+                                     .arg(plusRect.height())
+                                     .arg(scrollRect.x())
+                                     .arg(scrollRect.y())
+                                     .arg(scrollRect.width())
+                                     .arg(scrollRect.height());
+            QVERIFY2(!plusRect.intersects(scrollRect), qPrintable(info));
+        }
+    }
 }
 
 void PanelWidgetTest::driveComboInHeaderLeftOfTree()
@@ -3924,67 +4016,72 @@ void PanelWidgetTest::middleBarThicknessFollowsOrientation()
 
 void PanelWidgetTest::middleBarAlignsUnderNewTabButton()
 {
-    // Real MainWindow wiring (the test toolbars.xml has a visible
-    // Middle Bar): the strip lives inside the left container at its
-    // trailing edge — not as a separate splitter panel — and the left
-    // pane's "+" button is centered over the strip column, on the
-    // same vertical line as the middle-bar buttons below it.
-    fc::MainWindow window;
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    QCoreApplication::processEvents();
-    QTest::qWait(50); // let the deferred "+" positioning run
+    withTemporaryPanelProfile([] {
+        // Real MainWindow wiring: the legacy showMiddleBar toggle makes
+        // migrateLegacyMiddleBar materialize a visible Middle Bar in the
+        // disposable profile. The strip lives inside the left container at its
+        // trailing edge — not as a separate splitter panel — and the left
+        // pane's "+" button is centered over the strip column, on the
+        // same vertical line as the middle-bar buttons below it.
+        fc::Settings::instance().setValue(QStringLiteral("behavior/showMiddleBar"), true);
+        fc::Settings::instance().remove(QStringLiteral("tabs/middleBarInitializedV1"));
+        fc::MainWindow window;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+        QTest::qWait(50); // let the deferred "+" positioning run
 
-    auto* host = window.findChild<QWidget*>(QStringLiteral("middleBarHost"));
-    QVERIFY(host != nullptr);
-    QVERIFY(host->isVisible());
-    QWidget* container = host->parentWidget();
-    QVERIFY(container != nullptr);
-    QVERIFY(qobject_cast<QSplitter*>(container) == nullptr);
-    auto* containerLayout = qobject_cast<QBoxLayout*>(container->layout());
-    QVERIFY(containerLayout != nullptr);
+        auto* host = window.findChild<QWidget*>(QStringLiteral("middleBarHost"));
+        QVERIFY(host != nullptr);
+        QVERIFY(host->isVisible());
+        QWidget* container = host->parentWidget();
+        QVERIFY(container != nullptr);
+        QVERIFY(qobject_cast<QSplitter*>(container) == nullptr);
+        auto* containerLayout = qobject_cast<QBoxLayout*>(container->layout());
+        QVERIFY(containerLayout != nullptr);
 
-    QToolButton* externalButton = nullptr;
-    for (QToolButton* candidate : window.findChildren<QToolButton*>())
-    {
-        if (candidate->accessibleName() == QStringLiteral("New Tab")
-            && candidate->parentWidget() == container)
+        QToolButton* externalButton = nullptr;
+        for (QToolButton* candidate : window.findChildren<QToolButton*>())
         {
-            externalButton = candidate;
-            break;
+            if (candidate->accessibleName() == QStringLiteral("New Tab")
+                && candidate->parentWidget() == container)
+            {
+                externalButton = candidate;
+                break;
+            }
         }
-    }
-    QVERIFY(externalButton != nullptr);
+        QVERIFY(externalButton != nullptr);
 
-    if (containerLayout->direction() == QBoxLayout::LeftToRight)
-    {
-        // Side-by-side panels: vertical strip at the container's
-        // right edge, "+" centered over it.
-        QCOMPARE(host->width(), 32);
-        const int buttonCenterX = externalButton->mapTo(&window, externalButton->rect().center()).x();
-        const int hostCenterX = host->mapTo(&window, host->rect().center()).x();
-        QVERIFY2(qAbs(buttonCenterX - hostCenterX) <= 1,
-                 qPrintable(QStringLiteral("btnC=%1 hostC=%2").arg(buttonCenterX).arg(hostCenterX)));
-        // The first middle-bar button starts below the "+" button,
-        // not hidden behind it.
-        auto* toolbar = host->findChild<QToolBar*>();
-        QVERIFY(toolbar != nullptr);
-        QVERIFY(!toolbar->actions().isEmpty());
-        if (QWidget* firstButton = toolbar->widgetForAction(toolbar->actions().first()))
+        if (containerLayout->direction() == QBoxLayout::LeftToRight)
         {
-            const int firstTopY = firstButton->mapTo(&window, firstButton->rect().topLeft()).y();
-            const int plusBottomY = externalButton->mapTo(&window, externalButton->rect().bottomLeft()).y();
-            QVERIFY2(firstTopY >= plusBottomY - 1,
-                     qPrintable(QStringLiteral("firstTop=%1 plusBottom=%2").arg(firstTopY).arg(plusBottomY)));
+            // Side-by-side panels: vertical strip at the container's
+            // right edge, "+" centered over it.
+            QCOMPARE(host->width(), 32);
+            const int buttonCenterX = externalButton->mapTo(&window, externalButton->rect().center()).x();
+            const int hostCenterX = host->mapTo(&window, host->rect().center()).x();
+            QVERIFY2(qAbs(buttonCenterX - hostCenterX) <= 1,
+                     qPrintable(QStringLiteral("btnC=%1 hostC=%2").arg(buttonCenterX).arg(hostCenterX)));
+            // The first middle-bar button starts below the "+" button,
+            // not hidden behind it.
+            auto* toolbar = host->findChild<QToolBar*>();
+            QVERIFY(toolbar != nullptr);
+            QVERIFY(!toolbar->actions().isEmpty());
+            if (QWidget* firstButton = toolbar->widgetForAction(toolbar->actions().first()))
+            {
+                const int firstTopY = firstButton->mapTo(&window, firstButton->rect().topLeft()).y();
+                const int plusBottomY = externalButton->mapTo(&window, externalButton->rect().bottomLeft()).y();
+                QVERIFY2(firstTopY >= plusBottomY - 1,
+                         qPrintable(QStringLiteral("firstTop=%1 plusBottom=%2").arg(firstTopY).arg(plusBottomY)));
+            }
         }
-    }
-    else
-    {
-        // Stacked panels: horizontal strip at the container's bottom
-        // edge with the fixed thickness as its height.
-        QCOMPARE(containerLayout->direction(), QBoxLayout::TopToBottom);
-        QCOMPARE(host->height(), 32);
-    }
+        else
+        {
+            // Stacked panels: horizontal strip at the container's bottom
+            // edge with the fixed thickness as its height.
+            QCOMPARE(containerLayout->direction(), QBoxLayout::TopToBottom);
+            QCOMPARE(host->height(), 32);
+        }
+    });
 }
 
 void PanelWidgetTest::middleBarMaterializesFromToggle()
@@ -4521,97 +4618,99 @@ void PanelWidgetTest::commandLineBarActiveContext()
 
 void PanelWidgetTest::quickViewReplacesOppositePane()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    QFile sample(dir.filePath(QStringLiteral("sample.txt")));
-    QVERIFY(sample.open(QIODevice::WriteOnly));
-    sample.write("quick view payload");
-    sample.close();
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile sample(dir.filePath(QStringLiteral("sample.txt")));
+        QVERIFY(sample.open(QIODevice::WriteOnly));
+        sample.write("quick view payload");
+        sample.close();
 
-    fc::MainWindow window;
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    window.openPath(dir.path());
+        fc::MainWindow window;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        window.openPath(dir.path());
 
-    fc::PanelWidget* active = nullptr;
-    QVERIFY(QTest::qWaitFor(
-        [&window, &dir, &active] {
-            for (fc::PanelWidget* panel : window.findChildren<fc::PanelWidget*>())
-            {
-                if (panel->currentPath().compare(dir.path(), Qt::CaseInsensitive) == 0)
+        fc::PanelWidget* active = nullptr;
+        QVERIFY(QTest::qWaitFor(
+            [&window, &dir, &active] {
+                for (fc::PanelWidget* panel : window.findChildren<fc::PanelWidget*>())
                 {
-                    active = panel;
+                    if (panel->currentPath().compare(dir.path(), Qt::CaseInsensitive) == 0)
+                    {
+                        active = panel;
+                        return true;
+                    }
+                }
+                return false;
+            },
+            15000));
+        QVERIFY(active != nullptr);
+
+        QTableView* view = nullptr;
+        for (QTableView* candidate : active->findChildren<QTableView*>())
+        {
+            if (candidate->isVisible())
+            {
+                view = candidate;
+                break;
+            }
+        }
+        QVERIFY(view != nullptr);
+        QVERIFY(view->model() != nullptr);
+        int sampleRow = -1;
+        const auto findSampleRow = [&] {
+            for (int row = 0; row < view->model()->rowCount(); ++row)
+            {
+                if (view->model()->index(row, 0).data().toString() == QStringLiteral("sample.txt"))
+                {
+                    sampleRow = row;
                     return true;
                 }
             }
             return false;
-        },
-        15000));
-    QVERIFY(active != nullptr);
+        };
+        // The panel path is updated before its async listing arrives.
+        QVERIFY(QTest::qWaitFor(findSampleRow, 15000));
+        const QModelIndex sampleIndex = view->model()->index(sampleRow, 0);
+        view->selectionModel()->select(sampleIndex,
+                                      QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        view->setCurrentIndex(sampleIndex);
 
-    QTableView* view = nullptr;
-    for (QTableView* candidate : active->findChildren<QTableView*>())
-    {
-        if (candidate->isVisible())
+        QAction* toggle = nullptr;
+        for (QAction* action : window.findChildren<QAction*>())
         {
-            view = candidate;
-            break;
-        }
-    }
-    QVERIFY(view != nullptr);
-    QVERIFY(view->model() != nullptr);
-    int sampleRow = -1;
-    const auto findSampleRow = [&] {
-        for (int row = 0; row < view->model()->rowCount(); ++row)
-        {
-            if (view->model()->index(row, 0).data().toString() == QStringLiteral("sample.txt"))
+            if (action->shortcut() == QKeySequence(Qt::CTRL | Qt::Key_Q))
             {
-                sampleRow = row;
-                return true;
+                toggle = action;
+                break;
             }
         }
-        return false;
-    };
-    // The panel path is updated before its async listing arrives.
-    QVERIFY(QTest::qWaitFor(findSampleRow, 15000));
-    const QModelIndex sampleIndex = view->model()->index(sampleRow, 0);
-    view->selectionModel()->select(sampleIndex,
-                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-    view->setCurrentIndex(sampleIndex);
+        QVERIFY(toggle != nullptr);
 
-    QAction* toggle = nullptr;
-    for (QAction* action : window.findChildren<QAction*>())
-    {
-        if (action->shortcut() == QKeySequence(Qt::CTRL | Qt::Key_Q))
-        {
-            toggle = action;
-            break;
-        }
-    }
-    QVERIFY(toggle != nullptr);
-
-    const auto visiblePaneCount = [&window] {
-        int visible = 0;
-        for (fc::PanelTabs* tabs : window.findChildren<fc::PanelTabs*>())
-        {
-            if (tabs->isVisible())
+        const auto visiblePaneCount = [&window] {
+            int visible = 0;
+            for (fc::PanelTabs* tabs : window.findChildren<fc::PanelTabs*>())
             {
-                ++visible;
+                if (tabs->isVisible())
+                {
+                    ++visible;
+                }
             }
-        }
-        return visible;
-    };
-    QCOMPARE(visiblePaneCount(), 2);
+            return visible;
+        };
+        QCOMPARE(visiblePaneCount(), 2);
 
-    toggle->trigger();
-    QTRY_VERIFY(!window.findChildren<fc::ViewerWindow*>().isEmpty());
-    fc::ViewerWindow* viewer = window.findChildren<fc::ViewerWindow*>().constFirst();
-    QVERIFY(!viewer->isWindow()); // embedded in the opposite column, not a popup
-    QCOMPARE(visiblePaneCount(), 1);
+        toggle->trigger();
+        QTRY_VERIFY(!window.findChildren<fc::ViewerWindow*>().isEmpty());
+        fc::ViewerWindow* viewer = window.findChildren<fc::ViewerWindow*>().constFirst();
+        QVERIFY(!viewer->isWindow()); // embedded in the opposite column, not a popup
+        QCOMPARE(visiblePaneCount(), 1);
 
-    toggle->trigger();
-    QTRY_VERIFY(window.findChildren<fc::ViewerWindow*>().isEmpty());
-    QCOMPARE(visiblePaneCount(), 2);
+        toggle->trigger();
+        QTRY_VERIFY(window.findChildren<fc::ViewerWindow*>().isEmpty());
+        QCOMPARE(visiblePaneCount(), 2);
+    });
 }
 
 static void checkHashColumnActivationCopiesHash()
@@ -4706,6 +4805,723 @@ static void checkHashColumnActivationCopiesHash()
 void PanelWidgetTest::hashColumnActivationCopiesHash()
 {
     withTemporaryPanelProfile(checkHashColumnActivationCopiesHash);
+}
+
+void PanelWidgetTest::findPanelLiveFilterAndSearch()
+{
+    fc::FindPanel panel;
+    panel.resize(1180, 210);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+
+    QComboBox* nameCombo = nullptr;
+    QComboBox* typeCombo = nullptr;
+    for (QComboBox* combo : panel.findChildren<QComboBox*>())
+    {
+        if (combo->isEditable() && combo->accessibleName() == QStringLiteral("Name"))
+        {
+            nameCombo = combo;
+        }
+    }
+    QVERIFY(nameCombo != nullptr);
+    for (QComboBox* combo : panel.findChildren<QComboBox*>())
+    {
+        if (combo->findText(QStringLiteral("All files and folders")) >= 0)
+        {
+            typeCombo = combo;
+        }
+    }
+    QVERIFY(typeCombo != nullptr);
+
+    QList<fc::NameFilter> emitted;
+    QObject::connect(&panel, &fc::FindPanel::liveFilterChanged, &panel,
+                     [&emitted](const fc::NameFilter& filter) { emitted.append(filter); });
+    const auto lastFilter = [&emitted] { return emitted.isEmpty() ? fc::NameFilter() : emitted.last(); };
+
+    // Live filtering reacts to every keystroke, without debounce.
+    QTest::keyClicks(nameCombo->lineEdit(), QStringLiteral("a"));
+    QVERIFY(!emitted.isEmpty());
+    QCOMPARE(emitted.last().pattern(), QStringLiteral("a"));
+    QVERIFY(emitted.last().matches(QStringLiteral("asm")));
+    QVERIFY(!emitted.last().matches(QStringLiteral("youaregood.exe")));
+
+    nameCombo->setEditText(QStringLiteral("f"));
+    QVERIFY(lastFilter().matches(QStringLiteral("free")));
+    QVERIFY(lastFilter().matches(QStringLiteral("file.exe")));
+    QVERIFY(lastFilter().matches(QStringLiteral("file.dll")));
+    QVERIFY(!lastFilter().matches(QStringLiteral("lol")));
+
+    nameCombo->setEditText(QStringLiteral("*exe"));
+    QVERIFY(lastFilter().matches(QStringLiteral("file.exe")));
+    QVERIFY(lastFilter().matches(QStringLiteral("youaregood.exe")));
+    QVERIFY(!lastFilter().matches(QStringLiteral("file.dll")));
+
+    nameCombo->setEditText(QStringLiteral("^file\\.(exe|dll)$"));
+    QVERIFY(lastFilter().matches(QStringLiteral("file.exe")));
+    QVERIFY(lastFilter().matches(QStringLiteral("file.dll")));
+    QVERIFY(!lastFilter().matches(QStringLiteral("youaregood.exe")));
+
+    nameCombo->setEditText(QStringLiteral("(unterminated"));
+    QVERIFY(!lastFilter().isValid());
+    QVERIFY(!lastFilter().matches(QStringLiteral("asm")));
+
+    // Recursive search from the Find button: files and folders are returned.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& dir : {QStringLiteral("asm"), QStringLiteral("free"), QStringLiteral("lol"),
+                               QStringLiteral("cool")})
+    {
+        QVERIFY(QDir(root).mkdir(dir));
+    }
+    for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("file.dll"),
+                                QStringLiteral("youaregood.exe")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(file == QStringLiteral("youaregood.exe") ? "prefix payload suffix" : "payload");
+    }
+    panel.ensureLocation(root);
+    nameCombo->setEditText(QString());
+    if (qEnvironmentVariableIsSet("FC_FIND_PANEL_PREVIEW"))
+    {
+        panel.grab().save(qEnvironmentVariable("FC_FIND_PANEL_PREVIEW"));
+    }
+
+    QPushButton* findButton = nullptr;
+    for (QPushButton* button : panel.findChildren<QPushButton*>())
+    {
+        if (button->text() == QStringLiteral("Find") || button->text() == QStringLiteral("Stop"))
+        {
+            findButton = button;
+        }
+    }
+    QVERIFY(findButton != nullptr);
+    QTableView* results = panel.findChild<QTableView*>();
+    QVERIFY(results != nullptr);
+
+    // The panel is scrollable and the form/results boundary is user-resizable.
+    auto* scroll = panel.findChild<QScrollArea*>(QStringLiteral("fcFindScrollArea"));
+    QVERIFY(scroll != nullptr);
+    QVERIFY(scroll->verticalScrollBar() != nullptr);
+    auto* splitter = panel.findChild<QSplitter*>(QStringLiteral("fcFindSplitter"));
+    QVERIFY(splitter != nullptr);
+    QCOMPARE(splitter->count(), 2);
+    QVERIFY(splitter->sizes().size() == 2);
+
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() > 0 && findButton->text() == QStringLiteral("Find"),
+                             8000);
+    QCOMPARE(results->model()->rowCount(), 7);
+    if (qEnvironmentVariableIsSet("FC_FIND_PANEL_PREVIEW_RESULTS"))
+    {
+        panel.resize(1180, 420);
+        QTest::qWait(80);
+        panel.grab().save(qEnvironmentVariable("FC_FIND_PANEL_PREVIEW_RESULTS"));
+    }
+
+    // Wildcard search: only .exe files, and the old results are cleared.
+    nameCombo->setEditText(QStringLiteral("*exe"));
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 2 && findButton->text() == QStringLiteral("Find"), 8000);
+
+    // Prefix search returns the matching folder and files ("free", "file.*").
+    nameCombo->setEditText(QStringLiteral("f"));
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 3 && findButton->text() == QStringLiteral("Find"), 8000);
+
+    // "a" matches the asm folder only (not youaregood.exe).
+    nameCombo->setEditText(QStringLiteral("a"));
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 1 && findButton->text() == QStringLiteral("Find"), 8000);
+
+    // Folders only.
+    nameCombo->setEditText(QStringLiteral("c"));
+    typeCombo->setCurrentIndex(typeCombo->findText(QStringLiteral("Folders only")));
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 1 && findButton->text() == QStringLiteral("Find"), 8000);
+
+    // Contains: Partial match is enabled and changes literal content matching.
+    auto* containsCombo = panel.findChild<QComboBox*>(QStringLiteral("fcContainsCombo"));
+    auto* containsPartial = panel.findChild<QCheckBox*>(QStringLiteral("fcContainsPartial"));
+    QVERIFY(containsCombo != nullptr);
+    QVERIFY(containsPartial != nullptr);
+    QVERIFY(containsPartial->isEnabled());
+    QVERIFY(containsPartial->isChecked());
+    typeCombo->setCurrentIndex(typeCombo->findText(QStringLiteral("Files only")));
+    nameCombo->setEditText(QString());
+    containsCombo->setEditText(QStringLiteral("payload"));
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 3 && findButton->text() == QStringLiteral("Find"), 8000);
+    containsPartial->setChecked(false);
+    QVERIFY(!containsPartial->isChecked());
+    findButton->click();
+    QTRY_VERIFY_WITH_TIMEOUT(results->model()->rowCount() == 2 && findButton->text() == QStringLiteral("Find"), 8000);
+    containsPartial->setChecked(true);
+}
+
+void PanelWidgetTest::findPanelCtrlFEndToEnd()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& dir : {QStringLiteral("asm"), QStringLiteral("free"), QStringLiteral("lol"),
+                               QStringLiteral("cool")})
+    {
+        QVERIFY(QDir(root).mkdir(dir));
+    }
+    for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("file.dll"),
+                                QStringLiteral("youaregood.exe")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("payload");
+    }
+
+    fc::MainWindow window;
+    window.resize(1280, 760);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.openPath(root);
+
+    // The active panel loads the temporary folder.
+    fc::PanelWidget* panel = nullptr;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        ([&] {
+            for (fc::PanelWidget* candidate : window.findChildren<fc::PanelWidget*>())
+            {
+                if (QDir::cleanPath(candidate->currentPath())
+                        .compare(QDir::cleanPath(root), Qt::CaseInsensitive)
+                    == 0)
+                {
+                    panel = candidate;
+                    return true;
+                }
+            }
+            return false;
+        })(),
+        10000);
+    QVERIFY(panel != nullptr);
+    const auto visibleNames = [panel] {
+        QStringList names;
+        for (int row = 0; row < panel->model()->rowCount(); ++row)
+        {
+            if (panel->model()->isUpRow(row))
+            {
+                continue;
+            }
+            names.append(panel->model()->index(row, 0).data().toString());
+        }
+        names.sort();
+        return names;
+    };
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames().size(), 7, 8000);
+
+    // Ctrl+F opens the Find panel dock and focuses its Name field.
+    QTest::keyClick(&window, Qt::Key_F, Qt::ControlModifier);
+    QDockWidget* dock = window.findChild<QDockWidget*>(QStringLiteral("findDock"));
+    QVERIFY(dock != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible(), 3000);
+    auto* findPanel = window.findChild<fc::FindPanel*>();
+    QVERIFY(findPanel != nullptr);
+
+    QComboBox* nameCombo = nullptr;
+    for (QComboBox* combo : findPanel->findChildren<QComboBox*>())
+    {
+        if (combo->isEditable() && combo->accessibleName() == QStringLiteral("Name"))
+        {
+            nameCombo = combo;
+        }
+    }
+    QVERIFY(nameCombo != nullptr);
+
+    // Typing filters the panel immediately: prefix, wildcard and regex.
+    nameCombo->setEditText(QStringLiteral("a"));
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames(), QStringList({QStringLiteral("asm")}), 3000);
+
+    nameCombo->setEditText(QStringLiteral("*exe"));
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames(),
+                              QStringList({QStringLiteral("file.exe"), QStringLiteral("youaregood.exe")}), 3000);
+
+    nameCombo->setEditText(QStringLiteral("^file\\.(exe|dll)$"));
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames(),
+                              QStringList({QStringLiteral("file.dll"), QStringLiteral("file.exe")}), 3000);
+
+    // Clearing the field restores every entry (files and folders).
+    nameCombo->setEditText(QString());
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames().size(), 7, 3000);
+
+    // Escape hides the panel again and drops the filter.
+    nameCombo->setEditText(QStringLiteral("asm"));
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames(), QStringList({QStringLiteral("asm")}), 3000);
+    QTest::keyClick(nameCombo->lineEdit(), Qt::Key_Escape);
+    QTRY_VERIFY_WITH_TIMEOUT(!dock->isVisible(), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(visibleNames().size(), 7, 3000);
+}
+
+void PanelWidgetTest::typedFilterDoesNotOpenFolders()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString root = temp.path();
+        for (const QString& dir : {QStringLiteral("asm"), QStringLiteral("free"), QStringLiteral("lol"),
+                                   QStringLiteral("cool")})
+        {
+            QVERIFY(QDir(root).mkdir(dir));
+        }
+        for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("file.dll"),
+                                    QStringLiteral("youaregood.exe")})
+        {
+            QFile out(QDir(root).filePath(file));
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            out.write("payload");
+        }
+
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(800, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.navigateTo(root);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 8, 8000); // 7 entries + ".."
+
+        const auto visibleNames = [&panel] {
+            QStringList names;
+            for (int row = 0; row < panel.model()->rowCount(); ++row)
+            {
+                if (panel.model()->isUpRow(row))
+                {
+                    continue;
+                }
+                names.append(panel.model()->index(row, 0).data().toString());
+            }
+            names.sort();
+            return names;
+        };
+        QCOMPARE(visibleNames().size(), 7);
+
+        auto* view = panel.findChild<QTableView*>();
+        QVERIFY(view != nullptr);
+        view->setFocus();
+        QVERIFY(view->hasFocus());
+
+        // Typing filters the current listing; it never opens the folder.
+        // Type-to-filter is leading-edge with a ~130 ms coalescing window, so the
+        // tail of a burst lands after the debounce timer fires.
+        QTest::keyClicks(view, QStringLiteral("a"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("a"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(visibleNames(), QStringList({QStringLiteral("asm")}), 3000);
+        QCOMPARE(panel.currentPath(), root);
+
+        QTest::keyClicks(view, QStringLiteral("sm"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("asm"), 3000);
+        QCOMPARE(panel.currentPath(), root);
+
+        QTest::keyClick(view, Qt::Key_Backspace);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("as"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(visibleNames(), QStringList({QStringLiteral("asm")}), 3000);
+
+        // Escape drops the pattern and restores the whole listing.
+        QTest::keyClick(view, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.nameFilter().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(visibleNames().size(), 7, 3000);
+
+        // Full regex typed directly in the panel.
+        QTest::keyClicks(view, QStringLiteral("^file"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("^file"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(visibleNames(),
+                                  QStringList({QStringLiteral("file.dll"), QStringLiteral("file.exe")}), 3000);
+        QCOMPARE(panel.currentPath(), root);
+    });
+}
+
+void PanelWidgetTest::typedFilterPreservesSelectionAndCursor()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString root = temp.path();
+        for (int i = 0; i < 12; ++i)
+        {
+            const QString name = QStringLiteral("%1_%2.txt")
+                                     .arg(i < 6 ? QStringLiteral("alpha") : QStringLiteral("beta"))
+                                     .arg(i, 2, 10, QLatin1Char('0'));
+            QFile out(QDir(root).filePath(name));
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            out.write("payload");
+        }
+
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(800, 400);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.navigateTo(root);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 13, 8000); // 12 files + ".."
+
+        auto* view = panel.findChild<QTableView*>();
+        QVERIFY(view != nullptr);
+        view->setFocus();
+        QVERIFY(view->hasFocus());
+
+        const auto rowOf = [&panel](const QString& name) {
+            for (int row = 0; row < panel.model()->rowCount(); ++row)
+            {
+                if (panel.model()->nameView(panel.model()->index(row, fc::FileTableModel::NameColumn))
+                    == QStringView(name))
+                {
+                    return row;
+                }
+            }
+            return -1;
+        };
+        const QString keptName = QStringLiteral("beta_09.txt");
+        const QString keptPath = QDir::cleanPath(QDir(root).filePath(keptName));
+        const int keptRow = rowOf(keptName);
+        QVERIFY(keptRow > 0);
+        const QModelIndex keptIndex = panel.model()->index(keptRow, fc::FileTableModel::NameColumn);
+        view->selectionModel()->setCurrentIndex(keptIndex, QItemSelectionModel::NoUpdate);
+        view->selectionModel()->select(keptIndex, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        QCOMPARE(panel.selectedPaths(), QStringList{keptPath});
+        QCOMPARE(panel.currentItemPath(), keptPath);
+
+        // Typing a filter that still matches the marked file keeps the mark and
+        // the cursor on it (incremental row removal must not reset the view).
+        QTest::keyClicks(view, QStringLiteral("beta"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("beta"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 7, 3000); // 6 beta + ".."
+        QCOMPARE(panel.selectedPaths(), QStringList{keptPath});
+        QCOMPARE(panel.currentItemPath(), keptPath);
+        QCOMPARE(panel.model()->listingTotals().fileCount, 6);
+        QCOMPARE(panel.model()->listingTotals().dirCount, 0);
+
+        // Narrowing to a pattern that hides the cursor row moves the cursor to the
+        // nearest visible entry instead of leaving it on a missing row.
+        QTest::keyClick(view, Qt::Key_Escape); // immediate clear
+        QTRY_VERIFY_WITH_TIMEOUT(panel.nameFilter().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 13, 3000);
+        QTest::keyClicks(view, QStringLiteral("alpha"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("alpha"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 7, 3000); // 6 alpha + ".."
+        QVERIFY(panel.selectedPaths().isEmpty());
+        const QString cursorPath = panel.currentItemPath();
+        QVERIFY(cursorPath.startsWith(QDir::cleanPath(root) + QStringLiteral("/alpha_")));
+    });
+}
+
+void PanelWidgetTest::typedFilterInvalidPatternMarksBadgeOnly()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString root = temp.path();
+        QVERIFY(QDir(root).mkdir(QStringLiteral("asm")));
+        QVERIFY(QDir(root).mkdir(QStringLiteral("free")));
+        for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("youaregood.exe")})
+        {
+            QFile out(QDir(root).filePath(file));
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            out.write("payload");
+        }
+
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        panel.resize(800, 400);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        panel.navigateTo(root);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 5, 8000); // 4 entries + ".."
+
+        auto* view = panel.findChild<QTableView*>();
+        QVERIFY(view != nullptr);
+        view->setFocus();
+        QVERIFY(view->hasFocus());
+        auto* badge = panel.findChild<QLabel*>(QStringLiteral("fcTypeFilterBadge"));
+        QVERIFY(badge != nullptr);
+        QVERIFY(!badge->isVisible());
+
+        // An invalid regex is reported on the badge but never applied to the
+        // model: the listing stays visible instead of going blank.
+        QTest::keyClicks(view, QStringLiteral("("));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("("), 3000);
+        QVERIFY(!panel.nameFilter().isValid());
+        QVERIFY(panel.model()->nameFilter().isEmpty());
+        QCOMPARE(panel.model()->rowCount(), 5);
+        QTRY_VERIFY_WITH_TIMEOUT(badge->isVisible(), 3000);
+        QVERIFY(badge->text().contains(QStringLiteral("invalid"), Qt::CaseInsensitive));
+        QVERIFY(!badge->toolTip().isEmpty());
+
+        // Completing the expression makes it valid and applies the filter.
+        QTest::keyClicks(view, QStringLiteral("a)"));
+        QTRY_COMPARE_WITH_TIMEOUT(panel.nameFilter().pattern(), QStringLiteral("(a)"), 3000);
+        QVERIFY(panel.nameFilter().isValid());
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 3000); // ".." + asm + youaregood.exe
+        QTRY_VERIFY_WITH_TIMEOUT(!badge->text().contains(QStringLiteral("invalid"), Qt::CaseInsensitive), 3000);
+
+        // Escape clears the filter and hides the badge immediately.
+        QTest::keyClick(view, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.nameFilter().isEmpty(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!badge->isVisible(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 5, 3000);
+    });
+}
+
+void PanelWidgetTest::typedFilterSyncsWithFindPanel()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& dir : {QStringLiteral("asm"), QStringLiteral("free")})
+    {
+        QVERIFY(QDir(root).mkdir(dir));
+    }
+    for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("file.dll")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("payload");
+    }
+
+    fc::MainWindow window;
+    window.resize(1280, 760);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.openPath(root);
+
+    fc::PanelWidget* panel = nullptr;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        ([&] {
+            for (fc::PanelWidget* candidate : window.findChildren<fc::PanelWidget*>())
+            {
+                if (QDir::cleanPath(candidate->currentPath())
+                        .compare(QDir::cleanPath(root), Qt::CaseInsensitive)
+                    == 0)
+                {
+                    panel = candidate;
+                    return true;
+                }
+            }
+            return false;
+        })(),
+        10000);
+    QVERIFY(panel != nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(panel->model()->rowCount(), 5, 8000);
+
+    QTest::keyClick(&window, Qt::Key_F, Qt::ControlModifier);
+    QDockWidget* dock = window.findChild<QDockWidget*>(QStringLiteral("findDock"));
+    QVERIFY(dock != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(dock->isVisible(), 3000);
+    auto* findPanel = window.findChild<fc::FindPanel*>();
+    QVERIFY(findPanel != nullptr);
+    QComboBox* nameCombo = nullptr;
+    for (QComboBox* combo : findPanel->findChildren<QComboBox*>())
+    {
+        if (combo->isEditable() && combo->accessibleName() == QStringLiteral("Name"))
+        {
+            nameCombo = combo;
+        }
+    }
+    QVERIFY(nameCombo != nullptr);
+
+    // Type-to-filter in the panel is reflected in the Find panel's Name field.
+    auto* view = panel->findChild<QTableView*>();
+    QVERIFY(view != nullptr);
+    view->setFocus();
+    QTest::keyClicks(view, QStringLiteral("f"));
+    QTRY_COMPARE_WITH_TIMEOUT(panel->nameFilter().pattern(), QStringLiteral("f"), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(nameCombo->currentText(), QStringLiteral("f"), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel->model()->rowCount(), 4, 3000); // ".." + free, file.exe, file.dll
+
+    // The coalesced tail of a burst syncs too.
+    QTest::keyClicks(view, QStringLiteral("i"));
+    QTRY_COMPARE_WITH_TIMEOUT(panel->nameFilter().pattern(), QStringLiteral("fi"), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(nameCombo->currentText(), QStringLiteral("fi"), 3000);
+
+    // Escape clears the typed filter and the mirrored Find field.
+    QTest::keyClick(view, Qt::Key_Escape);
+    QTRY_VERIFY_WITH_TIMEOUT(panel->nameFilter().isEmpty(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(nameCombo->currentText().isEmpty(), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel->model()->rowCount(), 5, 3000);
+}
+
+void PanelWidgetTest::typedFilterInTreeListMode()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& dir : {QStringLiteral("asm"), QStringLiteral("free"), QStringLiteral("lol")})
+    {
+        QVERIFY(QDir(root).mkdir(dir));
+    }
+    for (const QString& file : {QStringLiteral("file.exe"), QStringLiteral("youaregood.exe")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("payload");
+    }
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(root);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 6, 8000); // 5 entries + ".."
+
+    panel.restoreViewMode(fc::PanelWidget::TreeListMode);
+    QCOMPARE(panel.currentViewMode(), static_cast<int>(fc::PanelWidget::TreeListMode));
+    QTreeView* treeView = nullptr;
+    for (QTreeView* candidate : panel.findChildren<QTreeView*>())
+    {
+        if (qobject_cast<fc::DirectoryTreeListModel*>(candidate->model()) != nullptr)
+        {
+            treeView = candidate;
+            break;
+        }
+    }
+    QVERIFY(treeView != nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(treeView->model()->rowCount(), 5, 5000);
+
+    // Filtering in TreeListMode narrows both the model and the tree root.
+    panel.setNameFilter(fc::NameFilter(QStringLiteral("a")));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 3000); // ".." + asm
+    QTRY_COMPARE_WITH_TIMEOUT(treeView->model()->rowCount(), 1, 3000); // asm
+    QCOMPARE(treeView->model()->index(0, 0).data(Qt::DisplayRole).toString(), QStringLiteral("asm"));
+
+    // No matches keeps the ".." row only and empties the tree without crashing.
+    panel.setNameFilter(fc::NameFilter(QStringLiteral("zzz")));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 1, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(treeView->model()->rowCount(), 0, 3000);
+
+    // Clearing restores the full listing.
+    panel.setNameFilter(fc::NameFilter());
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 6, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(treeView->model()->rowCount(), 5, 3000);
+}
+
+void PanelWidgetTest::pendingSelectRevealsHiddenTargets()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& file : {QStringLiteral("a.txt"), QStringLiteral("b.txt")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("payload");
+    }
+    QVERIFY(QDir(root).mkdir(QStringLiteral("sub")));
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(root);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 4, 8000); // ".." + sub + a.txt + b.txt
+
+    // 1. Target hidden by the live name filter: queueing it clears the
+    //    filter and selects the row instead of dropping the pending target.
+    panel.setNameFilter(fc::NameFilter(QStringLiteral("^a")));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 3000); // ".." + a.txt
+    const QString bPath = QDir::cleanPath(QDir(root).filePath(QStringLiteral("b.txt")));
+    panel.queueSelectPath(bPath);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.selectedPaths(), QStringList{bPath}, 3000);
+    QVERIFY(panel.nameFilter().isEmpty());
+
+    // 2. Target hidden by a base filter: folders stay visible under an
+    //    extension filter, while the non-matching file is transiently
+    //    revealed for the pending selection (and the reveal is not persisted).
+    QFile data(QDir(root).filePath(QStringLiteral("data.bin")));
+    QVERIFY(data.open(QIODevice::WriteOnly));
+    data.write("payload");
+    data.close();
+    panel.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 5, 5000); // ".." + sub + 3 files
+    panel.model()->setExtensionFilter({QStringLiteral("txt")});
+    // Folders stay visible under an extension filter; non-matching files go.
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 4, 3000); // ".." + sub + a.txt + b.txt
+    const QString dataPath = QDir::cleanPath(QDir(root).filePath(QStringLiteral("data.bin")));
+    QVERIFY(panel.model()->rowForPath(dataPath) < 0);
+    panel.queueSelectPath(dataPath);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.selectedPaths(), QStringList{dataPath}, 3000);
+    QVERIFY(!panel.model()->transientRevealPath().isEmpty());
+    panel.model()->setExtensionFilter({QStringLiteral("bin")});
+    QVERIFY(panel.model()->transientRevealPath().isEmpty());
+}
+
+void PanelWidgetTest::pendingSelectSurvivesReload()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    QFile a(QDir(root).filePath(QStringLiteral("a.txt")));
+    QVERIFY(a.open(QIODevice::WriteOnly));
+    a.write("payload");
+    a.close();
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(root);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 8000); // ".." + a.txt
+
+    // The target arrives with a watcher/manual reload after the pending
+    // select was queued: a failed attempt must not drop it.
+    const QString bPath = QDir::cleanPath(QDir(root).filePath(QStringLiteral("b.txt")));
+    {
+        QFile b(bPath);
+        QVERIFY(b.open(QIODevice::WriteOnly));
+        b.write("payload");
+    }
+    panel.queueSelectPath(bPath);
+    QVERIFY(panel.selectedPaths().isEmpty());
+    panel.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(panel.selectedPaths(), QStringList{bPath}, 5000);
+}
+
+void PanelWidgetTest::navigationDoesNotFlashOldFilter()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    for (const QString& file : {QStringLiteral("a.txt"), QStringLiteral("b.txt")})
+    {
+        QFile out(QDir(root).filePath(file));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("payload");
+    }
+    const QString sub = QDir(root).filePath(QStringLiteral("sub"));
+    QVERIFY(QDir(root).mkdir(QStringLiteral("sub")));
+    QFile c(QDir(sub).filePath(QStringLiteral("c.txt")));
+    QVERIFY(c.open(QIODevice::WriteOnly));
+    c.write("payload");
+    c.close();
+
+    fc::IconService icons;
+    fc::PanelWidget panel(&icons);
+    panel.restoreViewMode(fc::PanelWidget::DetailsMode);
+    panel.resize(800, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(root);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 4, 8000); // ".." + sub + a.txt + b.txt
+    panel.setNameFilter(fc::NameFilter(QStringLiteral("^a")));
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 3000); // ".." + a.txt
+
+    // Navigation clears the filter in-flight: the still displayed old
+    // snapshot must stay filtered until the new listing replaces it.
+    const QString cPath = QDir::cleanPath(QDir(sub).filePath(QStringLiteral("c.txt")));
+    panel.navigateTo(sub);
+    QCOMPARE(panel.model()->rowCount(), 2);
+    QTRY_VERIFY_WITH_TIMEOUT(panel.model()->rowForPath(cPath) >= 0, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 2, 5000); // ".." + c.txt
+    QVERIFY(panel.nameFilter().isEmpty());
 }
 
 QTEST_MAIN(PanelWidgetTest)

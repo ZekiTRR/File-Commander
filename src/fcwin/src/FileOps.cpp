@@ -4,6 +4,7 @@
 #include "fccore/TimeUtils.h"
 
 #include <QByteArray>
+#include <QByteArrayView>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -129,15 +130,10 @@ bool clearReadOnlyAttribute(const QString& win32Path, DWORD attributes)
                               attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY)) != 0;
 }
 
-std::expected<void, FileOpError> deleteRecursive(const QString& path, const ProgressFunction& progress, std::uint64_t& deleted)
+std::expected<void, FileOpError> deleteRecursiveEntry(const QString& path, const QString& win32Path,
+                                                      DWORD attributes, std::uint64_t size,
+                                                      const ProgressFunction& progress, std::uint64_t& deleted)
 {
-    const QString win32Path = toWin32Path(path);
-    const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
-    if (attributes == INVALID_FILE_ATTRIBUTES)
-    {
-        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
-    }
-
     // Reparse points (junctions/symlinks): remove the link itself only,
     // never recurse through it into the target tree. The link entry is
     // removed regardless of the target's own attributes, and clearing
@@ -161,29 +157,23 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
 
     if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
     {
-        const auto size = [&path]() -> std::uint64_t {
-            WIN32_FILE_ATTRIBUTE_DATA data{};
-            return GetFileAttributesExW(reinterpret_cast<LPCWSTR>(toWin32Path(path).utf16()),
-                                        GetFileExInfoStandard,
-                                        &data) != 0
-                       ? (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow
-                       : 0;
-        }();
-
-        if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
+        const auto removeFile = [&win32Path]() -> DWORD {
+            return DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0 ? ERROR_SUCCESS : GetLastError();
+        };
+        const DWORD removeError = removeFile();
+        if (removeError == ERROR_ACCESS_DENIED && clearReadOnlyAttribute(win32Path, attributes)
+            && removeFile() == ERROR_SUCCESS)
         {
-            const DWORD error = GetLastError();
-            if (error == ERROR_ACCESS_DENIED && clearReadOnlyAttribute(win32Path, attributes)
-                && DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0)
+            deleted += size;
+            if (!progress(deleted, 0))
             {
-                deleted += size;
-                if (!progress(deleted, 0))
-                {
-                    return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
-                }
-                return {};
+                return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
             }
-            return std::unexpected(makeFileOpError(static_cast<long>(error), path));
+            return {};
+        }
+        if (removeError != ERROR_SUCCESS)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(removeError), path));
         }
         deleted += size;
         if (!progress(deleted, 0))
@@ -210,8 +200,16 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
                 {
                     continue;
                 }
-                const QString child = path + u'\\' + QString::fromWCharArray(data.cFileName);
-                if (auto result = deleteRecursive(child, progress, deleted); !result)
+                const QString name = QString::fromWCharArray(data.cFileName);
+                const QString child = path + u'\\' + name;
+                const QString childWin32 = win32Path + u'\\' + name;
+                const std::uint64_t childSize =
+                    (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        ? 0
+                        : (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                if (auto result = deleteRecursiveEntry(child, childWin32, data.dwFileAttributes, childSize, progress,
+                                                       deleted);
+                    !result)
                 {
                     FindClose(handle);
                     return result;
@@ -253,7 +251,15 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
         const DWORD freshAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
         if (freshAttributes != INVALID_FILE_ATTRIBUTES && clearReadOnlyAttribute(win32Path, freshAttributes))
         {
-            removeError = removeDirectory();
+            const DWORD retryError = removeDirectory();
+            if (retryError != ERROR_SUCCESS)
+            {
+                removeError = retryError;
+            }
+            else
+            {
+                removeError = ERROR_SUCCESS;
+            }
         }
     }
     if (removeError != ERROR_SUCCESS)
@@ -265,6 +271,20 @@ std::expected<void, FileOpError> deleteRecursive(const QString& path, const Prog
         return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, path));
     }
     return {};
+}
+
+std::expected<void, FileOpError> deleteRecursive(const QString& path, const ProgressFunction& progress, std::uint64_t& deleted)
+{
+    const QString win32Path = toWin32Path(path);
+    // One stat for the root (attributes + size together); children inherit
+    // both from the parent's FindFirstFile listing.
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), GetFileExInfoStandard, &data) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
+    const std::uint64_t size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return deleteRecursiveEntry(path, win32Path, data.dwFileAttributes, size, progress, deleted);
 }
 
 // STA RAII, copied from ShellContextMenu.cpp (not exposed in a header).
@@ -555,14 +575,145 @@ bool readRecycleBinInfoFile(const QString& infoPath, QString& originalPath, QDat
 
 } // namespace
 
+std::expected<std::vector<DirectoryEntry>, FileOpError> listDirectory(const QString& directory)
+{
+    const QString win32Dir = toWin32Path(directory);
+    QString pattern = win32Dir;
+    if (!pattern.endsWith(u'\\'))
+    {
+        pattern += u'\\';
+    }
+    pattern += u'*';
+
+    WIN32_FIND_DATAW data{};
+    // FindExInfoBasic skips 8.3 short names (a per-entry cost); the large
+    // fetch hint batches the listing on local volumes.
+    HANDLE handle = FindFirstFileExW(reinterpret_cast<LPCWSTR>(pattern.utf16()), FindExInfoBasic, &data,
+                                     FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES)
+        {
+            return std::vector<DirectoryEntry>{};
+        }
+        return std::unexpected(makeFileOpError(static_cast<long>(error), directory));
+    }
+
+    std::vector<DirectoryEntry> entries;
+    do
+    {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+        {
+            continue;
+        }
+        DirectoryEntry entry;
+        entry.name = QString::fromWCharArray(data.cFileName);
+        entry.attributes = data.dwFileAttributes;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        }
+        entries.push_back(std::move(entry));
+    } while (FindNextFileW(handle, &data) != 0);
+    const DWORD enumError = GetLastError();
+    FindClose(handle);
+    if (enumError != ERROR_NO_MORE_FILES)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(enumError), directory));
+    }
+    return entries;
+}
+
+std::expected<void, FileOpError> deleteEntry(const QString& path, std::optional<std::uint32_t> attributes)
+{
+    const QString win32Path = toWin32Path(path);
+    DWORD resolved = INVALID_FILE_ATTRIBUTES;
+    if (attributes.has_value())
+    {
+        resolved = *attributes;
+    }
+    else
+    {
+        resolved = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
+        if (resolved == INVALID_FILE_ATTRIBUTES)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+        }
+    }
+
+    const bool isDirectory = (resolved & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool isReparse = (resolved & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const auto removeOnce = [&win32Path, isDirectory]() -> DWORD {
+        if (isDirectory)
+        {
+            return RemoveDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0 ? ERROR_SUCCESS
+                                                                                       : GetLastError();
+        }
+        return DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) != 0 ? ERROR_SUCCESS : GetLastError();
+    };
+
+    DWORD error = removeOnce();
+    // Reparse points are removed as links only and never go through an
+    // attribute clear (it could hit the target instead).
+    if (error == ERROR_ACCESS_DENIED && !isReparse)
+    {
+        DWORD clearAttributes = resolved;
+        if (isDirectory && attributes.has_value())
+        {
+            // Only on this rare error path re-query the directory; for files
+            // the listing attributes already carry the read-only bit.
+            const DWORD freshAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
+            if (freshAttributes != INVALID_FILE_ATTRIBUTES)
+            {
+                clearAttributes = freshAttributes;
+            }
+        }
+        if (clearReadOnlyAttribute(win32Path, clearAttributes) && removeOnce() == ERROR_SUCCESS)
+        {
+            error = ERROR_SUCCESS;
+        }
+    }
+    if (error != ERROR_SUCCESS)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(error), path));
+    }
+    return {};
+}
+
+std::expected<bool, FileOpError> createDirectory(const QString& path)
+{
+    const QString win32Path = toWin32Path(path);
+    if (CreateDirectoryW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), nullptr) != 0)
+    {
+        return true;
+    }
+    const DWORD error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS)
+    {
+        const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        {
+            return false;
+        }
+        return std::unexpected(makeFileOpError(static_cast<long>(ERROR_ALREADY_EXISTS), path));
+    }
+    return std::unexpected(makeFileOpError(static_cast<long>(error), path));
+}
+
 std::expected<void, FileOpError> copyFile(const QString& source, const QString& target, const ProgressFunction& progress)
 {
     const QString sourcePath = toWin32Path(source);
     const QString targetPath = toWin32Path(target);
-    // Copy to a unique sibling and rename on success: cancelling or failing
-    // must never truncate/overwrite an existing target.
-    const QString tempPath =
-        targetPath + QStringLiteral(".fctmp-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // A new target is written directly by CopyFile2 (no temp file + rename
+    // round trip). An existing target is copied to a unique sibling and
+    // renamed on success so cancelling or failing never truncates/overwrites
+    // it. The existence check is one GetFileAttributesW.
+    const bool targetExists =
+        GetFileAttributesW(reinterpret_cast<LPCWSTR>(targetPath.utf16())) != INVALID_FILE_ATTRIBUTES;
+    const QString destinationPath =
+        targetExists ? targetPath + QStringLiteral(".fctmp-") + QUuid::createUuid().toString(QUuid::WithoutBraces)
+                     : targetPath;
 
     BOOL cancel = FALSE;
     CopyContext context{&progress};
@@ -573,27 +724,34 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
     parameters.pvCallbackContext = &context;
 
     const HRESULT result = CopyFile2(reinterpret_cast<LPCWSTR>(sourcePath.utf16()),
-                                     reinterpret_cast<LPCWSTR>(tempPath.utf16()),
+                                     reinterpret_cast<LPCWSTR>(destinationPath.utf16()),
                                      &parameters);
     if (FAILED(result))
     {
-        DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
+        // For the direct path this removes the partial new target (the
+        // target did not exist before); for the temp path it removes the
+        // sibling so the existing target stays untouched.
+        DeleteFileW(reinterpret_cast<LPCWSTR>(destinationPath.utf16()));
         // CopyFile2 reports Win32 failures as HRESULT_FROM_WIN32 codes; unwrap
         // them so the caller's transient-error retry logic sees the real code.
         const long code = HRESULT_FACILITY(result) == FACILITY_WIN32 ? HRESULT_CODE(result) : result;
         return std::unexpected(makeFileOpError(code, source));
+    }
+    if (!targetExists)
+    {
+        return {};
     }
     // The publication is a rename, which is atomic without write-through:
     // the target is either the complete copy or the old content, never a
     // truncated file. Durability across a power loss is a separate property
     // and is not promised here (the resumable path keeps it for journaled
     // copies).
-    if (MoveFileExW(reinterpret_cast<LPCWSTR>(tempPath.utf16()),
+    if (MoveFileExW(reinterpret_cast<LPCWSTR>(destinationPath.utf16()),
                     reinterpret_cast<LPCWSTR>(targetPath.utf16()),
                     MOVEFILE_REPLACE_EXISTING) == 0)
     {
         const DWORD error = GetLastError();
-        DeleteFileW(reinterpret_cast<LPCWSTR>(tempPath.utf16()));
+        DeleteFileW(reinterpret_cast<LPCWSTR>(destinationPath.utf16()));
         return std::unexpected(makeFileOpError(static_cast<long>(error), target));
     }
     return {};
@@ -730,6 +888,22 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     }
 
     std::uint64_t done = 0;
+    // Sample hash of the first 256 KiB, maintained while copying (only when
+    // journaling) instead of re-opening the partial file on every journal
+    // write. On resume the matching prefix is seeded from the source.
+    constexpr std::uint64_t sampleBytes = 256 * 1024;
+    QCryptographicHash sampleHasher(QCryptographicHash::Sha256);
+    std::uint64_t sampleBytesHashed = 0;
+    QString cachedSampleHex;
+    bool sampleHexDirty = options.resume;
+    const auto currentSampleHex = [&]() -> QString {
+        if (sampleHexDirty)
+        {
+            cachedSampleHex = QString::fromLatin1(sampleHasher.result().toHex());
+            sampleHexDirty = false;
+        }
+        return cachedSampleHex;
+    };
     // Resume only from regular files: a pre-planted .fcpartial symlink or
     // junction would otherwise redirect the writes (and the truncation)
     // into an unrelated victim file.
@@ -797,6 +971,37 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             return std::unexpected(makeFileOpError(static_cast<long>(ERROR_ACCESS_DENIED), target));
         }
     }
+    if (options.resume && done > 0)
+    {
+        // Seed the running sample hash with the prefix already present in
+        // the partial file (read from the source, which is still at offset 0;
+        // the SetFilePointerEx below then seeks it to `done`).
+        const DWORD prefixBytes = static_cast<DWORD>(std::min<std::uint64_t>(done, sampleBytes));
+        if (prefixBytes > 0)
+        {
+            std::vector<char> prefix(prefixBytes);
+            DWORD prefixRead = 0;
+            while (prefixRead < prefixBytes)
+            {
+                DWORD got = 0;
+                if (ReadFile(sourceHandle.get(), prefix.data() + prefixRead, prefixBytes - prefixRead, &got, nullptr)
+                    == 0)
+                {
+                    return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+                }
+                if (got == 0)
+                {
+                    // The source shrank after the journal was written; the
+                    // resume cannot be seeded from it.
+                    return std::unexpected(makeFileOpError(static_cast<long>(ERROR_HANDLE_EOF), source));
+                }
+                prefixRead += got;
+            }
+            sampleHasher.addData(QByteArrayView(prefix.data(), static_cast<qsizetype>(prefixRead)));
+            sampleBytesHashed = prefixRead;
+            sampleHexDirty = true;
+        }
+    }
     if (done > 0)
     {
         LARGE_INTEGER offset{};
@@ -817,6 +1022,8 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         {
             return;
         }
+        // One flush per journal commit (previously the caller flushed and
+        // this function flushed again).
         FlushFileBuffers(partialHandle.get());
         QJsonObject journal;
         journal.insert(QStringLiteral("version"), copyJournalVersion);
@@ -826,7 +1033,7 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         journal.insert(QStringLiteral("size"), QString::number(sourceSize));
         journal.insert(QStringLiteral("mtime"), QString::number(mtimeTicks));
         journal.insert(QStringLiteral("done"), QString::number(done));
-        journal.insert(QStringLiteral("sample"), sampleHashOfFile(partialDisplay, done));
+        journal.insert(QStringLiteral("sample"), currentSampleHex());
         QSaveFile journalFile(journalDisplay);
         if (journalFile.open(QIODevice::WriteOnly | QIODevice::Text))
         {
@@ -868,6 +1075,13 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             writeJournal();
             return std::unexpected(makeFileOpError(static_cast<long>(writeError), target));
         }
+        if (options.resume && sampleBytesHashed < sampleBytes)
+        {
+            const std::uint64_t take = std::min<std::uint64_t>(readBytes, sampleBytes - sampleBytesHashed);
+            sampleHasher.addData(QByteArrayView(buffer.data(), static_cast<qsizetype>(take)));
+            sampleBytesHashed += take;
+            sampleHexDirty = true;
+        }
         done += readBytes;
         if (!progress(done, sourceSize))
         {
@@ -876,8 +1090,7 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         }
         if (options.resume && done >= nextJournalAt)
         {
-            FlushFileBuffers(partialHandle.get());
-            writeJournal();
+            writeJournal(); // flushes once
             nextJournalAt = done + journalEveryBytes;
         }
     }
@@ -886,9 +1099,9 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     {
         // Only a journaled copy promises durability; the plain path publishes
         // atomically without forcing the data to disk (durability is a
-        // separate property and would cost a flush per file).
+        // separate property and would cost a flush per file). writeJournal()
+        // already flushes the partial handle.
         writeJournal();
-        FlushFileBuffers(partialHandle.get());
     }
     partialHandle.reset();
     sourceHandle.reset();

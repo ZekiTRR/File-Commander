@@ -100,7 +100,12 @@ struct FileIndexQuery
 // so no work or signal can outlive the index.
 //
 // query() is synchronous and thread-safe: it opens its own SQL connection
-// per call, so call it from a worker thread, not the GUI thread.
+// per call, so call it from a worker thread, not the GUI thread. The database
+// path is snapshotted under a mutex at call time, so a concurrent open()
+// switching roots cannot race with a query: the query either sees the old
+// root's database or the new one, never a torn state. query()/queryChecked()
+// also accept an optional cancellation flag, and queryEach() streams rows to
+// a callback (return false from it, or set the flag, to stop early).
 class FileIndex final : public QObject
 {
     Q_OBJECT
@@ -162,11 +167,29 @@ public:
     // must tell "no matches" apart from "query failed".
     [[nodiscard]] QList<IndexedMatch> query(const FileIndexQuery& query) const;
 
+    // Cancellable variant of query(): stops reading rows once *cancelled is
+    // true and returns the matches collected so far. `cancelled` may be null
+    // and must outlive the call.
+    [[nodiscard]] QList<IndexedMatch> query(const FileIndexQuery& query,
+                                            const std::atomic<bool>* cancelled) const;
+
     // Checked variant of query(): the error string describes the failure
     // (not opened, DB cannot be opened, prepare/exec failure). A successful
     // query with no matches yields an engaged empty list.
     [[nodiscard]] std::expected<QList<IndexedMatch>, QString> queryChecked(
         const FileIndexQuery& query) const;
+
+    // Cancellable checked variant (see the cancelled query() overload).
+    [[nodiscard]] std::expected<QList<IndexedMatch>, QString> queryChecked(
+        const FileIndexQuery& query, const std::atomic<bool>* cancelled) const;
+
+    // Streaming query: invokes onMatch for every row on the calling thread.
+    // Return false from onMatch to stop early; a cancelled flag also stops
+    // the row loop. Returns success even when stopped early; only SQL/open
+    // failures yield an error. `cancelled` may be null.
+    [[nodiscard]] std::expected<void, QString> queryEach(
+        const FileIndexQuery& query, const std::function<bool(const IndexedMatch&)>& onMatch,
+        const std::atomic<bool>* cancelled = nullptr) const;
 
 signals:
     void rebuildFinished(int entryCount, bool success);
@@ -188,6 +211,16 @@ private:
     void setLastError(const QString& error) const;
     void onWatcherOperationFinished(); // GUI thread
 
+    struct IndexState
+    {
+        QString rootPath;
+        QString databasePath;
+    };
+    [[nodiscard]] IndexState stateSnapshot() const;
+
+    // Guards m_rootPath / m_databasePath: open() rewrites them on the GUI
+    // thread while query() workers snapshot them.
+    mutable std::mutex m_stateMutex;
     QString m_rootPath;
     QString m_databasePath;
     std::atomic_bool m_busy{false};

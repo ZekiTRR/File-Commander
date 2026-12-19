@@ -129,12 +129,18 @@ private:
     void applyTcColorScheme();
     void loadTcColorSchemeFile();
 
-    // Plugins page helpers (WDX/WLX live hosts; WCX/WFX probe-only).
+    // Plugins page helpers (WDX/WLX/WCX/WFX live hosts).
     // Actions apply immediately on the shared PluginManager and persist
     // through fc::Settings (exe-local INI).
     void refreshPluginList();
     void updatePluginInfo();
     void addPluginFromFile();
+    void installPluginFromFolder();
+    // `path` is a folder containing pluginst.inf or a path to a .inf file.
+    void installPluginFromPluginstInf(const QString& path);
+    // `pluginKind` is a win::PluginKind value; switches the type combo and
+    // selects `dllPath` in the refreshed list.
+    void showPluginInList(int pluginKind, const QString& dllPath);
     void removeSelectedPlugin();
     void toggleSelectedPlugin();
 
@@ -326,9 +332,13 @@ private:
     QListWidget* m_pluginList = nullptr;        // NOLINT: Qt-parented widget
     QComboBox* m_pluginKindCombo = nullptr;     // NOLINT: Qt-parented widget
     QPushButton* m_addPluginButton = nullptr;   // NOLINT: Qt-parented widget
+    QPushButton* m_installPluginButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_removePluginButton = nullptr; // NOLINT: Qt-parented widget
     QPushButton* m_togglePluginButton = nullptr; // NOLINT: Qt-parented widget
     QLabel* m_pluginInfoLabel = nullptr;         // NOLINT: Qt-parented widget
+    // dllPath -> description remembered from a pluginst.inf install, used
+    // when the manifest lives outside the DLL folder or has another name.
+    QHash<QString, QString> m_pluginDescriptions;
 
     // Action Icons section state.
     QList<QPair<QString, QString>> m_actionIconTargets;

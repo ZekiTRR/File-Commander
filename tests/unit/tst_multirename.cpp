@@ -262,6 +262,29 @@ void MultiRenameEngineTest::fileFunctionToken()
     const auto pluginResult = fc::MultiRenameEngine::computeName(item, 0, preset, context);
     QVERIFY(pluginResult.ok());
     QCOMPARE(pluginResult.newName, QStringLiteral("4000_photo.jpg"));
+
+    // A non-empty "{unit}" parameter is forwarded as a suffix for the
+    // provider registry; without a parameter no suffix is appended.
+    context.fileFunction = [](const QString&, const QString& expr) {
+        if (expr == QStringLiteral("plugin:test.Field{2}"))
+        {
+            return QStringLiteral("unit2");
+        }
+        if (expr == QStringLiteral("plugin:test.Field"))
+        {
+            return QStringLiteral("nounit");
+        }
+        return QString{};
+    };
+    preset.nameMask = QStringLiteral("[=Plugin(Test).Field{2}]_[N]");
+    const auto unitResult = fc::MultiRenameEngine::computeName(item, 0, preset, context);
+    QVERIFY(unitResult.ok());
+    QCOMPARE(unitResult.newName, QStringLiteral("unit2_photo.jpg"));
+
+    preset.nameMask = QStringLiteral("[=Plugin(Test).Field]_[N]");
+    const auto plainResult = fc::MultiRenameEngine::computeName(item, 0, preset, context);
+    QVERIFY(plainResult.ok());
+    QCOMPARE(plainResult.newName, QStringLiteral("nounit_photo.jpg"));
 }
 
 void MultiRenameEngineTest::invalidNamesRejected()

@@ -253,9 +253,10 @@ private:
     QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
                                       const QString& fallbackDirectory) const;
     void copyOneFile(const QString& source, const QString& target, bool topLevel = true,
-                     std::optional<std::uint64_t> knownSourceSize = std::nullopt, bool throttleMove = false);
+                     std::optional<std::uint64_t> knownSourceSize = std::nullopt, bool throttleMove = false,
+                     bool targetKnownNew = false);
     void copyTree(const QString& sourceDirectory, const QString& targetDirectory, bool trackElements = true,
-                  bool throttleNestedMoves = false);
+                  bool throttleNestedMoves = false, bool targetIsFresh = false);
     // Hashes source and target (SHA-256). On mismatch/unreadable target the
     // bad target is removed (renamed to "<target>.fcbad" when removal fails)
     // and a structured error is recorded; returns false then, and also when
@@ -269,17 +270,22 @@ private:
     bool waitForSpeedLimit(std::uint64_t bytes);
     // Deletes a local tree element by element (post-order) in one pass,
     // checking pause/cancel before every entry and journaling each removed
-    // element when `honorCompletedElements` is set. Individual leaves still
-    // go through win::deletePath. `doneBytes` is advanced per removed file and
-    // reported on top of `base` when `accountProgress` is set (not set when
-    // the bytes were already counted, e.g. after a copy-then-delete move).
+    // element when `honorCompletedElements` is set. Directories are listed
+    // once (win::listDirectory) and every entry is removed non-recursively
+    // (win::deleteEntry) using the attributes/size from that listing.
+    // `doneBytes` is advanced per removed file and reported on top of `base`
+    // when `accountProgress` is set (not set when the bytes were already
+    // counted, e.g. after a copy-then-delete move). When `discoveredBytes` is
+    // given, the regular-file bytes found while walking are added to it (and
+    // to m_total when accounting progress), so Delete needs no scan-ahead.
     // True only when the whole tree - including the root - was removed.
     // `honorCompletedElements` is false for the delete phase of a
     // copy-then-delete move, whose copy phase already journaled the same
     // source paths as elements - those must not skip the remaining dirs, and
     // there is nothing left to resume, so nothing new is journaled either.
     bool deleteTreeChecked(const QString& source, std::uint64_t base, std::uint64_t& doneBytes,
-                           bool accountProgress = true, bool honorCompletedElements = true);
+                           bool accountProgress = true, bool honorCompletedElements = true,
+                           std::uint64_t* discoveredBytes = nullptr);
     void recordCreatedTarget(const QString& path);
     void recordMovedPair(const QString& source, const QString& target);
     void recordCreatedDirectory(const QString& path);
@@ -334,6 +340,7 @@ private:
     QString m_currentFile;
     QStringList m_errors;
     QList<OperationErrorInfo> m_structuredErrors;
+    std::atomic<qsizetype> m_errorCount{0}; // lock-free errorCount()
     std::mutex m_pauseMutex;
     std::condition_variable m_pauseCondition;
     mutable std::mutex m_journalMutex;
@@ -346,8 +353,16 @@ private:
     mutable std::mutex m_completedMutex; // guards the lists and their lookup sets
     QStringList m_completedSources;
     QSet<QString> m_completedSourceSet;
-    QStringList m_completedElements;
+    mutable QStringList m_completedElements;
     QSet<QString> m_completedElementSet;
+    // Elements recorded during this run are grouped by their top-level
+    // source so completing a source drops them in O(k) instead of scanning
+    // every recorded element. Restored elements have no recorded owner and
+    // live in m_ungroupedElements (checked by path only when present).
+    QHash<QString, QStringList> m_completedElementGroups;
+    QStringList m_ungroupedElements;
+    mutable bool m_completedElementsStale = false;
+    QString m_currentRootSource; // worker thread only: top-level source being processed
     mutable std::mutex m_resolvedTargetsMutex;
     QHash<QString, QString> m_resolvedTargets; // "source\ntargetDirectory" -> target
     // Conflict-policy skips in the current run (worker thread only). A Move
@@ -366,10 +381,12 @@ private:
     double m_accumulatedPausedSeconds = 0.0;
     bool m_verifyAfterCopy = false; // snapshotted from settings when enqueued
     std::uint64_t m_speedLimitBytesPerSecond = 0; // snapshotted; 0 = unlimited
-    bool m_resumeCopies = true;                   // snapshotted
+    bool m_resumeCopies = false;                  // snapshotted; opt-in resumable streamed copies
     bool m_copyAcl = false;                       // snapshotted
     int m_maxRetries = 0; // snapshotted when enqueued
     int m_retryDelayMs = 500; // snapshotted when enqueued
+    QHash<QString, bool> m_sameVolumeToTarget;       // worker thread only; "source\ntarget" -> same volume
+    QHash<QString, std::uint64_t> m_scannedSourceSizes; // filled by scanAheadTotalSize (raw bytes per source)
 };
 
 } // namespace fc

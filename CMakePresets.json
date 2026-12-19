@@ -11,6 +11,9 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
+      "environment": {
+        "VSLANG": "1033"
+      },
       "cacheVariables": {
         "CMAKE_PREFIX_PATH": "E:/Qt/6.12.0/msvc2022_64",
         "CMAKE_MAKE_PROGRAM": "E:/Qt/Tools/Ninja/ninja.exe"
@@ -21,15 +24,30 @@
       "inherits": "base",
       "displayName": "MSVC x64 Debug",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "FC_ENABLE_LTO": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "msvc-relwithdebinfo",
+      "inherits": "base",
+      "displayName": "MSVC x64 RelWithDebInfo",
+      "binaryDir": "${sourceDir}/build/msvc-relwithdebinfo",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "FC_ENABLE_LTO": "OFF",
+        "BUILD_TESTING": "ON"
       }
     },
     {
       "name": "msvc-release",
       "inherits": "base",
-      "displayName": "MSVC x64 Release (LTO)",
+      "displayName": "MSVC x64 Release",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "FC_ENABLE_LTO": "OFF",
+        "BUILD_TESTING": "ON"
       }
     },
     {
@@ -38,7 +56,9 @@
       "displayName": "MSVC x64 CI (warnings as errors)",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "FC_WARNINGS_AS_ERRORS": "ON"
+        "FC_WARNINGS_AS_ERRORS": "ON",
+        "FC_ENABLE_LTO": "OFF",
+        "BUILD_TESTING": "ON"
       }
     },
     {
@@ -46,32 +66,74 @@
       "inherits": "msvc-debug",
       "displayName": "MSVC x64 Debug + AddressSanitizer",
       "cacheVariables": {
-        "CMAKE_CXX_FLAGS": "/fsanitize=address"
+        "CMAKE_CXX_FLAGS": "/fsanitize=address",
+        "FC_ENABLE_LTO": "OFF"
+      }
+    },
+    {
+      "name": "msvc-release-lto",
+      "inherits": "base",
+      "displayName": "MSVC x64 Release (LTO, experimental)",
+      "binaryDir": "${sourceDir}/build/msvc-release-lto",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FC_ENABLE_LTO": "ON",
+        "BUILD_TESTING": "OFF",
+        "FC_BUILD_BENCHMARKS": "OFF",
+        "FC_BUILD_FUZZ": "OFF"
       }
     }
   ],
   "buildPresets": [
     {
+      "name": "base",
+      "hidden": true,
+      "environment": {
+        "VSLANG": "1033"
+      }
+    },
+    {
       "name": "msvc-debug",
+      "inherits": "base",
       "configurePreset": "msvc-debug"
     },
     {
+      "name": "msvc-relwithdebinfo",
+      "inherits": "base",
+      "configurePreset": "msvc-relwithdebinfo"
+    },
+    {
       "name": "msvc-release",
+      "inherits": "base",
       "configurePreset": "msvc-release"
     },
     {
       "name": "msvc-ci",
+      "inherits": "base",
       "configurePreset": "msvc-ci"
     },
     {
       "name": "msvc-asan",
+      "inherits": "base",
       "configurePreset": "msvc-asan"
+    },
+    {
+      "name": "msvc-release-lto",
+      "inherits": "base",
+      "configurePreset": "msvc-release-lto"
     }
   ],
   "testPresets": [
     {
       "name": "msvc-debug",
       "configurePreset": "msvc-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-relwithdebinfo",
+      "configurePreset": "msvc-relwithdebinfo",
       "output": {
         "outputOnFailure": true
       }

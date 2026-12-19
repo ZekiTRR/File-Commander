@@ -1,0 +1,141 @@
+name: lto
+
+# Experimental LTO profile (msvc-release-lto preset): Release + LTO, built
+# only for the application and its first-party libraries (BUILD_TESTING=OFF,
+# FC_BUILD_BENCHMARKS=OFF, FC_BUILD_FUZZ=OFF). Kept out of build.yml so
+# ordinary pushes/PRs never run an LTO build: this workflow runs nightly,
+# on version tags, and on manual dispatch.
+"on":
+  push:
+    tags:
+      # All tags, including names containing slashes (refs/tags/**).
+      - '**'
+  schedule:
+    # Nightly LTO smoke build catches toolchain/LTCG drift on an unchanged tree.
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lto-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-latest-lto:
+    name: windows-latest (msvc-release-lto)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        # third_party is vendored in-tree (no .gitmodules), so no
+        # submodule fetch is needed.
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          # Same Qt version as build.yml (root CMakeLists requires >= 6.6).
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+
+      - name: Locate Ninja
+        shell: pwsh
+        run: |
+          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+          if ($ninjaCmd) {
+            $ninjaExe = $ninjaCmd.Source
+          } else {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Ninja" }
+            $ninjaExe = "C:\ProgramData\chocolatey\bin\ninja.exe"
+            if (-not (Test-Path $ninjaExe)) {
+              $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+              if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+            }
+          }
+          if (-not $ninjaExe -or -not (Test-Path $ninjaExe)) {
+            throw "Ninja executable not found"
+          }
+          & $ninjaExe --version
+          "NINJA_EXE=$ninjaExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure (msvc-release-lto preset)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Same preset override dance as build.yml: the "base" preset
+          # hardcodes the local dev machine Qt/Ninja paths, which do not
+          # exist on the runner, so command-line -D cache variables (which
+          # take precedence over preset cacheVariables) point at CI installs.
+          # msvc-release-lto itself sets FC_ENABLE_LTO=ON, BUILD_TESTING=OFF,
+          # FC_BUILD_BENCHMARKS=OFF, FC_BUILD_FUZZ=OFF and VSLANG=1033
+          # (via the base preset environment), and uses binaryDir
+          # build/msvc-release-lto.
+          $qtPrefix = $env:QT_ROOT_DIR
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            if ($env:Qt6_DIR) {
+              $qtPrefix = (Resolve-Path (Join-Path $env:Qt6_DIR "../../..")).Path
+            }
+          }
+          if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
+            throw "Qt prefix not found (QT_ROOT_DIR=$env:QT_ROOT_DIR Qt6_DIR=$env:Qt6_DIR)"
+          }
+          Write-Host "Using Qt prefix: $qtPrefix"
+          Write-Host "Using Ninja: $env:NINJA_EXE"
+          cmake --preset msvc-release-lto "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure (LTO) failed" }
+
+      - name: Build (msvc-release-lto preset)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Tests/benchmarks/fuzz are disabled in this profile, so the default
+          # "all" target builds only the application and its libraries.
+          cmake --build --preset msvc-release-lto
+          if ($LASTEXITCODE -ne 0) { throw "CMake build (LTO) failed" }
+
+      - name: Smoke test LTO binary (filecommander.exe --version)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # --version is handled by QCommandLineParser in main() and exits
+          # before any window is created (GUI subsystem, no message loop).
+          $exe = Join-Path $PWD "build/msvc-release-lto/apps/filecommander/filecommander.exe"
+          if (-not (Test-Path $exe)) {
+            $found = Get-ChildItem (Join-Path $PWD "build/msvc-release-lto") -Recurse -Filter "filecommander.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $exe = $found.FullName } else { throw "filecommander.exe not found under build/msvc-release-lto" }
+          }
+          Write-Host "Running smoke test: $exe --version"
+          # The POST_BUILD windeployqt step deployed the Qt runtime next to
+          # the exe, so it runs without Qt on PATH. Redirect stdout/stderr to
+          # files so the GUI-subsystem exe's output and exit code are captured
+          # reliably (same pattern as quality.yml).
+          $outFile = Join-Path $env:TEMP "fc-version-out-$([guid]::NewGuid().ToString('N')).txt"
+          $errFile = Join-Path $env:TEMP "fc-version-err-$([guid]::NewGuid().ToString('N')).txt"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--version" -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          $null = $proc.Handle
+          if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill(); $proc.WaitForExit()
+            Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue -Force
+            throw "filecommander.exe --version timed out"
+          }
+          $exitCode = $proc.ExitCode
+          $childOut = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { "" }
+          $childErr = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+          Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue -Force
+          Write-Host "exit=$exitCode"
+          Write-Host "stdout: $($childOut.Trim())"
+          if ($childErr) { Write-Host "stderr: $($childErr.Trim())" }
+          if ($exitCode -ne 0) { throw "filecommander.exe --version failed with exit code $exitCode" }
+          if ($childOut -notmatch 'FileCommander\s+1\.0\.0') {
+            throw "Unexpected --version output (expected 'FileCommander 1.0.0'): '$childOut'"
+          }

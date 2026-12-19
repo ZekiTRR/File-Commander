@@ -36,8 +36,10 @@ struct ScriptContext;
 }
 
 class CommandLineBar;
+class ColumnBrowserWidget;
 class DialogTabBarController;
 class FileIndex;
+class FindPanel;
 class IconService;
 class TerminalWidget;
 class OperationQueue;
@@ -73,16 +75,43 @@ class MainWindow final : public QMainWindow
 public:
     explicit MainWindow(bool primary = true, QWidget* parent = nullptr);
 
-    // Navigates the active panel, or the other panel when inOtherPanel.
-    void openPath(const QString& path, bool inOtherPanel = false);
+    // Navigates the active panel, or the other panel when inOtherPanel. A
+    // file path opens its containing folder and selects the file there.
+    // pathIsFolder tells the caller that path is already known to be a
+    // folder, skipping the synchronous QFileInfo stat (used by IPC / shell
+    // forwarding where the launch target was already resolved).
+    void openPath(const QString& path, bool inOtherPanel = false, bool pathIsFolder = false);
+
+    // Navigates the active panel (or the other panel when inOtherPanel) to
+    // folder and selects selectPath there (file or folder row). When the
+    // panel already shows folder the selection is applied immediately;
+    // otherwise it is queued and applied when the load finishes.
+    void openPathSelecting(const QString& folder, const QString& selectPath, bool inOtherPanel = false);
 
     // Opens path in a new tab of the active panel, or of the other panel
     // when inOtherPanel (falls back to the active tabs, then the first pane).
-    void openPathInNewTab(const QString& path, bool inOtherPanel = false);
+    // When the folder is already open in any pane of this window the
+    // existing tab/panel is activated instead of creating a duplicate.
+    // selectPath, when non-empty, is selected in the opened folder; a plain
+    // file path is converted to its folder plus select target unless
+    // pathIsFolder says it is already a folder.
+    void openPathInNewTab(const QString& path, bool inOtherPanel = false, const QString& selectPath = {},
+                          bool pathIsFolder = false);
 
     // Brings this window to the foreground, restoring it when minimized
     // (Explorer/Win+E integration hand-off).
     void activateFromIntegration();
+
+    // Finds an already open tab showing folder in any top-level window
+    // (this one included): brings that window to the front, makes its
+    // pane/tab current, selects selectPath there and focuses its view.
+    // Returns false when no window shows folder (the caller then opens it).
+    static bool activateExistingFolder(const QString& folder, const QString& selectPath = {});
+
+    // Like activateExistingFolder() but returns the window that was
+    // activated (nullptr when no window shows folder) so the IPC handler
+    // can open additional forwarded folders in the same window.
+    static MainWindow* windowShowingFolder(const QString& folder, const QString& selectPath = {});
 
     // Returns defs with a generated "Middle Bar" (position "middle") appended
     // when legacyToggleOn (the former behavior/showMiddleBar toggle) is set
@@ -240,6 +269,14 @@ private:
     void copyFilesToClipboard(bool move);
     void pasteFilesFromClipboard();
     void openFindDialog();
+    // Directory Opus style Find panel (Ctrl+F): bottom dock whose Name field
+    // live-filters the active panel (NameFilter) and whose Find button runs
+    // a recursive search with results in the embedded table.
+    void createFindDock();
+    void showFindPanel();
+    void hideFindPanel();
+    void toggleFindPanel();
+    void openSearchResult(const QString& path);
     void openMultiRename();
     void createArchiveFromSelected();
     void addSelectedToCollection();
@@ -315,9 +352,42 @@ private:
     // rollback from the Settings dialog arrive via Settings::changed.
     void applyWindowsIntegrationSettings();
     void emptyRecycleBinInteractive();
+    // Restores the given Recycle Bin items (parsing names) on a worker
+    // thread, then refreshes every panel showing the Recycle Bin and reports
+    // failures (missing original folder, access denied, ...) in a message box.
+    void restoreRecycledItemsInteractive(const QStringList& parsingNames);
     // Pushes every visible pane's tabs (title, path, active) into the dialog
     // tab-bar controller; no-op until the controller exists.
     void refreshDialogTabBar();
+    // Coalesces refreshDialogTabBar() calls and runs the filesystem checks
+    // (isNavigableFolderPath) off the calling stack once the event loop
+    // turns, so IPC/setActivePanel bursts never stat every tab synchronously.
+    void refreshDialogTabBarNow();
+    // --- OneCommander-style column mode (hotkey ` / shortcuts/columnMode) ---
+    void toggleColumnMode(bool enabled);
+    void enterColumnMode();
+    void leaveColumnMode();
+    void ensureColumnWidgets();
+    // Closes and schedules deletion of the column-mode widgets and clears
+    // their pointers (leaving m_columnModeActive / the outer layout alone).
+    void disposeColumnWidgets();
+    // Syncs the right-hand preview with the lower panel's current item
+    // (only while the preview panel is visible; folders / empty selections
+    // show the placeholder inside the panel).
+    void updateColumnPreview(PanelWidget* panel, const QString& path);
+    // Ctrl+Q in column mode: shows/hides the full-height right preview panel.
+    void toggleColumnPreview();
+    void hideColumnPreview();
+    [[nodiscard]] bool columnBrowserHasFocusOrPointer() const;
+    // Resolves the panel used by openPath()/openPathSelecting(): the active
+    // panel when still valid in the current layout, else the first usable
+    // pane (the lower column-mode pane while the mode is active).
+    [[nodiscard]] PanelWidget* fallbackNavigationPanel() const;
+    [[nodiscard]] bool isValidActivePanel(PanelWidget* panel) const;
+    // Activates a tab already showing folder in this window; selects
+    // selectPath and focuses its view. Used by openPathInNewTab() and the
+    // single-instance IPC handler to avoid duplicate tabs/windows.
+    bool activateOpenFolder(const QString& folder, const QString& selectPath = {});
     // Win+E: foreground this window and open a new tab in the active pane
     // (same path choice as the pane's Ctrl+T shortcut).
     void onExplorerWinEPressed();
@@ -350,6 +420,28 @@ private:
     PanelTabs* m_activeTabs = nullptr;
     QPointer<PanelWidget> m_activePanel;
     QPointer<ViewerWindow> m_quickView; // Ctrl+Q toggle target
+    // OneCommander-style column mode: a miller-column browser on top and the
+    // usual tabbed panel below on the left; an optional full-height preview
+    // panel on the right is toggled with Ctrl+Q. The widgets are created
+    // lazily on entering the mode and deleted (deleteLater) when leaving it;
+    // the actions/splitter of the normal layout stay alive and hidden.
+    QAction* m_columnModeAction = nullptr;
+    bool m_columnModeActive = false;
+    bool m_columnModeSyncing = false; // guards browser <-> lower panel sync
+    QWidget* m_columnModeRoot = nullptr;
+    QSplitter* m_columnMainSplitter = nullptr;   // left area / right preview
+    QSplitter* m_columnModeSplitter = nullptr;   // browser / lower panel
+    ColumnBrowserWidget* m_columnBrowser = nullptr;
+    PanelTabs* m_columnTabs = nullptr; // lower pane (one tab, may open more)
+    QWidget* m_columnPreviewPanel = nullptr; // right preview panel (full height)
+    QPointer<ViewerWindow> m_columnPreview;
+    QLabel* m_columnPreviewPlaceholder = nullptr; // inside preview panel
+    bool m_columnPreviewVisible = false;
+    // Active panel/tab saved on entering column mode and restored on leave.
+    QPointer<PanelWidget> m_columnSavedActivePanel;
+    PanelTabs* m_columnSavedActiveTabs = nullptr;
+    int m_columnSavedTabIndex = -1;
+    bool m_dialogTabBarRefreshScheduled = false;
     QPointer<ViewerWindow> m_viewViewer; // F3 floating viewer (toggle target)
     QPointer<ViewerWindow> m_editViewer; // F4 floating viewer (toggle target)
     // Quick view replaces the opposite column's pane(s): in 4-pane mode both
@@ -367,6 +459,10 @@ private:
     QString m_lastFailedOperationTitle;
     bool m_operationStatusErrorStyle = false;
     QDockWidget* m_operationsDock = nullptr;
+    QDockWidget* m_findDock = nullptr;
+    FindPanel* m_findPanel = nullptr;
+    QAction* m_findPanelAction = nullptr;
+    bool m_findPanelClearing = false;
     QDockWidget* m_quickAccessDock = nullptr;
     QDockWidget* m_terminalDock = nullptr;
     TerminalWidget* m_terminalWidget = nullptr;

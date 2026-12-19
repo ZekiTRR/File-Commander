@@ -3,6 +3,7 @@
 #include "ArchiveBackend.h"
 #include "ArchiveUtils.h"
 #include "ExternalArchiverBackend.h"
+#include "fpfs/PackerPluginBridge.h"
 
 #include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
@@ -16,6 +17,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringView>
 #include <QUuid>
 
@@ -33,6 +35,11 @@
 #endif
 #include <windows.h>
 #endif
+
+namespace fc::detail {
+[[nodiscard]] std::expected<OpenedArchive, QString> openPackerPluginArchive(const QString& archivePath,
+                                                                            const QString& password);
+}  // namespace fc::detail
 
 namespace fc {
 
@@ -460,7 +467,13 @@ ArchiveProvider::~ArchiveProvider() = default;
 
 bool ArchiveProvider::isSupportedArchive(const QString& filePath)
 {
-    return isBuiltInArchive(filePath) || detail::findExternalArchiverDefinition(filePath).has_value();
+    if (isBuiltInArchive(filePath) || detail::findExternalArchiverDefinition(filePath).has_value())
+    {
+        return true;
+    }
+    // Last resort: a packer plugin (WCX through the fcui bridge) claims the
+    // file. Only consulted when no built-in or external archiver matched.
+    return packerPluginCanHandle(filePath);
 }
 
 std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(const QString& archivePath)
@@ -513,8 +526,14 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
             || (!password.isEmpty() && (suffix == QStringLiteral("7z") || sevenZipMagic)));
     const bool zipVolume = isZipVolumeFileName(absolutePath);
 
+    const bool builtIn = isBuiltInArchive(absolutePath);
     const std::optional<detail::ExternalArchiverDefinition> externalDefinition =
-        isBuiltInArchive(absolutePath) ? std::nullopt : detail::findExternalArchiverDefinition(absolutePath);
+        builtIn ? std::nullopt : detail::findExternalArchiverDefinition(absolutePath);
+    // WCX (packer plugin) fallback: only when the file is neither a built-in
+    // format (by suffix or magic bytes) nor claimed by an external MultiArc
+    // definition. Built-ins and external archivers keep precedence.
+    const bool packerPlugin =
+        !builtIn && !externalDefinition && sniffed.isEmpty() && packerPluginCanHandle(absolutePath);
 
     std::expected<detail::OpenedArchive, QString> opened;
     if (externalDefinition)
@@ -570,6 +589,10 @@ std::expected<std::shared_ptr<ArchiveProvider>, QString> ArchiveProvider::open(c
     else if (suffix == QStringLiteral("rar"))
     {
         opened = detail::openRarArchive(absolutePath, password);
+    }
+    else if (packerPlugin)
+    {
+        opened = detail::openPackerPluginArchive(absolutePath, password);
     }
     else
     {
@@ -1631,6 +1654,305 @@ std::expected<void, QString> verifyCreatedArchiveIfRequested(const QString& arch
     return verifyCreatedArchive(archivePath, password);
 }
 
+// Splits an absolute path into (root, segments): "C:/a/b" -> ("C:", {a,b}),
+// "//server/share/a" -> ("//server/share", {a}), "/a" -> ("/", {a}).
+std::pair<QString, QStringList> splitAbsolutePath(const QString& rawPath)
+{
+    const QString path = QDir::cleanPath(QDir::fromNativeSeparators(rawPath));
+    if (path.startsWith(QStringLiteral("//")))
+    {
+        const QStringList parts = path.mid(2).split(u'/', Qt::SkipEmptyParts);
+        if (parts.size() >= 2)
+        {
+            QStringList rest;
+            for (qsizetype i = 2; i < parts.size(); ++i)
+            {
+                rest.append(parts.at(i));
+            }
+            return {QStringLiteral("//") + parts.at(0) + u'/' + parts.at(1), rest};
+        }
+    }
+    if (path.size() >= 2 && path.at(1) == u':')
+    {
+        return {path.left(2).toUpper(), path.mid(2).split(u'/', Qt::SkipEmptyParts)};
+    }
+    if (path.startsWith(u'/'))
+    {
+        return {QStringLiteral("/"), path.mid(1).split(u'/', Qt::SkipEmptyParts)};
+    }
+    return {QString(), path.split(u'/', Qt::SkipEmptyParts)};
+}
+
+QString joinRootAndSegments(const QString& root, const QStringList& segments)
+{
+    if (segments.isEmpty())
+    {
+        if (root.isEmpty() || root.endsWith(u'/'))
+        {
+            return root;
+        }
+        return root + u'/';
+    }
+    QString result = root;
+    for (const QString& segment : segments)
+    {
+        if (!result.isEmpty() && !result.endsWith(u'/'))
+        {
+            result += u'/';
+        }
+        result += segment;
+    }
+    return result;
+}
+
+// Mirrors the packer-plugin branch of open(): a file is served by a WCX
+// plugin only when it is neither a built-in format nor claimed by an
+// external archiver and does not carry a known archive magic signature.
+bool isPackerPluginArchivePath(const QString& absoluteArchivePath)
+{
+    if (isBuiltInArchive(absoluteArchivePath))
+    {
+        return false;
+    }
+    if (detail::findExternalArchiverDefinition(absoluteArchivePath).has_value())
+    {
+        return false;
+    }
+    {
+        QFile probe(toWin32Path(absoluteArchivePath));
+        if (probe.open(QIODevice::ReadOnly))
+        {
+            const QByteArray head = probe.read(8);
+            if (head.startsWith(QByteArray("\x37\x7A\xBC\xAF\x27\x1C", 6))
+                || head.startsWith(QByteArray("\xFD" "7zXZ" "\x00", 6)) || head.startsWith(QByteArrayLiteral("BZh"))
+                || head.startsWith(QByteArrayLiteral("Rar!")))
+            {
+                return false;
+            }
+        }
+    }
+    return packerPluginCanHandle(absoluteArchivePath);
+}
+
+std::expected<void, QString> createArchiveViaWcx(const QString& archivePath, const QStringList& sourcePaths,
+                                                 const CreateArchiveOptions& options, const QString& pluginName)
+{
+    if (!hasPackerPluginHooks())
+    {
+        return std::unexpected(QStringLiteral("WCX packer plugin bridge is not available"));
+    }
+    if (!packerPluginCanPackNew(archivePath, pluginName))
+    {
+        if (!pluginName.trimmed().isEmpty())
+        {
+            return std::unexpected(
+                QStringLiteral("WCX plugin '%1' is not loaded or does not support creating archives (PK_CAPS_NEW): %2")
+                    .arg(pluginName, archivePath));
+        }
+        return std::unexpected(
+            QStringLiteral("No WCX packer plugin supporting archive creation (PK_CAPS_NEW) handles: %1")
+                .arg(archivePath));
+    }
+    if (!options.password.isEmpty())
+    {
+        return std::unexpected(
+            QStringLiteral("Password-protected WCX archive creation is not supported: %1").arg(archivePath));
+    }
+    if (sourcePaths.isEmpty())
+    {
+        return std::unexpected(QStringLiteral("No source files to pack into: %1").arg(archivePath));
+    }
+
+    QStringList absoluteSources;
+    absoluteSources.reserve(sourcePaths.size());
+    bool hasDirectorySource = false;
+    for (const QString& source : sourcePaths)
+    {
+        if (source.trimmed().isEmpty())
+        {
+            return std::unexpected(QStringLiteral("Source path is empty"));
+        }
+        const QFileInfo info(source);
+        if (!info.exists())
+        {
+            return std::unexpected(QStringLiteral("Source does not exist: %1").arg(source));
+        }
+        if (info.isDir())
+        {
+            hasDirectorySource = true;
+        }
+        absoluteSources.append(QDir::cleanPath(info.absoluteFilePath()));
+    }
+    if (!options.recursive && hasDirectorySource)
+    {
+        return std::unexpected(
+            QStringLiteral("WCX plugins cannot pack directories without recursion: %1").arg(archivePath));
+    }
+
+    QString commonRoot;
+    QStringList commonSegments;
+    bool firstPath = true;
+    for (const QString& absoluteSource : absoluteSources)
+    {
+        const std::pair<QString, QStringList> split = splitAbsolutePath(QFileInfo(absoluteSource).absolutePath());
+        if (firstPath)
+        {
+            commonRoot = split.first;
+            commonSegments = split.second;
+            firstPath = false;
+            continue;
+        }
+        if (split.first.compare(commonRoot, Qt::CaseInsensitive) != 0)
+        {
+            return std::unexpected(
+                QStringLiteral("Sources on different drives/roots cannot be packed into one WCX archive: %1")
+                    .arg(archivePath));
+        }
+        qsizetype commonCount = 0;
+        const qsizetype limit = qMin(commonSegments.size(), split.second.size());
+        while (commonCount < limit
+               && commonSegments.at(commonCount).compare(split.second.at(commonCount), Qt::CaseInsensitive) == 0)
+        {
+            ++commonCount;
+        }
+        commonSegments = commonSegments.mid(0, commonCount);
+    }
+    const QString srcPath = joinRootAndSegments(commonRoot, commonSegments);
+    if (srcPath.isEmpty())
+    {
+        return std::unexpected(
+            QStringLiteral("Cannot determine a source directory for WCX packing: %1").arg(archivePath));
+    }
+
+    const QDir sourceRoot(srcPath);
+    QStringList addList;
+    addList.reserve(absoluteSources.size());
+    for (const QString& absoluteSource : absoluteSources)
+    {
+        const QString relative = QDir::fromNativeSeparators(sourceRoot.relativeFilePath(absoluteSource));
+        if (relative.isEmpty() || relative == QStringLiteral(".") || relative == QStringLiteral("..")
+            || relative.startsWith(QStringLiteral("../")))
+        {
+            return std::unexpected(
+                QStringLiteral("Cannot compute the archive-relative path for: %1").arg(absoluteSource));
+        }
+        addList.append(relative);
+    }
+
+    const std::expected<void, QString> packed = packerPluginPackFiles(
+        archivePath, pluginName, QString{}, srcPath, addList, PackerPluginPackSavePaths);
+    if (!packed)
+    {
+        // createArchive() verified the target did not exist before packing;
+        // remove any partial file the plugin may have left behind.
+        QFile::remove(archivePath);
+        return packed;
+    }
+    if (!QFileInfo::exists(archivePath))
+    {
+        return std::unexpected(QStringLiteral("WCX plugin did not create the archive: %1").arg(archivePath));
+    }
+    return verifyCreatedArchiveIfRequested(archivePath, options.password);
+}
+
+std::expected<void, QString> deleteEntriesViaWcx(const QString& absoluteArchivePath, const QStringList& innerPaths,
+                                                 const CancelToken& cancel, const ArchiveProgressCallback& progress)
+{
+    if (cancel.isCancelled())
+    {
+        return std::unexpected(QStringLiteral("Operation cancelled"));
+    }
+    if (!packerPluginCanDelete(absoluteArchivePath))
+    {
+        return std::unexpected(
+            QStringLiteral("The WCX plugin handling '%1' does not support deleting entries (PK_CAPS_DELETE)")
+                .arg(absoluteArchivePath));
+    }
+    QStringList deleteList;
+    {
+        // The provider scope ends before DeleteFiles runs: files named by a
+        // WCX plugin are opened by the host during listing, and holding our
+        // own provider/backend handles while the plugin rewrites the archive
+        // would block it on Windows.
+        const std::expected<std::shared_ptr<ArchiveProvider>, QString> opened =
+            ArchiveProvider::open(absoluteArchivePath);
+        if (!opened)
+        {
+            return std::unexpected(opened.error());
+        }
+        const std::shared_ptr<ArchiveProvider> provider = *opened;
+        const std::vector<ArchiveEntry> entries(provider->entries().begin(), provider->entries().end());
+        QHash<QString, qsizetype> indexByPath;
+        for (qsizetype i = 0; i < static_cast<qsizetype>(entries.size()); ++i)
+        {
+            indexByPath.insert(entries[static_cast<size_t>(i)].path, i);
+        }
+
+        QSet<QString> seenKeys;
+        for (const QString& innerPath : innerPaths)
+        {
+            const std::optional<QString> normalized = detail::normalizeArchivePath(innerPath);
+            if (!normalized || normalized->isEmpty())
+            {
+                return std::unexpected(QStringLiteral("Invalid archive path: %1").arg(innerPath));
+            }
+            if (!entryExists(entries, indexByPath, *normalized))
+            {
+                return std::unexpected(QStringLiteral("Entry not found in archive: %1").arg(*normalized));
+            }
+            bool isDirectory = false;
+            const auto it = indexByPath.constFind(*normalized);
+            if (it != indexByPath.cend())
+            {
+                isDirectory = entries[static_cast<size_t>(it.value())].isDirectory;
+            }
+            else
+            {
+                isDirectory = hasChildEntries(entries, *normalized);
+            }
+            QString entryPath = *normalized;
+            if (isDirectory && !entryPath.endsWith(u'/'))
+            {
+                entryPath += u'/';
+            }
+            const QString key = entryPath.toLower();
+            if (!seenKeys.contains(key))
+            {
+                seenKeys.insert(key);
+                deleteList.append(entryPath);
+            }
+        }
+    }
+    if (deleteList.isEmpty())
+    {
+        return std::unexpected(QStringLiteral("Nothing to delete"));
+    }
+
+    if (cancel.isCancelled())
+    {
+        return std::unexpected(QStringLiteral("Operation cancelled"));
+    }
+    if (progress)
+    {
+        ArchiveProgress snapshot;
+        snapshot.currentPath = absoluteArchivePath;
+        progress(snapshot);
+    }
+    const std::expected<void, QString> deleted = packerPluginDeleteFiles(absoluteArchivePath, deleteList, 0, cancel);
+    if (!deleted)
+    {
+        return deleted;
+    }
+    if (progress)
+    {
+        ArchiveProgress snapshot;
+        snapshot.currentPath = absoluteArchivePath;
+        snapshot.finished = true;
+        progress(snapshot);
+    }
+    return {};
+}
+
 }  // namespace
 
 std::expected<void, QString> ArchiveProvider::createArchive(const QString& archivePath,
@@ -1643,11 +1965,18 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
     if (QFileInfo::exists(archivePath)) {
         return std::unexpected(QStringLiteral("Archive already exists: %1").arg(archivePath));
     }
+    // Explicit WCX selection (Format::Wcx or a named plugin) takes precedence
+    // over external archivers and built-in formats; the packer-plugin bridge
+    // packs through PackFilesW/PackFiles.
+    if (options.format == CreateArchiveOptions::Format::Wcx || !options.wcxPlugin.trimmed().isEmpty()) {
+        return createArchiveViaWcx(archivePath, sourcePaths, options, options.wcxPlugin.trimmed());
+    }
     // External MultiArc archivers claim non-built-in suffixes before the
     // Format switch (there is no Format value for them, so options.format is
     // ignored on this path); built-in suffixes keep precedence, exactly as
     // when opening. A matching definition without an "add" command is a
-    // read-only format; no match falls through to the built-in formats.
+    // read-only format; no match falls through to the built-in formats and
+    // then to the WCX fallback.
     if (!isBuiltInArchive(archivePath)) {
         if (const std::optional<detail::ExternalArchiverDefinition> externalDefinition =
                 detail::findExternalArchiverDefinition(archivePath);
@@ -1664,6 +1993,13 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
             }
             return verifyCreatedArchiveIfRequested(archivePath, options.password);
         }
+    }
+    // WCX fallback: a suffix that is neither built-in nor claimed by an
+    // external archiver definition may still be creatable by a packer plugin
+    // with PK_CAPS_NEW.
+    if (!isBuiltInArchive(archivePath) && !detail::findExternalArchiverDefinition(archivePath).has_value()
+        && packerPluginCanPackNew(archivePath, QString{})) {
+        return createArchiveViaWcx(archivePath, sourcePaths, options, QString{});
     }
     std::expected<void, QString> created;
     switch (options.format) {
@@ -1696,6 +2032,12 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
         }
         created = detail::createLibarchiveArchive(archivePath, sourcePaths, options);
         break;
+    case CreateArchiveOptions::Format::Wcx:
+        // Handled by the explicit WCX branch above; the fallback path already
+        // returned as well, so this is only reachable for an explicit
+        // Format::Wcx that somehow bypassed it.
+        return std::unexpected(
+            QStringLiteral("WCX packer plugin packing is not available for: %1").arg(archivePath));
     }
     if (!created) {
         return created;
@@ -1873,6 +2215,11 @@ std::expected<void, QString> ArchiveProvider::addFiles(const QString& archivePat
             return detail::createExternalArchiverArchive(archivePath, sourcePaths, CreateArchiveOptions{});
         }
     }
+    const QString absoluteArchivePath = QDir::cleanPath(QFileInfo(archivePath).absoluteFilePath());
+    if (isPackerPluginArchivePath(absoluteArchivePath)) {
+        return std::unexpected(
+            QStringLiteral("Adding files to WCX archives is not supported: %1").arg(absoluteArchivePath));
+    }
     return rewriteArchive(archivePath,
                           [sourcePaths, &cancel](const QString& extractDir, const std::vector<ArchiveEntry>&,
                                                  const QHash<QString, qsizetype>&) -> std::expected<void, QString> {
@@ -1895,6 +2242,10 @@ std::expected<void, QString> ArchiveProvider::deleteEntries(const QString& archi
 {
     if (innerPaths.isEmpty()) {
         return std::unexpected(QStringLiteral("Nothing to delete"));
+    }
+    const QString absoluteArchivePath = QDir::cleanPath(QFileInfo(archivePath).absoluteFilePath());
+    if (isPackerPluginArchivePath(absoluteArchivePath)) {
+        return deleteEntriesViaWcx(absoluteArchivePath, innerPaths, cancel, progress);
     }
     return rewriteArchive(archivePath,
                           [innerPaths](const QString& extractDir, const std::vector<ArchiveEntry>& entries,
@@ -1927,6 +2278,11 @@ std::expected<void, QString> ArchiveProvider::renameEntry(const QString& archive
                                                           const QString& newInnerPath, const CancelToken& cancel,
                                                           const ArchiveProgressCallback& progress)
 {
+    const QString absoluteArchivePath = QDir::cleanPath(QFileInfo(archivePath).absoluteFilePath());
+    if (isPackerPluginArchivePath(absoluteArchivePath)) {
+        return std::unexpected(
+            QStringLiteral("Renaming entries in WCX archives is not supported: %1").arg(absoluteArchivePath));
+    }
     return rewriteArchive(archivePath,
                           [innerPath, newInnerPath](const QString& extractDir,
                                                     const std::vector<ArchiveEntry>& entries,

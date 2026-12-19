@@ -8,6 +8,10 @@ permissions:
   contents: read
 
 jobs:
+  # Debug CI build: warnings-as-errors (msvc-ci), no LTO. Builds the app,
+  # all test targets (fc_tests) and the benchmarks (fc_benchmarks, compile
+  # check only), then runs the full test suite. The LTO profile is not built
+  # on ordinary pushes/PRs: see lto.yml (nightly / tags / manual dispatch).
   windows-latest:
     name: windows-latest (msvc-ci)
     runs-on: windows-latest
@@ -80,25 +84,81 @@ jobs:
           cmake --preset msvc-ci "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
-      - name: Build (msvc-ci preset)
+      - name: Build app + tests + benchmarks (msvc-ci preset)
         shell: pwsh
         run: |
-          cmake --build --preset msvc-ci
+          $ErrorActionPreference = "Stop"
+          # Tests, benchmarks and the fuzz harness are EXCLUDE_FROM_ALL, so
+          # the default "all" target builds only the application and its
+          # libraries. Build the app explicitly together with the fc_tests
+          # aggregate (every tst_* target plus wdx_stub) and fc_benchmarks
+          # (kept as a compile/link check; benchmarks are not run in CI).
+          # filecommander pulls in all first-party libraries.
+          cmake --build --preset msvc-ci --target filecommander fc_tests fc_benchmarks
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
       - name: Test
         shell: pwsh
         run: |
-          # CMakePresets.json defines test presets only for msvc-debug and
-          # msvc-release, so run ctest against the msvc-ci build tree
-          # (binaryDir is build/${presetName}) directly.
-          ctest --test-dir build/msvc-ci --output-on-failure
+          # CMakePresets.json defines test presets only for msvc-debug,
+          # msvc-relwithdebinfo and msvc-release (msvc-ci has none), so run
+          # ctest against the msvc-ci build tree (binaryDir is
+          # build/${presetName}) directly. --no-tests=error ensures an empty
+          # test set is a failure, not a silent pass.
+          ctest --test-dir build/msvc-ci --output-on-failure --no-tests=error
           if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
 
-      - name: Configure + Build (msvc-release preset, for the portable bundle)
+  # Release build without LTO (msvc-release, /O2): runs the same full test
+  # suite as the Debug CI job and stages the portable bundle. LTO is only
+  # built by lto.yml (nightly / tags / manual dispatch).
+  windows-latest-release:
+    name: windows-latest (msvc-release)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          # Same Qt version as the Debug job (root CMakeLists requires >= 6.6).
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+
+      - name: Locate Ninja
+        shell: pwsh
+        run: |
+          $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+          if ($ninjaCmd) {
+            $ninjaExe = $ninjaCmd.Source
+          } else {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Ninja" }
+            $ninjaExe = "C:\ProgramData\chocolatey\bin\ninja.exe"
+            if (-not (Test-Path $ninjaExe)) {
+              $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+              if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+            }
+          }
+          if (-not $ninjaExe -or -not (Test-Path $ninjaExe)) {
+            throw "Ninja executable not found"
+          }
+          & $ninjaExe --version
+          "NINJA_EXE=$ninjaExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure (msvc-release preset)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # Same preset override dance as the msvc-ci job above: point the
+          # base preset's local dev-machine Qt/Ninja paths at the CI installs.
           $qtPrefix = $env:QT_ROOT_DIR
           if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
             if ($env:Qt6_DIR) {
@@ -108,11 +168,29 @@ jobs:
           if (-not $qtPrefix -or -not (Test-Path (Join-Path $qtPrefix "lib/cmake/Qt6"))) {
             throw "Qt prefix not found (QT_ROOT_DIR=$env:QT_ROOT_DIR Qt6_DIR=$env:Qt6_DIR)"
           }
-          # msvc-ci is a Debug build; the shipped bundle must be Release.
+          Write-Host "Using Qt prefix: $qtPrefix"
+          Write-Host "Using Ninja: $env:NINJA_EXE"
           cmake --preset msvc-release "-DCMAKE_PREFIX_PATH=$qtPrefix" "-DCMAKE_MAKE_PROGRAM=$env:NINJA_EXE"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure (release) failed" }
-          cmake --build --preset msvc-release
+
+      - name: Build app + tests + benchmarks (msvc-release preset)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Tests/benchmarks are EXCLUDE_FROM_ALL (msvc-release has
+          # BUILD_TESTING=ON and FC_BUILD_BENCHMARKS defaults to ON), so name
+          # the app, test and benchmark targets explicitly.
+          cmake --build --preset msvc-release --target filecommander fc_tests fc_benchmarks
           if ($LASTEXITCODE -ne 0) { throw "CMake build (release) failed" }
+
+      - name: Test (msvc-release preset)
+        shell: pwsh
+        run: |
+          # msvc-release has a test preset (configurePreset msvc-release,
+          # binaryDir build/msvc-release); run the full suite on the Release
+          # build. --no-tests=error guards against an empty test set.
+          ctest --preset msvc-release --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed (release)" }
 
       - name: Stage portable bundle
         shell: pwsh

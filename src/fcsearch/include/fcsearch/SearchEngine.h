@@ -6,6 +6,7 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QThreadPool>
 
 #include <atomic>
 #include <functional>
@@ -18,17 +19,22 @@ struct SearchMatchRecord
     QString path;
     qint64 size = 0;
     qint64 modifiedTicks = 0;
+    bool isDirectory = false;
     bool operator==(const SearchMatchRecord&) const = default;
 };
 
-// Runs one recursive file search at a time on the global thread pool.
+// Runs one recursive file search at a time on a dedicated thread pool
+// (max 2 threads: a just-cancelled worker winding down cannot block the new
+// search behind it, and cancelled workers exit quickly because every heavy
+// phase polls the cancellation flag).
 //
 // The engine must live on the GUI thread: worker signals are queued and
 // delivered there. start() cancels a search that is still running without
 // waiting for it on the calling (GUI) thread: the superseded worker keeps
 // running with its cancellation flag set, its queued results are dropped
 // by generation check, and it is joined in the destructor. Only the
-// destructor waits.
+// destructor waits. Finished superseded futures are pruned in start() and
+// cancel().
 class SearchEngine final : public QObject
 {
     Q_OBJECT
@@ -56,10 +62,10 @@ public:
 
 signals:
     // Legacy per-match signal, kept for source/binary compatibility with
-    // older listeners. It is emitted once per match, on the GUI thread,
-    // immediately before the matchesFound() batch carrying the same
-    // records. New code should use matchesFound only: reacting per match
-    // defeats the batching below.
+    // older listeners. For each flushed batch it is replayed on the GUI
+    // thread immediately before matchesFound() -- only when a receiver is
+    // actually connected, so the common path pays no per-match overhead.
+    // New code should use matchesFound only.
     void matchFound(const QString& path, qint64 size, qint64 modifiedTicks);
     // Batched results: matches are coalesced on the worker and flushed
     // when a batch reaches 256 records, when about 50 ms have passed since
@@ -74,7 +80,9 @@ private:
 
     void runSearch(const std::shared_ptr<TaskState>& state);
     void postToGui(const std::shared_ptr<TaskState>& state, std::function<void()> action);
+    void pruneSupersededFutures();
 
+    QThreadPool m_pool; // dedicated search pool; declared before futures so it outlives them
     std::shared_ptr<TaskState> m_task;
     QFuture<void> m_future;
     QList<QFuture<void>> m_supersededFutures; // still-running replaced searches, joined in dtor
