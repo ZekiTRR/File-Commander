@@ -16,6 +16,19 @@ add_custom_command(TARGET filecommander POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/scintilla/License.txt"
             "$<TARGET_FILE_DIR:filecommander>/licenses/Lexilla-Scintilla.txt" VERBATIM)
 
+# Ship the bundled icon packs next to the executable. The portable bundle in
+# CI copies everything from the build output directory, so the 74 .icl packs
+# and the Miranda .dll icons are available immediately (and the Icon Pack
+# Browse dialog opens this folder by default).
+if(EXISTS "${CMAKE_SOURCE_DIR}/icons")
+    add_custom_command(TARGET filecommander POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+                "${CMAKE_SOURCE_DIR}/icons"
+                "$<TARGET_FILE_DIR:filecommander>/icons"
+        COMMENT "Copying bundled icon packs next to filecommander.exe"
+        VERBATIM)
+endif()
+
 # Deploy the Qt runtime next to the executable so the installed app
 # launches from its shortcut without Qt being on PATH.
 if(WIN32 AND DEFINED Qt6Core_DIR)

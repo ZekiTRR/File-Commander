@@ -1,7 +1,7 @@
 # Project status
 
 Verified against the current code and a full test run: `msvc-debug` and
-`msvc-release` build successfully and **19/19 CTest tests pass**.
+`msvc-release` build successfully and **20/20 CTest tests pass**.
 
 ## What works
 

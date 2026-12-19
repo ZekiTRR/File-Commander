@@ -7,6 +7,8 @@
 
 #include <memory>
 
+class QWheelEvent;
+
 namespace fc {
 
 class IconService;
@@ -60,6 +62,11 @@ public:
     void zoomActiveColumn(int steps);
     void resetActiveColumnZoom();
 
+    // Read-only accessors for tests/inspection: number of columns currently
+    // shown and the zoom percent (50..250) applied to a specific column.
+    [[nodiscard]] int columnCount() const;
+    [[nodiscard]] int columnZoomPercent(int index) const;
+
 signals:
     // Emitted when the user opens a folder with a single click.
     void pathChanged(const QString& path);
@@ -69,6 +76,7 @@ signals:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
     void changeEvent(QEvent* event) override;
 
 private:

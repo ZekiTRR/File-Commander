@@ -157,17 +157,25 @@ qreal applicationDevicePixelRatio()
     return qApp->primaryScreen() != nullptr ? qApp->primaryScreen()->devicePixelRatio() : 1.0;
 }
 
-QIcon iconFromPath(const QString& iconPath, int iconIndex = 0)
-{
-    return IconResolver::resolve(iconPath, iconIndex, {}, {},
-                                 Settings::dataDirectory(), 24, applicationDevicePixelRatio());
-}
-
 int logicalIconSize(QObject* parent)
 {
     if (const auto* toolbar = qobject_cast<const QToolBar*>(parent))
         return toolbar->iconSize().width();
+    if (const auto* button = qobject_cast<const QToolButton*>(parent))
+        return button->iconSize().width();
+    if (const auto* widget = qobject_cast<const QWidget*>(parent))
+    {
+        if (const auto* toolbar = qobject_cast<const QToolBar*>(widget->parentWidget()))
+            return toolbar->iconSize().width();
+    }
     return 24;
+}
+
+QIcon iconFromPath(const QString& iconPath, int iconIndex, QObject* parent)
+{
+    return IconResolver::resolve(iconPath, iconIndex, {}, {},
+                                 Settings::dataDirectory(), logicalIconSize(parent),
+                                 applicationDevicePixelRatio());
 }
 
 QIcon fallbackIcon(QObject* parent, QStyle::StandardPixmap kind)
@@ -1145,7 +1153,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
     switch (def.type) {
     case ToolbarButtonType::Action: {
         QAction* const original = m_actions.value(def.id);
-        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex, parent);
         if (icon.isNull() && original != nullptr) {
             icon = original->icon();
         }
@@ -1286,7 +1294,7 @@ QAction* ToolbarHost::makeButtonAction(const ToolbarButtonDef& def, QObject* par
         break;
     }
     case ToolbarButtonType::Submenu: {
-        QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
+        QIcon icon = iconFromPath(def.iconPath, def.iconIndex, parent);
         if (icon.isNull()) {
             icon = fallbackIcon(parent, QStyle::SP_FileDialogContentsView);
         }
@@ -1316,7 +1324,7 @@ QMenu* ToolbarHost::makeSubmenu(const ToolbarButtonDef& def, QObject* parent)
 {
     auto* menu = new QMenu(qobject_cast<QWidget*>(parent));
     menu->setTitle(!def.label.isEmpty() ? def.label : tr("Submenu"));
-    const QIcon icon = iconFromPath(def.iconPath, def.iconIndex);
+    const QIcon icon = iconFromPath(def.iconPath, def.iconIndex, parent);
     if (!icon.isNull()) {
         menu->setIcon(icon);
     }

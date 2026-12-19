@@ -326,7 +326,7 @@ int main(int argc, char* argv[])
     app.setWindowIcon(QIcon(QStringLiteral(":/resources/file_commander.png")));
     QCoreApplication::setOrganizationName(QStringLiteral("FileCommander"));
     QCoreApplication::setApplicationName(QStringLiteral("FileCommander"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.1.0"));
 
     // Optional UI translation from <exe>/translations: tries
     // filecommander_<locale>.qm (e.g. ru_RU), then the language-only

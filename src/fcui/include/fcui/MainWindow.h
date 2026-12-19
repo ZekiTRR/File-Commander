@@ -378,6 +378,13 @@ private:
     // Ctrl+Q in column mode: shows/hides the full-height right preview panel.
     void toggleColumnPreview();
     void hideColumnPreview();
+    // Applies the persisted Places (Quick Access) dock width while the dock
+    // is docked; savePlacesDockWidth() stores the current width when visible.
+    void applyPlacesDockWidth();
+    void savePlacesDockWidth();
+    // Applies the persisted width of the right preview panel in column mode.
+    void applyColumnPreviewWidth(bool allowDefer);
+    void saveColumnPreviewWidth();
     [[nodiscard]] bool columnBrowserHasFocusOrPointer() const;
     // Resolves the panel used by openPath()/openPathSelecting(): the active
     // panel when still valid in the current layout, else the first usable
@@ -427,6 +434,9 @@ private:
     // the actions/splitter of the normal layout stay alive and hidden.
     QAction* m_columnModeAction = nullptr;
     bool m_columnModeActive = false;
+    // Visibility of the Places dock before entering column mode; restored on
+    // leaving so the dock stays left-aligned only while the mode is active.
+    bool m_quickAccessVisibleBeforeColumn = false;
     bool m_columnModeSyncing = false; // guards browser <-> lower panel sync
     QWidget* m_columnModeRoot = nullptr;
     QSplitter* m_columnMainSplitter = nullptr;   // left area / right preview
@@ -437,6 +447,9 @@ private:
     QPointer<ViewerWindow> m_columnPreview;
     QLabel* m_columnPreviewPlaceholder = nullptr; // inside preview panel
     bool m_columnPreviewVisible = false;
+    // Last/restored width of the right preview panel (0 = not set yet; the
+    // toggle then falls back to ~1/3 of the splitter width).
+    int m_columnPreviewWidth = 0;
     // Active panel/tab saved on entering column mode and restored on leave.
     QPointer<PanelWidget> m_columnSavedActivePanel;
     PanelTabs* m_columnSavedActiveTabs = nullptr;

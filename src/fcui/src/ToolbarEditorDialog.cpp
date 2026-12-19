@@ -2,6 +2,7 @@
 
 #include "fcui/ActionIcons.h"
 #include "fcui/IconPickerDialog.h"
+#include "fcui/SettingsDialog.h"
 #include "fcui/UiStyle.h"
 #include "fcui/ToolbarTcBar.h"
 #include "fcui/ToolbarDcBar.h"
@@ -62,6 +63,14 @@
 
 namespace fc {
 namespace {
+
+// Icon paths under the executable's icons/ folder are stored relative
+// ("icons/...") for portable installs. Resolve them against the executable
+// directory so previews and the icon picker work from any current directory.
+QString resolvedIconPath(const QString& rawPath)
+{
+    return SettingsDialog::iconPackResolvedPath(rawPath);
+}
 
 // Runs a heap-allocated editor dialog without blocking the rest of the
 // manager: the dialog stays non-modal while this stack frame waits on a local
@@ -497,7 +506,7 @@ bool editLaunchButton(QWidget* parent, ToolbarButtonDef& def,
     iconPreview->setFixedSize(32, 32);
     auto* pickIconButton = new QPushButton(QObject::tr("Pick Icon..."), &dialog);
     const auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
-        const QString path = iconEdit->text().trimmed();
+        const QString path = resolvedIconPath(iconEdit->text());
         const int count = win::iconLibraryCount(path);
         if (count > 0) iconIndexSpin->setMaximum(count - 1);
         const QIcon icon = win::loadLibraryIcon(path, iconIndexSpin->value(), 32);
@@ -508,12 +517,12 @@ bool editLaunchButton(QWidget* parent, ToolbarButtonDef& def,
     QObject::connect(pickIconButton, &QPushButton::clicked, &dialog,
                      [iconEdit, iconIndexSpin, inferredIconPath, parent] {
                          IconPickerDialog picker(parent);
-                         picker.setSelection(
-                             iconEdit->text().trimmed().isEmpty() ? inferredIconPath : iconEdit->text().trimmed(),
-                             iconIndexSpin->value());
+                         const QString selection =
+                             iconEdit->text().trimmed().isEmpty() ? inferredIconPath : iconEdit->text().trimmed();
+                         picker.setSelection(resolvedIconPath(selection), iconIndexSpin->value());
                          if (picker.exec() == QDialog::Accepted)
                          {
-                             iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+                             iconEdit->setText(SettingsDialog::iconPackStoragePath(picker.iconPath()));
                              iconIndexSpin->setValue(picker.iconIndex());
                          }
                      });
@@ -1022,7 +1031,7 @@ QIcon toolbarButtonIcon(const ToolbarButtonDef& def)
 {
     if (!def.iconPath.isEmpty())
     {
-        const QIcon icon = win::loadLibraryIcon(def.iconPath, def.iconIndex, 24);
+        const QIcon icon = win::loadLibraryIcon(resolvedIconPath(def.iconPath), def.iconIndex, 24);
         if (!icon.isNull())
         {
             return icon;
@@ -2377,7 +2386,7 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
     auto* iconPreview = new QLabel(&dialog);
     iconPreview->setFixedSize(32, 32);
     auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
-        const QString path = iconEdit->text().trimmed();
+        const QString path = resolvedIconPath(iconEdit->text());
         const int count = win::iconLibraryCount(path);
         if (count > 0)
         {
@@ -2398,10 +2407,10 @@ bool ToolbarEditorDialog::editActionButton(QWidget* parent, ToolbarButtonDef& de
     iconRowLayout->addWidget(pickIconButton);
     connect(pickIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, parent, &dialog] {
         IconPickerDialog picker(parent);
-        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        picker.setSelection(resolvedIconPath(iconEdit->text()), iconIndexSpin->value());
         if (picker.exec() == QDialog::Accepted)
         {
-            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconEdit->setText(SettingsDialog::iconPackStoragePath(picker.iconPath()));
             iconIndexSpin->setValue(picker.iconIndex());
         }
     });
@@ -2516,7 +2525,7 @@ bool legacyEditProgramButton(QWidget* parent, ToolbarButtonDef& def)
     auto* iconPreview = new QLabel(&dialog);
     iconPreview->setFixedSize(32, 32);
     auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
-        const QString path = iconEdit->text().trimmed();
+        const QString path = resolvedIconPath(iconEdit->text());
         const int count = win::iconLibraryCount(path);
         if (count > 0)
         {
@@ -2537,10 +2546,10 @@ bool legacyEditProgramButton(QWidget* parent, ToolbarButtonDef& def)
     iconRowLayout->addWidget(browseIconButton);
     connect(browseIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, parent] {
         IconPickerDialog picker(parent);
-        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        picker.setSelection(resolvedIconPath(iconEdit->text()), iconIndexSpin->value());
         if (picker.exec() == QDialog::Accepted)
         {
-            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconEdit->setText(SettingsDialog::iconPackStoragePath(picker.iconPath()));
             iconIndexSpin->setValue(picker.iconIndex());
         }
     });
@@ -2697,7 +2706,7 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     auto* iconPreview = new QLabel(&dialog);
     iconPreview->setFixedSize(32, 32);
     auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
-        const QString path = iconEdit->text().trimmed();
+        const QString path = resolvedIconPath(iconEdit->text());
         const int count = win::iconLibraryCount(path);
         if (count > 0)
         {
@@ -2718,10 +2727,10 @@ bool ToolbarEditorDialog::editSubmenuButton(QWidget* parent, ToolbarButtonDef& d
     iconRowLayout->addWidget(pickIconButton);
     connect(pickIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, parent] {
         IconPickerDialog picker(parent);
-        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        picker.setSelection(resolvedIconPath(iconEdit->text()), iconIndexSpin->value());
         if (picker.exec() == QDialog::Accepted)
         {
-            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconEdit->setText(SettingsDialog::iconPackStoragePath(picker.iconPath()));
             iconIndexSpin->setValue(picker.iconIndex());
         }
     });
@@ -3024,7 +3033,7 @@ bool legacyEditScriptButton(QWidget* parent, ToolbarButtonDef& def)
     auto* iconPreview = new QLabel(&dialog);
     iconPreview->setFixedSize(32, 32);
     auto refreshIconPreview = [iconEdit, iconIndexSpin, iconPreview] {
-        const QString path = iconEdit->text().trimmed();
+        const QString path = resolvedIconPath(iconEdit->text());
         const int count = win::iconLibraryCount(path);
         if (count > 0)
         {
@@ -3045,10 +3054,10 @@ bool legacyEditScriptButton(QWidget* parent, ToolbarButtonDef& def)
     iconRowLayout->addWidget(pickIconButton);
     connect(pickIconButton, &QPushButton::clicked, &dialog, [iconEdit, iconIndexSpin, parent] {
         IconPickerDialog picker(parent);
-        picker.setSelection(iconEdit->text().trimmed(), iconIndexSpin->value());
+        picker.setSelection(resolvedIconPath(iconEdit->text()), iconIndexSpin->value());
         if (picker.exec() == QDialog::Accepted)
         {
-            iconEdit->setText(QDir::toNativeSeparators(picker.iconPath()));
+            iconEdit->setText(SettingsDialog::iconPackStoragePath(picker.iconPath()));
             iconIndexSpin->setValue(picker.iconIndex());
         }
     });

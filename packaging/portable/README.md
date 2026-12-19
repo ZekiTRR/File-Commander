@@ -9,6 +9,11 @@ required - just copy the whole folder somewhere writable and run the exe.
 Syntax highlighting in Ctrl+Q and F3 uses statically linked Lexilla 5.6.0
 built with Scintilla 5.6.0 headers. The portable distribution includes
 their shared license in `licenses/Lexilla-Scintilla.txt`.
+The build also copies the repository `icons/` folder (`.icl` libraries and
+Miranda `.dll` icon packs) next to `filecommander.exe`. The Settings →
+Interface → Toolbars & Icons **Icon Pack** page opens it by default, and
+paths inside it are stored relative to the executable so the portable
+folder can be moved.
 Right-click the text and open **Syntax highlighting** to select **Auto**,
 a language, or **Plain Text** to turn highlighting off. Opening another file
 resets the choice to **Auto**. The highlighter uses limited context around

@@ -4047,9 +4047,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                 if (m_columnBrowser != nullptr
                     && (widget == m_columnBrowser || m_columnBrowser->isAncestorOf(widget)))
                 {
-                    // ColumnBrowserWidget handles Ctrl+wheel itself and zooms
-                    // only the column under the cursor.
-                    return QMainWindow::eventFilter(watched, event);
+                    // ColumnBrowserWidget handles Ctrl+wheel itself (per-column
+                    // zoom) across its whole area; never fall through to the
+                    // global/panel font zoom.
+                    return false;
                 }
                 m_wheelZoomAccum += wheel->angleDelta().y();
                 if (std::abs(m_wheelZoomAccum) >= 120)
@@ -8604,7 +8605,7 @@ void MainWindow::createActions()
     connect(aboutAction, &QAction::triggered, this, [this] {
         QMessageBox::about(this,
                            tr("About FileCommander"),
-                           tr("FileCommander 1.0.0\nA fast native Windows file manager."));
+                           tr("FileCommander 1.1.0\nA fast native Windows file manager."));
     });
 
     auto* keyboardShortcutsAction = new QAction(tr("Keyboard Shortcuts"), this);
@@ -9841,6 +9842,124 @@ void MainWindow::toggleColumnMode(bool enabled)
     }
 }
 
+namespace {
+
+constexpr int kPlacesDockDefaultWidth = 260;
+constexpr int kPlacesDockMinWidth = 200;
+constexpr int kPlacesDockMaxWidth = 480;
+constexpr int kColumnPreviewDefaultWidthRatio = 3; // 1/3 of the splitter
+constexpr int kColumnPreviewStoredMinWidth = 160;
+constexpr int kColumnPreviewMinWidth = 180;
+constexpr int kColumnPreviewLeftMinWidth = 300;
+
+int savedPlacesDockWidth()
+{
+    return std::clamp(Settings::instance()
+                          .value(QStringLiteral("layout/placesDockWidth"), kPlacesDockDefaultWidth)
+                          .toInt(),
+                      kPlacesDockMinWidth, kPlacesDockMaxWidth);
+}
+
+int savedColumnPreviewWidth()
+{
+    const QVariant stored = Settings::instance().value(QStringLiteral("layout/columnPreviewWidth"));
+    if (!stored.isValid())
+    {
+        return 0;
+    }
+    bool ok = false;
+    const int width = stored.toInt(&ok);
+    return ok && width > 0 ? width : 0;
+}
+
+} // namespace
+
+void MainWindow::applyPlacesDockWidth()
+{
+    if (m_quickAccessDock == nullptr || m_quickAccessDock->isFloating())
+    {
+        return;
+    }
+    resizeDocks({m_quickAccessDock}, {savedPlacesDockWidth()}, Qt::Horizontal);
+}
+
+void MainWindow::savePlacesDockWidth()
+{
+    if (m_quickAccessDock == nullptr || !m_quickAccessDock->isVisible()
+        || m_quickAccessDock->isFloating())
+    {
+        return;
+    }
+    const int width = m_quickAccessDock->width();
+    if (width <= 0)
+    {
+        return;
+    }
+    Settings::instance().setValue(QStringLiteral("layout/placesDockWidth"),
+                                  std::clamp(width, kPlacesDockMinWidth, kPlacesDockMaxWidth));
+}
+
+void MainWindow::applyColumnPreviewWidth(bool allowDefer)
+{
+    if (m_columnMainSplitter == nullptr || m_columnPreviewPanel == nullptr)
+    {
+        return;
+    }
+    if (m_columnPreviewWidth <= 0)
+    {
+        m_columnPreviewWidth = savedColumnPreviewWidth();
+    }
+    int total = m_columnMainSplitter->width();
+    if (total <= 0)
+    {
+        for (const int size : m_columnMainSplitter->sizes())
+        {
+            total += size;
+        }
+    }
+    if (total <= 0)
+    {
+        if (!allowDefer)
+        {
+            return;
+        }
+        QPointer<QSplitter> splitter = m_columnMainSplitter;
+        QPointer<QWidget> panel = m_columnPreviewPanel;
+        QTimer::singleShot(0, this, [this, splitter, panel] {
+            if (splitter == nullptr || panel == nullptr || m_columnMainSplitter != splitter.data()
+                || m_columnPreviewPanel != panel.data() || !m_columnModeActive
+                || !m_columnPreviewVisible)
+            {
+                return;
+            }
+            applyColumnPreviewWidth(false);
+        });
+        return;
+    }
+    const int desiredWidth =
+        m_columnPreviewWidth > 0 ? m_columnPreviewWidth : total / kColumnPreviewDefaultWidthRatio;
+    const int effectiveMin = std::min(kColumnPreviewMinWidth, total);
+    const int effectiveMax =
+        std::max(effectiveMin, std::min(total, std::max(kColumnPreviewMinWidth, total - kColumnPreviewLeftMinWidth)));
+    const int previewWidth = std::clamp(desiredWidth, effectiveMin, effectiveMax);
+    m_columnMainSplitter->setSizes({std::max(0, total - previewWidth), previewWidth});
+}
+
+void MainWindow::saveColumnPreviewWidth()
+{
+    if (m_columnPreviewPanel == nullptr || !m_columnPreviewVisible)
+    {
+        return;
+    }
+    const int width = m_columnPreviewPanel->width();
+    if (width <= 0)
+    {
+        return;
+    }
+    m_columnPreviewWidth = std::max(width, kColumnPreviewStoredMinWidth);
+    Settings::instance().setValue(QStringLiteral("layout/columnPreviewWidth"), m_columnPreviewWidth);
+}
+
 void MainWindow::ensureColumnWidgets()
 {
     if (m_columnModeRoot != nullptr)
@@ -9858,11 +9977,13 @@ void MainWindow::ensureColumnWidgets()
     // Left column-mode area (browser over lower panel) and the optional
     // full-height preview panel on the right.
     m_columnMainSplitter = new QSplitter(Qt::Horizontal, m_columnModeRoot);
+    m_columnMainSplitter->setObjectName(QStringLiteral("columnMainSplitter"));
     m_columnMainSplitter->setChildrenCollapsible(false);
     m_columnMainSplitter->setHandleWidth(6);
     rootLayout->addWidget(m_columnMainSplitter, 1);
 
     m_columnModeSplitter = new QSplitter(Qt::Vertical, m_columnMainSplitter);
+    m_columnModeSplitter->setObjectName(QStringLiteral("columnModeSplitter"));
     m_columnModeSplitter->setChildrenCollapsible(false);
     m_columnModeSplitter->setHandleWidth(6);
     m_columnMainSplitter->addWidget(m_columnModeSplitter);
@@ -9901,6 +10022,19 @@ void MainWindow::ensureColumnWidgets()
     // No preview by default: the lower panel spans the full width.
     m_columnPreviewPanel->hide();
     m_columnPreviewVisible = false;
+    m_columnPreviewWidth = savedColumnPreviewWidth();
+    connect(m_columnMainSplitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        if (m_columnPreviewPanel == nullptr || !m_columnPreviewVisible
+            || !m_columnPreviewPanel->isVisible())
+        {
+            return;
+        }
+        const int width = m_columnPreviewPanel->width();
+        if (width > 0)
+        {
+            m_columnPreviewWidth = std::max(width, kColumnPreviewStoredMinWidth);
+        }
+    });
 
     // A single click in the column browser opens the folder in the lower
     // pane; navigation inside the lower pane syncs the browser back through
@@ -9974,6 +10108,7 @@ void MainWindow::enterColumnMode()
     {
         return;
     }
+    m_quickAccessVisibleBeforeColumn = m_quickAccessDock != nullptr && m_quickAccessDock->isVisible();
 
     QString startPath;
     if (m_activePanel != nullptr)
@@ -10017,11 +10152,32 @@ void MainWindow::enterColumnMode()
     // Top column browser ~45%, lower panel ~55%; no preview by default.
     m_columnModeSplitter->setSizes({450, 550});
 
+    // The Places dock is a left-side companion of the column browser: show
+    // it for the duration of the mode and restore its persisted width.
+    if (m_quickAccessDock != nullptr)
+    {
+        m_quickAccessDock->show();
+        m_quickAccessDock->raise();
+        applyPlacesDockWidth();
+        QPointer<QDockWidget> dock = m_quickAccessDock;
+        QTimer::singleShot(0, this, [this, dock] {
+            if (dock == nullptr || !m_columnModeActive || m_quickAccessDock != dock.data())
+            {
+                return;
+            }
+            applyPlacesDockWidth();
+        });
+    }
+
     if (PanelWidget* lower = m_columnTabs->currentPanel())
     {
         setActivePanel(lower);
         lower->focusView();
         updateColumnPreview(lower, lower->currentItemPath());
+        if (m_quickAccess != nullptr)
+        {
+            m_quickAccess->setActiveDirectory(lower->currentPath());
+        }
     }
     if (m_columnModeAction != nullptr)
     {
@@ -10123,8 +10279,8 @@ void MainWindow::toggleColumnPreview()
     m_columnPreviewPanel->show();
     if (m_columnMainSplitter != nullptr)
     {
-        // Left column-mode area ~2/3, right preview ~1/3.
-        m_columnMainSplitter->setSizes({2, 1});
+        // Apply the remembered preview width (falls back to ~1/3).
+        applyColumnPreviewWidth(true);
     }
     PanelWidget* lower = m_columnTabs != nullptr ? m_columnTabs->currentPanel() : nullptr;
     if (lower != nullptr)
@@ -10156,6 +10312,7 @@ void MainWindow::toggleColumnPreview()
 
 void MainWindow::hideColumnPreview()
 {
+    saveColumnPreviewWidth();
     m_columnPreviewVisible = false;
     if (m_columnPreview != nullptr)
     {
@@ -10180,6 +10337,7 @@ void MainWindow::disposeColumnWidgets()
     // The root is deleted later so leaving from a signal handler is safe;
     // pointers are cleared immediately so deferred deletion cannot leave
     // dangling references behind.
+    saveColumnPreviewWidth();
     m_columnPreviewVisible = false;
     if (m_columnPreview != nullptr)
     {
@@ -10212,6 +10370,19 @@ void MainWindow::leaveColumnMode()
         return;
     }
     m_columnModeActive = false;
+    if (m_quickAccessDock != nullptr)
+    {
+        savePlacesDockWidth();
+        if (m_quickAccessVisibleBeforeColumn)
+        {
+            m_quickAccessDock->show();
+        }
+        else
+        {
+            m_quickAccessDock->hide();
+        }
+    }
+    m_quickAccessVisibleBeforeColumn = false;
     QString lowerPath;
     if (m_columnTabs != nullptr)
     {
@@ -10351,7 +10522,20 @@ void MainWindow::closeEvent(QCloseEvent* event)
     if (m_columnModeActive)
     {
         m_columnModeActive = false;
+        savePlacesDockWidth();
         disposeColumnWidgets();
+        if (m_quickAccessDock != nullptr)
+        {
+            if (m_quickAccessVisibleBeforeColumn)
+            {
+                m_quickAccessDock->show();
+            }
+            else
+            {
+                m_quickAccessDock->hide();
+            }
+        }
+        m_quickAccessVisibleBeforeColumn = false;
         if (m_columnSavedActivePanel != nullptr && isAncestorOf(m_columnSavedActivePanel.data()))
         {
             m_activePanel = m_columnSavedActivePanel;
@@ -10392,6 +10576,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.setValue(QStringLiteral("window/splitter"), m_outerSplitter->saveState());
     settings.setValue(QStringLiteral("window/splitterLeftColumn"), m_leftColumn->saveState());
     settings.setValue(QStringLiteral("window/splitterRightColumn"), m_rightColumn->saveState());
+    savePlacesDockWidth();
     settings.setValue(QStringLiteral("window/state"), saveState(2));
 
     for (int index = 0; index < static_cast<int>(m_panes.size()); ++index)
@@ -10516,6 +10701,17 @@ void MainWindow::restoreSession()
             m_quickAccessDock->hide();
         }
         settings.setValue(QStringLiteral("layout/docksCompactV1"), true);
+    }
+    if (m_quickAccessDock != nullptr && !m_quickAccessDock->isHidden())
+    {
+        applyPlacesDockWidth();
+        QTimer::singleShot(0, this, [this] {
+            if (m_quickAccessDock != nullptr && !m_columnModeActive
+                && m_quickAccessDock->isVisible() && !m_quickAccessDock->isFloating())
+            {
+                applyPlacesDockWidth();
+            }
+        });
     }
     // A saved geometry can be a pathological wide-short "strip" (e.g. a
     // full-width 1917x587 normal rect): restoring it verbatim makes the

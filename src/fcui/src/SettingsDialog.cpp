@@ -60,6 +60,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -1217,6 +1218,23 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_iconPackEdit->setPlaceholderText(tr("Icon pack file (.icl/.dll/.exe/.ico) or a single image"));
     auto* browsePackButton = new QPushButton(tr("Browse..."), this);
     m_iconPackCountLabel = new QLabel(this);
+    m_iconPackTargetLabel = new QLabel(this);
+    m_iconPackTargetLabel->setWordWrap(true);
+    m_iconPackGallery = new QListWidget(this);
+    m_iconPackGallery->setViewMode(QListView::IconMode);
+    m_iconPackGallery->setFlow(QListView::LeftToRight);
+    m_iconPackGallery->setWrapping(false);
+    m_iconPackGallery->setMovement(QListView::Static);
+    m_iconPackGallery->setResizeMode(QListView::Adjust);
+    m_iconPackGallery->setSelectionMode(QAbstractItemView::NoSelection);
+    m_iconPackGallery->setIconSize(QSize(32, 32));
+    m_iconPackGallery->setGridSize(QSize(44, 44));
+    m_iconPackGallery->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_iconPackGallery->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_iconPackGallery->setFixedHeight(76);
+    m_iconPackRefreshTimer = new QTimer(this);
+    m_iconPackRefreshTimer->setSingleShot(true);
+    m_iconPackRefreshTimer->setInterval(200);
     m_applyIconPackButton = new QPushButton(tr("Apply Pack to Toolbar"), this);
     m_clearToolbarIconsButton = new QPushButton(tr("Clear Custom Icons in Toolbar"), this);
     auto* packRow = new QHBoxLayout();
@@ -1226,22 +1244,28 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     packButtonsRow->addWidget(m_applyIconPackButton);
     packButtonsRow->addWidget(m_clearToolbarIconsButton);
     packButtonsRow->addWidget(m_iconPackCountLabel, 1);
+    auto* packHintLabel = new QLabel(
+        tr("Applying replaces the icons of all buttons and submenu items of the selected "
+           "toolbar with icons from this pack, in order: separators are skipped and submenu "
+           "children follow their parent. After applying, you can override a single button's "
+           "icon with \"Set Icon...\"."),
+        this);
+    packHintLabel->setWordWrap(true);
     auto* packBox = new QGroupBox(tr("Icon Pack"), this);
     auto* packLayout = new QVBoxLayout(packBox);
+    packLayout->addWidget(m_iconPackTargetLabel);
     packLayout->addLayout(packRow);
+    packLayout->addWidget(m_iconPackGallery);
     packLayout->addLayout(packButtonsRow);
-    packLayout->addWidget(new QLabel(
-        tr("Applying assigns pack icons sequentially to the selected toolbar's buttons. "
-           "Per-button icons via \"Set Icon...\" always win over the pack."),
-        this));
+    packLayout->addWidget(packHintLabel);
 
     auto* toolbarsPage = new QWidget(this);
     auto* toolbarsLayout = new QVBoxLayout(toolbarsPage);
     auto* toolbarsMainRow = new QHBoxLayout();
     toolbarsMainRow->addLayout(toolbarLeftLayout);
     toolbarsMainRow->addLayout(toolbarRightLayout, 1);
-    toolbarsLayout->addLayout(toolbarsMainRow, 1);
     toolbarsLayout->addWidget(packBox);
+    toolbarsLayout->addLayout(toolbarsMainRow, 1);
 
     // Selective per-action icons: the toolbar registry actions keep
     // their built-in icons unless overridden here; per-button icons in
@@ -1587,23 +1611,33 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connect(m_clearToolbarIconsButton, &QPushButton::clicked, this, &SettingsDialog::clearIconsInSelectedToolbar);
 
     connect(browsePackButton, &QPushButton::clicked, this, [this] {
-        QString startDir = QFileInfo(m_iconPackEdit->text()).absolutePath();
+        const QString resolved = iconPackResolvedPath(m_iconPackEdit->text());
         const QString iconsDir = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
-        if (m_iconPackEdit->text().trimmed().isEmpty() && QDir(iconsDir).exists())
+        const QString fallbackDir = QDir(iconsDir).exists() ? iconsDir : QCoreApplication::applicationDirPath();
+        QString startDir = resolved.isEmpty() ? QString() : QFileInfo(resolved).absolutePath();
+        if (startDir.isEmpty() || !QDir(startDir).exists())
         {
-            startDir = iconsDir;
+            startDir = fallbackDir;
         }
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Select Icon Pack"), startDir,
-            tr("Icon Libraries (*.icl *.dll *.exe);;Images (*.png *.ico *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
+            tr("Icon Packs (*.icl *.dll *.exe *.ico);;Images (*.png *.jpg *.jpeg *.bmp *.svg);;All Files (*.*)"));
         if (!path.isEmpty())
         {
             m_iconPackEdit->setText(QDir::toNativeSeparators(path));
+            if (m_iconPackRefreshTimer != nullptr)
+            {
+                m_iconPackRefreshTimer->stop();
+            }
+            refreshIconPackPreview();
         }
     });
-    connect(m_iconPackEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
-        const int count = win::iconLibraryCount(text.trimmed());
-        m_iconPackCountLabel->setText(count > 0 ? tr("%n icon(s)", nullptr, count) : tr("No icons"));
+    connect(m_iconPackRefreshTimer, &QTimer::timeout, this, &SettingsDialog::refreshIconPackPreview);
+    connect(m_iconPackEdit, &QLineEdit::textChanged, this, [this](const QString&) {
+        if (m_iconPackRefreshTimer != nullptr)
+        {
+            m_iconPackRefreshTimer->start();
+        }
     });
 
     // Context Menu page: user-defined items merged into the native
@@ -1836,6 +1870,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     m_settingsButtonList->setAccessibleName(tr("Toolbar buttons"));
     m_toolbarPositionCombo->setAccessibleName(tr("Toolbar position"));
     m_iconPackEdit->setAccessibleName(tr("Icon pack file"));
+    m_iconPackCountLabel->setAccessibleName(tr("Icon pack icon count"));
+    m_iconPackTargetLabel->setAccessibleName(tr("Icon pack target toolbar"));
+    m_iconPackGallery->setAccessibleName(tr("Icon pack preview"));
     m_actionIconList->setAccessibleName(tr("Action icons"));
     m_hotPathsBarCombo->setAccessibleName(tr("Hot paths bar"));
     m_contextMenuList->setAccessibleName(tr("Custom context menu items"));
@@ -3069,11 +3106,13 @@ void SettingsDialog::load()
         }
         refreshCustomPlacesList();
     }
-    m_iconPackEdit->setText(settings.value(QStringLiteral("toolbar/iconPackPath")).toString());
+    const QString savedIconPack = settings.value(QStringLiteral("toolbar/iconPackPath")).toString();
+    m_iconPackEdit->setText(iconPackResolvedPath(savedIconPack));
+    if (m_iconPackRefreshTimer != nullptr)
     {
-        const int packCount = win::iconLibraryCount(m_iconPackEdit->text().trimmed());
-        m_iconPackCountLabel->setText(packCount > 0 ? tr("%n icon(s)", nullptr, packCount) : tr("No icons"));
+        m_iconPackRefreshTimer->stop();
     }
+    refreshIconPackPreview();
 
     m_profileCombo->clear();
     const QStringList profiles = settings.availableProfiles();
@@ -3976,7 +4015,7 @@ void SettingsDialog::refreshSettingsButtonList()
             QIcon icon;
             if (!def.iconPath.isEmpty())
             {
-                icon = win::loadLibraryIcon(def.iconPath, def.iconIndex, 32);
+                icon = win::loadLibraryIcon(iconPackResolvedPath(def.iconPath), def.iconIndex, 32);
             }
             if (icon.isNull() && def.type == ToolbarButtonType::Action)
             {
@@ -4001,7 +4040,67 @@ void SettingsDialog::refreshSettingsButtonList()
     m_searchReplaceButton->setEnabled(canEditButtons);
     m_applyIconPackButton->setEnabled(canEditButtons);
     m_clearToolbarIconsButton->setEnabled(canEditButtons);
+    updateIconPackTargetLabel();
     updateSettingsButtonActions();
+}
+
+void SettingsDialog::updateIconPackTargetLabel()
+{
+    if (m_iconPackTargetLabel == nullptr)
+    {
+        return;
+    }
+    const int index = m_currentSettingsToolbar;
+    const bool hasToolbar = index >= 0 && index < m_toolbars.size();
+    if (!hasToolbar)
+    {
+        m_iconPackTargetLabel->setText(tr("Target toolbar: none (select a toolbar to apply)"));
+        return;
+    }
+    const ToolbarDef& def = m_toolbars.at(index);
+    const QString name = def.name.trimmed().isEmpty() ? tr("(unnamed)") : def.name;
+    if (def.dynamicDrives)
+    {
+        m_iconPackTargetLabel->setText(
+            tr("Target toolbar: %1 (drive bar - icon pack cannot be applied)").arg(name));
+        return;
+    }
+    m_iconPackTargetLabel->setText(tr("Target toolbar: %1").arg(name));
+}
+
+void SettingsDialog::refreshIconPackPreview()
+{
+    if (m_iconPackCountLabel == nullptr || m_iconPackEdit == nullptr)
+    {
+        return;
+    }
+    constexpr int kMaxIconPackPreviewIcons = 64;
+    const QString path = iconPackResolvedPath(m_iconPackEdit->text());
+    const int count = path.isEmpty() ? 0 : win::iconLibraryCount(path);
+    m_iconPackCountLabel->setText(count > 0 ? tr("%n icon(s)", nullptr, count) : tr("No icons"));
+    if (m_iconPackGallery == nullptr)
+    {
+        return;
+    }
+    m_iconPackGallery->clear();
+    if (count <= 0)
+    {
+        return;
+    }
+    const int previewCount = qMin(count, kMaxIconPackPreviewIcons);
+    const QList<QIcon> icons = win::loadLibraryPreviewIcons(path, previewCount, 32);
+    for (int i = 0; i < icons.size() && i < previewCount; ++i)
+    {
+        if (icons.at(i).isNull())
+        {
+            continue;
+        }
+        auto* item = new QListWidgetItem(m_iconPackGallery);
+        item->setIcon(icons.at(i));
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setToolTip(tr("Icon %1").arg(i));
+        item->setSizeHint(QSize(40, 40));
+    }
 }
 
 void SettingsDialog::updateSettingsButtonActions()
@@ -4260,12 +4359,12 @@ void SettingsDialog::pickIconForSelectedSettingsButton()
     const QString targetPath = def.type == ToolbarButtonType::Script
                                    ? (def.scriptPath.isEmpty() ? def.command : def.scriptPath)
                                    : def.command;
-    const QString initialPath = !def.iconPath.isEmpty() ? def.iconPath
-                                                        : (!targetPath.isEmpty() ? targetPath : m_iconPackEdit->text().trimmed());
+    const QString initialPath = !def.iconPath.isEmpty() ? iconPackResolvedPath(def.iconPath)
+                                                        : (!targetPath.isEmpty() ? targetPath : iconPackResolvedPath(m_iconPackEdit->text()));
     picker.setSelection(initialPath, def.iconIndex);
     if (picker.exec() == QDialog::Accepted)
     {
-        def.iconPath = picker.iconPath();
+        def.iconPath = iconPackStoragePath(picker.iconPath());
         def.iconIndex = picker.iconIndex();
         refreshSettingsButtonList();
         for (int visibleRow = 0; visibleRow < m_settingsButtonList->count(); ++visibleRow)
@@ -4293,14 +4392,141 @@ void SettingsDialog::clearIconForSelectedSettingsButton()
         if (m_settingsButtonList->item(visibleRow)->data(Qt::UserRole).toInt() == row) m_settingsButtonList->setCurrentRow(visibleRow);
 }
 
+namespace {
+
+#ifdef Q_OS_WIN
+constexpr Qt::CaseSensitivity kIconPackPathCase = Qt::CaseInsensitive;
+#else
+constexpr Qt::CaseSensitivity kIconPackPathCase = Qt::CaseSensitive;
+#endif
+
+QString normalizedIconPackBaseDirectory()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (appDir.isEmpty())
+    {
+        return {};
+    }
+    return QDir::cleanPath(QDir::fromNativeSeparators(appDir));
+}
+
+void applyIconPackRecursive(QList<ToolbarButtonDef>& buttons, const QString& packPath, int packCount, int& counter)
+{
+    for (ToolbarButtonDef& button : buttons)
+    {
+        if (button.type == ToolbarButtonType::Separator)
+        {
+            continue;
+        }
+        button.iconPath = packPath;
+        button.iconIndex = counter % packCount;
+        ++counter;
+        if (button.type == ToolbarButtonType::Submenu)
+        {
+            applyIconPackRecursive(button.children, packPath, packCount, counter);
+        }
+    }
+}
+
+void clearIconOverridesRecursive(QList<ToolbarButtonDef>& buttons)
+{
+    for (ToolbarButtonDef& button : buttons)
+    {
+        button.iconPath.clear();
+        button.iconIndex = 0;
+        if (button.type == ToolbarButtonType::Submenu)
+        {
+            clearIconOverridesRecursive(button.children);
+        }
+    }
+}
+
+} // namespace
+
+QString SettingsDialog::iconPackStoragePath(const QString& path)
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return {};
+    }
+    if (trimmed.startsWith(QStringLiteral("builtin:"), Qt::CaseInsensitive))
+    {
+        return trimmed;
+    }
+    // Always resolve first so relative inputs are anchored to the executable
+    // directory; only paths inside <exeDir>/icons become portable relative
+    // paths, everything else is stored as an absolute clean path.
+    const QString resolved = iconPackResolvedPath(trimmed);
+    const QString base = normalizedIconPackBaseDirectory();
+    if (base.isEmpty() || resolved.isEmpty())
+    {
+        return resolved;
+    }
+    const QString iconsDir = QDir::cleanPath(base + QStringLiteral("/icons"));
+    const bool inIcons =
+        resolved.compare(iconsDir, kIconPackPathCase) == 0
+        || (resolved.size() > iconsDir.size() && resolved.startsWith(iconsDir, kIconPackPathCase)
+            && resolved.at(iconsDir.size()) == u'/');
+    if (!inIcons)
+    {
+        return resolved;
+    }
+    QString relative = resolved.mid(base.size());
+    while (relative.startsWith(u'/'))
+    {
+        relative.remove(0, 1);
+    }
+    return relative;
+}
+
+QString SettingsDialog::iconPackResolvedPath(const QString& path)
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return {};
+    }
+    if (trimmed.startsWith(QStringLiteral("builtin:"), Qt::CaseInsensitive))
+    {
+        return trimmed;
+    }
+    const QString native = QDir::fromNativeSeparators(trimmed);
+    if (QFileInfo(native).isAbsolute())
+    {
+        return QDir::cleanPath(native);
+    }
+    const QString base = normalizedIconPackBaseDirectory();
+    if (base.isEmpty())
+    {
+        return QDir::cleanPath(native);
+    }
+    return QDir::cleanPath(QDir(base).absoluteFilePath(native));
+}
+
+void SettingsDialog::applyIconPackToButtons(QList<ToolbarButtonDef>& buttons, const QString& packPath, int packCount)
+{
+    if (packPath.trimmed().isEmpty() || packCount <= 0)
+    {
+        return;
+    }
+    int counter = 0;
+    applyIconPackRecursive(buttons, packPath, packCount, counter);
+}
+
+void SettingsDialog::clearIconOverridesInButtons(QList<ToolbarButtonDef>& buttons)
+{
+    clearIconOverridesRecursive(buttons);
+}
+
 void SettingsDialog::applyIconPackToSelectedToolbar()
 {
-    const QString packPath = m_iconPackEdit->text().trimmed();
-    const int packCount = win::iconLibraryCount(packPath);
+    const QString resolvedPath = iconPackResolvedPath(m_iconPackEdit->text());
+    const int packCount = resolvedPath.isEmpty() ? 0 : win::iconLibraryCount(resolvedPath);
     if (packCount <= 0)
     {
         QMessageBox::warning(this, tr("Icon Pack"),
-                             tr("No icons found in:\n%1").arg(packPath.isEmpty() ? tr("(no file selected)") : packPath));
+                             tr("No icons found in:\n%1").arg(resolvedPath.isEmpty() ? tr("(no file selected)") : resolvedPath));
         return;
     }
     const int index = m_currentSettingsToolbar;
@@ -4308,25 +4534,13 @@ void SettingsDialog::applyIconPackToSelectedToolbar()
     {
         return;
     }
-    std::function<void(QList<ToolbarButtonDef>&, int&)> applyToList;
-    applyToList = [&packPath, packCount, &applyToList](QList<ToolbarButtonDef>& buttons, int& counter) {
-            for (ToolbarButtonDef& button : buttons)
-            {
-                if (button.type == ToolbarButtonType::Separator)
-                {
-                    continue;
-                }
-                button.iconPath = packPath;
-                button.iconIndex = counter % packCount;
-                ++counter;
-                if (button.type == ToolbarButtonType::Submenu)
-                {
-                    applyToList(button.children, counter);
-                }
-            }
-        };
-    int counter = 0;
-    applyToList(m_toolbars[index].buttons, counter);
+    const QString storagePath = iconPackStoragePath(m_iconPackEdit->text());
+    applyIconPackToButtons(m_toolbars[index].buttons, storagePath, packCount);
+    if (m_iconPackRefreshTimer != nullptr)
+    {
+        m_iconPackRefreshTimer->stop();
+    }
+    refreshIconPackPreview();
     refreshSettingsButtonList();
 }
 
@@ -4337,19 +4551,7 @@ void SettingsDialog::clearIconsInSelectedToolbar()
     {
         return;
     }
-    std::function<void(QList<ToolbarButtonDef>&)> clearList;
-    clearList = [&clearList](QList<ToolbarButtonDef>& buttons) {
-        for (ToolbarButtonDef& button : buttons)
-        {
-            button.iconPath.clear();
-            button.iconIndex = 0;
-            if (button.type == ToolbarButtonType::Submenu)
-            {
-                clearList(button.children);
-            }
-        }
-    };
-    clearList(m_toolbars[index].buttons);
+    clearIconOverridesInButtons(m_toolbars[index].buttons);
     refreshSettingsButtonList();
 }
 
@@ -4401,7 +4603,7 @@ bool SettingsDialog::save()
     settings.setValue(QStringLiteral("view/highlightNewItems"), m_highlightNewItemsCheck->isChecked());
     settings.setValue(QStringLiteral("view/highlightNewMaxAgeHours"), m_highlightNewMaxAgeSpin->value());
     settings.setValue(QStringLiteral("archives/unrarPath"), m_unrarPathEdit->text().trimmed());
-    settings.setValue(QStringLiteral("toolbar/iconPackPath"), m_iconPackEdit->text().trimmed());
+    settings.setValue(QStringLiteral("toolbar/iconPackPath"), iconPackStoragePath(m_iconPackEdit->text()));
     settings.setValue(QStringLiteral("toolbars/hotPathsBar"), m_hotPathsBarCombo->currentData().toString());
     settings.setValue(QStringLiteral("toolbars/fKeyBar"), m_fKeyBarCheck->isChecked());
     saveContextMenuCustomItems(m_contextMenuItems);

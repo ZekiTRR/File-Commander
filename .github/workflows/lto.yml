@@ -136,6 +136,6 @@ jobs:
           Write-Host "stdout: $($childOut.Trim())"
           if ($childErr) { Write-Host "stderr: $($childErr.Trim())" }
           if ($exitCode -ne 0) { throw "filecommander.exe --version failed with exit code $exitCode" }
-          if ($childOut -notmatch 'FileCommander\s+1\.0\.0') {
-            throw "Unexpected --version output (expected 'FileCommander 1.0.0'): '$childOut'"
+          if ($childOut -notmatch 'FileCommander\s+1\.1\.0') {
+            throw "Unexpected --version output (expected 'FileCommander 1.1.0'): '$childOut'"
           }

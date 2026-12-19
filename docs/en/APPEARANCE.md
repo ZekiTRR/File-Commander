@@ -39,6 +39,12 @@ To give the path field and file list in the second panel different backgrounds, 
 
 These settings apply to the second position across all tabs and windows. Other positions keep their own appearance. Use **Reset color** on each control separately to restore the path field’s color from **Path bar** and the file list’s color from **File panels**.
 
+## Toolbar icons (Icon Pack)
+
+The **Icon Pack** block at the top of **Settings → Interface → Toolbars & Icons** accepts icon libraries (`.icl`, `.dll`, `.exe`, `.ico`) and single images (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.svg`), shows the icon count and the first icon previews, and names the target toolbar. **Apply Pack to Toolbar** assigns pack icons sequentially to the selected toolbar’s buttons and submenu items (separators are skipped); **Clear Custom Icons in Toolbar** removes custom button icons. Override a single button’s icon with **Set Icon...**.
+
+The bundled `icons/` folder ships next to `filecommander.exe` (including the portable bundle). Files inside it are stored as relative `icons/...` paths, so moving the portable folder keeps the icons working; see [SMART-TOOLBARS.md](../SMART-TOOLBARS.md) (Russian).
+
 ## Total Commander schemes
 
 **General → TC color scheme** includes 30 built-in schemes plus a clean scheme. Selecting a scheme immediately switches to **Custom (TC color scheme)**. To reapply the current scheme, click **Apply as Theme**. To import one, click **Load Scheme File...** and choose a TC color scheme `.ini` file.

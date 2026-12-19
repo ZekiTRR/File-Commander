@@ -30,6 +30,7 @@ class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
+class QTimer;
 class QTreeWidget;
 
 namespace fc {
@@ -62,6 +63,19 @@ public:
     // sharedMasterPasswordStore() from VfsCredentialsDialog.h is used).
     // Non-owning: the caller keeps the store alive.
     void setMasterPasswordStore(win::MasterPasswordStore* store);
+
+    // Icon pack path helpers (portable storage). Files under <exeDir>/icons
+    // are stored relative to the executable directory ("icons/...") so the
+    // portable folder can be moved; all other paths stay absolute/clean.
+    // Relative paths are always resolved against the executable directory.
+    [[nodiscard]] static QString iconPackStoragePath(const QString& path);
+    [[nodiscard]] static QString iconPackResolvedPath(const QString& path);
+
+    // Icon pack application helpers: assign pack icons sequentially to the
+    // buttons (separators skipped, submenu children follow their parent)
+    // and clear per-button icon overrides.
+    static void applyIconPackToButtons(QList<ToolbarButtonDef>& buttons, const QString& packPath, int packCount);
+    static void clearIconOverridesInButtons(QList<ToolbarButtonDef>& buttons);
 
 protected:
     // Persists the dialog geometry (arbitrary user-chosen size) to
@@ -104,6 +118,8 @@ private:
     void clearIconForSelectedSettingsButton();
     void applyIconPackToSelectedToolbar();
     void clearIconsInSelectedToolbar();
+    void refreshIconPackPreview();
+    void updateIconPackTargetLabel();
     void updateSettingsButtonActions();
     [[nodiscard]] int selectedSettingsButtonIndex() const;
 
@@ -289,6 +305,9 @@ private:
     QPushButton* m_clearToolbarIconsButton = nullptr; // NOLINT: Qt-parented widget
     QLineEdit* m_iconPackEdit = nullptr;            // NOLINT: Qt-parented widget
     QLabel* m_iconPackCountLabel = nullptr;         // NOLINT: Qt-parented widget
+    QLabel* m_iconPackTargetLabel = nullptr;        // NOLINT: Qt-parented widget
+    QListWidget* m_iconPackGallery = nullptr;       // NOLINT: Qt-parented widget
+    QTimer* m_iconPackRefreshTimer = nullptr;       // NOLINT: Qt-parented object
     QComboBox* m_hotPathsBarCombo = nullptr;        // NOLINT: Qt-parented widget
     QCheckBox* m_fKeyBarCheck = nullptr;            // NOLINT: Qt-parented widget
 

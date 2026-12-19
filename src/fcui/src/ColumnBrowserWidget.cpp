@@ -16,7 +16,11 @@
 #include <QFrame>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QListWidget>
 #include <QMetaObject>
 #include <QPixmap>
@@ -53,6 +57,7 @@ constexpr int kMinZoom = 50;
 constexpr int kMaxZoom = 250;
 constexpr int kWheelStep = 120;
 constexpr std::uint32_t kAttributeHidden = 0x00000002u;
+constexpr char kColumnZoomSettingsKey[] = "view/columnBrowserZoomV1";
 
 int columnIconSize(int zoomPercent)
 {
@@ -243,6 +248,12 @@ struct ColumnBrowserWidget::Private
     QIcon iconFor(const QString& directory, const QString& name, qreal dpr, int iconPx);
     void applyColumnZoom(Column& column);
     void zoomColumnAt(qsizetype index, int steps);
+    void handleWheelZoom(qsizetype index, QWheelEvent* wheel);
+    void loadZoomMap();
+    void persistZoomMap();
+    void rememberColumnZoom(const QString& directory, int percent);
+    [[nodiscard]] QString zoomKeyForDirectory(const QString& directory) const;
+    [[nodiscard]] bool isBrowserChrome(const QWidget* widget) const;
     [[nodiscard]] qsizetype activeColumnIndex() const;
     [[nodiscard]] qsizetype columnIndexForWidget(const QWidget* widget) const;
 
@@ -258,6 +269,7 @@ struct ColumnBrowserWidget::Private
     QIcon m_fallbackFolderIcon;
     QFont m_baseFont;
     QString m_currentPath;
+    QHash<QString, int> m_zoomByDirectory;
     quint64 m_nextRequestId = 0;
     int m_activeColumn = -1;
     int m_wheelZoomAccum = 0;
@@ -423,6 +435,8 @@ void ColumnBrowserWidget::Private::syncToPath(const QString& rawPath, bool force
     {
         Column column;
         column.directory = chain.at(i);
+        column.zoomPercent = std::clamp(m_zoomByDirectory.value(zoomKeyForDirectory(column.directory), 100),
+                                        kMinZoom, kMaxZoom);
         column.view = createView();
         // Keep the trailing stretch item last (insert before it).
         m_columnLayout->insertWidget(std::max(0, m_columnLayout->count() - 1), column.view);
@@ -758,6 +772,100 @@ QIcon ColumnBrowserWidget::Private::iconFor(const QString& directory, const QStr
     return m_fallbackFolderIcon;
 }
 
+QString ColumnBrowserWidget::Private::zoomKeyForDirectory(const QString& directory) const
+{
+    if (directory.isEmpty())
+    {
+        return {};
+    }
+    return normalizePath(directory).toLower();
+}
+
+void ColumnBrowserWidget::Private::loadZoomMap()
+{
+    m_zoomByDirectory.clear();
+    const QVariant stored = Settings::instance().value(QLatin1String(kColumnZoomSettingsKey));
+    if (!stored.isValid())
+    {
+        return;
+    }
+    const QByteArray json = stored.toString().trimmed().toUtf8();
+    if (json.isEmpty())
+    {
+        return;
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(json);
+    if (!document.isObject())
+    {
+        return;
+    }
+    const QJsonObject object = document.object();
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it)
+    {
+        if (!it.value().isDouble())
+        {
+            continue;
+        }
+        const int percent = std::clamp(it.value().toInt(100), kMinZoom, kMaxZoom);
+        if (percent == 100)
+        {
+            continue;
+        }
+        const QString key = it.key().toLower();
+        if (!key.isEmpty())
+        {
+            m_zoomByDirectory.insert(key, percent);
+        }
+    }
+}
+
+void ColumnBrowserWidget::Private::persistZoomMap()
+{
+    Settings& settings = Settings::instance();
+    QJsonObject object;
+    for (auto it = m_zoomByDirectory.constBegin(); it != m_zoomByDirectory.constEnd(); ++it)
+    {
+        if (it.value() != 100 && !it.key().isEmpty())
+        {
+            object.insert(it.key(), it.value());
+        }
+    }
+    if (object.isEmpty())
+    {
+        settings.remove(QLatin1String(kColumnZoomSettingsKey));
+        return;
+    }
+    settings.setValue(QLatin1String(kColumnZoomSettingsKey),
+                      QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact)));
+}
+
+void ColumnBrowserWidget::Private::rememberColumnZoom(const QString& directory, int percent)
+{
+    const QString key = zoomKeyForDirectory(directory);
+    if (key.isEmpty())
+    {
+        // Placeholder columns have no directory; their zoom is never stored.
+        return;
+    }
+    const int clamped = std::clamp(percent, kMinZoom, kMaxZoom);
+    if (clamped == 100)
+    {
+        if (m_zoomByDirectory.remove(key) == 0)
+        {
+            return;
+        }
+    }
+    else
+    {
+        if (m_zoomByDirectory.value(key, 100) == clamped)
+        {
+            return;
+        }
+        m_zoomByDirectory.insert(key, clamped);
+    }
+    persistZoomMap();
+}
+
 void ColumnBrowserWidget::Private::applyColumnZoom(Column& column)
 {
     QListWidget* view = column.view;
@@ -790,6 +898,22 @@ void ColumnBrowserWidget::Private::applyColumnZoom(Column& column)
     view->update();
 }
 
+void ColumnBrowserWidget::Private::handleWheelZoom(qsizetype index, QWheelEvent* wheel)
+{
+    if (wheel == nullptr || index < 0 || index >= m_columns.size())
+    {
+        return;
+    }
+    m_activeColumn = static_cast<int>(index);
+    m_wheelZoomAccum += wheel->angleDelta().y();
+    if (std::abs(m_wheelZoomAccum) >= kWheelStep)
+    {
+        const int direction = m_wheelZoomAccum > 0 ? 1 : -1;
+        m_wheelZoomAccum = 0;
+        zoomColumnAt(index, direction);
+    }
+}
+
 void ColumnBrowserWidget::Private::zoomColumnAt(qsizetype index, int steps)
 {
     if (index < 0 || index >= m_columns.size())
@@ -804,6 +928,7 @@ void ColumnBrowserWidget::Private::zoomColumnAt(qsizetype index, int steps)
     }
     column.zoomPercent = next;
     applyColumnZoom(column);
+    rememberColumnZoom(column.directory, next);
     refreshIcons();
 }
 
@@ -842,17 +967,43 @@ qsizetype ColumnBrowserWidget::Private::columnIndexForWidget(const QWidget* widg
     return -1;
 }
 
+bool ColumnBrowserWidget::Private::isBrowserChrome(const QWidget* widget) const
+{
+    if (widget == nullptr)
+    {
+        return false;
+    }
+    if (widget == m_q || widget == m_scroll || widget == m_container)
+    {
+        return true;
+    }
+    return m_scroll != nullptr && widget == m_scroll->viewport();
+}
+
 ColumnBrowserWidget::ColumnBrowserWidget(QWidget* parent)
     : QWidget(parent)
     , m_private(std::make_unique<Private>(this))
 {
     refreshStyle();
+    // Install the browser-chrome wheel filters only after m_private is alive:
+    // installing them inside Private's constructor made QObject::ChildAdded /
+    // reparenting events reach eventFilter() while m_private was still null.
+    m_private->m_scroll->installEventFilter(this);
+    if (QWidget* viewport = m_private->m_scroll->viewport())
+    {
+        viewport->installEventFilter(this);
+    }
+    if (m_private->m_container != nullptr)
+    {
+        m_private->m_container->installEventFilter(this);
+    }
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key == QLatin1String(settingsKey::behaviorShowHidden))
         {
             refresh();
         }
     });
+    m_private->loadZoomMap();
     m_private->syncToPath(QString(), false);
 }
 
@@ -940,11 +1091,16 @@ void ColumnBrowserWidget::resetActiveColumnZoom()
     }
     column.zoomPercent = 100;
     m_private->applyColumnZoom(column);
+    m_private->rememberColumnZoom(column.directory, 100);
     m_private->refreshIcons();
 }
 
 bool ColumnBrowserWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (m_private == nullptr)
+    {
+        return QWidget::eventFilter(watched, event);
+    }
     auto* widget = qobject_cast<QWidget*>(watched);
     if (widget == nullptr)
     {
@@ -953,6 +1109,22 @@ bool ColumnBrowserWidget::eventFilter(QObject* watched, QEvent* event)
     const qsizetype index = m_private->columnIndexForWidget(widget);
     if (index < 0)
     {
+        // Ctrl+wheel over the empty area/background of the browser still
+        // zooms the active column instead of leaking to the window zoom.
+        if (event->type() == QEvent::Wheel && m_private->isBrowserChrome(widget))
+        {
+            auto* wheel = static_cast<QWheelEvent*>(event);
+            if ((wheel->modifiers() & Qt::ControlModifier) != 0)
+            {
+                const qsizetype active = m_private->activeColumnIndex();
+                if (active >= 0)
+                {
+                    m_private->handleWheelZoom(active, wheel);
+                }
+                wheel->accept();
+                return true;
+            }
+        }
         return QWidget::eventFilter(watched, event);
     }
     switch (event->type())
@@ -967,14 +1139,7 @@ bool ColumnBrowserWidget::eventFilter(QObject* watched, QEvent* event)
         auto* wheel = static_cast<QWheelEvent*>(event);
         if ((wheel->modifiers() & Qt::ControlModifier) != 0)
         {
-            m_private->m_activeColumn = static_cast<int>(index);
-            m_private->m_wheelZoomAccum += wheel->angleDelta().y();
-            if (std::abs(m_private->m_wheelZoomAccum) >= kWheelStep)
-            {
-                const int direction = m_private->m_wheelZoomAccum > 0 ? 1 : -1;
-                m_private->m_wheelZoomAccum = 0;
-                m_private->zoomColumnAt(index, direction);
-            }
+            m_private->handleWheelZoom(index, wheel);
             wheel->accept();
             return true;
         }
@@ -984,6 +1149,26 @@ bool ColumnBrowserWidget::eventFilter(QObject* watched, QEvent* event)
         break;
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void ColumnBrowserWidget::wheelEvent(QWheelEvent* event)
+{
+    if (m_private == nullptr)
+    {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    if (event != nullptr && (event->modifiers() & Qt::ControlModifier) != 0)
+    {
+        const qsizetype active = m_private->activeColumnIndex();
+        if (active >= 0)
+        {
+            m_private->handleWheelZoom(active, event);
+        }
+        event->accept();
+        return;
+    }
+    QWidget::wheelEvent(event);
 }
 
 void ColumnBrowserWidget::changeEvent(QEvent* event)
@@ -1030,6 +1215,20 @@ void ColumnBrowserWidget::setCurrentPath(const QString& path)
 void ColumnBrowserWidget::refresh()
 {
     m_private->syncToPath(m_private->m_currentPath, true);
+}
+
+int ColumnBrowserWidget::columnCount() const
+{
+    return static_cast<int>(m_private->m_columns.size());
+}
+
+int ColumnBrowserWidget::columnZoomPercent(int index) const
+{
+    if (index < 0 || index >= m_private->m_columns.size())
+    {
+        return 100;
+    }
+    return m_private->m_columns.at(index).zoomPercent;
 }
 
 } // namespace fc

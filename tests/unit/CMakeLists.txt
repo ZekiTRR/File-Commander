@@ -62,6 +62,7 @@ set_target_properties(tst_thememanager PROPERTIES
 fc_add_qt_test(tst_tcsettingsimport fcui)
 fc_add_qt_test(tst_fcsearch fcsearch)
 fc_add_qt_test(tst_toolbarformats fcui)
+fc_add_qt_test(tst_iconpack fcui)
 fc_add_qt_test(tst_toolbarautomation fcui)
 set_tests_properties(tst_toolbarautomation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -94,6 +95,7 @@ set_tests_properties(tst_thememanager         PROPERTIES LABELS "gui;slow")
 set_tests_properties(tst_tcsettingsimport     PROPERTIES LABELS "unit")
 set_tests_properties(tst_fcsearch             PROPERTIES LABELS "integration")
 set_tests_properties(tst_toolbarformats       PROPERTIES LABELS "unit")
+set_tests_properties(tst_iconpack             PROPERTIES LABELS "unit")
 set_tests_properties(tst_toolbarautomation    PROPERTIES LABELS "gui")
 
 # Aggregate target that builds every test executable and its fixtures on

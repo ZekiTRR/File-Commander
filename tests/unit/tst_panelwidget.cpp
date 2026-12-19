@@ -3,6 +3,7 @@
 #include "../../src/fcui/src/RecentHighlight.h"
 #include "fcui/ActionIcons.h"
 #include "fcui/CommandLineBar.h"
+#include "fcui/ColumnBrowserWidget.h"
 #include "fcui/ContextMenuItems.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/GitGraphLayout.h"
@@ -74,6 +75,8 @@
 #include <QToolButton>
 #include <QIcon>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPixmap>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -293,6 +296,9 @@ private slots:
     void globalIndexWatcherUpdates();
     void taskbarIconAssociates();
     void quickViewReplacesOppositePane();
+    void columnBrowserZoomPersistsPerDirectory();
+    void columnModeShowsPlacesDock();
+    void columnModePreviewWidthPersists();
     void commandLineExpandCommand();
     void commandLineBarActiveContext();
 };
@@ -4710,6 +4716,246 @@ void PanelWidgetTest::quickViewReplacesOppositePane()
         toggle->trigger();
         QTRY_VERIFY(window.findChildren<fc::ViewerWindow*>().isEmpty());
         QCOMPARE(visiblePaneCount(), 2);
+    });
+}
+
+void PanelWidgetTest::columnBrowserZoomPersistsPerDirectory()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkdir(QStringLiteral("child")));
+        const QString rootPath = QDir::cleanPath(dir.path());
+        const QString childPath = QDir::cleanPath(QDir(dir.path()).filePath(QStringLiteral("child")));
+        const QString rootKey = QDir::cleanPath(QDir::fromNativeSeparators(rootPath)).toLower();
+        const QString childKey = QDir::cleanPath(QDir::fromNativeSeparators(childPath)).toLower();
+        fc::Settings& settings = fc::Settings::instance();
+        settings.remove(QStringLiteral("view/columnBrowserZoomV1"));
+
+        {
+            fc::ColumnBrowserWidget browser;
+            browser.resize(1000, 500);
+            browser.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&browser));
+            browser.setCurrentPath(rootPath);
+            const int columnCount = browser.columnCount();
+            QVERIFY(columnCount >= 1);
+            for (int index = 0; index < columnCount; ++index)
+            {
+                QCOMPARE(browser.columnZoomPercent(index), 100);
+            }
+
+            // Zooms only the active (last) column of the current directory.
+            browser.zoomActiveColumn(3);
+            QCOMPARE(browser.columnZoomPercent(columnCount - 1), 130);
+            for (int index = 0; index < columnCount - 1; ++index)
+            {
+                QCOMPARE(browser.columnZoomPercent(index), 100);
+            }
+            const QJsonDocument document = QJsonDocument::fromJson(
+                settings.value(QStringLiteral("view/columnBrowserZoomV1")).toString().toUtf8());
+            QVERIFY(document.isObject());
+            QCOMPARE(document.object().value(rootKey).toInt(), 130);
+            QCOMPARE(static_cast<int>(document.object().size()), 1);
+
+            // Rebuilding the column chain restores the stored per-directory zoom.
+            browser.refresh();
+            QCOMPARE(browser.columnCount(), columnCount);
+            QCOMPARE(browser.columnZoomPercent(columnCount - 1), 130);
+            for (int index = 0; index < columnCount - 1; ++index)
+            {
+                QCOMPARE(browser.columnZoomPercent(index), 100);
+            }
+
+            // Navigating into a child keeps the parent column zoom and starts
+            // the new child column at 100.
+            browser.setCurrentPath(childPath);
+            QCOMPARE(browser.columnCount(), columnCount + 1);
+            QCOMPARE(browser.columnZoomPercent(columnCount - 1), 130);
+            QCOMPARE(browser.columnZoomPercent(columnCount), 100);
+        }
+
+        // A recreated widget (e.g. new column-mode session) loads the stored
+        // zooms for existing directories only.
+        {
+            fc::ColumnBrowserWidget browser;
+            browser.resize(1000, 500);
+            browser.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&browser));
+            browser.setCurrentPath(childPath);
+            const int childColumn = browser.columnCount() - 1;
+            QVERIFY(childColumn >= 1);
+            QCOMPARE(browser.columnZoomPercent(childColumn), 100);
+            QCOMPARE(browser.columnZoomPercent(childColumn - 1), 130);
+
+            browser.zoomActiveColumn(1);
+            QCOMPARE(browser.columnZoomPercent(childColumn), 110);
+            const QJsonDocument document = QJsonDocument::fromJson(
+                settings.value(QStringLiteral("view/columnBrowserZoomV1")).toString().toUtf8());
+            QVERIFY(document.isObject());
+            QCOMPARE(document.object().value(childKey).toInt(), 110);
+            QCOMPARE(document.object().value(rootKey).toInt(), 130);
+
+            // Reset removes only the active directory's entry.
+            browser.resetActiveColumnZoom();
+            QCOMPARE(browser.columnZoomPercent(childColumn), 100);
+            const QJsonDocument resetDocument = QJsonDocument::fromJson(
+                settings.value(QStringLiteral("view/columnBrowserZoomV1")).toString().toUtf8());
+            QVERIFY(resetDocument.isObject());
+            QVERIFY(!resetDocument.object().contains(childKey));
+            QCOMPARE(resetDocument.object().value(rootKey).toInt(), 130);
+
+            // Navigating back makes the root column active again; resetting it
+            // drops the last entry and removes the settings key entirely.
+            browser.setCurrentPath(rootPath);
+            QCOMPARE(browser.columnZoomPercent(browser.columnCount() - 1), 130);
+            browser.resetActiveColumnZoom();
+            QCOMPARE(browser.columnZoomPercent(browser.columnCount() - 1), 100);
+            QVERIFY(!settings.value(QStringLiteral("view/columnBrowserZoomV1")).isValid());
+        }
+
+        // Placeholder columns have no directory and never write zoom entries.
+        {
+            fc::ColumnBrowserWidget browser;
+            browser.resize(1000, 500);
+            browser.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&browser));
+            browser.setCurrentPath(QStringLiteral("archive://placeholder"));
+            QCOMPARE(browser.columnCount(), 1);
+            browser.zoomActiveColumn(2);
+            QVERIFY(!settings.value(QStringLiteral("view/columnBrowserZoomV1")).isValid());
+        }
+    });
+}
+
+void PanelWidgetTest::columnModeShowsPlacesDock()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        fc::Settings::instance().setValue(QStringLiteral("layout/placesDockWidth"), 340);
+
+        fc::MainWindow window;
+        window.resize(1400, 900);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+
+        auto* dock = window.findChild<QDockWidget*>(QStringLiteral("quickAccessDock"));
+        QVERIFY(dock != nullptr);
+        QVERIFY(!dock->isVisible()); // hidden by default on a fresh profile
+
+        QAction* columnModeAction = nullptr;
+        for (QAction* action : window.findChildren<QAction*>())
+        {
+            if (action->shortcut() == QKeySequence(Qt::Key_QuoteLeft))
+            {
+                columnModeAction = action;
+                break;
+            }
+        }
+        QVERIFY(columnModeAction != nullptr);
+
+        columnModeAction->trigger();
+        QTRY_VERIFY(dock->isVisible());
+        QVERIFY(!dock->isFloating());
+        QTRY_VERIFY(dock->width() >= 200);
+        // The saved width (340) is restored, not the default 260.
+        QTRY_VERIFY(dock->width() >= 300 && dock->width() <= 400);
+
+        // Leaving column mode restores the previous (hidden) visibility and
+        // persists the dock width.
+        columnModeAction->trigger();
+        QTRY_VERIFY(!dock->isVisible());
+        const QVariant stored = fc::Settings::instance().value(QStringLiteral("layout/placesDockWidth"));
+        QVERIFY(stored.isValid());
+        QVERIFY(stored.toInt() >= 200 && stored.toInt() <= 480);
+    });
+}
+
+void PanelWidgetTest::columnModePreviewWidthPersists()
+{
+    withTemporaryPanelProfile([] {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        fc::MainWindow window;
+        window.resize(1400, 900);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCoreApplication::processEvents();
+
+        QAction* columnModeAction = nullptr;
+        QAction* togglePreviewAction = nullptr;
+        for (QAction* action : window.findChildren<QAction*>())
+        {
+            if (action->shortcut() == QKeySequence(Qt::Key_QuoteLeft))
+            {
+                columnModeAction = action;
+            }
+            else if (action->shortcut() == QKeySequence(Qt::CTRL | Qt::Key_Q))
+            {
+                togglePreviewAction = action;
+            }
+        }
+        QVERIFY(columnModeAction != nullptr);
+        QVERIFY(togglePreviewAction != nullptr);
+
+        auto* dock = window.findChild<QDockWidget*>(QStringLiteral("quickAccessDock"));
+        QVERIFY(dock != nullptr);
+
+        columnModeAction->trigger();
+        QTRY_VERIFY(window.findChild<QWidget*>(QStringLiteral("columnModeRoot")) != nullptr);
+        auto* mainSplitter = window.findChild<QSplitter*>(QStringLiteral("columnMainSplitter"));
+        auto* preview = window.findChild<QWidget*>(QStringLiteral("columnPreviewPanel"));
+        QVERIFY(mainSplitter != nullptr);
+        QVERIFY(preview != nullptr);
+        QVERIFY(window.findChild<QSplitter*>(QStringLiteral("columnModeSplitter")) != nullptr);
+        QTRY_VERIFY(dock->isVisible());
+
+        togglePreviewAction->trigger();
+        QTRY_VERIFY(preview->isVisible());
+        QTRY_VERIFY(mainSplitter->sizes().value(0) > 0 && mainSplitter->sizes().value(1) > 0);
+        QVERIFY(dock->isVisible());
+
+        int total = 0;
+        for (const int size : mainSplitter->sizes())
+        {
+            total += size;
+        }
+        QVERIFY(total > 600);
+        const int targetWidth = std::clamp(total / 5, 190, 260);
+        QVERIFY(qAbs(targetWidth - total / 3) > 30);
+        mainSplitter->setSizes({total - targetWidth, targetWidth});
+        QTRY_VERIFY(qAbs(preview->width() - targetWidth) <= 12);
+
+        // Ctrl+Q hide stores the current preview panel width.
+        togglePreviewAction->trigger();
+        QTRY_VERIFY(!preview->isVisible());
+        const QVariant stored = fc::Settings::instance().value(QStringLiteral("layout/columnPreviewWidth"));
+        QVERIFY(stored.isValid());
+        const int savedWidth = stored.toInt();
+        QVERIFY(qAbs(savedWidth - targetWidth) <= 12);
+
+        // Reopening within the same session restores the saved width (not 1/3).
+        togglePreviewAction->trigger();
+        QTRY_VERIFY(preview->isVisible());
+        QTRY_VERIFY(qAbs(preview->width() - savedWidth) <= 16);
+        QVERIFY(qAbs(preview->width() - total / 3) > 30);
+
+        // Leaving column mode with the preview open persists the width, and a
+        // new column-mode session loads it back from Settings.
+        columnModeAction->trigger();
+        QTRY_VERIFY(window.findChild<QWidget*>(QStringLiteral("columnModeRoot")) == nullptr);
+        columnModeAction->trigger();
+        QTRY_VERIFY(window.findChild<QWidget*>(QStringLiteral("columnModeRoot")) != nullptr);
+        auto* reopenedSplitter = window.findChild<QSplitter*>(QStringLiteral("columnMainSplitter"));
+        auto* reopenedPreview = window.findChild<QWidget*>(QStringLiteral("columnPreviewPanel"));
+        QVERIFY(reopenedSplitter != nullptr);
+        QVERIFY(reopenedPreview != nullptr);
+        togglePreviewAction->trigger();
+        QTRY_VERIFY(reopenedPreview->isVisible());
+        QTRY_VERIFY(qAbs(reopenedPreview->width() - savedWidth) <= 16);
     });
 }
 
