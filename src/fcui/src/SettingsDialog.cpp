@@ -18,6 +18,7 @@
 #include "fcwin/IconLibrary.h"
 #include "fcwin/MasterPasswordStore.h"
 #include "fcwin/PluginSdk.h"
+#include "fcwin/VfsProvider.h"
 
 #include <QAbstractButton>
 #include <QCheckBox>
@@ -1059,6 +1060,10 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
                 refreshVaultUi();
                 return;
             }
+            // Re-keyed vault: drop the plaintext VFS credential cache so no
+            // copy taken under the old master password survives the change;
+            // the next login re-resolves from Credential Manager / vault.
+            win::clearAllVfsCredentials();
             m_vaultPasswordEdit->clear();
             m_vaultConfirmEdit->clear();
             refreshVaultUi();
@@ -1098,6 +1103,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         // any, is discarded by the store itself).
         if (!store.unlock(m_vaultPasswordEdit->text()))
         {
+            // A failed unlock leaves the store locked, so the in-memory VFS
+            // credential cache must not survive either.
+            win::clearAllVfsCredentials();
             QMessageBox::critical(this, tr("Master password"),
                                   tr("Could not unlock the vault:\n%1").arg(store.lastError()));
         }
@@ -1106,6 +1114,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     });
     connect(m_vaultLockButton, &QPushButton::clicked, this, [this] {
         vaultStore().lock();
+        // Wiping the vault's key/entries must also drop the in-memory VFS
+        // credential cache, otherwise a plaintext password cached before the
+        // lock would still be served by cachedVfsCredentials() in bypass of
+        // the locked vault.
+        win::clearAllVfsCredentials();
         m_vaultPasswordEdit->clear();
         m_vaultConfirmEdit->clear();
         refreshVaultUi();

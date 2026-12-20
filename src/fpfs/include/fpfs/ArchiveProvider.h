@@ -248,8 +248,10 @@ public:
     // ZIP creation at the default compression level (-1) uses
     // "archives/zipCompressionLevel" (0..9, default 6); when
     // "archives/verifyAfterCreate" is enabled, a successfully created
-    // archive is reopened and verified before this returns (a verification
-    // failure is reported as an error, the archive file itself is kept).
+    // archive is reopened and verified before it is published: a verification
+    // failure is reported as an error and leaves no file at archivePath.
+    // Creation writes into a sibling temporary file and publishes it to
+    // archivePath only after success.
     static std::expected<void, QString> createArchive(const QString& archivePath, const QStringList& sourcePaths,
                                                       const CreateArchiveOptions& options = {});
 
@@ -408,5 +410,16 @@ private:
 
     std::unique_ptr<Impl> m_impl;
 };
+
+namespace detail {
+
+// Removes a file, link or directory tree (best effort), clearing read-only
+// attributes first. Reparse points (symbolic links, junctions, mount points,
+// ...) are never followed: only the link entry itself is removed, so content
+// outside the tree is never touched. Used by ArchiveProvider's cleanup paths
+// and exposed so tests can assert the reparse guard.
+void removeTreeQuiet(const QString& path);
+
+}  // namespace detail
 
 }  // namespace fc

@@ -148,6 +148,11 @@ protected:
 // same session without re-prompting. Not persisted.
 void cacheVfsCredentials(const QString& authority, const VfsCredentials& credentials);
 [[nodiscard]] std::optional<VfsCredentials> cachedVfsCredentials(const QString& authority);
+// Drops one authority (e.g. after logout or a rejected login) or every
+// cached authority from the in-memory credential cache. The persistent
+// Credential Manager entries are not touched.
+void clearVfsCredentials(const QString& authority);
+void clearAllVfsCredentials();
 
 // Windows Credential Manager storage (per-user vault, DPAPI-backed by the OS):
 // targets are namespaced as "FileCommander/<authority>".

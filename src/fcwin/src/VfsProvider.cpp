@@ -66,6 +66,18 @@ std::optional<VfsCredentials> cachedVfsCredentials(const QString& authority)
     return it == credentialCache().constEnd() ? std::nullopt : std::optional<VfsCredentials>(it.value());
 }
 
+void clearVfsCredentials(const QString& authority)
+{
+    const QMutexLocker locker(&credentialCacheMutex());
+    credentialCache().remove(authority);
+}
+
+void clearAllVfsCredentials()
+{
+    const QMutexLocker locker(&credentialCacheMutex());
+    credentialCache().clear();
+}
+
 std::expected<QByteArray, QString> VfsProvider::readRange(const QString& path, std::uint64_t offset,
                                                           std::uint64_t length)
 {

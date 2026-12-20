@@ -1,8 +1,11 @@
 #include "fpfs/ArchiveProvider.h"
+#include "fpfs/PackerPluginBridge.h"
 
+#include "fccore/PathUtils.h"
 #include "fccore/Settings.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -143,6 +146,9 @@ private slots:
     void spannedCabinet();
     void multiArcExternalRoundtrip();
     void multiArcExternalCreateRoundtrip();
+    void createArchiveStagesTempAndKeepsTarget();
+    void removeTreeQuietDoesNotFollowJunctions();
+    void extractOverwriteHandlesLongBackupPath();
 };
 
 void FpfsTest::zipTarRoundTrips()
@@ -1467,6 +1473,230 @@ void FpfsTest::multiVolumeZipOpens()
     QVERIFY2(data.has_value(), qPrintable(data ? QString{} : data.error()));
     QCOMPARE(*data, payload);
     QVERIFY(provider->verify().has_value());
+}
+
+void FpfsTest::createArchiveStagesTempAndKeepsTarget()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = makeSourceTree(temp.path());
+    const auto tempLeftovers = [&temp] {
+        return QDir(temp.path()).entryList(QStringList{QStringLiteral("*fctmp-*")},
+                                           QDir::Files | QDir::Hidden | QDir::System);
+    };
+
+    // 1. An existing file at the target is refused and left byte-for-byte
+    // intact; staging never touches it.
+    CreateArchiveOptions zipOptions;
+    zipOptions.format = CreateArchiveOptions::Format::Zip;
+    const QString existingPath = temp.path() + QStringLiteral("/existing.zip");
+    QVERIFY(writeTextFile(existingPath, QByteArrayLiteral("precious archive bytes")));
+    const auto refused = ArchiveProvider::createArchive(existingPath, {sourceDir}, zipOptions);
+    QVERIFY(!refused.has_value());
+    QVERIFY2(refused.error().contains(QStringLiteral("already exists"), Qt::CaseInsensitive),
+             qPrintable(refused.error()));
+    QCOMPARE(readWholeFile(existingPath), QByteArrayLiteral("precious archive bytes"));
+    QVERIFY2(tempLeftovers().isEmpty(), qPrintable(tempLeftovers().join(u',')));
+
+    // 2. A successful creation publishes the finished archive under the final
+    // name and leaves no staging sibling behind.
+    const QString zipPath = temp.path() + QStringLiteral("/fresh.zip");
+    const auto created = ArchiveProvider::createArchive(zipPath, {sourceDir}, zipOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    QVERIFY(QFileInfo::exists(zipPath));
+    QVERIFY2(tempLeftovers().isEmpty(), qPrintable(tempLeftovers().join(u',')));
+    {
+        auto opened = ArchiveProvider::open(zipPath);
+        QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+        const auto rootData = (*opened)->readFile(QStringLiteral("src/root.txt"));
+        QVERIFY2(rootData.has_value(), qPrintable(rootData ? QString{} : rootData.error()));
+        QCOMPARE(*rootData, QByteArrayLiteral("hello archive"));
+    }
+
+    // 3. A failing creation (missing source) leaves neither the target nor a
+    // staging sibling.
+    const QString failedPath = temp.path() + QStringLiteral("/missing-source.zip");
+    const auto failed =
+        ArchiveProvider::createArchive(failedPath, {temp.path() + QStringLiteral("/does-not-exist")}, zipOptions);
+    QVERIFY(!failed.has_value());
+    QVERIFY(!QFileInfo::exists(failedPath));
+    QVERIFY2(tempLeftovers().isEmpty(), qPrintable(tempLeftovers().join(u',')));
+
+    // 4. A verification failure (gzip payload written into a ".zip" name, so
+    // reopening as ZIP fails) removes the staged file and never publishes it.
+    Settings& settings = Settings::instance();
+    settings.initialize();
+    const QString verifyKey = QStringLiteral("archives/verifyAfterCreate");
+    const QVariant previousVerify = settings.value(verifyKey);
+    struct RestoreGuard
+    {
+        Settings& settings;
+        QString key;
+        QVariant previous;
+        bool hadPrevious;
+
+        ~RestoreGuard()
+        {
+            if (hadPrevious)
+            {
+                settings.setValue(key, previous);
+            }
+            else
+            {
+                settings.remove(key);
+            }
+            settings.sync();
+        }
+    } restoreGuard{settings, verifyKey, previousVerify, previousVerify.isValid()};
+    Q_UNUSED(restoreGuard);
+    settings.setValue(verifyKey, true);
+    settings.sync();
+
+    const QString mismatchPath = temp.path() + QStringLiteral("/mismatch.zip");
+    CreateArchiveOptions mismatchOptions;
+    mismatchOptions.format = CreateArchiveOptions::Format::TarGz;
+    const auto mismatch = ArchiveProvider::createArchive(mismatchPath, {sourceDir}, mismatchOptions);
+    QVERIFY(!mismatch.has_value());
+    QVERIFY(!QFileInfo::exists(mismatchPath));
+    QVERIFY2(tempLeftovers().isEmpty(), qPrintable(tempLeftovers().join(u',')));
+}
+
+void FpfsTest::removeTreeQuietDoesNotFollowJunctions()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString tree = temp.path() + QStringLiteral("/tree");
+    const QString external = temp.path() + QStringLiteral("/external");
+    QVERIFY(QDir().mkpath(tree));
+    QVERIFY(QDir().mkpath(external));
+    QVERIFY(writeTextFile(tree + QStringLiteral("/inside.txt"), QByteArrayLiteral("delete me")));
+    QVERIFY(writeTextFile(external + QStringLiteral("/precious.txt"), QByteArrayLiteral("keep me")));
+
+    const QString junction = tree + QStringLiteral("/link");
+    if (QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                           QDir::toNativeSeparators(junction), QDir::toNativeSeparators(external)}) != 0)
+    {
+        QSKIP("cannot create a junction in this session (mklink /J failed)");
+    }
+    QVERIFY(QFileInfo::exists(junction + QStringLiteral("/precious.txt")));
+
+    fc::detail::removeTreeQuiet(tree);
+
+    QVERIFY2(!QFileInfo::exists(tree), "the tree and the junction entry must be removed");
+    QVERIFY2(QFileInfo::exists(external + QStringLiteral("/precious.txt")),
+             "removeTreeQuiet followed the junction and deleted content outside the tree");
+    QCOMPARE(readWholeFile(external + QStringLiteral("/precious.txt")), QByteArrayLiteral("keep me"));
+}
+
+void FpfsTest::extractOverwriteHandlesLongBackupPath()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString sourceDir = temp.path() + QStringLiteral("/long-src");
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(writeTextFile(sourceDir + QStringLiteral("/file.txt"), QByteArrayLiteral("archive")));
+    const QString archivePath = temp.path() + QStringLiteral("/long.zip");
+    CreateArchiveOptions createOptions;
+    createOptions.format = CreateArchiveOptions::Format::Zip;
+    const auto created =
+        ArchiveProvider::createArchive(archivePath, {sourceDir + QStringLiteral("/file.txt")}, createOptions);
+    QVERIFY2(created.has_value(), qPrintable(created ? QString{} : created.error()));
+    auto opened = ArchiveProvider::open(archivePath);
+    QVERIFY2(opened.has_value(), qPrintable(opened ? QString{} : opened.error()));
+    const std::shared_ptr<ArchiveProvider> provider = *opened;
+
+    // A target directory whose file path sits just under MAX_PATH (250 chars):
+    // the ".fcundo-<uuid>" backup name derived from it is far past MAX_PATH
+    // and only reachable through toWin32Path().
+    QString longDir = temp.path();
+    const QString longFileName = QStringLiteral("/file.txt");
+    if (longDir.size() + longFileName.size() > 258)
+    {
+        QSKIP("temporary directory path is already too long to sit just under MAX_PATH");
+    }
+    while (longDir.size() + longFileName.size() < 250)
+    {
+        const qsizetype gap = 250 - (longDir.size() + longFileName.size());
+        if (gap <= 1)
+        {
+            break;
+        }
+        const qsizetype component = gap - 1 < 40 ? gap - 1 : 40;
+        if (component < 2)
+        {
+            break;
+        }
+        longDir += QLatin1Char('/');
+        longDir += QString(component - 1, QLatin1Char('x'));
+    }
+    const QString longFile = longDir + longFileName;
+    QVERIFY2(longFile.size() >= 240 && longFile.size() <= 258, qPrintable(QString::number(longFile.size())));
+    QVERIFY(QDir().mkpath(longDir));
+    QVERIFY(writeTextFile(longFile, QByteArrayLiteral("old")));
+    // Cleans long-path files/backups before QTemporaryDir tears the root down.
+    struct LongPathCleanupGuard
+    {
+        QString directory;
+        ~LongPathCleanupGuard() { fc::detail::removeTreeQuiet(directory); }
+    } cleanupGuard{longDir};
+
+    QList<ExtractJournalEntry> journal;
+    ExtractOptions options;
+    options.conflictPolicy = ExtractConflictPolicy::Overwrite;
+    options.journal = [&journal](const ExtractJournalEntry& entry) { journal.append(entry); };
+    const auto report = provider->extractWithReport(QString{}, longDir, options);
+    QVERIFY2(report.has_value(), qPrintable(report ? QString{} : report.error()));
+    QCOMPARE(readWholeFile(longFile), QByteArrayLiteral("archive"));
+    QCOMPARE(journal.size(), qsizetype{1});
+    QVERIFY(journal.first().kind == ExtractJournalEntry::Kind::Replaced);
+    const QString backupPath = journal.first().backupPath;
+    QVERIFY(backupPath.startsWith(longFile + QStringLiteral(".fcundo-")));
+    QVERIFY(backupPath.size() > 260);
+    {
+        QFile backupFile(fc::toWin32Path(backupPath));
+        QVERIFY2(backupFile.open(QIODevice::ReadOnly), qPrintable(backupPath));
+        QCOMPARE(backupFile.readAll(), QByteArrayLiteral("old"));
+    }
+
+    // Cancelled overwrite: rollback must delete the partial long-path output
+    // and restore the long-path backup.
+    const QString bigSource = temp.path() + QStringLiteral("/big.bin");
+    QVERIFY(writeTextFile(bigSource, QByteArray(256 * 1024, 'z')));
+    const QString bigArchive = temp.path() + QStringLiteral("/big.zip");
+    CreateArchiveOptions bigOptions;
+    bigOptions.format = CreateArchiveOptions::Format::Zip;
+    bigOptions.compressionLevel = 0;
+    const auto bigCreated = ArchiveProvider::createArchive(bigArchive, {bigSource}, bigOptions);
+    QVERIFY2(bigCreated.has_value(), qPrintable(bigCreated ? QString{} : bigCreated.error()));
+    auto bigOpened = ArchiveProvider::open(bigArchive);
+    QVERIFY2(bigOpened.has_value(), qPrintable(bigOpened ? QString{} : bigOpened.error()));
+    const std::shared_ptr<ArchiveProvider> bigProvider = *bigOpened;
+
+    const QString longBigFile = longDir + QStringLiteral("/big.bin");
+    QVERIFY(writeTextFile(longBigFile, QByteArrayLiteral("old")));
+    journal.clear();
+    CancelSource cancelSource;
+    ExtractOptions cancelOptions;
+    cancelOptions.conflictPolicy = ExtractConflictPolicy::Overwrite;
+    cancelOptions.cancel = cancelSource.token();
+    cancelOptions.chunkSizeBytes = 4096;
+    cancelOptions.progress = [&cancelSource](const ArchiveProgress& progress) {
+        if (progress.bytesDone > 0)
+        {
+            cancelSource.cancel();
+        }
+    };
+    cancelOptions.journal = [&journal](const ExtractJournalEntry& entry) { journal.append(entry); };
+    const auto cancelled = bigProvider->extractWithReport(QString{}, longDir, cancelOptions);
+    QVERIFY(!cancelled.has_value());
+    QVERIFY2(cancelled.error().contains(QStringLiteral("cancel"), Qt::CaseInsensitive),
+             qPrintable(cancelled.error()));
+    QCOMPARE(readWholeFile(longBigFile), QByteArrayLiteral("old"));
+    QCOMPARE(journal.size(), qsizetype{2});
+    QVERIFY(journal.at(0).kind == ExtractJournalEntry::Kind::Replaced);
+    QVERIFY(journal.at(1).kind == ExtractJournalEntry::Kind::Restored);
+    QCOMPARE(journal.at(1).path, longBigFile);
 }
 
 QTEST_GUILESS_MAIN(FpfsTest)

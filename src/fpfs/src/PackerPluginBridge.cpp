@@ -1,5 +1,7 @@
 #include "fpfs/PackerPluginBridge.h"
 
+#include <QDebug>
+
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -74,7 +76,13 @@ bool packerPluginCanHandle(const QString& archivePath)
     }
     try {
         return hooks->canHandle(archivePath);
+    } catch (const std::exception& error) {
+        qWarning().noquote() << "packerPluginCanHandle: packer plugin hook threw for" << archivePath << ":"
+                             << QString::fromUtf8(error.what());
+        return false;
     } catch (...) {
+        qWarning().noquote() << "packerPluginCanHandle: packer plugin hook threw an unknown exception for"
+                             << archivePath;
         return false;
     }
 }
@@ -90,7 +98,13 @@ bool packerPluginCanPackNew(const QString& archivePath, const QString& pluginNam
     }
     try {
         return hooks->canPackNew(archivePath, pluginName);
+    } catch (const std::exception& error) {
+        qWarning().noquote() << "packerPluginCanPackNew: packer plugin" << pluginName << "hook threw for"
+                             << archivePath << ":" << QString::fromUtf8(error.what());
+        return false;
     } catch (...) {
+        qWarning().noquote() << "packerPluginCanPackNew: packer plugin" << pluginName
+                             << "hook threw an unknown exception for" << archivePath;
         return false;
     }
 }
@@ -124,7 +138,13 @@ bool packerPluginCanDelete(const QString& archivePath)
     }
     try {
         return hooks->canDelete(archivePath);
+    } catch (const std::exception& error) {
+        qWarning().noquote() << "packerPluginCanDelete: packer plugin hook threw for" << archivePath << ":"
+                             << QString::fromUtf8(error.what());
+        return false;
     } catch (...) {
+        qWarning().noquote() << "packerPluginCanDelete: packer plugin hook threw an unknown exception for"
+                             << archivePath;
         return false;
     }
 }

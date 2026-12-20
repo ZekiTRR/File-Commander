@@ -44,6 +44,10 @@ constexpr char verificationAlgorithm[] = "SHA256";
 // ever save for normal copies. When enabled, files below this size still skip
 // journaling; a speed limit or ACL copy uses the streamed writer without it.
 constexpr std::uint64_t resumeJournalMinFileBytes = 4ull * 1024 * 1024;
+// Win32 ERROR_FILE_EXISTS: AutoRename ran out of unique candidate names.
+constexpr unsigned long errorFileExists = 80;
+// AutoRename tries "name (2)" .. "name (9999)": 9998 candidates.
+constexpr int autoRenameLimit = 10000;
 
 int settingInt(const char* key, int fallback, int low, int high)
 {
@@ -239,7 +243,7 @@ struct SpoolGuard
     {
         if (!path.isEmpty())
         {
-            QFile::remove(path);
+            QFile::remove(toWin32Path(path));
         }
     }
 };
@@ -298,7 +302,8 @@ std::uint64_t partsTotalSize(const QString& firstPart)
 // Maps an operation conflict policy to the extractor's conflict policy.
 // Ask has no UI in the extraction path, so it renames like the copy engine's
 // "ask" fallback; Newer/Older compare the archive entry and destination
-// timestamps (an unknown timestamp keeps the historical overwrite).
+// timestamps (when either timestamp is unknown the existing destination is
+// kept: an unknown timestamp must not silently overwrite it).
 ExtractConflictPolicy extractPolicyFor(ConflictPolicy policy, const ExtractConflict& conflict)
 {
     switch (policy)
@@ -314,7 +319,7 @@ ExtractConflictPolicy extractPolicyFor(ConflictPolicy policy, const ExtractConfl
     case ConflictPolicy::Older:
         if (conflict.entryModifiedTicks <= 0 || conflict.destinationModifiedTicks <= 0)
         {
-            return ExtractConflictPolicy::Overwrite;
+            return ExtractConflictPolicy::Skip;
         }
         if (policy == ConflictPolicy::Newer)
         {
@@ -345,15 +350,15 @@ ExtractConflictPolicy defaultExtractPolicy(ConflictPolicy policy)
 
 } // namespace
 
-bool hasEnoughFreeSpace(std::uint64_t neededBytes, const QString& directory)
+FreeSpaceStatus checkFreeSpace(std::uint64_t neededBytes, const QString& directory)
 {
     if (neededBytes == 0)
     {
-        return true;
+        return FreeSpaceStatus::Enough;
     }
     if (directory.isEmpty())
     {
-        return false;
+        return FreeSpaceStatus::Unknown;
     }
 
     // QStorageInfo needs an existing path to determine the volume; walk up to
@@ -372,14 +377,20 @@ bool hasEnoughFreeSpace(std::uint64_t neededBytes, const QString& directory)
     const QStorageInfo info(path);
     if (!info.isValid() || !info.isReady())
     {
-        return false;
+        return FreeSpaceStatus::Unknown;
     }
     const qint64 available = info.bytesAvailable();
     if (available < 0)
     {
-        return true; // unknown availability must not block the operation
+        return FreeSpaceStatus::Unknown;
     }
-    return static_cast<std::uint64_t>(available) >= neededBytes;
+    return static_cast<std::uint64_t>(available) >= neededBytes ? FreeSpaceStatus::Enough
+                                                                : FreeSpaceStatus::NotEnough;
+}
+
+bool hasEnoughFreeSpace(std::uint64_t neededBytes, const QString& directory)
+{
+    return checkFreeSpace(neededBytes, directory) == FreeSpaceStatus::Enough;
 }
 
 Operation::Operation(OperationRequest request, QObject* parent)
@@ -1288,19 +1299,21 @@ std::optional<std::uint64_t> Operation::scanAheadTotalSize()
     return total * multiplier;
 }
 
-QString Operation::resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const
+Operation::TargetResolution Operation::resolveTarget(const QString& source, const QFileInfo& info,
+                                                     const QString& targetDirectory) const
 {
     const QString candidate = joinPath(targetDirectory, info.fileName());
     return resolveTargetForCandidate(source, info, candidate, targetDirectory);
 }
 
-QString Operation::resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
-                                             const QString& fallbackDirectory) const
+Operation::TargetResolution Operation::resolveTargetForCandidate(const QString& source, const QFileInfo& info,
+                                                                 const QString& candidate,
+                                                                 const QString& fallbackDirectory) const
 {
     const bool hasPerSource = m_request.perSourcePolicies.contains(source);
     const ConflictPolicy policy = hasPerSource ? m_request.perSourcePolicies.value(source) : m_request.conflictPolicy;
 
-    const auto autoRename = [&]() -> QString {
+    const auto autoRename = [&]() -> TargetResolution {
         const QFileInfo candidateInfo(candidate);
         QString directory = candidateInfo.absolutePath();
         if (directory.isEmpty())
@@ -1319,16 +1332,21 @@ QString Operation::resolveTargetForCandidate(const QString& source, const QFileI
             base = candidateInfo.fileName();
         }
         const QString suffixPart = suffix.isEmpty() ? QString() : u'.' + suffix;
-        for (int counter = 2; counter < 10000; ++counter)
+        for (int counter = 2; counter < autoRenameLimit; ++counter)
         {
             const QString renamed = QStringLiteral("%1 (%2)%3").arg(base).arg(counter).arg(suffixPart);
             const QString path = joinPath(directory, renamed);
-            if (!QFileInfo::exists(path) && !sameAbsolutePath(path, source))
+            if (!entryPresent(path) && !sameAbsolutePath(path, source))
             {
-                return path;
+                return TargetResolution::success(path);
             }
         }
-        return {};
+        // Running out of names is a failure, not a skip: the caller records a
+        // structured error so the operation cannot finish as Succeeded.
+        return TargetResolution::failure(QStringLiteral("Could not find a unique name for %1 after %2 attempts")
+                                             .arg(candidate)
+                                             .arg(autoRenameLimit - 2),
+                                         errorFileExists);
     };
 
     if (sameAbsolutePath(candidate, source))
@@ -1339,13 +1357,13 @@ QString Operation::resolveTargetForCandidate(const QString& source, const QFileI
         // original. Explicit Copy keeps the duplicate-in-place behavior.
         if (m_request.type == OperationType::Move)
         {
-            return {};
+            return TargetResolution::skip();
         }
         return autoRename();
     }
-    if (!QFileInfo::exists(candidate))
+    if (!entryPresent(candidate))
     {
-        return candidate;
+        return TargetResolution::success(candidate);
     }
 
     // A global policy does not stop whole folders from merging: conflicts of
@@ -1354,22 +1372,24 @@ QString Operation::resolveTargetForCandidate(const QString& source, const QFileI
     if (!hasPerSource && isTraversableDirectory(info) && QFileInfo(candidate).isDir() &&
         (policy == ConflictPolicy::Skip || policy == ConflictPolicy::Newer || policy == ConflictPolicy::Older))
     {
-        return candidate;
+        return TargetResolution::success(candidate);
     }
 
     switch (policy)
     {
     case ConflictPolicy::Overwrite:
-        return candidate;
+        return TargetResolution::success(candidate);
     case ConflictPolicy::Skip:
-        return {};
+        return TargetResolution::skip();
     case ConflictPolicy::AutoRename:
     case ConflictPolicy::Ask: // nobody can answer here; fall back to renaming
         return autoRename();
     case ConflictPolicy::Newer:
-        return info.lastModified() > QFileInfo(candidate).lastModified() ? candidate : QString{};
+        return info.lastModified() > QFileInfo(candidate).lastModified() ? TargetResolution::success(candidate)
+                                                                         : TargetResolution::skip();
     case ConflictPolicy::Older:
-        return info.lastModified() < QFileInfo(candidate).lastModified() ? candidate : QString{};
+        return info.lastModified() < QFileInfo(candidate).lastModified() ? TargetResolution::success(candidate)
+                                                                         : TargetResolution::skip();
     }
     return autoRename();
 }
@@ -1398,7 +1418,7 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
     const bool move = m_request.type == OperationType::Move;
     // A file inside a target directory created by this walk cannot exist yet;
     // skip the extra stat (callers still report a created target).
-    const bool targetExisted = targetKnownNew ? false : QFileInfo::exists(target);
+    const bool targetExisted = targetKnownNew ? false : entryPresent(target);
     m_currentFileDone.store(0, std::memory_order_relaxed);
     m_currentFileTotal.store(sourceSize, std::memory_order_relaxed);
 
@@ -1594,7 +1614,7 @@ bool Operation::verifyCopy(const QString& source, const QString& target)
     else
     {
         QString badPath = target + QStringLiteral(".fcbad");
-        for (int counter = 2; QFileInfo::exists(badPath); ++counter)
+        for (int counter = 2; entryPresent(badPath); ++counter)
         {
             badPath = QStringLiteral("%1.fcbad.%2").arg(target).arg(counter);
         }
@@ -1685,7 +1705,7 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             // need to stat the target.
             const bool completedDirectory =
                 checkCompletedElements && isCompletedElement(sourcePath)
-                && (frameTargetFresh ? false : QFileInfo::exists(targetPath));
+                && (frameTargetFresh ? false : entryPresent(targetPath));
             bool childTargetFresh = false;
             if (!completedDirectory)
             {
@@ -1737,8 +1757,22 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         // exist, so the stat-based resolution is skipped entirely.
         const qsizetype errorsBefore = errorCount();
         const QFileInfo info(sourcePath);
-        const QString resolved =
-            frameTargetFresh ? targetPath : resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
+        const TargetResolution resolvedTarget =
+            frameTargetFresh ? TargetResolution::success(targetPath)
+                             : resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
+        if (resolvedTarget.failed)
+        {
+            // Not a conflict-policy skip: the name could not be resolved, so
+            // do not copy over anything and keep the parent incomplete (a Move
+            // then keeps its source).
+            if (!resolvedTarget.error.isEmpty())
+            {
+                addStructuredError(OperationErrorInfo{sourcePath, resolvedTarget.error,
+                                                      resolvedTarget.errorCode, 1});
+            }
+            continue;
+        }
+        const QString resolved = resolvedTarget.target;
         if (resolved.isEmpty())
         {
             ++m_skippedElements;
@@ -2119,15 +2153,20 @@ void Operation::runVfsCopyOrMove()
         return win::isVfsPath(path) ? path.section(u'/', -1) : QFileInfo(path).fileName();
     };
 
-    const std::function<bool(const QString&)> existsAt = [&](const QString& path) -> bool {
+    // Returns whether an entry occupies `path`. VFS listing failures are
+    // returned as an error (never as "absent"); an empty message means the
+    // error was already recorded by providerFor(). Local paths count a
+    // dangling symlink/junction as occupying its name (entryPresent).
+    const std::function<std::expected<bool, QString>(const QString&)> existsAt =
+        [&](const QString& path) -> std::expected<bool, QString> {
         if (!win::isVfsPath(path))
         {
-            return QFileInfo::exists(path);
+            return entryPresent(path);
         }
         const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
         if (provider == nullptr)
         {
-            return false;
+            return std::unexpected(QString{});
         }
         const auto [authority, remainder] = win::splitVfsPath(path);
         Q_UNUSED(authority);
@@ -2135,7 +2174,7 @@ void Operation::runVfsCopyOrMove()
         auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
         if (!listed)
         {
-            return false;
+            return std::unexpected(listed.error());
         }
         const QString leaf = leafName(path);
         for (const win::VfsEntryInfo& entry : *listed)
@@ -2148,14 +2187,17 @@ void Operation::runVfsCopyOrMove()
         return false;
     };
 
-    const auto modifiedTicksAt = [&](const QString& path) -> std::int64_t {
+    // Modification time in FILETIME ticks. VFS listing failures are returned
+    // as an error instead of masquerading as "timestamp 0"; a missing entry
+    // (or an archive entry without a timestamp) is still 0.
+    const auto modifiedTicksAt = [&](const QString& path) -> std::expected<std::int64_t, QString> {
         if (parseArchivePath(path).isArchive)
         {
             if (const auto entry = archiveEntryAt(path))
             {
-                return entry->modifiedTicks;
+                return std::int64_t{entry->modifiedTicks};
             }
-            return 0;
+            return std::int64_t{0};
         }
         if (!win::isVfsPath(path))
         {
@@ -2164,7 +2206,7 @@ void Operation::runVfsCopyOrMove()
         const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
         if (provider == nullptr)
         {
-            return 0;
+            return std::unexpected(QString{});
         }
         const auto [authority, remainder] = win::splitVfsPath(path);
         Q_UNUSED(authority);
@@ -2172,29 +2214,30 @@ void Operation::runVfsCopyOrMove()
         auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
         if (!listed)
         {
-            return 0;
+            return std::unexpected(listed.error());
         }
         const QString leaf = leafName(path);
         for (const win::VfsEntryInfo& entry : *listed)
         {
             if (entry.name.compare(leaf, Qt::CaseInsensitive) == 0)
             {
-                return entry.modifiedTicks;
+                return std::int64_t{entry.modifiedTicks};
             }
         }
-        return 0;
+        return std::int64_t{0};
     };
 
     // Best-known size of a source file for progress totals and for the
-    // whole-file upload cap check (0 = unknown until streamed).
-    const auto entrySizeAt = [&](const QString& path) -> std::uint64_t {
+    // whole-file upload cap check (0 = unknown until streamed). VFS listing
+    // failures are returned as an error, not as size 0.
+    const auto entrySizeAt = [&](const QString& path) -> std::expected<std::uint64_t, QString> {
         if (parseArchivePath(path).isArchive)
         {
             if (const auto entry = archiveEntryAt(path))
             {
-                return entry->size;
+                return std::uint64_t{entry->size};
             }
-            return 0;
+            return std::uint64_t{0};
         }
         if (!win::isVfsPath(path))
         {
@@ -2203,7 +2246,7 @@ void Operation::runVfsCopyOrMove()
         const std::shared_ptr<win::VfsProvider> provider = providerFor(path);
         if (provider == nullptr)
         {
-            return 0;
+            return std::unexpected(QString{});
         }
         const auto [authority, remainder] = win::splitVfsPath(path);
         Q_UNUSED(authority);
@@ -2211,17 +2254,17 @@ void Operation::runVfsCopyOrMove()
         auto listed = provider->listDirectory(parent.isEmpty() ? QStringLiteral("/") : parent);
         if (!listed)
         {
-            return 0;
+            return std::unexpected(listed.error());
         }
         const QString leaf = leafName(path);
         for (const win::VfsEntryInfo& entry : *listed)
         {
             if (entry.name.compare(leaf, Qt::CaseInsensitive) == 0)
             {
-                return entry.size;
+                return std::uint64_t{entry.size};
             }
         }
-        return 0;
+        return std::uint64_t{0};
     };
 
     // Streams a remote file through forEachChunk() into `hasher` (used by
@@ -2287,12 +2330,22 @@ void Operation::runVfsCopyOrMove()
         // Never recurse through a junction/mount point: for a link remove the
         // link itself (win::deletePath is reparse-aware), only a real
         // directory is removed with its tree.
-        const bool removed = isTraversableDirectory(info)
-                                 ? QDir(path).removeRecursively()
-                                 : win::deletePath(path, [](std::uint64_t, std::uint64_t) { return true; })
-                                       .has_value();
-        return removed ? std::expected<void, QString>{}
-                       : std::unexpected(QStringLiteral("Could not delete: %1").arg(path));
+        if (isTraversableDirectory(info))
+        {
+            if (QDir(path).removeRecursively())
+            {
+                return {};
+            }
+            return std::unexpected(QStringLiteral("removeRecursively failed: %1").arg(path));
+        }
+        auto removed = win::deletePath(path, [](std::uint64_t, std::uint64_t) { return true; });
+        if (!removed)
+        {
+            return std::unexpected(QStringLiteral("Could not delete: %1: %2 (code %3)")
+                                       .arg(path, removed.error().message)
+                                       .arg(removed.error().code));
+        }
+        return {};
     };
 
     // Disposes of a target that failed verification: remove it, or rename
@@ -2323,24 +2376,54 @@ void Operation::runVfsCopyOrMove()
         return m_request.perSourcePolicies.value(source, m_request.conflictPolicy);
     };
 
-    // Resolves a destination candidate against the conflict policy.
-    // Empty result means "skip this entry".
-    const std::function<QString(const QString&, const QString&)> resolveDst =
-        [&](const QString& sourcePath, const QString& candidate) -> QString {
-        if (!existsAt(candidate))
+    // Records a resolution failure as a structured error. An empty message
+    // means the error was already recorded (providerFor() reports provider
+    // open failures itself); the caller still treats resolution as failed.
+    const auto reportResolutionError = [this](const QString& path, const TargetResolution& resolution) {
+        if (resolution.failed && !resolution.error.isEmpty())
         {
-            return candidate;
+            addStructuredError(OperationErrorInfo{path, resolution.error, resolution.errorCode, 1});
         }
-        switch (policyFor(sourcePath))
+    };
+
+    // Resolves a destination candidate against the conflict policy.
+    // An empty target with failed == false means "skip this entry by policy";
+    // failed == true means resolution could not be decided (VFS probe failed,
+    // AutoRename exhausted) and callers must skip the entry WITHOUT overwriting.
+    const std::function<TargetResolution(const QString&, const QString&)> resolveDst =
+        [&](const QString& sourcePath, const QString& candidate) -> TargetResolution {
+        const auto existing = existsAt(candidate);
+        if (!existing)
+        {
+            return TargetResolution::failure(existing.error());
+        }
+        if (!*existing)
+        {
+            return TargetResolution::success(candidate);
+        }
+        const ConflictPolicy policy = policyFor(sourcePath);
+        switch (policy)
         {
         case ConflictPolicy::Overwrite:
-            return candidate;
+            return TargetResolution::success(candidate);
         case ConflictPolicy::Skip:
-            return {};
+            return TargetResolution::skip();
         case ConflictPolicy::Newer:
-            return modifiedTicksAt(sourcePath) > modifiedTicksAt(candidate) ? candidate : QString{};
-        case ConflictPolicy::Older:
-            return modifiedTicksAt(sourcePath) < modifiedTicksAt(candidate) ? candidate : QString{};
+        case ConflictPolicy::Older: {
+            const auto sourceTicks = modifiedTicksAt(sourcePath);
+            if (!sourceTicks)
+            {
+                return TargetResolution::failure(sourceTicks.error());
+            }
+            const auto candidateTicks = modifiedTicksAt(candidate);
+            if (!candidateTicks)
+            {
+                return TargetResolution::failure(candidateTicks.error());
+            }
+            const bool take = policy == ConflictPolicy::Newer ? *sourceTicks > *candidateTicks
+                                                               : *sourceTicks < *candidateTicks;
+            return take ? TargetResolution::success(candidate) : TargetResolution::skip();
+        }
         case ConflictPolicy::AutoRename:
         case ConflictPolicy::Ask:
             break;
@@ -2350,15 +2433,23 @@ void Operation::runVfsCopyOrMove()
         const QString base = QFileInfo(leaf).completeBaseName().isEmpty() ? leaf : QFileInfo(leaf).completeBaseName();
         const QString suffix = QFileInfo(leaf).suffix();
         const QString suffixPart = suffix.isEmpty() ? QString() : u'.' + suffix;
-        for (int counter = 2; counter < 10000; ++counter)
+        for (int counter = 2; counter < autoRenameLimit; ++counter)
         {
             const QString renamed = joinPath(directory, QStringLiteral("%1 (%2)%3").arg(base).arg(counter).arg(suffixPart));
-            if (!existsAt(renamed))
+            const auto renamedExists = existsAt(renamed);
+            if (!renamedExists)
             {
-                return renamed;
+                return TargetResolution::failure(renamedExists.error());
+            }
+            if (!*renamedExists)
+            {
+                return TargetResolution::success(renamed);
             }
         }
-        return {};
+        return TargetResolution::failure(QStringLiteral("Could not find a unique name for %1 after %2 attempts")
+                                             .arg(candidate)
+                                             .arg(autoRenameLimit - 2),
+                                         errorFileExists);
     };
 
     const std::function<bool(const QString&, const QString&, std::uint64_t)> copyEntry =
@@ -2474,7 +2565,7 @@ void Operation::runVfsCopyOrMove()
         else
         {
             const QFileInfo info(source);
-            if (!info.exists())
+            if (!entryPresent(source))
             {
                 addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found"), 2, 1});
                 return false;
@@ -2501,7 +2592,16 @@ void Operation::runVfsCopyOrMove()
 
         if (isDirectory)
         {
-            if (!existsAt(target))
+            const auto targetExists = existsAt(target);
+            if (!targetExists)
+            {
+                if (!targetExists.error().isEmpty())
+                {
+                    addStructuredError(OperationErrorInfo{target, targetExists.error(), 0, 1});
+                }
+                return false; // occupancy unknown: never treat as absent and overwrite
+            }
+            if (!*targetExists)
             {
                 if (auto made = makeDirAt(target); !made)
                 {
@@ -2531,7 +2631,16 @@ void Operation::runVfsCopyOrMove()
                     ok = false;
                     continue;
                 }
-                const QString childTarget = resolveDst(child, joinPath(target, childLeaf));
+                const TargetResolution childResolution = resolveDst(child, joinPath(target, childLeaf));
+                if (childResolution.failed)
+                {
+                    // Not a policy skip: the destination could not be decided,
+                    // so never overwrite; the directory stays incomplete.
+                    reportResolutionError(child, childResolution);
+                    ok = false;
+                    continue;
+                }
+                const QString childTarget = childResolution.target;
                 if (childTarget.isEmpty())
                 {
                     ++m_skippedElements;
@@ -2577,7 +2686,16 @@ void Operation::runVfsCopyOrMove()
             }
             if (sourceSizeHint == 0)
             {
-                sourceSizeHint = entrySizeAt(source);
+                const auto size = entrySizeAt(source);
+                if (!size)
+                {
+                    if (!size.error().isEmpty())
+                    {
+                        addStructuredError(OperationErrorInfo{source, size.error(), 0, 1});
+                    }
+                    return false; // size probe failed: do not guess 0
+                }
+                sourceSizeHint = *size;
             }
         }
         else if (sourceIsVfs)
@@ -2589,7 +2707,16 @@ void Operation::runVfsCopyOrMove()
             }
             if (sourceSizeHint == 0)
             {
-                sourceSizeHint = entrySizeAt(source);
+                const auto size = entrySizeAt(source);
+                if (!size)
+                {
+                    if (!size.error().isEmpty())
+                    {
+                        addStructuredError(OperationErrorInfo{source, size.error(), 0, 1});
+                    }
+                    return false; // size probe failed: do not guess 0
+                }
+                sourceSizeHint = *size;
             }
         }
 
@@ -2606,7 +2733,16 @@ void Operation::runVfsCopyOrMove()
             return false;
         }
 
-        const bool existed = existsAt(target);
+        const auto targetExists = existsAt(target);
+        if (!targetExists)
+        {
+            if (!targetExists.error().isEmpty())
+            {
+                addStructuredError(OperationErrorInfo{target, targetExists.error(), 0, 1});
+            }
+            return false; // occupancy unknown: do not risk overwriting the target
+        }
+        const bool existed = *targetExists;
         const std::uint64_t base = m_processed.load(std::memory_order_relaxed);
         m_currentFileTotal.store(sourceSizeHint, std::memory_order_relaxed);
         m_currentFileDone.store(0, std::memory_order_relaxed);
@@ -2634,7 +2770,7 @@ void Operation::runVfsCopyOrMove()
             outputPath = target + QStringLiteral(".fcpartial-")
                 + QUuid::createUuid().toString(QUuid::WithoutBraces);
             localTemp.emplace();
-            localTemp->path = outputPath;
+            localTemp->path = toWin32Path(outputPath);
             const QString parent = QFileInfo(target).absolutePath();
             if (!parent.isEmpty() && !QFileInfo(parent).isDir() && !QDir().mkpath(parent))
             {
@@ -2645,7 +2781,7 @@ void Operation::runVfsCopyOrMove()
             }
         }
 
-        QFile output(outputPath);
+        QFile output(toWin32Path(outputPath));
         if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate))
         {
             addStructuredError(OperationErrorInfo{outputPath, output.errorString(), 0, 1});
@@ -2767,7 +2903,7 @@ void Operation::runVfsCopyOrMove()
         {
             if (!targetIsVfs && !existed)
             {
-                QFile::remove(outputPath); // no partial target masquerading as a result
+                QFile::remove(toWin32Path(outputPath)); // no partial target masquerading as a result
             }
             if (!cancelled && !m_cancel.load(std::memory_order_relaxed))
             {
@@ -2799,7 +2935,7 @@ void Operation::runVfsCopyOrMove()
             }
             const auto [authority, remainder] = win::splitVfsPath(target);
             Q_UNUSED(authority);
-            QFile spoolFile(outputPath);
+            QFile spoolFile(toWin32Path(outputPath));
             if (!spoolFile.open(QIODevice::ReadOnly))
             {
                 addStructuredError(OperationErrorInfo{outputPath, spoolFile.errorString(), 0, 1});
@@ -2946,10 +3082,18 @@ void Operation::runVfsCopyOrMove()
         const QString candidate = joinPath(m_request.targetDirectory, sourceLeaf);
         // Moving onto itself (same folder) is a no-op, mirroring the local
         // path in resolveTargetForCandidate - never auto-rename + delete.
-        const QString target =
+        const TargetResolution targetResolution =
             (move && QDir::cleanPath(candidate).compare(QDir::cleanPath(source), Qt::CaseInsensitive) == 0)
-                ? QString{}
+                ? TargetResolution::skip()
                 : resolveDst(source, candidate);
+        if (targetResolution.failed)
+        {
+            // Not a policy skip: resolution failed (probe error or AutoRename
+            // exhausted). Record the error and leave both sides untouched.
+            reportResolutionError(source, targetResolution);
+            continue;
+        }
+        const QString target = targetResolution.target;
         if (target.isEmpty())
         {
             recordCompletedSource(source); // skipped by policy
@@ -3282,7 +3426,7 @@ void Operation::runVfsCreateDirectory()
         setCurrentFile(source);
         if (!win::isVfsPath(source))
         {
-            const bool existed = QFileInfo::exists(source);
+            const bool existed = entryPresent(source);
             if (!QDir().mkpath(source))
             {
                 addStructuredError(
@@ -3346,7 +3490,7 @@ void Operation::runCopyOrMove()
 
         const qsizetype errorsBefore = errorCount();
         const QFileInfo info(source);
-        if (!info.exists())
+        if (!entryPresent(source))
         {
             // 2 == ERROR_FILE_NOT_FOUND
             addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": not found"), 2, 1});
@@ -3359,7 +3503,19 @@ void Operation::runCopyOrMove()
             m_request.type != OperationType::Copy || effectiveTargetDirectories(m_request).size() <= 1;
         for (const QString& targetDirectory : effectiveTargetDirectories(m_request))
         {
-        QString target = resolveTarget(source, info, targetDirectory);
+        const TargetResolution targetResolution = resolveTarget(source, info, targetDirectory);
+        if (targetResolution.failed)
+        {
+            // AutoRename exhausted its candidates (or resolution failed): this
+            // is an error, not a policy skip. Do not copy or delete the source.
+            if (!targetResolution.error.isEmpty())
+            {
+                addStructuredError(
+                    OperationErrorInfo{source, targetResolution.error, targetResolution.errorCode, 1});
+            }
+            continue;
+        }
+        QString target = targetResolution.target;
         if (!target.isEmpty())
         {
             // Resume in the same partial target: the snapshot remembers the
@@ -3375,7 +3531,7 @@ void Operation::runCopyOrMove()
             }
             const QFileInfo persistedInfo(persistedTarget);
             const bool sourceIsDirectory = isTraversableDirectory(info);
-            if (!persistedTarget.isEmpty() && persistedInfo.exists()
+            if (!persistedTarget.isEmpty() && entryPresent(persistedTarget)
                 && persistedInfo.isDir() == sourceIsDirectory)
             {
                 target = persistedTarget;
@@ -3490,7 +3646,8 @@ void Operation::runCopyOrMove()
                         sourceSize = haveScannedSize ? scannedSize.value() : treeSize(source);
                         m_currentFileTotal.store(sourceSize, std::memory_order_relaxed);
                     }
-                    if (!hasEnoughFreeSpace(sourceSize, target))
+                    const FreeSpaceStatus freeSpace = checkFreeSpace(sourceSize, target);
+                    if (freeSpace == FreeSpaceStatus::NotEnough)
                     {
                         addStructuredError(OperationErrorInfo{
                             target,
@@ -3500,8 +3657,12 @@ void Operation::runCopyOrMove()
                             0, 1});
                         continue;
                     }
+                    // Unknown availability (unready volume / negative query)
+                    // does not block the fallback: the rename was already
+                    // attempted and the copy still reports a real error if it
+                    // runs out of space.
                     // Fall back to copy + delete.
-                    const bool targetExisted = QFileInfo::exists(target);
+                    const bool targetExisted = entryPresent(target);
                     if (!QDir().mkpath(target))
                     {
                         addStructuredError(OperationErrorInfo{target,
@@ -3566,7 +3727,7 @@ void Operation::runCopyOrMove()
             }
             else
             {
-                const bool existed = QFileInfo::exists(target);
+                const bool existed = entryPresent(target);
                 if (!QDir().mkpath(target))
                 {
                     // Previously swallowed here: for an empty source tree the
@@ -3816,7 +3977,7 @@ void Operation::runCreateDirectory()
             return;
         }
         setCurrentFile(source);
-        const bool existed = QFileInfo::exists(source);
+        const bool existed = entryPresent(source);
         if (!QDir().mkpath(source))
         {
             addStructuredError(OperationErrorInfo{source, source + QStringLiteral(": could not create folder"), 0, 1});
@@ -3900,7 +4061,7 @@ void Operation::runSplit()
         }
         waitPauseAware();
         const QString finalPath = partPath(source, partIndex);
-        const bool partExisted = QFileInfo::exists(finalPath);
+        const bool partExisted = entryPresent(finalPath);
         if (partExisted && m_request.conflictPolicy != ConflictPolicy::Overwrite)
         {
             // Never leave a half-written or silently mixed part set behind.
@@ -3913,7 +4074,7 @@ void Operation::runSplit()
         const QString tempPath = finalPath + QStringLiteral(".fcpart-")
             + QUuid::createUuid().toString(QUuid::WithoutBraces);
         SpoolGuard tempGuard{tempPath};
-        QFile part(tempPath);
+        QFile part(toWin32Path(tempPath));
         if (!part.open(QIODevice::WriteOnly | QIODevice::Truncate))
         {
             addError(tempPath + QStringLiteral(": ") + part.errorString());
@@ -3959,18 +4120,18 @@ void Operation::runSplit()
         if (partExisted)
         {
             backupPath = undoBackupPathFor(finalPath);
-            if (!QFile::rename(finalPath, backupPath))
+            if (!QFile::rename(toWin32Path(finalPath), toWin32Path(backupPath)))
             {
                 addError(finalPath + QStringLiteral(": cannot move the existing part aside"));
                 return;
             }
             recordUndoBackupRecord({finalPath, backupPath});
         }
-        if (!QFile::rename(tempPath, finalPath))
+        if (!QFile::rename(toWin32Path(tempPath), toWin32Path(finalPath)))
         {
             if (!backupPath.isEmpty())
             {
-                QFile::rename(backupPath, finalPath);
+                QFile::rename(toWin32Path(backupPath), toWin32Path(finalPath));
                 removeUndoBackupRecord(finalPath);
             }
             addError(finalPath + QStringLiteral(": cannot commit the new part"));
@@ -3995,11 +4156,11 @@ void Operation::runCombine()
     }
     const QString base = firstPart.left(firstPart.size() - 4);
     QString target = base;
-    if (QFileInfo::exists(target))
+    if (entryPresent(target))
     {
         target = base + QStringLiteral(".combined");
     }
-    const bool targetExisted = QFileInfo::exists(target);
+    const bool targetExisted = entryPresent(target);
     if (targetExisted && m_request.conflictPolicy != ConflictPolicy::Overwrite)
     {
         addStructuredError(OperationErrorInfo{
@@ -4011,7 +4172,7 @@ void Operation::runCombine()
     const QString tempPath = target + QStringLiteral(".fcpart-")
         + QUuid::createUuid().toString(QUuid::WithoutBraces);
     SpoolGuard tempGuard{tempPath};
-    QFile output(tempPath);
+    QFile output(toWin32Path(tempPath));
     if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
         addError(tempPath + QStringLiteral(": ") + output.errorString());
@@ -4065,18 +4226,18 @@ void Operation::runCombine()
     if (targetExisted)
     {
         backupPath = undoBackupPathFor(target);
-        if (!QFile::rename(target, backupPath))
+        if (!QFile::rename(toWin32Path(target), toWin32Path(backupPath)))
         {
             addError(target + QStringLiteral(": cannot move the existing target aside"));
             return;
         }
         recordUndoBackupRecord({target, backupPath});
     }
-    if (!QFile::rename(tempPath, target))
+    if (!QFile::rename(toWin32Path(tempPath), toWin32Path(target)))
     {
         if (!backupPath.isEmpty())
         {
-            QFile::rename(backupPath, target);
+            QFile::rename(toWin32Path(backupPath), toWin32Path(target));
             removeUndoBackupRecord(target);
         }
         addError(target + QStringLiteral(": cannot commit the combined file"));
@@ -4423,19 +4584,40 @@ void Operation::run()
     {
         for (const auto& [neededDirectory, neededBytes] : spaceChecks)
         {
-            if (neededBytes > 0 && !neededDirectory.isEmpty() && !hasEnoughFreeSpace(neededBytes, neededDirectory))
+            if (neededBytes == 0 || neededDirectory.isEmpty())
+            {
+                continue;
+            }
+            const FreeSpaceStatus freeSpace = checkFreeSpace(neededBytes, neededDirectory);
+            if (freeSpace == FreeSpaceStatus::Enough)
+            {
+                continue;
+            }
+            if (freeSpace == FreeSpaceStatus::NotEnough)
             {
                 addStructuredError(OperationErrorInfo{neededDirectory,
                                                       QStringLiteral("Not enough free space on target drive: %1 needs %2 bytes")
                                                           .arg(neededDirectory)
                                                           .arg(neededBytes),
                                                       0, 1});
-                noteRunFinished();
-                setStatus(OperationStatus::Failed);
-                emit progressChanged();
-                emit finished();
-                return;
             }
+            else
+            {
+                // Unknown is not a successful preflight: starting a copy on a
+                // volume whose free space cannot be queried risks a partial
+                // target after ERROR_DISK_FULL.
+                addStructuredError(OperationErrorInfo{
+                    neededDirectory,
+                    QStringLiteral("Cannot determine free space on target drive (preflight failed): %1 needs %2 bytes")
+                        .arg(neededDirectory)
+                        .arg(neededBytes),
+                    0, 1});
+            }
+            noteRunFinished();
+            setStatus(OperationStatus::Failed);
+            emit progressChanged();
+            emit finished();
+            return;
         }
     }
 
@@ -4574,13 +4756,15 @@ UndoBackupResult restoreUndoBackup(const UndoBackupRecord& record, QString* erro
 
     const auto renameEntry = [](const QString& from, const QString& to) {
         const QFileInfo info(from);
-        return isTraversableDirectory(info) ? QDir().rename(from, to) : QFile::rename(from, to);
+        const QString winFrom = toWin32Path(from);
+        const QString winTo = toWin32Path(to);
+        return isTraversableDirectory(info) ? QDir().rename(winFrom, winTo) : QFile::rename(winFrom, winTo);
     };
     const auto removeEntry = [](const QString& path) -> bool {
         const QFileInfo info(path);
         if (isTraversableDirectory(info))
         {
-            return QDir(path).removeRecursively();
+            return QDir(toWin32Path(path)).removeRecursively();
         }
         // Files and links (junction/mount point/symlinked directory) go
         // through the Win32 remover: it never recurses through a reparse

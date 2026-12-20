@@ -27,6 +27,11 @@ struct SourceFile
     QString diskPath;
     QString archiveName; // '/' separated, directories end with '/'
     bool isDirectory = false;
+    // Size captured when the file list was collected; the tar header, the
+    // amount of data copied and the 512-byte padding all derive from it, so
+    // a file changing size mid-write is detected instead of corrupting the
+    // archive.
+    qint64 size = 0;
 };
 
 bool isReparsePoint(const QString& path)
@@ -74,7 +79,7 @@ std::expected<void, QString> collectSources(const QString& sourcePath, const QSt
     }
     if (info.isFile())
     {
-        files.push_back({sourcePath, archiveName, false});
+        files.push_back({sourcePath, archiveName, false, info.size()});
     }
     return {};
 }
@@ -255,7 +260,7 @@ std::array<char, 512> makeTarHeader(const SourceFile& file)
     putOctal(header.data() + 100, 8, file.isDirectory ? 0755 : 0644); // mode
     putOctal(header.data() + 108, 8, 0); // uid
     putOctal(header.data() + 116, 8, 0); // gid
-    const qint64 size = file.isDirectory ? 0 : QFileInfo(file.diskPath).size();
+    const qint64 size = file.isDirectory ? 0 : file.size;
     putOctal(header.data() + 124, 12, static_cast<std::uint64_t>(std::max<qint64>(size, 0)));
     const qint64 mtime = QFileInfo(file.diskPath).lastModified().toSecsSinceEpoch();
     putOctal(header.data() + 136, 12, static_cast<std::uint64_t>(std::max<qint64>(mtime, 0)));
@@ -419,11 +424,13 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
         {
             return std::unexpected(QStringLiteral("Cannot open %1: %2").arg(file.diskPath, source.errorString()));
         }
-        qint64 remaining = source.size();
+        const qint64 expectedSize = file.size;
+        qint64 remaining = expectedSize;
         std::array<char, 65536> buffer{};
         while (remaining > 0)
         {
-            const qint64 readBytes = source.read(buffer.data(), static_cast<qint64>(buffer.size()));
+            const qint64 chunk = std::min<qint64>(static_cast<qint64>(buffer.size()), remaining);
+            const qint64 readBytes = source.read(buffer.data(), chunk);
             if (readBytes <= 0)
             {
                 break;
@@ -434,7 +441,21 @@ std::expected<void, QString> createTarArchive(const QString& archivePath, const 
             }
             remaining -= readBytes;
         }
-        const qint64 padding = (512 - (source.size() % 512)) % 512;
+        // A read error or an early end-of-file is NOT a successful end of
+        // entry: the archive would silently contain a truncated file while
+        // still looking valid. Only remaining == 0 with a clean device
+        // status is accepted.
+        if (source.error() != QFileDevice::NoError)
+        {
+            return std::unexpected(QStringLiteral("Cannot read %1: %2").arg(file.diskPath, source.errorString()));
+        }
+        if (remaining > 0)
+        {
+            return std::unexpected(QStringLiteral("Source changed while archiving %1: %2 bytes are missing")
+                                       .arg(file.diskPath)
+                                       .arg(remaining));
+        }
+        const qint64 padding = (512 - (expectedSize % 512)) % 512;
         if (padding > 0)
         {
             if (auto result = sink.write(QByteArray(static_cast<qsizetype>(padding), '\0')); !result)

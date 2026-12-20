@@ -9,6 +9,7 @@
 #include "fccore/Settings.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -187,12 +188,29 @@ bool entryExists(const std::vector<ArchiveEntry>& entries, const QHash<QString, 
 }
 
 #ifdef _WIN32
+QString win32ErrorString(DWORD error)
+{
+    return QStringLiteral("Win32 error %1").arg(static_cast<qulonglong>(error));
+}
+
+QString lastWin32ErrorString()
+{
+    return win32ErrorString(GetLastError());
+}
+
+// Clears the read-only bit of one entry (a reparse point is never followed:
+// SetFileAttributesW acts on the link itself). A failure to clear it is
+// logged instead of being silently ignored.
 void clearReadonlyWin(const QString& path)
 {
     const std::wstring wide = toWin32Path(path).toStdWString();
     const DWORD attributes = GetFileAttributesW(wide.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0) {
-        SetFileAttributesW(wide.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0) {
+        return;
+    }
+    if (SetFileAttributesW(wide.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY) == FALSE) {
+        qWarning().noquote() << "clearReadonlyWin: cannot clear read-only attribute on" << path << ":"
+                             << win32ErrorString(GetLastError());
     }
 }
 
@@ -239,9 +257,82 @@ std::int64_t filetimeTicksFromQDateTime(const QDateTime& dateTime)
     return (millis + 11644473600000LL) * 10000LL;
 }
 
-QString win32ErrorString(DWORD error)
+// Enumerates the children of `directory` with Win32 FindFirstFileW (not Qt),
+// so the attributes of each entry are reported without following it. Calls
+// `visit` for every entry except "." and "..".
+template <typename Visitor>
+void forEachChildWin32(const QString& directory, const Visitor& visit)
 {
-    return QStringLiteral("Win32 error %1").arg(static_cast<qulonglong>(error));
+    const QString childPrefix = directory.endsWith(u'/') || directory.endsWith(u'\\') ? directory : directory + u'/';
+    // toExtendedWin32Path() even below MAX_PATH: a directory just under the
+    // limit can still hold children whose full path crosses it. Relative
+    // paths are returned unchanged.
+    const std::wstring pattern = toExtendedWin32Path(childPrefix + u'*').toStdWString();
+    WIN32_FIND_DATAW data{};
+    const HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        const QString name = QString::fromWCharArray(data.cFileName);
+        if (name == QStringLiteral(".") || name == QStringLiteral("..")) {
+            continue;
+        }
+        visit(childPrefix + name, data.dwFileAttributes);
+    } while (FindNextFileW(find, &data) != FALSE);
+    FindClose(find);
+}
+
+// Recursively removes `path` with an explicit reparse guard: a reparse point
+// of any kind (symbolic link, junction, mount point, ...) is unlinked as an
+// entry and NEVER entered, so content reachable through it is left alone.
+void removeTreeWin32(const QString& path)
+{
+    const std::wstring wide = toWin32Path(path).toStdWString();
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return; // already gone
+    }
+    const bool isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool isReparse = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (!isDirectory || isReparse) {
+        clearReadonlyWin(path);
+        const BOOL removed = isDirectory ? RemoveDirectoryW(wide.c_str()) : DeleteFileW(wide.c_str());
+        if (removed == FALSE) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                qWarning().noquote() << "removeTreeQuiet: cannot remove" << path << ":"
+                                     << win32ErrorString(error);
+            }
+        }
+        return;
+    }
+    // Real directory: empty it first (post-order) so it can be removed.
+    forEachChildWin32(path, [](const QString& child, DWORD) { removeTreeWin32(child); });
+    clearReadonlyWin(path);
+    if (RemoveDirectoryW(wide.c_str()) == FALSE) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            qWarning().noquote() << "removeTreeQuiet: cannot remove directory" << path << ":"
+                                 << win32ErrorString(error);
+        }
+    }
+}
+
+// Recursively clears read-only bits on a real directory tree. Reparse points
+// are never entered: only the link entry itself has its attribute cleared.
+void clearReadonlyTreeWin32(const QString& path)
+{
+    const std::wstring wide = toWin32Path(path).toStdWString();
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    clearReadonlyWin(path);
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
+    }
+    forEachChildWin32(path, [](const QString& child, DWORD) { clearReadonlyTreeWin32(child); });
 }
 #else
 void clearReadonlyWin(const QString&) {}
@@ -249,16 +340,21 @@ bool applyReadonlyWin(const QString&, bool) { return false; }
 bool applyFileTimesWin(const QString&, std::int64_t) { return false; }
 std::int64_t filetimeTicksFromQDateTime(const QDateTime&) { return 0; }
 QString win32ErrorString(DWORD) { return QStringLiteral("unsupported platform"); }
+QString lastWin32ErrorString() { return QStringLiteral("unsupported platform"); }
 #endif
 
 // Removes a file, link or directory tree (best effort), clearing read-only
 // attributes first so restored archives can be cleaned up. Never follows a
-// symbolic link: the link itself is removed, not its target.
-void removeTreeQuiet(const QString& path)
+// reparse point (symbolic link, junction, mount point, ...): the link itself
+// is removed and the content it points to is untouched.
+void removeTreeQuietImpl(const QString& path)
 {
     if (path.isEmpty()) {
         return;
     }
+#ifdef _WIN32
+    removeTreeWin32(path);
+#else
     const QFileInfo info(path);
     if (info.isSymLink() || info.isFile()) {
         clearReadonlyWin(path);
@@ -273,6 +369,7 @@ void removeTreeQuiet(const QString& path)
         }
         QDir(path).removeRecursively();
     }
+#endif
 }
 
 // True for anything occupying `path`, including a dangling symbolic link
@@ -330,9 +427,13 @@ QString autoRenamedPath(const QString& path)
 }
 
 // Clears read-only bits on a path (recursively for a real directory) so it
-// can be renamed aside for undo.
+// can be renamed aside for undo. Reparse points are never entered: only the
+// link entry itself is touched.
 void clearReadonlyTree(const QString& path)
 {
+#ifdef _WIN32
+    clearReadonlyTreeWin32(path);
+#else
     const QFileInfo info(path);
     if (!info.isDir() || info.isSymLink()) {
         clearReadonlyWin(path);
@@ -344,25 +445,29 @@ void clearReadonlyTree(const QString& path)
         clearReadonlyWin(iterator.next());
     }
     clearReadonlyWin(path);
+#endif
 }
 
 // Moves an existing file/link/directory out of the way (undo backup). The
-// backup is a sibling, so the rename never crosses a volume.
+// backup is a sibling, so the rename never crosses a volume. Both paths go
+// through toWin32Path(): the ".fcundo-<uuid>" suffix alone can push a valid
+// path past MAX_PATH.
 bool moveEntryAside(const QString& path, const QString& backupPath)
 {
     const QFileInfo info(path);
     if (info.isDir() && !info.isSymLink()) {
         clearReadonlyTree(path);
-        return QDir().rename(path, backupPath);
+        return QDir().rename(toWin32Path(path), toWin32Path(backupPath));
     }
     clearReadonlyWin(path);
-    return QFile::rename(path, backupPath);
+    return QFile::rename(toWin32Path(path), toWin32Path(backupPath));
 }
 
 // Puts a backup made by moveEntryAside() back at its original path.
 bool restoreAside(const QString& backupPath, const QString& path, bool isDirectory)
 {
-    return isDirectory ? QDir().rename(backupPath, path) : QFile::rename(backupPath, path);
+    return isDirectory ? QDir().rename(toWin32Path(backupPath), toWin32Path(path))
+                       : QFile::rename(toWin32Path(backupPath), toWin32Path(path));
 }
 
 // The one and only temporary directory fpfs is allowed to use: "temp"
@@ -392,22 +497,39 @@ QString uniqueSuffix()
 std::expected<void, QString> atomicReplaceFile(const QString& tempPath, const QString& destinationPath)
 {
     const QString backupPath = destinationPath + QStringLiteral(".fc-backup-") + uniqueSuffix();
+    // Extended-length forms for every file operation: the backup suffix alone
+    // can push a path that fits MAX_PATH past the Win32 limit.
+    const QString winTemp = toWin32Path(tempPath);
+    const QString winDestination = toWin32Path(destinationPath);
+    const QString winBackup = toWin32Path(backupPath);
     clearReadonlyWin(destinationPath);
-    if (!QFile::rename(destinationPath, backupPath)) {
+    if (!QFile::rename(winDestination, winBackup)) {
         return std::unexpected(QStringLiteral("Cannot replace archive (rename to backup failed): %1")
                                    .arg(destinationPath));
     }
-    if (!QFile::rename(tempPath, destinationPath)) {
-        if (!QFile::copy(tempPath, destinationPath)) {
-            QFile::remove(destinationPath);
-            QFile::rename(backupPath, destinationPath);
+    if (!QFile::rename(winTemp, winDestination)) {
+        if (!QFile::copy(winTemp, winDestination)) {
+            // Roll back: drop any partial output, then put the backup back.
+            if (!QFile::remove(winDestination) && classifyPath(destinationPath) != PathKind::Missing) {
+                qWarning().noquote() << "atomicReplaceFile: cannot remove partial file" << destinationPath;
+            }
+            if (!QFile::rename(winBackup, winDestination)) {
+                return std::unexpected(
+                    QStringLiteral("Cannot replace archive (rename into place failed, and restoring backup %1 "
+                                   "failed): %2")
+                        .arg(backupPath, destinationPath));
+            }
             return std::unexpected(QStringLiteral("Cannot replace archive (rename into place failed): %1")
                                        .arg(destinationPath));
         }
-        QFile::remove(tempPath);
+        if (!QFile::remove(winTemp)) {
+            qWarning().noquote() << "atomicReplaceFile: cannot remove temporary file after copy:" << tempPath;
+        }
     }
     clearReadonlyWin(backupPath);
-    QFile::remove(backupPath);
+    if (!QFile::remove(winBackup)) {
+        qWarning().noquote() << "atomicReplaceFile: cannot remove backup file after replace:" << backupPath;
+    }
     return {};
 }
 
@@ -446,7 +568,7 @@ std::expected<void, QString> copySourceToStaging(const QString& sourcePath, cons
     if (!parent.isEmpty() && !QDir().mkpath(parent)) {
         return std::unexpected(QStringLiteral("Cannot create directory: %1").arg(parent));
     }
-    removeTreeQuiet(destPath);
+    removeTreeQuietImpl(destPath);
     if (!QFile::copy(sourcePath, destPath)) {
         return std::unexpected(QStringLiteral("Cannot copy source into staging area: %1").arg(sourcePath));
     }
@@ -460,6 +582,15 @@ std::expected<void, QString> copySourceToStaging(const QString& sourcePath, cons
 }
 
 }  // namespace
+
+namespace detail {
+
+void removeTreeQuiet(const QString& path)
+{
+    removeTreeQuietImpl(path);
+}
+
+}  // namespace detail
 
 ArchiveProvider::ArchiveProvider(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 
@@ -965,7 +1096,7 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         if (plan.backupPath.isEmpty()) {
             return;
         }
-        removeTreeQuiet(plan.path);
+        removeTreeQuietImpl(plan.path);
         if (restoreAside(plan.backupPath, plan.path, plan.backupIsDirectory)) {
             journal(ExtractJournalEntry::Kind::Restored, plan.path, plan.backupPath, plan.backupIsDirectory);
         }
@@ -1137,12 +1268,12 @@ std::expected<ExtractReport, QString> ArchiveProvider::extractWithReport(const Q
         if (!file.flush()) {
             const QString error = QStringLiteral("Failed to flush file %1: %2").arg(destination, file.errorString());
             file.close();
-            removeTreeQuiet(destination);
+            removeTreeQuietImpl(destination);
             return std::unexpected(error);
         }
         file.close();
         if (!streamed) {
-            removeTreeQuiet(destination);
+            removeTreeQuietImpl(destination);
             return std::unexpected(streamed.error());
         }
         bytesDone = doneBefore + written;
@@ -1654,6 +1785,148 @@ std::expected<void, QString> verifyCreatedArchiveIfRequested(const QString& arch
     return verifyCreatedArchive(archivePath, password);
 }
 
+// Sibling temporary path for an archive that is not published yet: the
+// ".fctmp-<uuid>" marker is inserted before the extension, so the extension
+// (including multi-part suffixes such as ".tar.gz") stays last. Format
+// selection depends on it: 7z.exe, external archivers and packer plugins all
+// resolve the format/plugin from the suffix.
+QString temporaryArchivePath(const QString& archivePath)
+{
+    const QFileInfo info(archivePath);
+    const QString fileName = info.fileName();
+    const QString completeSuffix = info.completeSuffix();
+    const QString marker = QStringLiteral(".fctmp-") + uniqueSuffix();
+    if (completeSuffix.isEmpty()) {
+        return archivePath + marker;
+    }
+    const QString suffixWithDot = u'.' + completeSuffix;
+    if (fileName.size() <= suffixWithDot.size() || !archivePath.endsWith(suffixWithDot)) {
+        return archivePath + marker;
+    }
+    return archivePath.left(archivePath.size() - suffixWithDot.size()) + marker + suffixWithDot;
+}
+
+// Deletes a (possibly multi-volume) archive output: the path itself and
+// "<path>.001", "<path>.002", ... Missing files are ignored; real failures
+// are logged (best effort cleanup never masks the original error).
+void removeArchiveFileQuiet(const QString& path)
+{
+    auto removeOne = [](const QString& filePath) {
+#ifdef _WIN32
+        if (DeleteFileW(toWin32Path(filePath).toStdWString().c_str()) == FALSE) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                qWarning().noquote() << "createArchive: cannot remove temporary file" << filePath << ":"
+                                     << win32ErrorString(error);
+            }
+        }
+#else
+        if (classifyPath(filePath) != PathKind::Missing && !QFile::remove(toWin32Path(filePath))) {
+            qWarning().noquote() << "createArchive: cannot remove temporary file" << filePath;
+        }
+#endif
+    };
+    removeOne(path);
+    for (int index = 1; index < 10000; ++index) {
+        const QString volume = path + QStringLiteral(".%1").arg(index, 3, 10, QLatin1Char('0'));
+        if (classifyPath(volume) == PathKind::Missing) {
+            break;
+        }
+        removeOne(volume);
+    }
+}
+
+// Publishes a freshly written archive (single file or multi-volume set) from
+// its sibling temp path to archivePath. archivePath was checked absent before
+// creation; REPLACE_EXISTING also keeps this safe for the not-yet-existing
+// staging paths rewriteArchive()/repackArchiveEntry() pass.
+std::expected<void, QString> publishCreatedArchive(const QString& tempPath, const QString& archivePath)
+{
+    // Captures the Win32 error immediately after MoveFileExW fails: any
+    // allocation in between could overwrite GetLastError().
+    auto moveOne = [](const QString& source, const QString& target, QString& errorOut) -> bool {
+#ifdef _WIN32
+        if (MoveFileExW(toWin32Path(source).toStdWString().c_str(), toWin32Path(target).toStdWString().c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            != FALSE) {
+            return true;
+        }
+        errorOut = lastWin32ErrorString();
+        return false;
+#else
+        if (QFile::rename(toWin32Path(source), toWin32Path(target))) {
+            return true;
+        }
+        errorOut = QStringLiteral("rename failed");
+        return false;
+#endif
+    };
+    if (classifyPath(tempPath) != PathKind::Missing) {
+        QString error;
+        if (!moveOne(tempPath, archivePath, error)) {
+            return std::unexpected(QStringLiteral("Cannot publish created archive %1: %2").arg(archivePath, error));
+        }
+        return {};
+    }
+    // Multi-volume output: "<temp>.001", ... -> "<archive>.001", ...
+    QStringList published;
+    for (int index = 1; index < 10000; ++index) {
+        const QString suffix = QStringLiteral(".%1").arg(index, 3, 10, QLatin1Char('0'));
+        const QString source = tempPath + suffix;
+        if (classifyPath(source) == PathKind::Missing) {
+            break;
+        }
+        const QString target = archivePath + suffix;
+        QString error;
+        if (!moveOne(source, target, error)) {
+            for (const QString& done : published) {
+                removeArchiveFileQuiet(done);
+            }
+            return std::unexpected(
+                QStringLiteral("Cannot publish created archive volume %1: %2").arg(target, error));
+        }
+        published.append(target);
+    }
+    if (published.isEmpty()) {
+        return std::unexpected(QStringLiteral("Archive creation produced no output file: %1").arg(archivePath));
+    }
+    return {};
+}
+
+// Writes a new archive into tempArchivePath through `create`, verifies it
+// there (the temp name keeps the original extension, so the provider still
+// recognises the format) and publishes it at archivePath only after
+// everything succeeded. On any failure the temp output is removed and
+// archivePath is never created.
+std::expected<void, QString> createArchiveViaTemp(
+    const QString& archivePath, const QString& tempArchivePath,
+    const std::function<std::expected<void, QString>(const QString&)>& create, const QString& password)
+{
+    // Failures inside the backend name the temp path; surface the user's
+    // target path instead so errors never leak the internal staging name.
+    auto userFacing = [&archivePath, &tempArchivePath](const QString& error) {
+        QString message = error;
+        message.replace(tempArchivePath, archivePath);
+        return message;
+    };
+    const std::expected<void, QString> created = create(tempArchivePath);
+    if (!created) {
+        removeArchiveFileQuiet(tempArchivePath);
+        return std::unexpected(userFacing(created.error()));
+    }
+    if (const std::expected<void, QString> verified = verifyCreatedArchiveIfRequested(tempArchivePath, password);
+        !verified) {
+        removeArchiveFileQuiet(tempArchivePath);
+        return std::unexpected(userFacing(verified.error()));
+    }
+    const std::expected<void, QString> published = publishCreatedArchive(tempArchivePath, archivePath);
+    if (!published) {
+        removeArchiveFileQuiet(tempArchivePath);
+        return published;
+    }
+    return {};
+}
+
 // Splits an absolute path into (root, segments): "C:/a/b" -> ("C:", {a,b}),
 // "//server/share/a" -> ("//server/share", {a}), "/a" -> ("/", {a}).
 std::pair<QString, QStringList> splitAbsolutePath(const QString& rawPath)
@@ -1843,16 +2116,18 @@ std::expected<void, QString> createArchiveViaWcx(const QString& archivePath, con
         archivePath, pluginName, QString{}, srcPath, addList, PackerPluginPackSavePaths);
     if (!packed)
     {
-        // createArchive() verified the target did not exist before packing;
+        // createArchive() checked the target did not exist before packing;
         // remove any partial file the plugin may have left behind.
-        QFile::remove(archivePath);
+        removeArchiveFileQuiet(archivePath);
         return packed;
     }
-    if (!QFileInfo::exists(archivePath))
+    if (classifyPath(archivePath) == PathKind::Missing)
     {
         return std::unexpected(QStringLiteral("WCX plugin did not create the archive: %1").arg(archivePath));
     }
-    return verifyCreatedArchiveIfRequested(archivePath, options.password);
+    // Verification and publication happen in createArchive() on the staged
+    // temp output; this function only produces the archive file.
+    return {};
 }
 
 std::expected<void, QString> deleteEntriesViaWcx(const QString& absoluteArchivePath, const QStringList& innerPaths,
@@ -1962,14 +2237,25 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
     if (archivePath.trimmed().isEmpty()) {
         return std::unexpected(QStringLiteral("Archive path is empty"));
     }
-    if (QFileInfo::exists(archivePath)) {
+    if (classifyPath(archivePath) != PathKind::Missing) {
         return std::unexpected(QStringLiteral("Archive already exists: %1").arg(archivePath));
     }
+    // Every built-in/WCX creation path writes into a sibling temporary file
+    // first and publishes it at archivePath only after success (and optional
+    // verification), so a failed creation never leaves a partial archive at
+    // the target and never touches an existing file there.
+    const QString tempArchivePath = temporaryArchivePath(archivePath);
+
     // Explicit WCX selection (Format::Wcx or a named plugin) takes precedence
     // over external archivers and built-in formats; the packer-plugin bridge
     // packs through PackFilesW/PackFiles.
     if (options.format == CreateArchiveOptions::Format::Wcx || !options.wcxPlugin.trimmed().isEmpty()) {
-        return createArchiveViaWcx(archivePath, sourcePaths, options, options.wcxPlugin.trimmed());
+        return createArchiveViaTemp(
+            archivePath, tempArchivePath,
+            [&](const QString& outputPath) {
+                return createArchiveViaWcx(outputPath, sourcePaths, options, options.wcxPlugin.trimmed());
+            },
+            options.password);
     }
     // External MultiArc archivers claim non-built-in suffixes before the
     // Format switch (there is no Format value for them, so options.format is
@@ -1986,12 +2272,24 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
                     QStringLiteral("external archiver for .%1 is read-only (no add command configured)")
                         .arg(QFileInfo(archivePath).suffix().toLower()));
             }
+            // External archivers may create companion files/directories next
+            // to %A (volume sets or sidecar stores), which a single temp
+            // rename cannot publish, so they keep writing to archivePath
+            // directly. The target was checked absent above and any partial
+            // output is removed on failure.
             const std::expected<void, QString> created =
                 detail::createExternalArchiverArchive(archivePath, sourcePaths, options);
             if (!created) {
+                removeArchiveFileQuiet(archivePath);
                 return created;
             }
-            return verifyCreatedArchiveIfRequested(archivePath, options.password);
+            if (const std::expected<void, QString> verified =
+                    verifyCreatedArchiveIfRequested(archivePath, options.password);
+                !verified) {
+                removeArchiveFileQuiet(archivePath);
+                return verified;
+            }
+            return {};
         }
     }
     // WCX fallback: a suffix that is neither built-in nor claimed by an
@@ -1999,50 +2297,50 @@ std::expected<void, QString> ArchiveProvider::createArchive(const QString& archi
     // with PK_CAPS_NEW.
     if (!isBuiltInArchive(archivePath) && !detail::findExternalArchiverDefinition(archivePath).has_value()
         && packerPluginCanPackNew(archivePath, QString{})) {
-        return createArchiveViaWcx(archivePath, sourcePaths, options, QString{});
+        return createArchiveViaTemp(
+            archivePath, tempArchivePath,
+            [&](const QString& outputPath) {
+                return createArchiveViaWcx(outputPath, sourcePaths, options, QString{});
+            },
+            options.password);
     }
-    std::expected<void, QString> created;
-    switch (options.format) {
-    case CreateArchiveOptions::Format::Zip: {
-        const int compressionLevel = effectiveZipCompressionLevel(options.compressionLevel);
-        if (!options.password.isEmpty()) {
-            CreateArchiveOptions zipOptions = options;
-            zipOptions.compressionLevel = compressionLevel;
-            created = detail::createLibarchiveArchive(archivePath, sourcePaths, zipOptions);
-            break;
-        }
-        created = detail::createZipArchive(archivePath, sourcePaths, compressionLevel, options.recursive);
-        break;
-    }
-    case CreateArchiveOptions::Format::Tar:
-        created = detail::createTarArchive(archivePath, sourcePaths, false, options.compressionLevel,
-                                           options.recursive);
-        break;
-    case CreateArchiveOptions::Format::TarGz:
-        created = detail::createTarArchive(archivePath, sourcePaths, true, options.compressionLevel,
-                                           options.recursive);
-        break;
-    case CreateArchiveOptions::Format::SevenZip:
-        // libarchive cannot write split 7z volumes, so multi-volume (and
-        // encrypted) creation goes through 7z.exe even without a password.
-        if (!options.password.isEmpty() || options.volumeSizeBytes > 0)
-        {
-            created = detail::createSevenZipArchive(archivePath, sourcePaths, options);
-            break;
-        }
-        created = detail::createLibarchiveArchive(archivePath, sourcePaths, options);
-        break;
-    case CreateArchiveOptions::Format::Wcx:
-        // Handled by the explicit WCX branch above; the fallback path already
-        // returned as well, so this is only reachable for an explicit
-        // Format::Wcx that somehow bypassed it.
-        return std::unexpected(
-            QStringLiteral("WCX packer plugin packing is not available for: %1").arg(archivePath));
-    }
-    if (!created) {
-        return created;
-    }
-    return verifyCreatedArchiveIfRequested(archivePath, options.password);
+    return createArchiveViaTemp(
+        archivePath, tempArchivePath,
+        [&](const QString& outputPath) -> std::expected<void, QString> {
+            switch (options.format) {
+            case CreateArchiveOptions::Format::Zip: {
+                const int compressionLevel = effectiveZipCompressionLevel(options.compressionLevel);
+                if (!options.password.isEmpty()) {
+                    CreateArchiveOptions zipOptions = options;
+                    zipOptions.compressionLevel = compressionLevel;
+                    return detail::createLibarchiveArchive(outputPath, sourcePaths, zipOptions);
+                }
+                return detail::createZipArchive(outputPath, sourcePaths, compressionLevel, options.recursive);
+            }
+            case CreateArchiveOptions::Format::Tar:
+                return detail::createTarArchive(outputPath, sourcePaths, false, options.compressionLevel,
+                                                options.recursive);
+            case CreateArchiveOptions::Format::TarGz:
+                return detail::createTarArchive(outputPath, sourcePaths, true, options.compressionLevel,
+                                                options.recursive);
+            case CreateArchiveOptions::Format::SevenZip:
+                // libarchive cannot write split 7z volumes, so multi-volume (and
+                // encrypted) creation goes through 7z.exe even without a password.
+                if (!options.password.isEmpty() || options.volumeSizeBytes > 0)
+                {
+                    return detail::createSevenZipArchive(outputPath, sourcePaths, options);
+                }
+                return detail::createLibarchiveArchive(outputPath, sourcePaths, options);
+            case CreateArchiveOptions::Format::Wcx:
+                // Handled by the explicit WCX branch above; the fallback path already
+                // returned as well, so this is only reachable for an explicit
+                // Format::Wcx that somehow bypassed it.
+                return std::unexpected(
+                    QStringLiteral("WCX packer plugin packing is not available for: %1").arg(archivePath));
+            }
+            return std::unexpected(QStringLiteral("Unsupported archive format for: %1").arg(archivePath));
+        },
+        options.password);
 }
 
 namespace {
@@ -2082,7 +2380,7 @@ std::expected<void, QString> rewriteArchive(const QString& archivePath, const Ar
     struct StagingGuard
     {
         QString path;
-        ~StagingGuard() { removeTreeQuiet(path); }
+        ~StagingGuard() { removeTreeQuietImpl(path); }
     } stagingGuard{stagingDir};
     if (!QDir().mkpath(extractDir)) {
         return std::unexpected(QStringLiteral("Cannot create staging directory: %1").arg(extractDir));
@@ -2264,7 +2562,7 @@ std::expected<void, QString> ArchiveProvider::deleteEntries(const QString& archi
                                   normalizedPaths.append(*normalized);
                               }
                               for (const QString& normalizedPath : normalizedPaths) {
-                                  removeTreeQuiet(extractDir + u'/' + normalizedPath);
+                                  removeTreeQuietImpl(extractDir + u'/' + normalizedPath);
                                   if (QFileInfo::exists(extractDir + u'/' + normalizedPath)) {
                                       return std::unexpected(QStringLiteral("Cannot delete entry: %1").arg(normalizedPath));
                                   }
@@ -2420,7 +2718,7 @@ std::expected<void, QString> ArchiveProvider::repackArchiveEntry(const QString& 
     struct RepackStagingGuard
     {
         QString path;
-        ~RepackStagingGuard() { removeTreeQuiet(path); }
+        ~RepackStagingGuard() { removeTreeQuietImpl(path); }
     };
     const QString stagingDir = *tempRoot + QStringLiteral("/fpfs-repack-") + uniqueSuffix();
     const RepackStagingGuard stagingGuard{stagingDir};

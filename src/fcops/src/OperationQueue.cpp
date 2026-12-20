@@ -671,6 +671,15 @@ qsizetype countHistoryLines(const QString& path)
     return file.readAll().count('\n');
 }
 
+// Reports a history persistence failure. The file may be permanently
+// unwritable (permissions, disk), so the warning is emitted once per process
+// instead of on every finished operation.
+void warnHistoryFailure(const QString& message)
+{
+    static std::once_flag warned;
+    std::call_once(warned, [&message] { qWarning().noquote() << message; });
+}
+
 void trimHistoryFile(const QString& path)
 {
     QFile input(path);
@@ -690,15 +699,27 @@ void trimHistoryFile(const QString& path)
     QSaveFile output(path);
     if (!output.open(QIODevice::WriteOnly))
     {
+        warnHistoryFailure(QStringLiteral("Cannot open operation history file for trimming %1: %2")
+                               .arg(path, output.errorString()));
         historyLineCount() = lines.size();
         return;
     }
     for (const QByteArray& line : lines)
     {
-        output.write(line);
-        output.write("\n");
+        if (output.write(line) != static_cast<qint64>(line.size()) || output.write("\n") != 1)
+        {
+            warnHistoryFailure(QStringLiteral("Cannot write trimmed operation history file %1: %2")
+                                   .arg(path, output.errorString()));
+            output.cancelWriting();
+            historyLineCount() = lines.size();
+            return;
+        }
     }
-    output.commit();
+    if (!output.commit())
+    {
+        warnHistoryFailure(QStringLiteral("Cannot write trimmed operation history file %1: %2")
+                               .arg(path, output.errorString()));
+    }
     historyLineCount() = lines.size();
 }
 
@@ -743,12 +764,27 @@ void appendHistoryRecord(const Operation* operation, const QString& path)
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append))
     {
+        warnHistoryFailure(QStringLiteral("Cannot open operation history file %1: %2")
+                               .arg(path, file.errorString()));
         return;
     }
     QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact);
     line.append('\n');
-    file.write(line);
+    const qint64 written = file.write(line);
+    if (written != static_cast<qint64>(line.size()))
+    {
+        warnHistoryFailure(QStringLiteral("Cannot write operation history file %1: %2")
+                               .arg(path, file.errorString()));
+        file.close();
+        return;
+    }
     file.close();
+    if (file.error() != QFileDevice::NoError)
+    {
+        warnHistoryFailure(QStringLiteral("Cannot write operation history file %1: %2")
+                               .arg(path, file.errorString()));
+        return;
+    }
 
     ++historyLineCount();
     if (historyLineCount() > maxHistoryLines)

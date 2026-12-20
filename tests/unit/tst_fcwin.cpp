@@ -110,6 +110,9 @@ private slots:
     void masterPasswordStoreRoundtrip();
     void vfsSchemeAndAuthorityParsing();
     void serializedVfsProviderSerializesCalls();
+    void vfsCredentialCacheClearing();
+    void wipeFileRemovesOverwrittenFile();
+    void deletePathClearsReadOnlyDirectory();
 };
 
 void FcwinTest::fileAttributesReadOnly()
@@ -271,10 +274,14 @@ void FcwinTest::shellIconForShortcutTarget()
 
 void FcwinTest::transientErrors()
 {
+    QVERIFY(fc::win::isTransientError(21)); // ERROR_NOT_READY
     QVERIFY(fc::win::isTransientError(32)); // ERROR_SHARING_VIOLATION
     QVERIFY(fc::win::isTransientError(33)); // ERROR_LOCK_VIOLATION
-    QVERIFY(!fc::win::isTransientError(112)); // ERROR_DISK_FULL
+    QVERIFY(fc::win::isTransientError(53)); // ERROR_BAD_NETPATH
+    QVERIFY(fc::win::isTransientError(1167)); // ERROR_DEVICE_NOT_CONNECTED
     QVERIFY(!fc::win::isTransientError(5)); // ERROR_ACCESS_DENIED
+    QVERIFY(!fc::win::isTransientError(112)); // ERROR_DISK_FULL
+    QVERIFY(!fc::win::isTransientError(1223)); // ERROR_CANCELLED
 }
 
 void FcwinTest::recycleBinList()
@@ -1111,6 +1118,89 @@ void FcwinTest::serializedVfsProviderSerializesCalls()
 
     // Without the serializing wrapper both calls would overlap and this is 2.
     QCOMPARE(raw->maxActive.load(), 1);
+}
+
+void FcwinTest::vfsCredentialCacheClearing()
+{
+    // Only the in-memory cache is exercised here: storeCredential(),
+    // readCredential() and eraseCredential() are never called, so the
+    // user's Credential Manager vault is untouched. Unique authorities
+    // keep this test independent from anything else cached in the process.
+    const QString suffix = QString::number(QRandomGenerator::global()->generate());
+    const QString first = QStringLiteral("fc-test://cred-a-%1").arg(suffix);
+    const QString second = QStringLiteral("fc-test://cred-b-%1").arg(suffix);
+    const QString missing = QStringLiteral("fc-test://cred-missing-%1").arg(suffix);
+
+    // An authority that was never cached yields nothing.
+    QVERIFY(!fc::win::cachedVfsCredentials(missing).has_value());
+
+    const fc::win::VfsCredentials alpha{QStringLiteral("alice"), QStringLiteral("s3cret-a")};
+    const fc::win::VfsCredentials beta{QStringLiteral("bob"), QStringLiteral("s3cret-b")};
+    fc::win::cacheVfsCredentials(first, alpha);
+    fc::win::cacheVfsCredentials(second, beta);
+
+    const auto cachedFirst = fc::win::cachedVfsCredentials(first);
+    QVERIFY(cachedFirst.has_value());
+    QCOMPARE(cachedFirst->username, alpha.username);
+    QCOMPARE(cachedFirst->password, alpha.password);
+    const auto cachedSecond = fc::win::cachedVfsCredentials(second);
+    QVERIFY(cachedSecond.has_value());
+    QCOMPARE(cachedSecond->username, beta.username);
+    QCOMPARE(cachedSecond->password, beta.password);
+
+    // Clearing one authority removes only its own entry.
+    fc::win::clearVfsCredentials(first);
+    QVERIFY(!fc::win::cachedVfsCredentials(first).has_value());
+    QVERIFY(fc::win::cachedVfsCredentials(second).has_value());
+
+    // Clearing an absent authority is a harmless no-op.
+    fc::win::clearVfsCredentials(missing);
+    QVERIFY(fc::win::cachedVfsCredentials(second).has_value());
+
+    // clearAllVfsCredentials() drops every cached authority.
+    fc::win::cacheVfsCredentials(first, alpha);
+    QVERIFY(fc::win::cachedVfsCredentials(first).has_value());
+    fc::win::clearAllVfsCredentials();
+    QVERIFY(!fc::win::cachedVfsCredentials(first).has_value());
+    QVERIFY(!fc::win::cachedVfsCredentials(second).has_value());
+    QVERIFY(!fc::win::cachedVfsCredentials(missing).has_value());
+}
+
+void FcwinTest::wipeFileRemovesOverwrittenFile()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = createTempFile(temp.path(), QStringLiteral("wipe-me.txt"));
+    QVERIFY(!path.isEmpty());
+
+    int progressCalls = 0;
+    const auto result = fc::win::wipeFile(path, [&progressCalls](std::uint64_t, std::uint64_t) {
+        ++progressCalls;
+        return true;
+    });
+    if (!result)
+    {
+        QFAIL(qPrintable(QStringLiteral("wipeFile failed: %1").arg(result.error().message)));
+    }
+    QVERIFY(!QFileInfo::exists(path));
+    QVERIFY(progressCalls >= 1);
+}
+
+void FcwinTest::deletePathClearsReadOnlyDirectory()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString directory = QDir(temp.path()).filePath(QStringLiteral("ro-dir"));
+    QVERIFY(QDir().mkpath(directory));
+    QVERIFY(!createTempFile(directory, QStringLiteral("nested.txt")).isEmpty());
+    QVERIFY(fc::win::setFileAttributes(directory, attrReadOnly, 0).has_value());
+
+    const auto result = fc::win::deletePath(directory, [](std::uint64_t, std::uint64_t) { return true; });
+    if (!result)
+    {
+        QFAIL(qPrintable(QStringLiteral("deletePath(read-only directory) failed: %1").arg(result.error().message)));
+    }
+    QVERIFY(!QFileInfo::exists(directory));
 }
 
 QTEST_MAIN(FcwinTest)

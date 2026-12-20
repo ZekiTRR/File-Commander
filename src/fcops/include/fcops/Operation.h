@@ -118,8 +118,24 @@ struct OperationRequest
     win::FileTimesSpec times; // SetAttributes: timestamps to apply (unset fields are kept)
 };
 
-// True when the volume holding `directory` reports at least `neededBytes`
-// free. A zero need always succeeds; an unready/unavailable volume fails.
+// Availability of free space on a target volume. Unknown means the volume
+// could not be queried (empty path, unresolvable/unready volume, negative
+// availability): it is neither a yes nor a no, so callers decide explicitly
+// (the preflight fails, the cross-volume move fallback still tries).
+enum class FreeSpaceStatus
+{
+    Enough,
+    NotEnough,
+    Unknown,
+};
+
+// Tri-state free-space query for `directory`: a zero need is always Enough;
+// an empty path or an unqueryable volume is Unknown; otherwise Enough or
+// NotEnough against `neededBytes`.
+[[nodiscard]] FreeSpaceStatus checkFreeSpace(std::uint64_t neededBytes, const QString& directory);
+
+// Backwards-compatible wrapper: true only when checkFreeSpace() is Enough
+// (a zero need succeeds; an unknown volume counts as not enough).
 [[nodiscard]] bool hasEnoughFreeSpace(std::uint64_t neededBytes, const QString& directory);
 
 // One queued file operation. run() executes on a worker thread; progress and
@@ -252,9 +268,31 @@ private:
     // Byte size of a source tree, listed through win::listDirectory. Listing
     // failures are recorded as structured errors (never treated as empty).
     [[nodiscard]] std::uint64_t treeSize(const QString& path);
-    QString resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
-    QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
-                                      const QString& fallbackDirectory) const;
+    // Outcome of conflict resolution for one source/target pair. An empty
+    // `target` with failed == false means "skipped by the conflict policy";
+    // failed == true means the target could not be resolved (AutoRename ran
+    // out of names, a VFS probe failed) and must be recorded as an error,
+    // never silently treated as a policy skip.
+    struct TargetResolution
+    {
+        QString target;
+        bool failed = false;
+        QString error; // failure detail; empty when already reported elsewhere
+        unsigned long errorCode = 0;
+
+        [[nodiscard]] static TargetResolution success(const QString& path)
+        {
+            return TargetResolution{path, false, {}, 0};
+        }
+        [[nodiscard]] static TargetResolution skip() { return TargetResolution{{}, false, {}, 0}; }
+        [[nodiscard]] static TargetResolution failure(const QString& message, unsigned long code = 0)
+        {
+            return TargetResolution{{}, true, message, code};
+        }
+    };
+    TargetResolution resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
+    TargetResolution resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
+                                               const QString& fallbackDirectory) const;
     void copyOneFile(const QString& source, const QString& target, bool topLevel = true,
                      std::optional<std::uint64_t> knownSourceSize = std::nullopt, bool throttleMove = false,
                      bool targetKnownNew = false);

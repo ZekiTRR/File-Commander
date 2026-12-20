@@ -526,16 +526,26 @@ std::expected<void, QString> createLibarchiveArchive(const QString& archivePath,
             continue;
         }
         QFile source(toWin32Path(file.diskPath));
+        const qint64 expectedSize = info.size();
         if (!source.open(QIODevice::ReadOnly))
         {
             return std::unexpected(QStringLiteral("Cannot open %1: %2").arg(file.diskPath, source.errorString()));
         }
         std::array<char, 65536> buffer{};
-        while (!source.atEnd())
+        qint64 remaining = expectedSize;
+        while (remaining > 0)
         {
-            const qint64 readBytes = source.read(buffer.data(), static_cast<qint64>(buffer.size()));
+            const qint64 chunk = std::min<qint64>(static_cast<qint64>(buffer.size()), remaining);
+            const qint64 readBytes = source.read(buffer.data(), chunk);
             if (readBytes <= 0)
             {
+                // Distinguish a real read error from EOF: a short source must
+                // fail instead of producing an archive with a truncated entry.
+                if (source.error() != QFileDevice::NoError)
+                {
+                    return std::unexpected(
+                        QStringLiteral("Cannot read %1: %2").arg(file.diskPath, source.errorString()));
+                }
                 break;
             }
             if (archive_write_data(archive.get(), buffer.data(), static_cast<size_t>(readBytes))
@@ -543,6 +553,18 @@ std::expected<void, QString> createLibarchiveArchive(const QString& archivePath,
             {
                 return std::unexpected(archiveError(archive.get()));
             }
+            remaining -= readBytes;
+        }
+        if (source.error() != QFileDevice::NoError)
+        {
+            return std::unexpected(
+                QStringLiteral("Cannot read %1: %2").arg(file.diskPath, source.errorString()));
+        }
+        if (remaining > 0)
+        {
+            return std::unexpected(QStringLiteral("Source changed while archiving %1: %2 bytes are missing")
+                                       .arg(file.diskPath)
+                                       .arg(remaining));
         }
     }
 

@@ -160,8 +160,9 @@ std::expected<void, FileOpError> restoreRecycledItems(const QStringList& parsing
 std::expected<void, FileOpError> emptyRecycleBin();
 
 // True for Win32 errors that are likely to clear on a short retry (sharing/
-// lock violations and transient network errors). Conservative by design:
-// ERROR_ACCESS_DENIED (5) and ERROR_DISK_FULL (112) are not transient here.
+// lock violations, device not ready/disconnected and transient network
+// errors). Conservative by design: ERROR_ACCESS_DENIED (5) and
+// ERROR_DISK_FULL (112) are not transient here.
 bool isTransientError(unsigned long code);
 
 struct DataStream

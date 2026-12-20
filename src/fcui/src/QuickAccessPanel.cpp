@@ -1165,6 +1165,19 @@ void QuickAccessPanel::showContextMenu(const QPoint& position)
             if (connections.removeAll(path) > 0)
             {
                 settings.setValue(QStringLiteral("network/connections"), connections);
+                // The user explicitly removed the connection: drop its
+                // credentials too, both the in-memory copy (plaintext
+                // password cached for this session) and the Windows
+                // Credential Manager entry. Both are keyed by the provider
+                // authority ("scheme://host[:port]"), which the shared
+                // splitVfsPath() helper extracts; non-VFS entries yield an
+                // empty authority and are simply skipped.
+                const QString authority = win::isVfsPath(path) ? win::splitVfsPath(path).first : QString{};
+                if (!authority.isEmpty())
+                {
+                    win::clearVfsCredentials(authority);
+                    win::eraseCredential(authority);
+                }
                 refresh();
             }
         });

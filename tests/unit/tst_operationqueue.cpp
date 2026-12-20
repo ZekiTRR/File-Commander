@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -88,6 +89,8 @@ private slots:
     void adoptUndoRecordIsUndoable();
     void moveWithSkipKeepsSource();
     void resumeReusesResolvedTarget();
+    void autoRenameExhaustionFails();
+    void danglingJunctionOccupiesTarget();
 };
 
 void OperationQueueTest::maxParallelClamps()
@@ -247,6 +250,15 @@ void OperationQueueTest::freeSpaceCheck()
     QVERIFY(fc::hasEnoughFreeSpace(0, QString()));
     QVERIFY(fc::hasEnoughFreeSpace(1, dir.path()));
     QVERIFY(!fc::hasEnoughFreeSpace(std::numeric_limits<std::uint64_t>::max(), dir.path()));
+
+    // Tri-state API: a zero need is always enough, an empty path / unqueryable
+    // volume is Unknown (never "enough"), over-capacity is NotEnough.
+    QCOMPARE(fc::checkFreeSpace(0, QString()), fc::FreeSpaceStatus::Enough);
+    QCOMPARE(fc::checkFreeSpace(0, dir.path()), fc::FreeSpaceStatus::Enough);
+    QCOMPARE(fc::checkFreeSpace(1, QString()), fc::FreeSpaceStatus::Unknown);
+    QCOMPARE(fc::checkFreeSpace(1, dir.path()), fc::FreeSpaceStatus::Enough);
+    QCOMPARE(fc::checkFreeSpace(std::numeric_limits<std::uint64_t>::max(), dir.path()),
+             fc::FreeSpaceStatus::NotEnough);
 }
 
 void OperationQueueTest::pauseStateMachineAndCancel()
@@ -794,6 +806,99 @@ void OperationQueueTest::resumeReusesResolvedTarget()
     QCOMPARE(readFile(partialTarget + QStringLiteral("/a.txt")), QByteArray("a-old"));
     QCOMPARE(readFile(partialTarget + QStringLiteral("/b.txt")), QByteArray("b"));
     QVERIFY(!QFileInfo::exists(targetDir + QStringLiteral("/tree (2)")));
+}
+
+void OperationQueueTest::autoRenameExhaustionFails()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceDir = dir.filePath(QStringLiteral("source"));
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(QDir().mkpath(targetDir));
+
+    const QString source = sourceDir + QStringLiteral("/x.txt");
+    writeFile(source, "payload");
+
+    // Occupy the candidate and every AutoRename candidate "x (2)" .. "x (9999)".
+    {
+        QFile occupied(targetDir + QStringLiteral("/x.txt"));
+        QVERIFY(occupied.open(QIODevice::WriteOnly));
+    }
+    for (int counter = 2; counter < 10000; ++counter)
+    {
+        const QString occupiedPath = targetDir + QStringLiteral("/x (%1).txt").arg(counter);
+        QFile occupied(occupiedPath);
+        QVERIFY2(occupied.open(QIODevice::WriteOnly), qPrintable(occupiedPath));
+    }
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {source};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    // Exhausting AutoRename is an error, never a silent policy skip.
+    QCOMPARE(operation.status(), fc::OperationStatus::Failed);
+    QVERIFY(!operation.errors().isEmpty());
+    QVERIFY(!operation.structuredErrors().isEmpty());
+    const fc::OperationErrorInfo error = operation.structuredErrors().constLast();
+    QCOMPARE(error.source, source);
+    QVERIFY(error.message.contains(QStringLiteral("Could not find a unique name")));
+    QCOMPARE(error.code, 80ul); // ERROR_FILE_EXISTS
+    // The source is untouched and no new "x.txt" was written over the occupied one.
+    QCOMPARE(readFile(source), QByteArray("payload"));
+    QVERIFY(QFileInfo::exists(targetDir + QStringLiteral("/x.txt")));
+}
+
+void OperationQueueTest::danglingJunctionOccupiesTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString sourceDir = dir.filePath(QStringLiteral("source"));
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(sourceDir));
+    QVERIFY(QDir().mkpath(targetDir));
+    const QString source = sourceDir + QStringLiteral("/link.txt");
+    writeFile(source, "new-content");
+
+    // A junction whose target is gone still occupies its own name. Junctions
+    // need no privilege to create; only the link itself is removed afterwards.
+    const QString occupied = targetDir + QStringLiteral("/link.txt");
+    const QString missingTarget = dir.filePath(QStringLiteral("missing-target"));
+    if (QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                           QDir::toNativeSeparators(occupied), QDir::toNativeSeparators(missingTarget)})
+        != 0)
+    {
+        QSKIP("cannot create a junction in this session (mklink /J failed)");
+    }
+    QVERIFY(QFileInfo(occupied).isJunction() || QFileInfo(occupied).isSymLink());
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {source};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::Skip;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    // The junction counts as occupying the target path: the copy is skipped
+    // cleanly instead of trying to write a file over the dangling link.
+    QCOMPARE(operation.status(), fc::OperationStatus::Succeeded);
+    QVERIFY(operation.errors().isEmpty());
+    QVERIFY(QFileInfo(occupied).isJunction() || QFileInfo(occupied).isSymLink());
+    QCOMPARE(readFile(source), QByteArray("new-content"));
+
+    // Remove the link itself, never its (missing) target.
+    if (!QDir().rmdir(occupied))
+    {
+        QProcess::execute(QStringLiteral("cmd"),
+                          {QStringLiteral("/c"), QStringLiteral("rmdir"), QDir::toNativeSeparators(occupied)});
+    }
+    QVERIFY(!QFileInfo(occupied).isSymLink() && !QFileInfo(occupied).isJunction());
 }
 
 QTEST_GUILESS_MAIN(OperationQueueTest)

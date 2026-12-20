@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -159,8 +160,14 @@ std::expected<void, FileOpError> deleteRecursiveEntry(const QString& path, const
     }
 
     // Read-only directory: entries cannot be removed from inside it, so
-    // clear the bit up front (best effort; removal below reports failures).
-    (void)clearReadOnlyAttribute(win32Path, attributes);
+    // clear the bit up front. A failure is not fatal yet (the removal is
+    // still attempted below), but it is remembered: when the bit cannot be
+    // cleared the error must surface instead of a silent success.
+    DWORD clearReadOnlyError = ERROR_SUCCESS;
+    if ((attributes & FILE_ATTRIBUTE_READONLY) != 0 && !clearReadOnlyAttribute(win32Path, attributes))
+    {
+        clearReadOnlyError = GetLastError();
+    }
 
     {
         const QString pattern = win32Path + QStringLiteral("\\*");
@@ -226,6 +233,7 @@ std::expected<void, FileOpError> deleteRecursiveEntry(const QString& path, const
         const DWORD freshAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()));
         if (freshAttributes != INVALID_FILE_ATTRIBUTES && clearReadOnlyAttribute(win32Path, freshAttributes))
         {
+            clearReadOnlyError = ERROR_SUCCESS; // the bit was cleared after all
             const DWORD retryError = removeDirectory();
             if (retryError != ERROR_SUCCESS)
             {
@@ -240,6 +248,13 @@ std::expected<void, FileOpError> deleteRecursiveEntry(const QString& path, const
     if (removeError != ERROR_SUCCESS)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(removeError), path));
+    }
+    if (clearReadOnlyError != ERROR_SUCCESS)
+    {
+        // RemoveDirectoryW either succeeded despite the read-only bit or the
+        // directory is gone some other way; the failed attribute update is
+        // still reported with its Win32 error instead of a silent success.
+        return std::unexpected(makeFileOpError(static_cast<long>(clearReadOnlyError), path));
     }
     if (!progress(deleted, 0))
     {
@@ -1023,14 +1038,19 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         }
     }
 
-    const auto writeJournal = [&]() {
+    const auto writeJournal = [&]() -> std::expected<void, FileOpError> {
         if (!options.resume)
         {
-            return;
+            return {};
         }
         // One flush per journal commit (previously the caller flushed and
-        // this function flushed again).
-        FlushFileBuffers(partialHandle.get());
+        // this function flushed again). The partial data must be durable
+        // before the journal advertises its length, so a failed flush is a
+        // hard error: the caller aborts before the target is published.
+        if (FlushFileBuffers(partialHandle.get()) == 0)
+        {
+            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+        }
         QJsonObject journal;
         journal.insert(QStringLiteral("version"), copyJournalVersion);
         journal.insert(QStringLiteral("volume"), sourceVolumeId);
@@ -1041,11 +1061,20 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         journal.insert(QStringLiteral("done"), QString::number(done));
         journal.insert(QStringLiteral("sample"), currentSampleHex());
         QSaveFile journalFile(journalDisplay);
-        if (journalFile.open(QIODevice::WriteOnly | QIODevice::Text))
+        const auto journalFailure = [&journalFile, &journalDisplay]() {
+            return std::unexpected(FileOpError{static_cast<unsigned long>(ERROR_WRITE_FAULT),
+                                               journalDisplay + QStringLiteral(": ") + journalFile.errorString()});
+        };
+        if (!journalFile.open(QIODevice::WriteOnly | QIODevice::Text))
         {
-            journalFile.write(QJsonDocument(journal).toJson(QJsonDocument::Compact));
-            journalFile.commit();
+            return journalFailure();
         }
+        const QByteArray payload = QJsonDocument(journal).toJson(QJsonDocument::Compact);
+        if (journalFile.write(payload) != payload.size() || !journalFile.commit())
+        {
+            return journalFailure();
+        }
+        return {};
     };
 
     constexpr std::uint64_t chunkBytes = 1024 * 1024;
@@ -1059,13 +1088,13 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         if (ReadFile(sourceHandle.get(), buffer.data(), wanted, &readBytes, nullptr) == 0 || readBytes == 0)
         {
             const DWORD readError = GetLastError();
-            writeJournal();
+            (void)writeJournal(); // the original read error takes precedence
             discardPartial();
             return std::unexpected(makeFileOpError(static_cast<long>(readError), source));
         }
         if (!acquireRateLimit(readBytes, options.bytesPerSecond, reportProgress, done, sourceSize))
         {
-            writeJournal();
+            (void)writeJournal(); // the cancellation error takes precedence
             discardPartial();
             return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
         }
@@ -1081,7 +1110,7 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             {
                 SetEndOfFile(partialHandle.get());
             }
-            writeJournal();
+            (void)writeJournal(); // the original write error takes precedence
             discardPartial();
             return std::unexpected(makeFileOpError(static_cast<long>(writeError), target));
         }
@@ -1095,13 +1124,17 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         done += readBytes;
         if (!reportProgress(done, sourceSize))
         {
-            writeJournal();
+            (void)writeJournal(); // the cancellation error takes precedence
             discardPartial();
             return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
         }
         if (options.resume && done >= nextJournalAt)
         {
-            writeJournal(); // flushes once
+            if (auto journalResult = writeJournal(); !journalResult) // flushes once
+            {
+                discardPartial();
+                return journalResult;
+            }
             nextJournalAt = done + journalEveryBytes;
         }
     }
@@ -1111,8 +1144,13 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         // Only a journaled copy promises durability; the plain path publishes
         // atomically without forcing the data to disk (durability is a
         // separate property and would cost a flush per file). writeJournal()
-        // already flushes the partial handle.
-        writeJournal();
+        // flushes the partial handle, and a flush/journal failure must abort
+        // before the target is published.
+        if (auto journalResult = writeJournal(); !journalResult)
+        {
+            discardPartial(); // resume is on here, so the sidecars stay for a retry
+            return journalResult;
+        }
     }
     partialHandle.reset();
     sourceHandle.reset();
@@ -1135,34 +1173,63 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
 
     const DWORD preserveMask = static_cast<DWORD>(~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
                                                     | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_TEMPORARY));
-    SetFileAttributesW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), sourceData.dwFileAttributes & preserveMask);
+    if (SetFileAttributesW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), sourceData.dwFileAttributes & preserveMask)
+        == 0)
+    {
+        const DWORD attributeError = GetLastError();
+        qWarning() << "copyFileStreamed: SetFileAttributesW failed for" << target << "with Win32 error"
+                   << static_cast<qulonglong>(attributeError);
+    }
     {
         FileHandle targetHandle(CreateFileW(reinterpret_cast<LPCWSTR>(targetWin.utf16()), FILE_WRITE_ATTRIBUTES, 0,
                                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (targetHandle.get() != nullptr && targetHandle.get() != INVALID_HANDLE_VALUE)
         {
-            SetFileTime(targetHandle.get(), &sourceData.ftCreationTime, &sourceData.ftLastAccessTime,
-                        &sourceData.ftLastWriteTime);
+            if (SetFileTime(targetHandle.get(), &sourceData.ftCreationTime, &sourceData.ftLastAccessTime,
+                            &sourceData.ftLastWriteTime)
+                == 0)
+            {
+                const DWORD timeError = GetLastError();
+                qWarning() << "copyFileStreamed: SetFileTime failed for" << target << "with Win32 error"
+                           << static_cast<qulonglong>(timeError);
+            }
+        }
+        else
+        {
+            const DWORD openError = GetLastError();
+            qWarning() << "copyFileStreamed: cannot open target for timestamp update" << target
+                       << "with Win32 error" << static_cast<qulonglong>(openError);
         }
     }
 
     if (options.copyAcl) {
         // Best effort: the copy itself already succeeded, so an ACL that
         // cannot be read/applied (foreign owner, missing privilege) must
-        // not turn the whole operation into a failure.
+        // not turn the whole operation into a failure. Failures are still
+        // logged so an unexpectedly missing ACL is visible.
         PSECURITY_DESCRIPTOR sourceDescriptor = nullptr;
         const DWORD getResult = GetNamedSecurityInfoW(
             reinterpret_cast<LPCWSTR>(sourceWin.utf16()), SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr, nullptr,
             nullptr, nullptr, &sourceDescriptor);
-        if (getResult == ERROR_SUCCESS && sourceDescriptor != nullptr) {
+        if (getResult != ERROR_SUCCESS || sourceDescriptor == nullptr) {
+            qWarning() << "copyFileStreamed: GetNamedSecurityInfoW failed for" << source
+                       << "with Win32 error" << static_cast<qulonglong>(getResult);
+        } else {
             const DWORD length = GetSecurityDescriptorLength(sourceDescriptor);
             const QByteArray descriptorBytes(reinterpret_cast<const char*>(sourceDescriptor),
                                              static_cast<qsizetype>(length));
             LocalFree(sourceDescriptor);
-            SetFileSecurityW(reinterpret_cast<LPCWSTR>(targetWin.utf16()),
-                             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                             reinterpret_cast<PSECURITY_DESCRIPTOR>(const_cast<char*>(descriptorBytes.constData())));
+            if (SetFileSecurityW(reinterpret_cast<LPCWSTR>(targetWin.utf16()),
+                                 OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                 reinterpret_cast<PSECURITY_DESCRIPTOR>(
+                                     const_cast<char*>(descriptorBytes.constData())))
+                == 0)
+            {
+                const DWORD securityError = GetLastError();
+                qWarning() << "copyFileStreamed: SetFileSecurityW failed for" << target << "with Win32 error"
+                           << static_cast<qulonglong>(securityError);
+            }
         }
     }
     return {};
@@ -1403,11 +1470,20 @@ std::expected<void, FileOpError> wipeFile(const QString& path, const ProgressFun
             return std::unexpected(FileOpError{ERROR_REQUEST_ABORTED, QStringLiteral("Wipe cancelled")});
         }
     }
-    FlushFileBuffers(guard.handle);
+    if (FlushFileBuffers(guard.handle) == 0)
+    {
+        // Without a successful flush the overwrite is not guaranteed to
+        // reach the disk, so the file is left in place and the error is
+        // reported instead of deleting it.
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
     CloseHandle(guard.handle);
     guard.handle = INVALID_HANDLE_VALUE;
 
-    SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), FILE_ATTRIBUTE_NORMAL);
+    if (SetFileAttributesW(reinterpret_cast<LPCWSTR>(win32Path.utf16()), FILE_ATTRIBUTE_NORMAL) == 0)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
+    }
     if (DeleteFileW(reinterpret_cast<LPCWSTR>(win32Path.utf16())) == 0)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), path));
@@ -1529,6 +1605,7 @@ bool isTransientError(unsigned long code)
 {
     switch (code)
     {
+    case ERROR_NOT_READY: // 21
     case ERROR_SHARING_VIOLATION: // 32
     case ERROR_LOCK_VIOLATION: // 33
     case ERROR_BAD_NETPATH: // 53
@@ -1536,6 +1613,7 @@ bool isTransientError(unsigned long code)
     case ERROR_NETNAME_DELETED: // 64
     case ERROR_NETWORK_ACCESS_DENIED: // 65
     case ERROR_BROKEN_PIPE: // 109
+    case ERROR_DEVICE_NOT_CONNECTED: // 1167
         return true;
     default:
         // Deliberately not transient: ERROR_ACCESS_DENIED (5), ERROR_DISK_FULL
