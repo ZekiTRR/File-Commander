@@ -20,6 +20,7 @@ class QBoxLayout;
 class QMainWindow;
 class QMenu;
 class QToolBar;
+class QVariant;
 class QWidget;
 
 namespace fc {
@@ -169,6 +170,17 @@ private:
     // Generated bars from settings.
     void addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
     void addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars);
+    // Own context menu for the generated bars: Qt's built-in QMainWindow
+    // toolbar menu only hides/shows the widget without persisting the state,
+    // so the next rebuild would bring a hidden bar back. The menu writes the
+    // settings key and rebuilds deferred.
+    void installGeneratedBarMenu(QToolBar* bar, const QString& settingsKey,
+                                 const QVariant& disabledValue, const QVariant& enabledValue,
+                                 const QVariant& defaultValue);
+    // Generated bars hidden by older builds (built-in menu / restoreState)
+    // still have their settings key enabled; persist the hidden state so a
+    // rebuild does not recreate them.
+    void migrateHiddenGeneratedBars(QMainWindow* window);
 
     struct BarMapping
     {

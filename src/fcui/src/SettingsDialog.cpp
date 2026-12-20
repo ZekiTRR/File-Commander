@@ -192,6 +192,74 @@ void setComboBoxData(QComboBox* combo, const QVariant& data)
     combo->setCurrentIndex(index >= 0 ? index : 0);
 }
 
+// System monitor normalization mirrors SystemMonitorBar: unknown ids are
+// dropped, duplicates removed and missing ids appended in default order.
+const QStringList& defaultMonitorMetricOrder()
+{
+    static const QStringList order = {QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")};
+    return order;
+}
+
+bool isKnownMonitorMetric(const QString& metric)
+{
+    return defaultMonitorMetricOrder().contains(metric);
+}
+
+QStringList normalizeMonitorMetricOrder(const QString& raw)
+{
+    QStringList result;
+    const QStringList parts = raw.split(u',', Qt::SkipEmptyParts);
+    for (const QString& part : parts)
+    {
+        const QString id = part.trimmed().toLower();
+        if (isKnownMonitorMetric(id) && !result.contains(id))
+        {
+            result.append(id);
+        }
+    }
+    for (const QString& id : defaultMonitorMetricOrder())
+    {
+        if (!result.contains(id))
+        {
+            result.append(id);
+        }
+    }
+    return result;
+}
+
+QString normalizeMonitorMetricMode(const QString& raw)
+{
+    const QString mode = raw.trimmed().toLower();
+    if (mode == QLatin1String("percent") || mode == QLatin1String("graph")
+        || mode == QLatin1String("combo"))
+    {
+        return mode;
+    }
+    return QStringLiteral("combo");
+}
+
+QString normalizeMonitorPosition(const QString& raw)
+{
+    const QString position = raw.trimmed().toLower();
+    if (position == QLatin1String("bottom") || position == QLatin1String("top")
+        || position == QLatin1String("title"))
+    {
+        return position;
+    }
+    return QStringLiteral("bottom");
+}
+
+QString monitorMetricLabel(const QString& metric)
+{
+    if (metric == QLatin1String("cpu"))
+        return QStringLiteral("CPU");
+    if (metric == QLatin1String("ram"))
+        return QStringLiteral("RAM");
+    if (metric == QLatin1String("gpu"))
+        return QStringLiteral("GPU");
+    return metric.toUpper();
+}
+
 QStringList defaultToolbarActionIds()
 {
     QStringList ids;
@@ -2034,6 +2102,92 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     tcImportHint->setWordWrap(true);
     importLayout->addWidget(tcImportHint);
 
+    // System Monitor page: bar placement, per-metric enable/display mode and
+    // metric order. All monitor/* keys go through previewSetValue() and are
+    // direct-preview keys, so the bar and MainWindow react to Settings::changed
+    // without triggering a toolbar rebuild.
+    auto* monitorPage = new QWidget(this);
+    auto* monitorLayout = new QVBoxLayout(monitorPage);
+    auto* monitorHint = new QLabel(
+        tr("Display mode: Percent shows text values, Graph shows recent history "
+           "sparklines, Combo shows both. The Window Title position hides the bar "
+           "and appends the enabled metrics to the window title."),
+        this);
+    monitorHint->setWordWrap(true);
+    monitorLayout->addWidget(monitorHint);
+
+    m_monitorPositionCombo = new QComboBox(this);
+    m_monitorPositionCombo->setObjectName(QStringLiteral("monitorPositionCombo"));
+    m_monitorPositionCombo->setAccessibleName(tr("Monitor bar position"));
+    m_monitorPositionCombo->addItem(tr("Bottom"), QStringLiteral("bottom"));
+    m_monitorPositionCombo->addItem(tr("Top"), QStringLiteral("top"));
+    m_monitorPositionCombo->addItem(tr("Window Title"), QStringLiteral("title"));
+    auto* monitorPositionForm = new QFormLayout();
+    monitorPositionForm->addRow(tr("Monitor bar position:"), m_monitorPositionCombo);
+    monitorLayout->addLayout(monitorPositionForm);
+
+    auto* monitorMetricsBox = new QGroupBox(tr("Metrics"), this);
+    auto* monitorMetricsForm = new QFormLayout(monitorMetricsBox);
+    monitorMetricsForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    const auto addMonitorMetricRow = [this, monitorMetricsForm](const QString& objectPart,
+                                                                const QString& label, QCheckBox*& check,
+                                                                QComboBox*& modeCombo) {
+        check = new QCheckBox(tr("Show %1 metric").arg(label), this);
+        check->setObjectName(QStringLiteral("monitor%1EnabledCheck").arg(objectPart));
+        check->setAccessibleName(tr("Show %1 metric").arg(label));
+        modeCombo = new QComboBox(this);
+        modeCombo->setObjectName(QStringLiteral("monitor%1ModeCombo").arg(objectPart));
+        modeCombo->setAccessibleName(tr("%1 display mode").arg(label));
+        modeCombo->addItem(tr("Percent"), QStringLiteral("percent"));
+        modeCombo->addItem(tr("Graph"), QStringLiteral("graph"));
+        modeCombo->addItem(tr("Combo"), QStringLiteral("combo"));
+        auto* row = new QWidget(this);
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        auto* metricLabel = new QLabel(tr("%1:").arg(label), row);
+        rowLayout->addWidget(metricLabel);
+        rowLayout->addWidget(check);
+        rowLayout->addStretch(1);
+        auto* modeLabel = new QLabel(tr("Display mode:"), row);
+        rowLayout->addWidget(modeLabel);
+        rowLayout->addWidget(modeCombo);
+        monitorMetricsForm->addRow(row);
+    };
+    addMonitorMetricRow(QStringLiteral("Cpu"), QStringLiteral("CPU"),
+                        m_monitorCpuEnabledCheck, m_monitorCpuModeCombo);
+    addMonitorMetricRow(QStringLiteral("Ram"), QStringLiteral("RAM"),
+                        m_monitorRamEnabledCheck, m_monitorRamModeCombo);
+    addMonitorMetricRow(QStringLiteral("Gpu"), QStringLiteral("GPU"),
+                        m_monitorGpuEnabledCheck, m_monitorGpuModeCombo);
+    monitorLayout->addWidget(monitorMetricsBox);
+
+    auto* monitorOrderBox = new QGroupBox(tr("Metric Order"), this);
+    auto* monitorOrderLayout = new QHBoxLayout(monitorOrderBox);
+    m_monitorOrderList = new QListWidget(this);
+    m_monitorOrderList->setObjectName(QStringLiteral("monitorOrderList"));
+    m_monitorOrderList->setAccessibleName(tr("Monitor metric order"));
+    m_monitorOrderList->setMaximumHeight(110);
+    monitorOrderLayout->addWidget(m_monitorOrderList, 1);
+    auto* monitorOrderButtons = new QVBoxLayout();
+    m_monitorMoveUpButton = new QPushButton(tr("Move Up"), this);
+    m_monitorMoveUpButton->setObjectName(QStringLiteral("monitorOrderUpButton"));
+    m_monitorMoveUpButton->setAccessibleName(tr("Move metric up"));
+    m_monitorMoveDownButton = new QPushButton(tr("Move Down"), this);
+    m_monitorMoveDownButton->setObjectName(QStringLiteral("monitorOrderDownButton"));
+    m_monitorMoveDownButton->setAccessibleName(tr("Move metric down"));
+    monitorOrderButtons->addWidget(m_monitorMoveUpButton);
+    monitorOrderButtons->addWidget(m_monitorMoveDownButton);
+    monitorOrderButtons->addStretch(1);
+    monitorOrderLayout->addLayout(monitorOrderButtons);
+    monitorLayout->addWidget(monitorOrderBox);
+    monitorLayout->addStretch(1);
+    connect(m_monitorOrderList, &QListWidget::currentRowChanged, this,
+            [this](int) { updateMonitorOrderButtons(); });
+    connect(m_monitorMoveUpButton, &QPushButton::clicked, this,
+            [this] { moveSelectedMonitorMetric(-1); });
+    connect(m_monitorMoveDownButton, &QPushButton::clicked, this,
+            [this] { moveSelectedMonitorMetric(1); });
+
     // Vertical page navigation instead of horizontal tabs: a grouped tree
     // on the left, the current page on the right. The search box filters
     // pages by their title and by the captions of their controls, and
@@ -2078,6 +2232,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
         {"System", hotkeysPage, "Hotkeys"},
         {"System", pluginsPage, "Plugins"},
         {"System", configPage, "Config"},
+        // Appended last so existing numeric page indices (settingsDialog/lastPage)
+        // stay stable; the tree still groups it under Interface.
+        {"Interface", monitorPage, "System Monitor"},
     };
     QHash<QString, QTreeWidgetItem*> groupItems;
     for (const PageDef& def : pageDefs)
@@ -2511,6 +2668,71 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
     connectCheck(m_useRecycleBinCheck, QStringLiteral("operations/useRecycleBin"));
     connectCombo(m_hotPathsBarCombo, QStringLiteral("toolbars/hotPathsBar"));
     connectCheck(m_fKeyBarCheck, QStringLiteral("toolbars/fKeyBar"));
+    connectCombo(m_monitorPositionCombo, QStringLiteral("monitor/position"));
+    connectCheck(m_monitorCpuEnabledCheck, QStringLiteral("monitor/cpuEnabled"));
+    connectCheck(m_monitorRamEnabledCheck, QStringLiteral("monitor/ramEnabled"));
+    connectCheck(m_monitorGpuEnabledCheck, QStringLiteral("monitor/gpuEnabled"));
+    connectCombo(m_monitorCpuModeCombo, QStringLiteral("monitor/cpuMode"));
+    connectCombo(m_monitorRamModeCombo, QStringLiteral("monitor/ramMode"));
+    connectCombo(m_monitorGpuModeCombo, QStringLiteral("monitor/gpuMode"));
+    // External changes (e.g. hiding the bar from its own context menu while
+    // this non-modal dialog is open) must be mirrored into the controls so
+    // save() does not overwrite them with a stale value.
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key == QStringLiteral("toolbars/fKeyBar"))
+        {
+            const QSignalBlocker blocker(m_fKeyBarCheck);
+            m_fKeyBarCheck->setChecked(
+                Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
+        }
+        else if (key == QStringLiteral("toolbars/hotPathsBar"))
+        {
+            const QSignalBlocker blocker(m_hotPathsBarCombo);
+            setComboBoxData(m_hotPathsBarCombo,
+                            Settings::instance()
+                                .value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off"))
+                                .toString());
+        }
+        else if (key == QStringLiteral("monitor/position"))
+        {
+            const QSignalBlocker blocker(m_monitorPositionCombo);
+            setComboBoxData(m_monitorPositionCombo,
+                            normalizeMonitorPosition(
+                                Settings::instance()
+                                    .value(QStringLiteral("monitor/position"), QStringLiteral("bottom"))
+                                    .toString()));
+        }
+        else if (key == QStringLiteral("monitor/order"))
+        {
+            refreshMonitorOrderList(normalizeMonitorMetricOrder(
+                Settings::instance()
+                    .value(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"))
+                    .toString()));
+        }
+        else if (key.startsWith(QStringLiteral("monitor/")))
+        {
+            const auto syncMetric = [&key](const QString& metric, QCheckBox* check, QComboBox* mode) {
+                if (key == QStringLiteral("monitor/%1Enabled").arg(metric))
+                {
+                    const QSignalBlocker blocker(check);
+                    check->setChecked(
+                        Settings::instance().value(key, true).toBool());
+                }
+                else if (key == QStringLiteral("monitor/%1Mode").arg(metric))
+                {
+                    const QSignalBlocker blocker(mode);
+                    setComboBoxData(mode,
+                                    normalizeMonitorMetricMode(
+                                        Settings::instance()
+                                            .value(key, QStringLiteral("combo"))
+                                            .toString()));
+                }
+            };
+            syncMetric(QStringLiteral("cpu"), m_monitorCpuEnabledCheck, m_monitorCpuModeCombo);
+            syncMetric(QStringLiteral("ram"), m_monitorRamEnabledCheck, m_monitorRamModeCombo);
+            syncMetric(QStringLiteral("gpu"), m_monitorGpuEnabledCheck, m_monitorGpuModeCombo);
+        }
+    });
     for (const ShortcutRow& row : m_shortcutRows)
     {
         if (row.edit != nullptr)
@@ -3065,6 +3287,23 @@ void SettingsDialog::load()
     setComboBoxData(m_hotPathsBarCombo,
                     settings.value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off")).toString());
     m_fKeyBarCheck->setChecked(settings.value(QStringLiteral("toolbars/fKeyBar"), true).toBool());
+    setComboBoxData(m_monitorPositionCombo,
+                    normalizeMonitorPosition(
+                        settings.value(QStringLiteral("monitor/position"), QStringLiteral("bottom")).toString()));
+    m_monitorCpuEnabledCheck->setChecked(settings.value(QStringLiteral("monitor/cpuEnabled"), true).toBool());
+    m_monitorRamEnabledCheck->setChecked(settings.value(QStringLiteral("monitor/ramEnabled"), true).toBool());
+    m_monitorGpuEnabledCheck->setChecked(settings.value(QStringLiteral("monitor/gpuEnabled"), true).toBool());
+    setComboBoxData(m_monitorCpuModeCombo,
+                    normalizeMonitorMetricMode(
+                        settings.value(QStringLiteral("monitor/cpuMode"), QStringLiteral("combo")).toString()));
+    setComboBoxData(m_monitorRamModeCombo,
+                    normalizeMonitorMetricMode(
+                        settings.value(QStringLiteral("monitor/ramMode"), QStringLiteral("combo")).toString()));
+    setComboBoxData(m_monitorGpuModeCombo,
+                    normalizeMonitorMetricMode(
+                        settings.value(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo")).toString()));
+    refreshMonitorOrderList(normalizeMonitorMetricOrder(
+        settings.value(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu")).toString()));
     m_vaultEnabledCheck->setChecked(settings.value(QStringLiteral("vault/enabled"), false).toBool());
     refreshVaultUi();
 
@@ -3722,12 +3961,13 @@ static bool isAppearancePreviewKey(const QString& key)
         || key == QStringLiteral("view/synchronizeZoom") || key == QStringLiteral("view/iconSizePx");
 }
 
-// Places and the viewer observe Settings::changed for both edits and rollback.
+// Places, the viewer and the system monitor bar observe Settings::changed
+// for both edits and rollback.
 static bool isDirectPreviewKey(const QString& key)
 {
     return key == QStringLiteral("places/density") || key == QStringLiteral("places/indentation")
         || key == QStringLiteral("view/placesFontZoom") || key == QStringLiteral("viewer/marginsPx")
-        || key == QStringLiteral("viewer/shrinkToFit");
+        || key == QStringLiteral("viewer/shrinkToFit") || key.startsWith(QStringLiteral("monitor/"));
 }
 
 void SettingsDialog::previewSetValue(const QString& key, const QVariant& value)
@@ -3835,6 +4075,93 @@ void SettingsDialog::emitToolbarsPreview()
         m_toolbarsPreviewed = true;
         emit toolbarsPreview(m_toolbars);
     }
+}
+
+QString SettingsDialog::monitorOrderText() const
+{
+    QStringList ids;
+    if (m_monitorOrderList != nullptr)
+    {
+        for (int row = 0; row < m_monitorOrderList->count(); ++row)
+        {
+            ids.append(m_monitorOrderList->item(row)->data(Qt::UserRole).toString());
+        }
+    }
+    return ids.join(u',');
+}
+
+void SettingsDialog::updateMonitorOrderButtons()
+{
+    const int row = m_monitorOrderList != nullptr ? m_monitorOrderList->currentRow() : -1;
+    const int count = m_monitorOrderList != nullptr ? m_monitorOrderList->count() : 0;
+    if (m_monitorMoveUpButton != nullptr)
+    {
+        m_monitorMoveUpButton->setEnabled(row > 0);
+    }
+    if (m_monitorMoveDownButton != nullptr)
+    {
+        m_monitorMoveDownButton->setEnabled(row >= 0 && row + 1 < count);
+    }
+}
+
+void SettingsDialog::refreshMonitorOrderList(const QStringList& order)
+{
+    if (m_monitorOrderList == nullptr)
+    {
+        return;
+    }
+    QStringList existing;
+    for (int row = 0; row < m_monitorOrderList->count(); ++row)
+    {
+        existing.append(m_monitorOrderList->item(row)->data(Qt::UserRole).toString());
+    }
+    if (existing == order)
+    {
+        updateMonitorOrderButtons();
+        return;
+    }
+    const QSignalBlocker blocker(m_monitorOrderList);
+    const QListWidgetItem* current = m_monitorOrderList->currentItem();
+    const QString currentId = current != nullptr ? current->data(Qt::UserRole).toString() : QString();
+    m_monitorOrderList->clear();
+    int selectedRow = 0;
+    for (const QString& id : order)
+    {
+        auto* item = new QListWidgetItem(monitorMetricLabel(id), m_monitorOrderList);
+        item->setData(Qt::UserRole, id);
+        if (id == currentId)
+        {
+            selectedRow = m_monitorOrderList->count() - 1;
+        }
+    }
+    if (m_monitorOrderList->count() > 0)
+    {
+        m_monitorOrderList->setCurrentRow(selectedRow);
+    }
+    updateMonitorOrderButtons();
+}
+
+void SettingsDialog::moveSelectedMonitorMetric(int direction)
+{
+    if (m_monitorOrderList == nullptr)
+    {
+        return;
+    }
+    const int row = m_monitorOrderList->currentRow();
+    const int target = row + direction;
+    if (row < 0 || row >= m_monitorOrderList->count() || target < 0 || target >= m_monitorOrderList->count())
+    {
+        return;
+    }
+    QListWidgetItem* item = m_monitorOrderList->takeItem(row);
+    if (item == nullptr)
+    {
+        return;
+    }
+    m_monitorOrderList->insertItem(target, item);
+    m_monitorOrderList->setCurrentRow(target);
+    updateMonitorOrderButtons();
+    previewSetValue(QStringLiteral("monitor/order"), monitorOrderText());
 }
 
 void SettingsDialog::refreshCustomPlacesList()
@@ -4606,6 +4933,14 @@ bool SettingsDialog::save()
     settings.setValue(QStringLiteral("toolbar/iconPackPath"), iconPackStoragePath(m_iconPackEdit->text()));
     settings.setValue(QStringLiteral("toolbars/hotPathsBar"), m_hotPathsBarCombo->currentData().toString());
     settings.setValue(QStringLiteral("toolbars/fKeyBar"), m_fKeyBarCheck->isChecked());
+    settings.setValue(QStringLiteral("monitor/position"), m_monitorPositionCombo->currentData().toString());
+    settings.setValue(QStringLiteral("monitor/cpuEnabled"), m_monitorCpuEnabledCheck->isChecked());
+    settings.setValue(QStringLiteral("monitor/ramEnabled"), m_monitorRamEnabledCheck->isChecked());
+    settings.setValue(QStringLiteral("monitor/gpuEnabled"), m_monitorGpuEnabledCheck->isChecked());
+    settings.setValue(QStringLiteral("monitor/cpuMode"), m_monitorCpuModeCombo->currentData().toString());
+    settings.setValue(QStringLiteral("monitor/ramMode"), m_monitorRamModeCombo->currentData().toString());
+    settings.setValue(QStringLiteral("monitor/gpuMode"), m_monitorGpuModeCombo->currentData().toString());
+    settings.setValue(QStringLiteral("monitor/order"), monitorOrderText());
     saveContextMenuCustomItems(m_contextMenuItems);
     actionIcons::saveIconOverrides(m_actionIconOverrides);
     settings.setValue(QStringLiteral("contextMenu/customPosition"), m_contextMenuPositionCombo->currentData().toString());

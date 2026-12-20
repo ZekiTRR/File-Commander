@@ -28,6 +28,7 @@
 #include "fcui/GitStatusService.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
+#include "fcui/SystemMonitorBar.h"
 #include "fcui/ToolbarDefinitions.h"
 #include "fcui/ToolbarHost.h"
 #include "fcui/ToolbarTcBar.h"
@@ -35,6 +36,7 @@
 #include "fcui/ViewerWindow.h"
 #include "fcsearch/FileIndex.h"
 #include "fcwin/DirectoryChangeWatcher.h"
+#include "fcwin/SystemMetrics.h"
 #include "fpfs/ArchiveProvider.h"
 
 #include <QAction>
@@ -44,6 +46,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QDialogButtonBox>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -56,6 +59,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
+#include <QListWidget>
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QLabel>
@@ -193,6 +197,55 @@ void withTemporaryPanelProfile(Test test)
     QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0, output.constData());
 }
 
+const QStringList& monitorSettingKeys()
+{
+    static const QStringList keys = {
+        QStringLiteral("monitor/order"),      QStringLiteral("monitor/cpuEnabled"),
+        QStringLiteral("monitor/ramEnabled"), QStringLiteral("monitor/gpuEnabled"),
+        QStringLiteral("monitor/cpuMode"),    QStringLiteral("monitor/ramMode"),
+        QStringLiteral("monitor/gpuMode"),    QStringLiteral("monitor/position"),
+    };
+    return keys;
+}
+
+QHash<QString, QVariant> snapshotMonitorSettings(fc::Settings& settings)
+{
+    QHash<QString, QVariant> snapshot;
+    for (const QString& key : monitorSettingKeys())
+    {
+        snapshot.insert(key, settings.value(key));
+    }
+    return snapshot;
+}
+
+void restoreMonitorSettings(fc::Settings& settings, const QHash<QString, QVariant>& snapshot)
+{
+    for (const QString& key : monitorSettingKeys())
+    {
+        const QVariant original = snapshot.value(key);
+        if (original.isValid())
+        {
+            settings.setValue(key, original);
+        }
+        else
+        {
+            settings.remove(key);
+        }
+    }
+}
+
+fc::win::SystemMetricsSample fixedMonitorSample()
+{
+    fc::win::SystemMetricsSample sample;
+    sample.cpuPercent = 23.0;
+    sample.memoryTotalBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    sample.memoryUsedBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    sample.memoryFreeBytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    sample.gpuPercent = 7.0;
+    sample.gpuAvailable = true;
+    return sample;
+}
+
 } // namespace
 
 class PanelWidgetTest final : public QObject
@@ -288,6 +341,11 @@ private slots:
     void middleBarHostShowsButtons();
     void middleBarButtonsVisibleInGutter();
     void middleBarThicknessFollowsOrientation();
+    void functionKeysBarFollowsSettingAndMigration();
+    void hotPathsBarFollowsSettingAndMigration();
+    void settingsDialogTracksExternalFKeyBarChange();
+    void systemMonitorBarPlacementFollowsSetting();
+    void settingsDialogSystemMonitorPageLivePreview();
     void middleBarMaterializesFromToggle();
     void placeholderExpanderCore();
     void luaScriptEngineBasic();
@@ -4018,6 +4076,396 @@ void PanelWidgetTest::middleBarThicknessFollowsOrientation()
     host.setMiddleBarHorizontal(false);
     QCOMPARE(middleHost->maximumWidth(), 32);
     QCOMPARE(middleHost->maximumHeight(), QWIDGETSIZE_MAX);
+}
+
+void PanelWidgetTest::functionKeysBarFollowsSettingAndMigration()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("toolbars/fKeyBar");
+        const QVariant original = settings.value(key);
+        const auto restoreKey = qScopeGuard([&settings, key, original] {
+            if (original.isValid())
+                settings.setValue(key, original);
+            else
+                settings.remove(key);
+        });
+        const QList<fc::ToolbarDef> defs;
+        QMainWindow window;
+        fc::ToolbarHost host(&window);
+        const auto findFKeyBar = [&window]() -> QToolBar* {
+            const QList<QToolBar*> bars = window.findChildren<QToolBar*>();
+            for (QToolBar* bar : bars)
+            {
+                if (bar->objectName().startsWith(QStringLiteral("userToolbar_fkeys")))
+                    return bar;
+            }
+            return nullptr;
+        };
+
+        settings.setValue(key, false);
+        host.rebuild(&window, defs, 24);
+        QVERIFY(findFKeyBar() == nullptr);
+
+        settings.setValue(key, true);
+        host.rebuild(&window, defs, 24);
+        QToolBar* fBar = findFKeyBar();
+        QVERIFY(fBar != nullptr);
+        QCOMPARE(fBar->contextMenuPolicy(), Qt::CustomContextMenu);
+
+        // Old built-in toggle / restoreState path: hiding the widget without
+        // touching the key used to resurrect it on the next rebuild.
+        fBar->hide();
+        host.rebuild(&window, defs, 24);
+        QVERIFY(findFKeyBar() == nullptr);
+        QCOMPARE(settings.value(key, true).toBool(), false);
+
+        // The bar's own context menu unchecks the key and hides the bar
+        // after the deferred rebuild.
+        settings.setValue(key, true);
+        host.rebuild(&window, defs, 24);
+        fBar = findFKeyBar();
+        QVERIFY(fBar != nullptr);
+        bool menuTriggered = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (menu == nullptr)
+                return;
+            const QList<QAction*> actions = menu->actions();
+            for (QAction* action : actions)
+            {
+                if (action->isCheckable())
+                {
+                    menuTriggered = action->isChecked();
+                    action->trigger();
+                    break;
+                }
+            }
+            menu->close();
+        });
+        timer.start(0);
+        fBar->customContextMenuRequested(QPoint(5, 5));
+        QVERIFY(menuTriggered);
+        QCOMPARE(settings.value(key, true).toBool(), false);
+        QTRY_VERIFY(findFKeyBar() == nullptr);
+    });
+}
+
+void PanelWidgetTest::hotPathsBarFollowsSettingAndMigration()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("toolbars/hotPathsBar");
+        const QString bookmarksKey = QLatin1String(fc::settingsKey::navigationBookmarks);
+        const QVariant originalKey = settings.value(key);
+        const QVariant originalBookmarks = settings.value(bookmarksKey);
+        const auto restoreSettings = qScopeGuard([&settings, key, bookmarksKey, originalKey,
+                                                  originalBookmarks] {
+            if (originalKey.isValid())
+                settings.setValue(key, originalKey);
+            else
+                settings.remove(key);
+            if (originalBookmarks.isValid())
+                settings.setValue(bookmarksKey, originalBookmarks);
+            else
+                settings.remove(bookmarksKey);
+        });
+        settings.setValue(bookmarksKey, QStringList{QStringLiteral("C:/")});
+        const QList<fc::ToolbarDef> defs;
+        QMainWindow window;
+        fc::ToolbarHost host(&window);
+        const auto findHotBar = [&window]() -> QToolBar* {
+            const QList<QToolBar*> bars = window.findChildren<QToolBar*>();
+            for (QToolBar* bar : bars)
+            {
+                if (bar->objectName().startsWith(QStringLiteral("userToolbar_hotpaths")))
+                    return bar;
+            }
+            return nullptr;
+        };
+
+        settings.setValue(key, QStringLiteral("top"));
+        host.rebuild(&window, defs, 24);
+        QToolBar* hotBar = findHotBar();
+        QVERIFY(hotBar != nullptr);
+        QCOMPARE(hotBar->contextMenuPolicy(), Qt::CustomContextMenu);
+
+        hotBar->hide();
+        host.rebuild(&window, defs, 24);
+        QVERIFY(findHotBar() == nullptr);
+        QCOMPARE(settings.value(key).toString(), QStringLiteral("off"));
+
+        settings.setValue(key, QStringLiteral("off"));
+        host.rebuild(&window, defs, 24);
+        QVERIFY(findHotBar() == nullptr);
+    });
+}
+
+void PanelWidgetTest::settingsDialogTracksExternalFKeyBarChange()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings& settings = fc::Settings::instance();
+        const QString key = QStringLiteral("toolbars/fKeyBar");
+        const QVariant original = settings.value(key);
+        const auto restoreKey = qScopeGuard([&settings, key, original] {
+            if (original.isValid())
+                settings.setValue(key, original);
+            else
+                settings.remove(key);
+        });
+        settings.setValue(key, true);
+        fc::SettingsDialog dialog;
+        QCheckBox* fKeyCheck = nullptr;
+        const QList<QCheckBox*> checks = dialog.findChildren<QCheckBox*>();
+        for (QCheckBox* check : checks)
+        {
+            if (check->text().startsWith(QStringLiteral("Show bottom function-key bar")))
+            {
+                fKeyCheck = check;
+                break;
+            }
+        }
+        QVERIFY(fKeyCheck != nullptr);
+        QVERIFY(fKeyCheck->isChecked());
+
+        // Simulate hiding the bar from another window/context menu while this
+        // non-modal dialog is open; the checkbox must follow the setting.
+        settings.setValue(key, false);
+        QVERIFY(!fKeyCheck->isChecked());
+
+        // Saving from the dialog must not restore the stale checked state.
+        QDialogButtonBox* box = dialog.findChild<QDialogButtonBox*>();
+        QVERIFY(box != nullptr);
+        QPushButton* okButton = box->button(QDialogButtonBox::Ok);
+        QVERIFY(okButton != nullptr);
+        okButton->click();
+        QCOMPARE(settings.value(key, true).toBool(), false);
+    });
+}
+
+void PanelWidgetTest::systemMonitorBarPlacementFollowsSetting()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings& settings = fc::Settings::instance();
+        const QHash<QString, QVariant> original = snapshotMonitorSettings(settings);
+        const auto restore = qScopeGuard([&settings, original] { restoreMonitorSettings(settings, original); });
+        for (const QString& key : monitorSettingKeys())
+        {
+            settings.remove(key);
+        }
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+
+        fc::MainWindow window;
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTest::qWait(50);
+
+        auto* bar = window.findChild<fc::SystemMonitorBar*>(QStringLiteral("systemMonitorBar"));
+        QVERIFY(bar != nullptr);
+        auto* centralLayout = qobject_cast<QBoxLayout*>(window.centralWidget()->layout());
+        QVERIFY(centralLayout != nullptr);
+        auto* topRule = window.findChild<QWidget*>(QStringLiteral("fcTopRule"));
+        QVERIFY(topRule != nullptr);
+
+        // Default bottom placement: visible, last in the central layout.
+        QVERIFY(bar->isVisible());
+        QVERIFY(centralLayout->indexOf(bar) > centralLayout->indexOf(topRule));
+        QCOMPARE(centralLayout->indexOf(bar), centralLayout->count() - 1);
+
+        // Runtime change to top moves the strip above m_topRule.
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+        QCoreApplication::processEvents();
+        QVERIFY(bar->isVisible());
+        QCOMPARE(centralLayout->indexOf(bar), 0);
+        QVERIFY(centralLayout->indexOf(bar) < centralLayout->indexOf(topRule));
+
+        // Runtime change back to bottom.
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        QCoreApplication::processEvents();
+        QVERIFY(bar->isVisible());
+        QCOMPARE(centralLayout->indexOf(bar), centralLayout->count() - 1);
+
+        // Compact mode hides the strip and leaving compact restores it.
+        QAction* compactAction = nullptr;
+        for (QAction* action : window.findChildren<QAction*>())
+        {
+            if (action->text() == QStringLiteral("Compact Mode"))
+            {
+                compactAction = action;
+                break;
+            }
+        }
+        QVERIFY(compactAction != nullptr);
+        compactAction->trigger();
+        QVERIFY(!bar->isVisible());
+        compactAction->trigger();
+        QVERIFY(bar->isVisible());
+
+        // Title placement removes the bar from the layout and appends the
+        // enabled metrics (in order) to the window title.
+        const fc::win::SystemMetricsSample sample = fixedMonitorSample();
+        bar->setSampleProvider([sample] { return sample; });
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("title"));
+        QCoreApplication::processEvents();
+        QVERIFY(!bar->isVisible());
+        QCOMPARE(centralLayout->indexOf(bar), -1);
+        bar->refreshNow();
+        QTest::qWait(10);
+        const QString title = window.windowTitle();
+        QVERIFY2(title.contains(QStringLiteral("CPU 23%")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("GPU 7%")), qPrintable(title));
+        QVERIFY(title.indexOf(QStringLiteral("CPU")) < title.indexOf(QStringLiteral("RAM")));
+        QVERIFY(title.indexOf(QStringLiteral("RAM")) < title.indexOf(QStringLiteral("GPU")));
+
+        // Leaving title placement drops the suffix and shows the bar again.
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        QCoreApplication::processEvents();
+        QVERIFY(bar->isVisible());
+        QVERIFY(centralLayout->indexOf(bar) >= 0);
+        QVERIFY(!window.windowTitle().contains(QStringLiteral("CPU")));
+    });
+}
+
+void PanelWidgetTest::settingsDialogSystemMonitorPageLivePreview()
+{
+    withTemporaryPanelProfile([] {
+        fc::Settings& settings = fc::Settings::instance();
+        const QHash<QString, QVariant> original = snapshotMonitorSettings(settings);
+        const auto restore = qScopeGuard([&settings, original] { restoreMonitorSettings(settings, original); });
+        for (const QString& key : monitorSettingKeys())
+        {
+            settings.remove(key);
+        }
+        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"));
+        settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
+        settings.setValue(QStringLiteral("monitor/ramEnabled"), true);
+        settings.setValue(QStringLiteral("monitor/gpuEnabled"), true);
+        settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("combo"));
+        settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("combo"));
+        settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo"));
+
+        const auto orderIds = [](QListWidget* list) {
+            QStringList ids;
+            for (int row = 0; row < list->count(); ++row)
+            {
+                ids.append(list->item(row)->data(Qt::UserRole).toString());
+            }
+            return ids;
+        };
+
+        {
+            fc::SettingsDialog dialog;
+            QSignalSpy appliedSpy(&dialog, &fc::SettingsDialog::settingsApplied);
+
+            auto* positionCombo = dialog.findChild<QComboBox*>(QStringLiteral("monitorPositionCombo"));
+            auto* cpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorCpuEnabledCheck"));
+            auto* ramCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorRamEnabledCheck"));
+            auto* gpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorGpuEnabledCheck"));
+            auto* cpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorCpuModeCombo"));
+            auto* gpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorGpuModeCombo"));
+            auto* orderList = dialog.findChild<QListWidget*>(QStringLiteral("monitorOrderList"));
+            auto* upButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderUpButton"));
+            auto* downButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderDownButton"));
+            QVERIFY(positionCombo != nullptr);
+            QVERIFY(cpuCheck != nullptr);
+            QVERIFY(ramCheck != nullptr);
+            QVERIFY(gpuCheck != nullptr);
+            QVERIFY(cpuMode != nullptr);
+            QVERIFY(gpuMode != nullptr);
+            QVERIFY(orderList != nullptr);
+            QVERIFY(upButton != nullptr);
+            QVERIFY(downButton != nullptr);
+
+            // Loaded state from Settings.
+            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
+            QVERIFY(cpuCheck->isChecked());
+            QVERIFY(ramCheck->isChecked());
+            QVERIFY(gpuCheck->isChecked());
+            QCOMPARE(cpuMode->currentData().toString(), QStringLiteral("combo"));
+            QCOMPARE(gpuMode->currentData().toString(), QStringLiteral("combo"));
+            QCOMPARE(orderIds(orderList),
+                     (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+
+            // External changes while the non-modal dialog is open are mirrored
+            // into the controls (no stale overwrite on save).
+            settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("top"));
+            settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
+
+            // Live preview writes Settings immediately without triggering the
+            // heavy settingsApplied() (toolbar rebuild) path.
+            positionCombo->setCurrentIndex(positionCombo->findData(QStringLiteral("title")));
+            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("title"));
+            cpuMode->setCurrentIndex(cpuMode->findData(QStringLiteral("percent")));
+            QCOMPARE(settings.value(QStringLiteral("monitor/cpuMode")).toString(), QStringLiteral("percent"));
+            cpuCheck->setChecked(false);
+            QCOMPARE(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool(), false);
+            orderList->setCurrentRow(0);
+            downButton->click();
+            QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
+                     QStringLiteral("ram,cpu,gpu"));
+            QCOMPARE(orderIds(orderList),
+                     (QStringList{QStringLiteral("ram"), QStringLiteral("cpu"), QStringLiteral("gpu")}));
+            orderList->setCurrentRow(1);
+            upButton->click();
+            QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
+                     QStringLiteral("cpu,ram,gpu"));
+            QCOMPARE(appliedSpy.count(), 0);
+
+            // Cancel/Esc rolls back every monitor/* key and the controls.
+            dialog.reject();
+            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("bottom"));
+            QCOMPARE(settings.value(QStringLiteral("monitor/cpuMode")).toString(), QStringLiteral("combo"));
+            QVERIFY(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool());
+            QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
+                     QStringLiteral("cpu,ram,gpu"));
+            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
+            QCOMPARE(cpuMode->currentData().toString(), QStringLiteral("combo"));
+            QVERIFY(cpuCheck->isChecked());
+            QCOMPARE(orderIds(orderList),
+                     (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+        }
+
+        // OK persists every monitor/* key from the controls.
+        {
+            settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+            fc::SettingsDialog dialog;
+            auto* positionCombo = dialog.findChild<QComboBox*>(QStringLiteral("monitorPositionCombo"));
+            auto* cpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorCpuEnabledCheck"));
+            auto* gpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorGpuModeCombo"));
+            auto* orderList = dialog.findChild<QListWidget*>(QStringLiteral("monitorOrderList"));
+            auto* upButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderUpButton"));
+            QVERIFY(positionCombo != nullptr);
+            QVERIFY(cpuCheck != nullptr);
+            QVERIFY(gpuMode != nullptr);
+            QVERIFY(orderList != nullptr);
+            QVERIFY(upButton != nullptr);
+            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("top"));
+            positionCombo->setCurrentIndex(positionCombo->findData(QStringLiteral("bottom")));
+            gpuMode->setCurrentIndex(gpuMode->findData(QStringLiteral("graph")));
+            cpuCheck->setChecked(false);
+            orderList->setCurrentRow(2);
+            upButton->click();
+            upButton->click();
+            QCOMPARE(orderIds(orderList),
+                     (QStringList{QStringLiteral("gpu"), QStringLiteral("cpu"), QStringLiteral("ram")}));
+            QDialogButtonBox* box = dialog.findChild<QDialogButtonBox*>();
+            QVERIFY(box != nullptr);
+            QPushButton* okButton = box->button(QDialogButtonBox::Ok);
+            QVERIFY(okButton != nullptr);
+            okButton->click();
+            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("bottom"));
+            QCOMPARE(settings.value(QStringLiteral("monitor/gpuMode")).toString(), QStringLiteral("graph"));
+            QCOMPARE(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool(), false);
+            QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
+                     QStringLiteral("gpu,cpu,ram"));
+        }
+    });
 }
 
 void PanelWidgetTest::middleBarAlignsUnderNewTabButton()

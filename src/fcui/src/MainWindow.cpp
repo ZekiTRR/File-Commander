@@ -55,6 +55,7 @@
 #include "fcui/ProfileDialog.h"
 #include "fcui/QuickAccessPanel.h"
 #include "fcui/SettingsDialog.h"
+#include "fcui/SystemMonitorBar.h"
 #include "fcui/TerminalWidget.h"
 #include "fcui/VfsCredentialsDialog.h"
 #include "fcui/ThemeManager.h"
@@ -772,6 +773,31 @@ MainWindow::MainWindow(bool primary, QWidget* parent)
             [this](const QString&) { updateCommandLineContext(); });
     centralLayout->addWidget(m_commandLineBar);
     updateCommandLineContext();
+    m_centralLayout = centralLayout;
+    // System monitor strip (CPU/RAM/GPU load). Placement comes from
+    // monitor/position (top, bottom or window title); the bar re-reads its
+    // monitor/* configuration itself on Settings::changed.
+    m_systemMonitorBar = new SystemMonitorBar(central);
+    applySystemMonitorPlacement();
+    connect(m_systemMonitorBar, &SystemMonitorBar::updated, this, [this] {
+        if (Settings::instance()
+                .value(QStringLiteral("monitor/position"), QStringLiteral("bottom"))
+                .toString()
+                .trimmed()
+                .toLower()
+            == QLatin1String("title"))
+        {
+            updateWindowTitle();
+        }
+    });
+    connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
+        if (key.startsWith(QStringLiteral("monitor/")))
+        {
+            // The bar reloads its own config first (connected in its
+            // constructor), so visibility here sees the updated metrics.
+            applySystemMonitorPlacement();
+        }
+    });
     // Hidden backing store for runPanelCommand()/applySettings() history
     // compat; commands arrive here via commandEntered above.
     m_commandLineEdit = new QLineEdit(central);
@@ -2539,10 +2565,65 @@ void MainWindow::cyclePanelFocus(int direction)
     visiblePanes.at(target)->currentPanel()->focusView();
 }
 
+void MainWindow::applySystemMonitorPlacement()
+{
+    if (m_systemMonitorBar == nullptr || m_centralLayout == nullptr)
+    {
+        return;
+    }
+    QString position = Settings::instance()
+                           .value(QStringLiteral("monitor/position"), QStringLiteral("bottom"))
+                           .toString()
+                           .trimmed()
+                           .toLower();
+    if (position != QLatin1String("top") && position != QLatin1String("title"))
+    {
+        position = QStringLiteral("bottom");
+    }
+    // Always detach first: switching between top/bottom/title must never
+    // leave a stale layout entry behind, and "title" keeps the widget out
+    // of the layout entirely (hidden only).
+    m_centralLayout->removeWidget(m_systemMonitorBar);
+    const bool anyEnabled = m_systemMonitorBar->isMetricEnabled(QStringLiteral("cpu"))
+                            || m_systemMonitorBar->isMetricEnabled(QStringLiteral("ram"))
+                            || m_systemMonitorBar->isMetricEnabled(QStringLiteral("gpu"));
+    bool inLayout = false;
+    if (position == QLatin1String("top"))
+    {
+        m_centralLayout->insertWidget(0, m_systemMonitorBar); // above m_topRule
+        inLayout = true;
+    }
+    else if (position == QLatin1String("bottom"))
+    {
+        m_centralLayout->addWidget(m_systemMonitorBar); // below m_commandLineBar
+        inLayout = true;
+    }
+    m_systemMonitorBar->setVisible(inLayout && !m_compactMode && anyEnabled);
+    updateWindowTitle();
+}
+
 void MainWindow::updateWindowTitle()
 {
     const QString path = m_activePanel ? m_activePanel->currentPath() : QString();
-    setWindowTitle(tr("%1 - FileCommander").arg(QDir::toNativeSeparators(path)));
+    const QString nativePath = QDir::toNativeSeparators(path);
+    if (m_systemMonitorBar != nullptr)
+    {
+        const QString position = Settings::instance()
+                                     .value(QStringLiteral("monitor/position"), QStringLiteral("bottom"))
+                                     .toString()
+                                     .trimmed()
+                                     .toLower();
+        if (position == QLatin1String("title"))
+        {
+            const QString suffix = m_systemMonitorBar->titleText();
+            if (!suffix.isEmpty())
+            {
+                setWindowTitle(tr("%1 - FileCommander — %2").arg(nativePath, suffix));
+                return;
+            }
+        }
+    }
+    setWindowTitle(tr("%1 - FileCommander").arg(nativePath));
 }
 
 bool MainWindow::ensureLocalPanel()
@@ -7353,8 +7434,18 @@ void MainWindow::createViewMenu()
                     }
                     if (m_toolbarHost != nullptr)
                     {
-                        m_toolbarHost->rebuild(this, current);
-                        refreshMiddleBar(current);
+                        const QPointer<ToolbarHost> host(m_toolbarHost);
+                        // Deferred: deleting/recreating toolbars inside the
+                        // open menu's event loop would destroy widgets the
+                        // menu machinery still references.
+                        QTimer::singleShot(0, this, [this, host, current] {
+                            if (host == nullptr)
+                            {
+                                return;
+                            }
+                            host->rebuild(this, current);
+                            refreshMiddleBar(current);
+                        });
                     }
                 });
             }
@@ -7370,13 +7461,25 @@ void MainWindow::createViewMenu()
                     return;
                 }
                 const QList<ToolbarDef> current = m_toolbarHost->currentDefinitions();
+                const QPointer<ToolbarHost> host(m_toolbarHost);
                 if (current.isEmpty())
                 {
-                    rebuildToolbar();
+                    QTimer::singleShot(0, this, [this, host] {
+                        if (host != nullptr)
+                        {
+                            rebuildToolbar();
+                        }
+                    });
                     return;
                 }
-                m_toolbarHost->rebuild(this, current);
-                refreshMiddleBar(current);
+                QTimer::singleShot(0, this, [this, host, current] {
+                    if (host == nullptr)
+                    {
+                        return;
+                    }
+                    host->rebuild(this, current);
+                    refreshMiddleBar(current);
+                });
             });
         });
     }
@@ -7428,8 +7531,10 @@ void MainWindow::createViewMenu()
 
 void MainWindow::setCompactMode(bool compact)
 {
+    m_compactMode = compact;
     menuBar()->setVisible(!compact);
     statusBar()->setVisible(!compact);
+    applySystemMonitorPlacement();
 }
 
 placeholders::Context MainWindow::placeholderContextForPanel(PanelWidget* panel, const QStringList& selectedPaths,
@@ -11409,6 +11514,10 @@ void MainWindow::refreshAppearance()
             panel->refreshAppearance();
         }
     }
+    if (m_systemMonitorBar != nullptr)
+    {
+        m_systemMonitorBar->refreshAppearance();
+    }
     updateOperationStatus();
 }
 
@@ -11422,6 +11531,7 @@ void MainWindow::applySettings()
     updateTrayIcon();
     m_queue->setMaxParallelOperations(settings.value(QStringLiteral("operations/maxParallel"), 2).toInt());
     refreshAppearance();
+    applySystemMonitorPlacement();
 
     const auto orientation =
         static_cast<Qt::Orientation>(settings.value(QStringLiteral("layout/orientation"),

@@ -59,6 +59,10 @@ target_include_directories(tst_thememanager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 # Portable settings live beside the executable, independently of the working directory.
 set_target_properties(tst_thememanager PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/theme-test-profile")
+fc_add_qt_test(tst_systemmonitor fcui)
+# Portable settings live beside the executable, independently of the working directory.
+set_target_properties(tst_systemmonitor PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/systemmonitor-test-profile")
 fc_add_qt_test(tst_tcsettingsimport fcui)
 fc_add_qt_test(tst_fcsearch fcsearch)
 fc_add_qt_test(tst_toolbarformats fcui)
@@ -92,6 +96,7 @@ set_tests_properties(tst_multirename          PROPERTIES LABELS "gui;unit")
 set_tests_properties(tst_tcusercmdimport      PROPERTIES LABELS "unit")
 set_tests_properties(tst_tccolorscheme        PROPERTIES LABELS "unit")
 set_tests_properties(tst_thememanager         PROPERTIES LABELS "gui;slow")
+set_tests_properties(tst_systemmonitor        PROPERTIES LABELS "gui;unit")
 set_tests_properties(tst_tcsettingsimport     PROPERTIES LABELS "unit")
 set_tests_properties(tst_fcsearch             PROPERTIES LABELS "integration")
 set_tests_properties(tst_toolbarformats       PROPERTIES LABELS "unit")

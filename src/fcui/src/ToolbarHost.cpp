@@ -43,6 +43,7 @@
 #include <QStatusBar>
 #include <QStyle>
 #include <QToolBar>
+#include <QVariant>
 #include <QWidget>
 
 #include <QtCore/qdebug.h>
@@ -1382,6 +1383,10 @@ void ToolbarHost::populateMenu(QMenu* menu, const QList<ToolbarButtonDef>& butto
 
 void ToolbarHost::rebuildFromDefs(QMainWindow* window, const QList<ToolbarDef>& defs)
 {
+    // Must run before the old bars are deleted: a generated bar hidden
+    // through Qt's built-in toolbar menu (or a restored window state) is
+    // otherwise recreated from its still-enabled settings key below.
+    migrateHiddenGeneratedBars(window);
     for (const QPointer<QToolBar>& toolbarPtr : std::as_const(m_toolbars)) {
         if (toolbarPtr != nullptr) {
             // Remove any break inserted before this bar first, or orphan
@@ -1706,6 +1711,7 @@ void ToolbarHost::addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectN
 
     auto* hotBar = new QToolBar(tr("Hot Paths"), window);
     hotBar->setObjectName(objectName);
+    hotBar->setProperty("generatedToolbar", QStringLiteral("hotpaths"));
     hotBar->setMovable(false);
     hotBar->setFloatable(false);
     hotBar->setAllowedAreas(Qt::TopToolBarArea);
@@ -1750,6 +1756,9 @@ void ToolbarHost::addHotPathsBar(QMainWindow* window, QSet<QString>& usedObjectN
     window->addToolBar(Qt::TopToolBarArea, hotBar);
     edgesWithBars.insert(static_cast<int>(Qt::TopToolBarArea));
     m_toolbars.append(hotBar);
+    installGeneratedBarMenu(hotBar, QStringLiteral("toolbars/hotPathsBar"),
+                            QVariant(QStringLiteral("off")), QVariant(QStringLiteral("top")),
+                            QVariant(QStringLiteral("off")));
 }
 
 void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames, QSet<int>& edgesWithBars)
@@ -1769,6 +1778,7 @@ void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames
 
     auto* fBar = new QToolBar(tr("Function Keys"), window);
     fBar->setObjectName(objectName);
+    fBar->setProperty("generatedToolbar", QStringLiteral("fkeys"));
     fBar->setMovable(false);
     fBar->setFloatable(false);
     fBar->setAllowedAreas(Qt::BottomToolBarArea);
@@ -1826,6 +1836,90 @@ void ToolbarHost::addFKeyBar(QMainWindow* window, QSet<QString>& usedObjectNames
     window->addToolBar(Qt::BottomToolBarArea, fBar);
     edgesWithBars.insert(static_cast<int>(Qt::BottomToolBarArea));
     m_toolbars.append(fBar);
+    installGeneratedBarMenu(fBar, QStringLiteral("toolbars/fKeyBar"), QVariant(false), QVariant(true),
+                            QVariant(true));
+}
+
+void ToolbarHost::installGeneratedBarMenu(QToolBar* bar, const QString& settingsKey,
+                                          const QVariant& disabledValue, const QVariant& enabledValue,
+                                          const QVariant& defaultValue)
+{
+    bar->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(bar, &QWidget::customContextMenuRequested, this,
+            [this, bar, settingsKey, disabledValue, enabledValue, defaultValue](const QPoint& position) {
+        const QPoint globalPosition = bar->mapToGlobal(position);
+        bool changed = false;
+        // Parent the menu to the main window, not the toolbar: a rebuild
+        // triggered from a menu item deletes toolbars, and a menu parented
+        // to one of them would be destroyed while its exec() loop is still
+        // running.
+        QMenu menu(m_window.data());
+        QAction* toggle = menu.addAction(bar->windowTitle());
+        toggle->setCheckable(true);
+        toggle->setChecked(Settings::instance().value(settingsKey, defaultValue) == enabledValue);
+        connect(toggle, &QAction::toggled, &menu,
+                [settingsKey, disabledValue, enabledValue, &changed](bool checked) {
+            Settings::instance().setValue(settingsKey, checked ? enabledValue : disabledValue);
+            changed = true;
+        });
+        menu.exec(globalPosition);
+        // Deferred until after the menu (and this context-menu handler) has
+        // returned: rebuilding synchronously would delete the bar whose
+        // signal is still on the stack.
+        if (changed)
+        {
+            scheduleRebuild();
+        }
+    });
+}
+
+void ToolbarHost::migrateHiddenGeneratedBars(QMainWindow* window)
+{
+    QSet<const QToolBar*> inspected;
+    const auto inspect = [&inspected](QToolBar* bar) {
+        if (bar == nullptr || inspected.contains(bar))
+        {
+            return;
+        }
+        inspected.insert(bar);
+        // isHidden(), not !isVisible(): a bar inside a not-yet-shown window
+        // is not visible without having been explicitly hidden.
+        if (!bar->isHidden())
+        {
+            return;
+        }
+        const QString generated = bar->property("generatedToolbar").toString();
+        if (generated == QStringLiteral("fkeys"))
+        {
+            if (Settings::instance().value(QStringLiteral("toolbars/fKeyBar"), true).toBool())
+            {
+                Settings::instance().setValue(QStringLiteral("toolbars/fKeyBar"), false);
+            }
+        }
+        else if (generated == QStringLiteral("hotpaths"))
+        {
+            if (Settings::instance()
+                    .value(QStringLiteral("toolbars/hotPathsBar"), QStringLiteral("off"))
+                    .toString()
+                == QStringLiteral("top"))
+            {
+                Settings::instance().setValue(QStringLiteral("toolbars/hotPathsBar"),
+                                              QStringLiteral("off"));
+            }
+        }
+    };
+    for (const QPointer<QToolBar>& toolbarPtr : std::as_const(m_toolbars))
+    {
+        inspect(toolbarPtr.data());
+    }
+    if (window != nullptr)
+    {
+        const QList<QToolBar*> bars = window->findChildren<QToolBar*>();
+        for (QToolBar* bar : bars)
+        {
+            inspect(bar);
+        }
+    }
 }
 
 void ToolbarHost::showBarButtonMenu(QToolBar* toolbar, const QPoint& position)

@@ -41,7 +41,7 @@ Legend:
 | Configuration | ShowCentury | `panels/showCentury` |
 | Configuration | SpaceMovesDown | `panels/spaceMovesDown` |
 | Configuration | Viewer | `preview/command` |
-| Layout | KeyButtons | `toolbars/fKeyBar` |
+| Layout | KeyButtons | `toolbars/fKeyBar` (visibility source of truth) |
 | Lister | CenterBitmap | `viewer/centerImage` |
 | Lister | ShrinkBitmap | `viewer/shrinkToFit` |
 | Lister | Wrap | `viewer/wordWrap` |
@@ -70,6 +70,11 @@ Legend:
   fallback is the only stable font source. Sizes are clamped to FC's 6..24 pt range.
 - `[Layout] CmdLine`, `KeyButtons`, `StatusBar` and `TabHeader` map
   directly to the command line, F-key bar, status bar and tab header toggles.
+  `toolbars/fKeyBar` is the single source of truth for the bottom F-key bar
+  visibility: hiding/showing the bar from its own context menu writes the same
+  key, and a bar hidden through the old built-in toolbar menu is migrated back
+  into the key on the next toolbar rebuild. `toolbars/hotPathsBar` (`off`/`top`)
+  works the same way for the Hot Paths (bookmarks) bar.
   `DriveBar1` is no longer imported: the drive bar is a toolbar definition now,
   edited in the toolbar dialogs.
 - `UseTrash`, `SpaceMovesDown`, `DirBrackets`, `ShowCentury` and `HistoryLen` map to
@@ -1238,7 +1243,7 @@ Legend:
 | DriveCombo | NEW-SETTING | toolbars/driveCombo |
 | HistoryHotlistButtons | NEW-SETTING | toolbars/historyHotlistButtons |
 | InterfaceFlat | NEW-SETTING | appearance/flatInterface |
-| KeyButtons | MAPPED | toolbars/fKeyBar |
+| KeyButtons | MAPPED | toolbars/fKeyBar (visibility source of truth; also written by the bar's context menu and migrated from a hidden bar on rebuild) |
 | StatusBar | MAPPED | layout/statusBar |
 | TabHeader | MAPPED | layout/tabHeader |
 | XPthemeBg | SKIPPED | obsolete |

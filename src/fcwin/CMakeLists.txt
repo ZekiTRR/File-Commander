@@ -26,6 +26,7 @@ add_library(fcwin STATIC
     include/fcwin/SmbProvider.h
     include/fcwin/ShellShortcut.h
     include/fcwin/SignatureVerifier.h
+    include/fcwin/SystemMetrics.h
     include/fcwin/UsnJournal.h
     include/fcwin/VfsProvider.h
     include/fcwin/VolumeWatcher.h
@@ -71,6 +72,7 @@ add_library(fcwin STATIC
     src/ShellProperties.cpp
     src/ShellShortcut.cpp
     src/SignatureVerifier.cpp
+    src/SystemMetrics.cpp
     src/UsnJournal.cpp
     src/VfsProvider.cpp
     src/VolumeWatcher.cpp
@@ -105,7 +107,7 @@ add_subdirectory(../../third_party/libssh2 ${CMAKE_CURRENT_BINARY_DIR}/libssh2-b
 target_include_directories(fcwin PUBLIC include)
 target_link_libraries(fcwin
     PUBLIC fccore Qt6::Core Qt6::Gui
-    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs rstrtmgr dbghelp dwmapi)
+    PRIVATE shell32 ole32 oleaut32 user32 advapi32 bcrypt version wintrust crypt32 winhttp wininet ws2_32 windowscodecs rstrtmgr dbghelp dwmapi pdh)
 
 # NetShareEnum (SmbProvider server-root share listing) lives in netapi32.
 target_link_libraries(fcwin PRIVATE netapi32)

@@ -37,6 +37,7 @@ add_library(fcui STATIC
     include/fcui/PerfMonitorDialog.h
     include/fcui/SmartWorkspace.h
     include/fcui/SyncDialog.h
+    include/fcui/SystemMonitorBar.h
     include/fcui/ActionIcons.h
     include/fcui/IconResolver.h
     include/fcui/ContextMenuItems.h
@@ -116,6 +117,7 @@ add_library(fcui STATIC
     src/PerfMonitorDialog.cpp
     src/SmartWorkspace.cpp
     src/SyncDialog.cpp
+    src/SystemMonitorBar.cpp
     src/ActionIcons.cpp
     src/IconResolver.cpp
     src/ContextMenuItems.cpp
