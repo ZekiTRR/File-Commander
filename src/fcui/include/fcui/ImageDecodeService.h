@@ -52,7 +52,15 @@ public:
     // Fire-and-forget background decode into the same cache (no callback, does not supersede load()).
     void prefetch(const QString& path, const QSize& scaledHint, int frameIndex = 0);
 
-    void setCacheBudgetMb(int megabytes); // clamp 16..2048, default 256
+    void setCacheBudgetMb(int megabytes); // clamp 16..2048, default 256; upper bound for the adaptive budget
+    // Adapts the effective cache budget to a few decoded frames of the image
+    // currently shown (QImage 32-bit ARGB = w*h*4 bytes per frame), clamped
+    // between 16 MiB and the configured viewer/cacheMb limit. imageSize is in
+    // pixels; dpr scales logical sizes on high-DPI screens. An invalid/empty
+    // size (or non-positive dpr) falls back to the configured limit.
+    void setAdaptiveBudgetForImage(const QSize& imageSize, qreal dpr = 1.0);
+    [[nodiscard]] int configuredCacheBudgetMb() const noexcept { return m_configuredBudgetMb; }
+    [[nodiscard]] int effectiveCacheBudgetMb() const noexcept { return m_effectiveBudgetMb; }
     void clearCache();
 
 private:
@@ -72,9 +80,14 @@ private:
     void startDecode(const QString& path, const QSize& scaledHint, int frameIndex, quint64 generation,
                      Callback callback);
     void storeInCache(const QString& cacheKey, const ImageDecodeResult& result);
+    void applyEffectiveBudget();
 
     QCache<QString, CacheEntry> m_cache{256 * 1024}; // cost = image KiB, budget default 256 MiB
     quint64 m_generation = 0;                        // incremented by load() only; 0 never matches a load
+    int m_configuredBudgetMb = 256;                  // viewer/cacheMb setting, clamped 16..2048
+    int m_effectiveBudgetMb = 256;                   // configured, or adaptive when an image size is set
+    QSize m_adaptiveImageSize;                       // empty = use configured limit as-is
+    qreal m_adaptiveDpr = 1.0;
 };
 
 } // namespace fc

@@ -52,6 +52,10 @@ protected:
 
 private:
     void refresh();
+    // Synchronous startup populate: cheap sections only, no device/network
+    // enumeration and no icon pass (those run in the deferred full refresh).
+    void refreshInitial();
+    void rebuildTree(bool includeDeferredWork);
     void refreshIcons();
     [[nodiscard]] int iconPixelSize() const;
     void populateQuickAccess();
@@ -90,6 +94,7 @@ private:
     int m_zoomPercent = 100;
     QString m_appliedMode;
     bool m_placesDirty = true;
+    bool m_initialRefreshPending = false;
     QTimer* m_iconRefreshTimer = nullptr; // NOLINT: Qt-parented timer
     QList<QStorageInfo> m_volumesCache;
     bool m_volumesCacheValid = false;

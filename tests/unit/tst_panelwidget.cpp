@@ -273,6 +273,7 @@ private slots:
     void fontZoomScalesPanelFont();
     void panelSizesStableOnNavigate();
     void sideButtonsNavigateHistory();
+    void hiddenPanelStopsDirectoryPollTimer();
     void failedNavigationRollsBack();
     void hexEditorRejectsOversizedFile();
     void hexEditorFontChangeUpdatesPageStepAndPreservesSelection();
@@ -1376,6 +1377,33 @@ void PanelWidgetTest::sideButtonsNavigateHistory()
 
     sendMouseEvent(viewport, QEvent::MouseButtonPress, QPoint(10, 10), Qt::XButton2, Qt::XButton2);
     QCOMPARE(panel.currentPath(), QDir::cleanPath(dirB));
+}
+
+void PanelWidgetTest::hiddenPanelStopsDirectoryPollTimer()
+{
+    withTemporaryPanelProfile([] {
+        fc::IconService icons;
+        fc::PanelWidget panel(&icons);
+        auto* timer = panel.findChild<QTimer*>(QStringLiteral("panelDirectoryPollTimer"));
+        QVERIFY(timer != nullptr);
+        QCOMPARE(timer->interval(), 1000);
+
+        // A panel that was never shown (inactive tab) must not poll.
+        QVERIFY(!timer->isActive());
+
+        panel.resize(800, 500);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QVERIFY(timer->isActive());
+
+        panel.hide();
+        QVERIFY(!timer->isActive());
+
+        // Showing the tab again resumes polling.
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QVERIFY(timer->isActive());
+    });
 }
 
 void PanelWidgetTest::failedNavigationRollsBack()

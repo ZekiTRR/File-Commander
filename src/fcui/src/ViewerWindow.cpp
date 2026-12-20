@@ -1754,6 +1754,10 @@ void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteAr
     const bool keepPluginView = wlxViewerState(this).pinned && pluginViewerActive();
     if (!result.ok)
     {
+        if (m_imageService != nullptr)
+        {
+            m_imageService->setAdaptiveBudgetForImage({}); // back to the configured limit
+        }
         m_imageError = tr("Could not decode this image (unsupported format or missing codec):\n%1")
                            .arg(QDir::toNativeSeparators(m_path));
         if (keepPluginView)
@@ -1793,6 +1797,14 @@ void ViewerWindow::onImageDecoded(const ImageDecodeResult& result, const QByteAr
         return;
     }
 
+    // Adapt the decode-cache budget to a few frames of this image; the
+    // decoded pixel size is the cache cost basis and viewer/cacheMb stays
+    // the upper limit. Animated files decode frames separately, so frame 0
+    // (result.image) remains the representative cached frame.
+    if (m_imageService != nullptr && result.image.size().isValid())
+    {
+        m_imageService->setAdaptiveBudgetForImage(result.image.size());
+    }
     bool animated = false;
     if (m_currentFrame == 0 && result.frameCount > 1 && !result.fromShellThumbnail)
     {

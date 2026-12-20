@@ -2,6 +2,8 @@
 #include "AppearanceRoles.h"
 #include "AppearanceRuntime.h"
 #include "fccore/Settings.h"
+#include "fcui/ActionIcons.h"
+#include "fcui/IconService.h"
 #include "fcui/MainWindow.h"
 #include "fcui/SettingsDialog.h"
 #include "fcui/TcColorScheme.h"
@@ -14,8 +16,11 @@
 #include <QFile>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QJsonDocument>
 #include <QLineEdit>
+#include <QPixmap>
+#include <QPixmapCache>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -49,6 +54,12 @@ private slots:
     void scopedWidgetBindingsSurviveReverseWindowOrder();
     void identicalWindowsShareWidgetBinding();
     void pickWidgetAndCancelWithEscape();
+    void iconServiceCacheByteLimit();
+    void iconServiceFailedListIsBounded();
+    void iconServiceCacheKeyIncludesDpr();
+    void iconServiceClearDropsCachesAndStaleLoads();
+    void actionIconCachesInvalidate();
+    void themeChangeClearsGlobalPixmapCache();
 };
 
 void ThemeManagerTest::initTestCase()
@@ -646,6 +657,195 @@ void ThemeManagerTest::pickWidgetAndCancelWithEscape()
     QCOMPARE(clicks.count(), 1);
     editorWindow.close();
     targetWindow.close();
+}
+
+namespace fc {
+
+// White-box access to IconService cache invariants (limits, keys, stale
+// loads). Declared as a friend in IconService.h.
+struct IconServiceTestAccess
+{
+    static void insertMaster(IconService& service, const QString& key, const QImage& image)
+    {
+        service.m_masters.insert(key, new QImage(image), 1);
+    }
+    static QPixmap sized(IconService& service, const QString& key, int pixelSize, qreal dpr)
+    {
+        return service.pixmapForSize(key, pixelSize, dpr);
+    }
+    static void markFailed(IconService& service, const QString& key)
+    {
+        service.rememberFailure(key);
+    }
+    static qsizetype sizedCount(const IconService& service) { return service.m_cache.size(); }
+    static qsizetype sizedBytes(const IconService& service) { return service.m_cache.totalCost(); }
+    static qsizetype sizedLimit(const IconService& service) { return service.m_cache.maxCost(); }
+    static bool hasMaster(const IconService& service, const QString& key)
+    {
+        return service.m_masters.object(key) != nullptr;
+    }
+    static qsizetype failedCount(const IconService& service) { return service.m_failed.size(); }
+    static bool failedContains(const IconService& service, const QString& key)
+    {
+        return service.m_failed.contains(key);
+    }
+};
+
+} // namespace fc
+
+void ThemeManagerTest::iconServiceCacheByteLimit()
+{
+    fc::IconService service;
+    QImage master(64, 64, QImage::Format_ARGB32_Premultiplied);
+    master.fill(Qt::transparent);
+
+    const qsizetype limit = fc::IconServiceTestAccess::sizedLimit(service);
+    QCOMPARE(limit, qsizetype(24 * 1024 * 1024));
+
+    // Each 1024x1024 pixmap costs 1024*1024*4 = 4 MiB. The ratio must not be
+    // multiplied in again (that would give 16 MiB and only one entry).
+    for (int i = 0; i < 8; ++i)
+    {
+        const QString key = QStringLiteral("test:limit:%1").arg(i);
+        fc::IconServiceTestAccess::insertMaster(service, key, master);
+        const QPixmap pixmap = fc::IconServiceTestAccess::sized(service, key, 1024, 2.0);
+        QVERIFY(!pixmap.isNull());
+        QCOMPARE(pixmap.width(), 1024); // physical pixels
+        QCOMPARE(pixmap.devicePixelRatio(), 2.0);
+        QVERIFY(fc::IconServiceTestAccess::sizedBytes(service) <= limit);
+    }
+    // 24 MiB / 4 MiB = 6 entries; older ones are evicted by byte cost.
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(6));
+    QCOMPARE(fc::IconServiceTestAccess::sizedBytes(service), limit);
+}
+
+void ThemeManagerTest::iconServiceFailedListIsBounded()
+{
+    fc::IconService service;
+    constexpr int maxEntries = 4096;
+    for (int i = 0; i < maxEntries + 32; ++i)
+    {
+        fc::IconServiceTestAccess::markFailed(service, QStringLiteral("test:fail:%1").arg(i));
+    }
+    QCOMPARE(fc::IconServiceTestAccess::failedCount(service), qsizetype(maxEntries));
+    QVERIFY(!fc::IconServiceTestAccess::failedContains(service, QStringLiteral("test:fail:0")));
+    QVERIFY(fc::IconServiceTestAccess::failedContains(service, QStringLiteral("test:fail:4095")));
+    QVERIFY(fc::IconServiceTestAccess::failedContains(service, QStringLiteral("test:fail:%1").arg(maxEntries + 31)));
+}
+
+void ThemeManagerTest::iconServiceCacheKeyIncludesDpr()
+{
+    fc::IconService service;
+    QImage master(64, 64, QImage::Format_ARGB32_Premultiplied);
+    master.fill(Qt::transparent);
+    const QString key = QStringLiteral("test:dpr");
+    fc::IconServiceTestAccess::insertMaster(service, key, master);
+
+    const QPixmap oneX = fc::IconServiceTestAccess::sized(service, key, 48, 1.0);
+    const QPixmap twoX = fc::IconServiceTestAccess::sized(service, key, 48, 2.0);
+    QVERIFY(!oneX.isNull());
+    QVERIFY(!twoX.isNull());
+    QCOMPARE(oneX.devicePixelRatio(), 1.0);
+    QCOMPARE(twoX.devicePixelRatio(), 2.0);
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(2));
+
+    // The original key still returns the original pixmap.
+    const QPixmap oneXAgain = fc::IconServiceTestAccess::sized(service, key, 48, 1.0);
+    QCOMPARE(oneXAgain.devicePixelRatio(), 1.0);
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(2));
+
+    // 24 logical px at 2x (48 physical) is distinct from 48 px at 1x too.
+    const QPixmap logical24TwoX = fc::IconServiceTestAccess::sized(service, key, 24, 2.0);
+    QVERIFY(!logical24TwoX.isNull());
+    QCOMPARE(logical24TwoX.devicePixelRatio(), 2.0);
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(3));
+}
+
+void ThemeManagerTest::iconServiceClearDropsCachesAndStaleLoads()
+{
+    fc::IconService service;
+    QImage master(32, 32, QImage::Format_ARGB32_Premultiplied);
+    master.fill(Qt::transparent);
+    const QString key = QStringLiteral("test:clear");
+    fc::IconServiceTestAccess::insertMaster(service, key, master);
+    QVERIFY(!fc::IconServiceTestAccess::sized(service, key, 32, 1.0).isNull());
+    fc::IconServiceTestAccess::markFailed(service, QStringLiteral("test:failed"));
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(1));
+    QCOMPARE(fc::IconServiceTestAccess::failedCount(service), qsizetype(1));
+
+    QSignalSpy ready(&service, &fc::IconService::iconReady);
+    QVERIFY(ready.isValid());
+    service.clear();
+    QCOMPARE(ready.count(), 1);
+    QCOMPARE(fc::IconServiceTestAccess::sizedCount(service), qsizetype(0));
+    QCOMPARE(fc::IconServiceTestAccess::sizedBytes(service), qsizetype(0));
+    QVERIFY(!fc::IconServiceTestAccess::hasMaster(service, key));
+    QCOMPARE(fc::IconServiceTestAccess::failedCount(service), qsizetype(0));
+
+    // A load that was in flight before clear() must not repopulate the cache.
+    service.onIconLoaded(key, master, 1.0);
+    QVERIFY(!fc::IconServiceTestAccess::hasMaster(service, key));
+    QVERIFY(fc::IconServiceTestAccess::sized(service, key, 32, 1.0).isNull());
+}
+
+void ThemeManagerTest::actionIconCachesInvalidate()
+{
+    const QIcon first = fc::actionIcons::resolvedActionIcon(QStringLiteral("copy"));
+    QVERIFY(!first.isNull());
+    const QIcon second = fc::actionIcons::resolvedActionIcon(QStringLiteral("copy"));
+    QVERIFY(!second.isNull());
+    QVERIFY(fc::actionIcons::resolvedActionIcon(QStringLiteral("no-such-action-id")).isNull());
+
+    fc::actionIcons::invalidateActionIconCaches();
+    const QIcon afterInvalidate = fc::actionIcons::resolvedActionIcon(QStringLiteral("copy"));
+    QVERIFY(!afterInvalidate.isNull());
+
+    // Editing overrides drops the cached resolved icon and the parsed JSON.
+    auto& settings = fc::Settings::instance();
+    const QString key = QStringLiteral("actions/iconOverridesV1");
+    const QVariant original = settings.value(key);
+    const auto restore = qScopeGuard([&settings, &key, original] {
+        if (original.isValid())
+        {
+            settings.setValue(key, original);
+        }
+        else
+        {
+            settings.remove(key);
+        }
+        fc::actionIcons::invalidateActionIconCaches();
+    });
+
+    fc::actionIcons::IconOverrides overrides;
+    overrides.insert(QStringLiteral("copy"),
+                     fc::actionIcons::IconOverride{QStringLiteral("does-not-exist.icl"), 2});
+    fc::actionIcons::saveIconOverrides(overrides);
+    const fc::actionIcons::IconOverrides loaded = fc::actionIcons::loadIconOverrides();
+    QCOMPARE(loaded.size(), 1);
+    QVERIFY(loaded.contains(QStringLiteral("copy")));
+    QCOMPARE(loaded.value(QStringLiteral("copy")).path, QStringLiteral("does-not-exist.icl"));
+    QCOMPARE(loaded.value(QStringLiteral("copy")).index, 2);
+    // Missing override file falls back to the pack/builtin icon.
+    QVERIFY(!fc::actionIcons::resolvedActionIcon(QStringLiteral("copy")).isNull());
+    fc::actionIcons::invalidateActionIconCaches();
+    QVERIFY(!fc::actionIcons::resolvedActionIcon(QStringLiteral("copy")).isNull());
+}
+
+void ThemeManagerTest::themeChangeClearsGlobalPixmapCache()
+{
+    QCOMPARE(QPixmapCache::cacheLimit(), 16 * 1024);
+    QPixmap pixmap(16, 16);
+    pixmap.fill(Qt::red);
+    const QString key = QStringLiteral("tst-theme-pixmap-cache-key");
+    QVERIFY(QPixmapCache::insert(key, pixmap));
+    QPixmap cached;
+    QVERIFY(QPixmapCache::find(key, &cached));
+
+    fc::ThemeManager::applyFromSettings();
+    QVERIFY(!QPixmapCache::find(key, &cached));
+
+    // Action glyphs also follow the palette change and remain usable.
+    QVERIFY(!fc::actionIcons::resolvedActionIcon(QStringLiteral("copy")).isNull());
 }
 
 QTEST_MAIN(ThemeManagerTest)

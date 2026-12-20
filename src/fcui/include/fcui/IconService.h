@@ -54,6 +54,16 @@ public:
     // Internal callbacks from loader workers; always run on the GUI thread.
     void onIconLoaded(const QString& masterKey, const QImage& image, qreal devicePixelRatio);
 
+    // Drops every cached master image, sized pixmap and failure marker and
+    // starts a new cache generation for keys. Loads that were already in
+    // flight when clear() ran are discarded when they finish. Must be called
+    // on the GUI thread.
+    void clear();
+
+    // Calls clear() on every live IconService. Used when the theme or the
+    // display configuration changes. Must be called on the GUI thread.
+    static void clearAll();
+
 signals:
     void iconReady();
 
@@ -61,12 +71,20 @@ private:
     [[nodiscard]] QPixmap pixmapForSize(const QString& masterKey, int pixelSize, qreal devicePixelRatio);
     void scheduleMasterLoad(const QString& masterKey, const QString& payload, bool isDirectory, int kind,
                             int masterPixelSize, qreal devicePixelRatio);
+    void rememberFailure(const QString& masterKey);
+
+    static constexpr qsizetype kSizedCacheMaxBytes = 24 * 1024 * 1024; // 24 MiB of RGBA pixmaps
+    static constexpr qsizetype kMasterCacheMaxKiB = 64 * 1024; // 64 MiB of master images
+    static constexpr qsizetype kMaxFailedEntries = 4096;
 
     QThreadPool m_pool;
-    QCache<QString, QPixmap> m_cache{4096}; // sized pixmaps, cost 1 each
-    QCache<QString, QImage> m_masters{64 * 1024}; // master images, cost = KiB
+    QCache<QString, QPixmap> m_cache{kSizedCacheMaxBytes}; // sized pixmaps, cost = bytes
+    QCache<QString, QImage> m_masters{kMasterCacheMaxKiB}; // master images, cost = KiB
     QSet<QString> m_inFlight; // master keys currently loading
-    QSet<QString> m_failed; // master keys whose load produced no image
+    QCache<QString, char> m_failed{kMaxFailedEntries}; // master keys whose load produced no image (bounded)
+    quint64 m_generation = 0; // bumped by clear() to retire stale keys and in-flight loads
+
+    friend struct IconServiceTestAccess;
 };
 
 } // namespace fc

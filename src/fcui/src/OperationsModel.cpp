@@ -94,6 +94,7 @@ OperationsModel::OperationsModel(OperationQueue* queue, QObject* parent)
         m_operations = m_queue->operations();
         m_samples.clear();
         m_dirty.clear();
+        m_cachedFileNames.clear();
         endResetModel();
     });
 }
@@ -171,7 +172,21 @@ QVariant OperationsModel::data(const QModelIndex& index, int role) const
         {
             return {};
         }
-        QString text = QFileInfo(current).fileName();
+        // QFileInfo is only built when the operation's current file changes;
+        // repaints for the same file reuse the memoized leaf name.
+        Operation* const key = const_cast<Operation*>(operation);
+        QString fileName;
+        const auto cached = m_cachedFileNames.constFind(key);
+        if (cached != m_cachedFileNames.constEnd() && cached->sourcePath == current)
+        {
+            fileName = cached->fileName;
+        }
+        else
+        {
+            fileName = QFileInfo(current).fileName();
+            m_cachedFileNames.insert(key, CachedFileName{current, fileName});
+        }
+        QString text = fileName;
         if (operation->currentFileCount() > 0)
         {
             text.prepend(QStringLiteral("[%1/%2] ").arg(operation->currentFileIndex() + 1).arg(operation->currentFileCount()));

@@ -2,6 +2,8 @@
 
 #include "AppearanceRuntime.h"
 #include "fccore/Settings.h"
+#include "fcui/ActionIcons.h"
+#include "fcui/IconService.h"
 
 #include <QApplication>
 #include <QColor>
@@ -9,6 +11,7 @@
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QPalette>
+#include <QPixmapCache>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QStyleHints>
@@ -21,6 +24,20 @@ namespace {
 // Settings key holding the JSON palette used by Theme::Custom. Kept here
 // because Settings.h only lists keys needed outside the UI layer.
 constexpr char customPaletteKey[] = "appearance/customPaletteV1";
+
+// Explicit bound for QPixmapCache (rendered file-type icons). Qt's default is
+// platform-dependent; pin it to 16 MiB instead of relying on it.
+constexpr int pixmapCacheLimitKiB = 16 * 1024;
+
+void invalidateIconCaches()
+{
+    QPixmapCache::setCacheLimit(pixmapCacheLimitKiB);
+    QPixmapCache::clear();
+    // Drawn action glyphs bake the palette into their pixmaps and the shell
+    // icon service caches pixmaps per DPR, so both follow a theme change.
+    actionIcons::invalidateActionIconCaches();
+    IconService::clearAll();
+}
 
 QString g_nativeStyle;
 QFont g_nativeFont;
@@ -85,6 +102,7 @@ void applyPalette(QPalette palette)
         }
     }
     QApplication::setPalette(palette);
+    invalidateIconCaches();
 }
 
 bool isDark(Theme theme)
@@ -118,6 +136,7 @@ void ThemeManager::initialize()
         return;
     }
     g_initialized = true;
+    QPixmapCache::setCacheLimit(pixmapCacheLimitKiB);
     g_nativeStyle = QApplication::style()->objectName();
     g_nativeFont = QApplication::font();
 

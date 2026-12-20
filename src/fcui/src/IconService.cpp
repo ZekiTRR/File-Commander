@@ -5,20 +5,53 @@
 #include "fcwin/ShellIcons.h"
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QHash>
 #include <QFont>
 #include <QFontMetrics>
+#include <QList>
 #include <QMetaObject>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmapCache>
 #include <QPointer>
 #include <QRunnable>
+#include <QScreen>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fc {
 namespace {
+
+// Device pixel ratios are part of cache keys so 48px@1x and 24px@2x never
+// share a pixmap (they have different logical sizes and ratios).
+qreal normalizedDpr(qreal dpr)
+{
+    return std::isfinite(dpr) && dpr > 0.0 ? dpr : 1.0;
+}
+
+QString dprKey(qreal dpr)
+{
+    return QString::number(qRound64(normalizedDpr(dpr) * 1000.0));
+}
+
+// The identity is the logical icon source (directory, extension, file path or
+// thumbnail). DPR, master pixel size and the cache generation are part of the
+// key so entries of different displays or generations never mix.
+QString cacheMasterKey(const QString& identity, qreal dpr, int masterPixelSize, quint64 generation)
+{
+    return identity + QStringLiteral("|dpr") + dprKey(dpr) + QStringLiteral("|px")
+        + QString::number(masterPixelSize) + QStringLiteral("|g") + QString::number(generation);
+}
+
+QList<QPointer<IconService>>& liveIconServices()
+{
+    static QList<QPointer<IconService>> services;
+    return services;
+}
 
 // Icons that differ per file even with the same extension.
 bool needsPerFileIcon(const QString& extension)
@@ -238,17 +271,51 @@ IconService::IconService(QObject* parent)
     : QObject(parent)
 {
     m_pool.setMaxThreadCount(2);
+    liveIconServices().append(this);
+
+    // Display configuration changes (screen hot-plug, primary screen, DPI
+    // changes) invalidate both the rendered-icon cache (IconResolver) and our
+    // own caches. Correctness does not rely on this: all keys carry the DPR.
+    auto* gui = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+    if (gui == nullptr)
+        return;
+    const auto invalidateDisplayCaches = [this] {
+        QPixmapCache::clear();
+        clear();
+    };
+    const auto watchScreen = [this, invalidateDisplayCaches](QScreen* screen) {
+        if (screen == nullptr)
+            return;
+        connect(screen, &QScreen::logicalDotsPerInchChanged, this, [invalidateDisplayCaches](qreal) {
+            invalidateDisplayCaches();
+        });
+        connect(screen, &QScreen::physicalDotsPerInchChanged, this, [invalidateDisplayCaches](qreal) {
+            invalidateDisplayCaches();
+        });
+    };
+    for (QScreen* screen : gui->screens())
+        watchScreen(screen);
+    connect(gui, &QGuiApplication::screenAdded, this, [watchScreen, invalidateDisplayCaches](QScreen* screen) {
+        watchScreen(screen);
+        invalidateDisplayCaches();
+    });
+    connect(gui, &QGuiApplication::screenRemoved, this,
+            [invalidateDisplayCaches](QScreen*) { invalidateDisplayCaches(); });
+    connect(gui, &QGuiApplication::primaryScreenChanged, this,
+            [invalidateDisplayCaches](QScreen*) { invalidateDisplayCaches(); });
 }
 
 IconService::~IconService()
 {
+    liveIconServices().removeAll(QPointer<IconService>(this));
     m_pool.clear();
     m_pool.waitForDone();
 }
 
 QPixmap IconService::pixmapForSize(const QString& masterKey, int pixelSize, qreal devicePixelRatio)
 {
-    const QString sizedKey = masterKey + u'@' + QString::number(pixelSize);
+    const qreal dpr = normalizedDpr(devicePixelRatio);
+    const QString sizedKey = masterKey + u'@' + QString::number(pixelSize) + u'@' + dprKey(dpr);
     if (const QPixmap* cached = m_cache.object(sizedKey))
     {
         return *cached;
@@ -261,10 +328,24 @@ QPixmap IconService::pixmapForSize(const QString& masterKey, int pixelSize, qrea
     const QImage scaled = (master->width() == pixelSize && master->height() == pixelSize)
                               ? *master
                               : master->scaled(pixelSize, pixelSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    auto* pixmap = new QPixmap(QPixmap::fromImage(scaled));
-    pixmap->setDevicePixelRatio(devicePixelRatio);
-    m_cache.insert(sizedKey, pixmap);
-    return *pixmap;
+    QPixmap pixmap = QPixmap::fromImage(scaled);
+    pixmap.setDevicePixelRatio(dpr);
+    // QPixmap::width()/height() are already physical pixels (they include the
+    // device pixel ratio): do not multiply by the DPR again when computing the
+    // byte cost.
+    const qsizetype costBytes =
+        std::max<qsizetype>(1, static_cast<qsizetype>(pixmap.width()) * pixmap.height() * 4);
+    // QCache takes ownership and deletes the object when its cost exceeds the
+    // cache limit, so return the local value rather than dereferencing it.
+    m_cache.insert(sizedKey, new QPixmap(pixmap), costBytes);
+    return pixmap;
+}
+
+void IconService::rememberFailure(const QString& masterKey)
+{
+    // m_failed is a QCache with maxCost kMaxFailedEntries, so the least
+    // recently inserted marker is evicted once the bound is reached.
+    m_failed.insert(masterKey, new char(1));
 }
 
 void IconService::scheduleMasterLoad(const QString& masterKey, const QString& payload, bool isDirectory,
@@ -286,33 +367,36 @@ QPixmap IconService::iconFor(const QString& directory, QStringView name, bool is
     {
         return {};
     }
-    const int pixelSize = qRound(static_cast<qreal>(logicalSize) * devicePixelRatio);
+    const qreal dpr = normalizedDpr(devicePixelRatio);
+    const int pixelSize = qRound(static_cast<qreal>(logicalSize) * dpr);
     const QString extension = fc::extensionOf(name).toString().toLower();
 
     IconRequestKind kind = IconRequestKind::Extension;
     QString payload;
-    QString masterKey;
+    QString baseKey;
     if (isDirectory)
     {
-        masterKey = QStringLiteral("dir");
+        baseKey = QStringLiteral("dir");
     }
     else if (needsPerFileIcon(extension))
     {
         kind = IconRequestKind::FilePath;
         payload = joinPath(directory, name.toString());
-        masterKey = QStringLiteral("file:") + payload;
+        baseKey = QStringLiteral("file:") + payload;
     }
     else
     {
         payload = extension;
-        masterKey = QStringLiteral("ext:") + extension;
+        baseKey = QStringLiteral("ext:") + extension;
     }
+    constexpr int masterPixelSize = 256;
+    const QString masterKey = cacheMasterKey(baseKey, dpr, masterPixelSize, m_generation);
 
-    if (QPixmap pixmap = pixmapForSize(masterKey, pixelSize, devicePixelRatio); !pixmap.isNull())
+    if (QPixmap pixmap = pixmapForSize(masterKey, pixelSize, dpr); !pixmap.isNull())
     {
         return pixmap;
     }
-    scheduleMasterLoad(masterKey, payload, isDirectory, static_cast<int>(kind), 256, devicePixelRatio);
+    scheduleMasterLoad(masterKey, payload, isDirectory, static_cast<int>(kind), masterPixelSize, dpr);
     return {};
 }
 
@@ -323,33 +407,62 @@ QPixmap IconService::thumbnailFor(const QString& directory, QStringView name, in
     {
         return {};
     }
-    const int pixelSize = qRound(static_cast<qreal>(logicalSize) * devicePixelRatio);
+    const qreal dpr = normalizedDpr(devicePixelRatio);
+    const int pixelSize = qRound(static_cast<qreal>(logicalSize) * dpr);
     const QString path = joinPath(directory, name.toString());
-    const QString masterKey = QStringLiteral("thumb:") + path;
+    const int masterSize = std::clamp(pixelSize, 256, 512);
+    const QString masterKey = cacheMasterKey(QStringLiteral("thumb:") + path, dpr, masterSize, m_generation);
 
-    if (QPixmap pixmap = pixmapForSize(masterKey, pixelSize, devicePixelRatio); !pixmap.isNull())
+    if (QPixmap pixmap = pixmapForSize(masterKey, pixelSize, dpr); !pixmap.isNull())
     {
         return pixmap;
     }
-    const int masterSize = std::clamp(pixelSize, 256, 512);
-    scheduleMasterLoad(masterKey, path, false, static_cast<int>(IconRequestKind::Thumbnail), masterSize,
-                       devicePixelRatio);
+    scheduleMasterLoad(masterKey, path, false, static_cast<int>(IconRequestKind::Thumbnail), masterSize, dpr);
     return {};
 }
 
 void IconService::onIconLoaded(const QString& masterKey, const QImage& image, qreal devicePixelRatio)
 {
     (void)devicePixelRatio; // sized pixmaps carry their own ratio when generated
-    m_inFlight.remove(masterKey);
+    if (!m_inFlight.remove(masterKey))
+    {
+        // A load that was in flight when clear() ran (or a duplicate callback):
+        // its key belongs to an old generation, so it must not repopulate the
+        // caches.
+        return;
+    }
     if (image.isNull())
     {
-        m_failed.insert(masterKey);
+        rememberFailure(masterKey);
         return;
     }
     auto* master = new QImage(image);
-    const int costKb = static_cast<int>(image.sizeInBytes() / 1024) + 1;
+    const qsizetype costKb = static_cast<qsizetype>(image.sizeInBytes() / 1024) + 1;
     m_masters.insert(masterKey, master, costKb);
     emit iconReady();
+}
+
+void IconService::clear()
+{
+    ++m_generation;
+    m_cache.clear();
+    m_masters.clear();
+    m_inFlight.clear();
+    m_failed.clear();
+    // Views listen to iconReady() to repaint and request icons again.
+    emit iconReady();
+}
+
+void IconService::clearAll()
+{
+    const QList<QPointer<IconService>> services = liveIconServices();
+    for (const QPointer<IconService>& service : services)
+    {
+        if (service != nullptr)
+        {
+            service->clear();
+        }
+    }
 }
 
 } // namespace fc

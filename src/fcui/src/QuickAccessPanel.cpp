@@ -450,11 +450,26 @@ QuickAccessPanel::QuickAccessPanel(IconService* icons, QWidget* parent)
         }
     });
 
-    refresh();
+    // Apply the persisted zoom before the first populate so items are built
+    // once with the final font/icon size (single icon pass, no re-run after a
+    // default-zoom refresh).
     setZoomPercent(Settings::instance()
                        .value(QStringLiteral("view/placesFontZoom"),
                               Settings::instance().value(QStringLiteral("view/fontZoom"), 100))
                        .toInt());
+    // Populate the cheap sections synchronously so the widget is never empty
+    // right after construction, then defer the blocking parts (mounted
+    // volumes, MTP/WFX enumeration, shell-icon pass) to the event loop.
+    refreshInitial();
+    m_initialRefreshPending = true;
+    QTimer::singleShot(0, this, [this] {
+        if (!m_initialRefreshPending)
+        {
+            return;
+        }
+        m_initialRefreshPending = false;
+        refresh();
+    });
 }
 
 int QuickAccessPanel::iconPixelSize() const
@@ -464,7 +479,9 @@ int QuickAccessPanel::iconPixelSize() const
 
 void QuickAccessPanel::setZoomPercent(int percent)
 {
-    m_zoomPercent = std::clamp(percent, 50, 250);
+    const int clampedPercent = std::clamp(percent, 50, 250);
+    const bool zoomChanged = clampedPercent != m_zoomPercent;
+    m_zoomPercent = clampedPercent;
 
     // Same compact base font as construction (app font minus 1pt), scaled.
     QFont scaled = QGuiApplication::font();
@@ -487,7 +504,12 @@ void QuickAccessPanel::setZoomPercent(int percent)
     const int px = iconPixelSize();
     m_tree->setIconSize(QSize(px, px));
     m_dirTree->setIconSize(QSize(px, px));
-    refreshIcons();
+    // Repeated setZoomPercent() calls with the already-applied percentage
+    // must not re-walk all items for nothing.
+    if (zoomChanged)
+    {
+        refreshIcons();
+    }
 }
 
 void QuickAccessPanel::applyMode()
@@ -639,6 +661,18 @@ void QuickAccessPanel::refreshPlaces()
 
 void QuickAccessPanel::refresh()
 {
+    // A full refresh supersedes the deferred initial populate.
+    m_initialRefreshPending = false;
+    rebuildTree(true);
+}
+
+void QuickAccessPanel::refreshInitial()
+{
+    rebuildTree(false);
+}
+
+void QuickAccessPanel::rebuildTree(bool includeDeferredWork)
+{
     m_placesDirty = false;
     QString selectedPath;
     int scrollValue = 0;
@@ -664,7 +698,7 @@ void QuickAccessPanel::refresh()
     {
         populatePinned();
     }
-    if (sectionVisible("drives"))
+    if (includeDeferredWork && sectionVisible("drives"))
     {
         populateDrives();
     }
@@ -676,7 +710,7 @@ void QuickAccessPanel::refresh()
     {
         populateSystem();
     }
-    if (sectionVisible("remote"))
+    if (includeDeferredWork && sectionVisible("remote"))
     {
         populateRemote();
     }
@@ -720,7 +754,10 @@ void QuickAccessPanel::refresh()
         m_tree->verticalScrollBar()->setValue(scrollValue);
     }
     m_tree->setUpdatesEnabled(true);
-    refreshIcons();
+    if (includeDeferredWork)
+    {
+        refreshIcons();
+    }
 }
 
 void QuickAccessPanel::populateCustom()

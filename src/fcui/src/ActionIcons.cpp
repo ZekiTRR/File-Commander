@@ -16,9 +16,60 @@
 
 #include <cmath>
 #include <functional>
+#include <mutex>
 
 namespace fc::actionIcons {
 namespace {
+
+// All action-icon caches are guarded by one mutex. Callers normally run on
+// the GUI thread (drawing icons needs QPixmap/QPainter), but guarding keeps
+// the hash lookups safe if an id is resolved from another thread.
+std::mutex& actionIconCacheMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+QHash<QString, QIcon>& resolvedIconCache()
+{
+    static QHash<QString, QIcon> cache;
+    return cache;
+}
+
+QHash<QString, QIcon>& packIconCache()
+{
+    static QHash<QString, QIcon> cache;
+    return cache;
+}
+
+struct OverridesCache
+{
+    bool loaded = false;
+    QString raw;
+    IconOverrides overrides;
+};
+
+OverridesCache& overridesCache()
+{
+    static OverridesCache cache;
+    return cache;
+}
+
+void ensureOverridesInvalidation()
+{
+    // Settings edits made outside saveIconOverrides() (e.g. preview rollback)
+    // must drop resolved icons too.
+    static const bool connected = [] {
+        QObject::connect(&Settings::instance(), &Settings::changed, [](const QString& key) {
+            if (key == QStringLiteral("actions/iconOverridesV1"))
+            {
+                invalidateActionIconCaches();
+            }
+        });
+        return true;
+    }();
+    (void)connected;
+}
 
 QColor inkColor()
 {
@@ -168,10 +219,12 @@ const QHash<QString, int>& tcIconMap()
 
 QIcon packIconForAction(const QString& id)
 {
-    static QHash<QString, QIcon> cache;
-    if (const auto cached = cache.constFind(id); cached != cache.cend())
     {
-        return cached.value();
+        std::lock_guard lock(actionIconCacheMutex());
+        if (const auto cached = packIconCache().constFind(id); cached != packIconCache().cend())
+        {
+            return cached.value();
+        }
     }
     QIcon icon;
     const auto it = tcIconMap().constFind(id);
@@ -191,7 +244,8 @@ QIcon packIconForAction(const QString& id)
             icon = QIcon();
         }
     }
-    cache.insert(id, icon);
+    std::lock_guard lock(actionIconCacheMutex());
+    packIconCache().insert(id, icon);
     return icon;
 }
 
@@ -967,26 +1021,41 @@ QIcon iconForActionId(const QString& id)
 
 IconOverrides loadIconOverrides()
 {
-    IconOverrides overrides;
+    ensureOverridesInvalidation();
     const QString text = Settings::instance().value(QStringLiteral("actions/iconOverridesV1")).toString();
-    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
-    if (!document.isObject())
     {
-        return overrides;
-    }
-    const QJsonObject root = document.object();
-    for (auto it = root.begin(); it != root.end(); ++it)
-    {
-        const QJsonObject value = it.value().toObject();
-        IconOverride override;
-        override.path = value.value(QStringLiteral("icon")).toString();
-        override.index = value.value(QStringLiteral("iconIndex")).toInt(0);
-        if (!override.path.isEmpty())
+        std::lock_guard lock(actionIconCacheMutex());
+        OverridesCache& cache = overridesCache();
+        if (cache.loaded && cache.raw == text)
         {
-            overrides.insert(it.key(), override);
+            return cache.overrides;
         }
     }
-    return overrides;
+
+    IconOverrides overrides;
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
+    if (document.isObject())
+    {
+        const QJsonObject root = document.object();
+        for (auto it = root.begin(); it != root.end(); ++it)
+        {
+            const QJsonObject value = it.value().toObject();
+            IconOverride override;
+            override.path = value.value(QStringLiteral("icon")).toString();
+            override.index = value.value(QStringLiteral("iconIndex")).toInt(0);
+            if (!override.path.isEmpty())
+            {
+                overrides.insert(it.key(), override);
+            }
+        }
+    }
+
+    std::lock_guard lock(actionIconCacheMutex());
+    OverridesCache& cache = overridesCache();
+    cache.loaded = true;
+    cache.raw = text;
+    cache.overrides = overrides;
+    return cache.overrides;
 }
 
 void saveIconOverrides(const IconOverrides& overrides)
@@ -1005,27 +1074,53 @@ void saveIconOverrides(const IconOverrides& overrides)
     }
     const QString text = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
     Settings::instance().setValue(QStringLiteral("actions/iconOverridesV1"), text);
+    invalidateActionIconCaches();
 }
 
 QIcon resolvedActionIcon(const QString& id)
 {
+    ensureOverridesInvalidation();
+    {
+        std::lock_guard lock(actionIconCacheMutex());
+        const auto& cache = resolvedIconCache();
+        if (const auto cached = cache.constFind(id); cached != cache.cend())
+        {
+            return cached.value();
+        }
+    }
+
+    QIcon icon;
     const IconOverrides overrides = loadIconOverrides();
     const auto it = overrides.find(id);
     if (it != overrides.cend() && !it.value().path.isEmpty())
     {
-        const QIcon icon = win::loadLibraryIcon(it.value().path, it.value().index, 48);
-        if (!icon.isNull())
-        {
-            return icon;
-        }
+        icon = win::loadLibraryIcon(it.value().path, it.value().index, 48);
     }
     // TC icon pack by default (release builds embed it via tcicons.qrc);
     // unmapped ids keep the drawn glyphs below.
-    if (const QIcon pack = packIconForAction(id); !pack.isNull())
+    if (icon.isNull())
     {
-        return pack;
+        icon = packIconForAction(id);
     }
-    return iconForActionId(id);
+    if (icon.isNull())
+    {
+        icon = iconForActionId(id);
+    }
+
+    std::lock_guard lock(actionIconCacheMutex());
+    resolvedIconCache().insert(id, icon);
+    return icon;
+}
+
+void invalidateActionIconCaches()
+{
+    std::lock_guard lock(actionIconCacheMutex());
+    resolvedIconCache().clear();
+    packIconCache().clear();
+    OverridesCache& cache = overridesCache();
+    cache.loaded = false;
+    cache.raw.clear();
+    cache.overrides.clear();
 }
 
 } // namespace fc::actionIcons

@@ -13,7 +13,9 @@
 
 class QEvent;
 class QHBoxLayout;
+class QHideEvent;
 class QPaintEvent;
+class QShowEvent;
 class QTimer;
 
 namespace fc {
@@ -32,9 +34,10 @@ class MonitorMetricWidget;
 // where <id> is cpu, ram or gpu. The widget watches Settings::changed for
 // "monitor/*" and re-reads the configuration itself, so no external
 // wiring is needed besides placing it and connecting updated() to update
-// the window title. The 1 s timer runs whenever at least one metric is
-// enabled (also while hidden, so titleText() keeps changing in "title"
-// position). A custom sample provider can be injected for tests.
+// the window title. The 1 s timer samples only while the bar is visible (or
+// while it is hidden in "title" position, where titleText() is shown in the
+// window title); hidden bars do not poll, and showing the bar takes an
+// immediate sample. A custom sample provider can be injected for tests.
 class SystemMonitorBar final : public QWidget
 {
     Q_OBJECT
@@ -74,9 +77,16 @@ signals:
 
 protected:
     void changeEvent(QEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private:
+    [[nodiscard]] bool anyMetricEnabled() const;
+    [[nodiscard]] bool samplesWhileHidden() const;
+    [[nodiscard]] bool samplingActive() const;
+    void updateTimerState();
+    void onSampleTimerTimeout();
     void sampleFromProvider();
     void rebuildMetricWidgets();
     QString metricToolTip(const QString& metric) const;

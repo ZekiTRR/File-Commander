@@ -2,6 +2,7 @@
 #include "ViewerSymbols.h"
 #include "ViewerTextEdit.h"
 #include "fcui/HexEditorView.h"
+#include "fcui/ImageDecodeService.h"
 #include "fcui/ViewerWindow.h"
 
 #include <QAction>
@@ -166,6 +167,7 @@ class ViewerFeaturesTest : public QObject
 
 private slots:
     void imageActionsFollowMode();
+    void imageDecodeAdaptiveCacheBudget();
     void lineNumbersActionToggle();
     void foldingCollapseRevealAndHighlight();
     void indentGuidesAndBracketMatching();
@@ -223,6 +225,50 @@ void ViewerFeaturesTest::imageActionsFollowMode()
     QVERIFY(flipHorizontal->isVisible());
     QVERIFY(saveImage->isVisible());
     QVERIFY(fitWindow->isVisible());
+}
+
+void ViewerFeaturesTest::imageDecodeAdaptiveCacheBudget()
+{
+    fc::ImageDecodeService service;
+    QCOMPARE(service.configuredCacheBudgetMb(), 256);
+    QCOMPARE(service.effectiveCacheBudgetMb(), 256);
+
+    // A large frame shrinks the budget to a few frames, below the configured
+    // cap, while still fitting at least two frames (one frame ~45 MiB here).
+    service.setAdaptiveBudgetForImage(QSize(4000, 3000));
+    const int largeBudget = service.effectiveCacheBudgetMb();
+    const int frameMb = (4000 * 3000 * 4) / (1024 * 1024);
+    QVERIFY(largeBudget < 256);
+    QVERIFY(largeBudget >= frameMb * 2);
+    QVERIFY(largeBudget >= 16);
+
+    // dpr scales logical pixels: 2000x1500 @2x costs the same as 4000x3000.
+    service.setAdaptiveBudgetForImage(QSize(2000, 1500), 2.0);
+    QCOMPARE(service.effectiveCacheBudgetMb(), largeBudget);
+
+    // Small images never drop below the minimum budget.
+    service.setAdaptiveBudgetForImage(QSize(100, 100));
+    QCOMPARE(service.effectiveCacheBudgetMb(), 16);
+
+    // Invalid/empty size falls back to the configured limit.
+    service.setAdaptiveBudgetForImage(QSize());
+    QCOMPARE(service.effectiveCacheBudgetMb(), 256);
+
+    // Changing the configured setting re-clamps the stored adaptive budget.
+    service.setAdaptiveBudgetForImage(QSize(4000, 3000));
+    service.setCacheBudgetMb(64);
+    QCOMPARE(service.configuredCacheBudgetMb(), 64);
+    QCOMPARE(service.effectiveCacheBudgetMb(), 64);
+    service.setCacheBudgetMb(2048);
+    QCOMPARE(service.configuredCacheBudgetMb(), 2048);
+    QCOMPARE(service.effectiveCacheBudgetMb(), largeBudget);
+
+    // The existing setting clamp stays 16..2048.
+    service.setCacheBudgetMb(1);
+    QCOMPARE(service.configuredCacheBudgetMb(), 16);
+    QCOMPARE(service.effectiveCacheBudgetMb(), 16);
+    service.setCacheBudgetMb(99999);
+    QCOMPARE(service.configuredCacheBudgetMb(), 2048);
 }
 
 void ViewerFeaturesTest::lineNumbersActionToggle()

@@ -65,6 +65,15 @@ private:
     QList<Operation*> m_operations;
     QHash<Operation*, Sample> m_samples;
     QSet<Operation*> m_dirty;
+    // FileColumn display name memoized per operation, keyed by the exact
+    // currentFile() string so a changed current file (next file in the
+    // operation) refreshes the cached name instead of showing a stale one.
+    struct CachedFileName
+    {
+        QString sourcePath;
+        QString fileName;
+    };
+    mutable QHash<Operation*, CachedFileName> m_cachedFileNames;
     QTimer m_flushTimer;
 };
 

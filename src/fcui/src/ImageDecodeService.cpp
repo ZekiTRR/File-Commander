@@ -11,12 +11,19 @@
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fc {
 namespace {
 
 constexpr qint64 maxWicInputBytes = 512LL * 1024 * 1024;
 constexpr int shellThumbnailSize = 512;
+constexpr int minCacheBudgetMb = 16;
+constexpr int maxCacheBudgetMb = 2048;
+// Adaptive budget target: enough decoded frames to keep the current image
+// plus prefetched neighbours cached without pinning the whole configured cap.
+constexpr double adaptiveBudgetFrames = 4.0;
+constexpr double bytesPerDecodedPixel = 4.0; // QImage 32-bit ARGB
 
 bool hasUsableSize(const QSize& size)
 {
@@ -170,8 +177,41 @@ void ImageDecodeService::prefetch(const QString& path, const QSize& scaledHint, 
 
 void ImageDecodeService::setCacheBudgetMb(int megabytes)
 {
-    const int clamped = std::clamp(megabytes, 16, 2048);
-    m_cache.setMaxCost(clamped * 1024); // QCache cost unit is KiB here
+    m_configuredBudgetMb = std::clamp(megabytes, minCacheBudgetMb, maxCacheBudgetMb);
+    applyEffectiveBudget();
+}
+
+void ImageDecodeService::setAdaptiveBudgetForImage(const QSize& imageSize, qreal dpr)
+{
+    if (imageSize.isValid() && !imageSize.isEmpty() && dpr > 0.0 && std::isfinite(dpr))
+    {
+        m_adaptiveImageSize = imageSize;
+        m_adaptiveDpr = dpr;
+    }
+    else
+    {
+        m_adaptiveImageSize = QSize();
+        m_adaptiveDpr = 1.0;
+    }
+    applyEffectiveBudget();
+}
+
+void ImageDecodeService::applyEffectiveBudget()
+{
+    int effective = m_configuredBudgetMb;
+    if (m_adaptiveImageSize.isValid() && !m_adaptiveImageSize.isEmpty())
+    {
+        const double pixels = static_cast<double>(m_adaptiveImageSize.width()) *
+                              static_cast<double>(m_adaptiveImageSize.height()) * m_adaptiveDpr *
+                              m_adaptiveDpr;
+        const double frameMb = pixels * bytesPerDecodedPixel / (1024.0 * 1024.0);
+        const double adaptiveMb = std::ceil(frameMb * adaptiveBudgetFrames);
+        // Clamp in double first so a pathological size cannot overflow int.
+        effective = static_cast<int>(std::clamp(adaptiveMb, static_cast<double>(minCacheBudgetMb),
+                                                static_cast<double>(m_configuredBudgetMb)));
+    }
+    m_effectiveBudgetMb = effective;
+    m_cache.setMaxCost(m_effectiveBudgetMb * 1024); // QCache cost unit is KiB here
 }
 
 void ImageDecodeService::clearCache()

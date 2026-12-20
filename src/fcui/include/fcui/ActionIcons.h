@@ -31,4 +31,9 @@ void saveIconOverrides(const IconOverrides& overrides);
 // via scripts/build_tc_icon_pack.py), then the drawn built-in icon.
 [[nodiscard]] QIcon resolvedActionIcon(const QString& id);
 
+// Drops the cached resolved action icons, the parsed icon overrides and the
+// pack-icon cache so palette/theme changes and override edits are picked up
+// on the next resolvedActionIcon()/loadIconOverrides() call.
+void invalidateActionIconCaches();
+
 } // namespace fc::actionIcons

@@ -79,6 +79,7 @@ private slots:
     void barReportsUnavailableGpu();
     void barUpdatesTitleHistoryAndRingCapacity();
     void barHandlesAllMetricsDisabledAndHidden();
+    void barSamplesOnlyWhileVisible();
 };
 
 void SystemMonitorTest::initTestCase()
@@ -213,7 +214,8 @@ void SystemMonitorTest::barShowsDefaultMetricsFromProvider()
 
     auto* timer = bar.findChild<QTimer*>();
     QVERIFY(timer != nullptr);
-    QVERIFY(timer->isActive());
+    // A bar that was never shown is hidden and must not poll.
+    QVERIFY(!timer->isActive());
     QCOMPARE(timer->interval(), 1000);
 
     int providerCalls = 0;
@@ -470,17 +472,99 @@ void SystemMonitorTest::barHandlesAllMetricsDisabledAndHidden()
     QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), 0);
     QVERIFY(!bar.grab().isNull());
 
-    // Re-enabling a metric restarts the timer and rebuilds the bar.
+    // Re-enabling a metric rebuilds the bar; the hidden bar still does not
+    // poll, and showing it samples immediately and starts the timer.
     settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
     QVERIFY(bar.isMetricEnabled(QStringLiteral("cpu")));
     QCOMPARE(bar.layout()->count(), 1);
-    QVERIFY(timer->isActive());
+    QVERIFY(!timer->isActive());
     QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 12%")), qPrintable(bar.titleText()));
     QVERIFY(!bar.titleText().contains(QStringLiteral(" · ")));
 
-    // Hidden bars keep their timer so title-bar mode stays fresh.
-    bar.hide();
+    bar.show();
+    QVERIFY(bar.isVisible());
+    QCOMPARE(providerCalls, 2); // show takes an immediate sample
     QVERIFY(timer->isActive());
+    bar.hide();
+    QVERIFY(!timer->isActive());
+    QCOMPARE(providerCalls, 2);
+
+    // The "title" placement keeps the bar hidden but shows titleText() in the
+    // window title, so that mode still polls while hidden.
+    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("title"));
+    QVERIFY(timer->isActive());
+    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+    QVERIFY(!timer->isActive());
+}
+
+void SystemMonitorTest::barSamplesOnlyWhileVisible()
+{
+    fc::SystemMonitorBar bar;
+    auto* timer = bar.findChild<QTimer*>();
+    QVERIFY(timer != nullptr);
+    QVERIFY(!timer->isActive());
+
+    int providerCalls = 0;
+    const fc::win::SystemMetricsSample sample = makeSample(31.0, 9.0);
+    bar.setSampleProvider([&providerCalls, sample] {
+        ++providerCalls;
+        return sample;
+    });
+
+    // A never-shown bar must not sample or poll.
+    QVERIFY(!bar.isVisible());
+    QCOMPARE(providerCalls, 0);
+    QVERIFY(!timer->isActive());
+
+    // Showing takes one immediate sample and starts the 1 s poll.
+    bar.show();
+    QVERIFY(bar.isVisible());
+    QCOMPARE(providerCalls, 1);
+    QVERIFY(timer->isActive());
+    QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 31%")), qPrintable(bar.titleText()));
+
+    // Hiding stops the timer.
+    bar.hide();
+    QVERIFY(!bar.isVisible());
+    QVERIFY(!timer->isActive());
+
+    // A stray tick while hidden is ignored: no sample, timer stopped again.
+    timer->start(0);
+    QTRY_VERIFY(!timer->isActive());
+    QCOMPARE(providerCalls, 1);
+    timer->setInterval(1000);
+
+    // Showing again updates immediately and resumes polling.
+    bar.show();
+    QCOMPARE(providerCalls, 2);
+    QVERIFY(timer->isActive());
+    bar.hide();
+    QVERIFY(!timer->isActive());
+
+    // A hidden parent hides the child bar too and stops its timer.
+    QWidget container;
+    auto* child = new fc::SystemMonitorBar(&container);
+    auto* childTimer = child->findChild<QTimer*>();
+    QVERIFY(childTimer != nullptr);
+    int childCalls = 0;
+    child->setSampleProvider([&childCalls, sample] {
+        ++childCalls;
+        return sample;
+    });
+    QVERIFY(!childTimer->isActive());
+    container.show();
+    QVERIFY(child->isVisible());
+    QCOMPARE(childCalls, 1);
+    QVERIFY(childTimer->isActive());
+    container.hide();
+    QVERIFY(!child->isVisible());
+    QVERIFY(!childTimer->isActive());
+    QCOMPARE(childCalls, 1);
+    container.show();
+    QCOMPARE(childCalls, 2);
+    QVERIFY(childTimer->isActive());
+    container.hide();
+    QVERIFY(!childTimer->isActive());
 }
 
 QTEST_MAIN(SystemMonitorTest)

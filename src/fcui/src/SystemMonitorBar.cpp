@@ -6,11 +6,13 @@
 #include <QEvent>
 #include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
 #include <QSizePolicy>
+#include <QShowEvent>
 #include <QTimer>
 #include <QVariant>
 
@@ -448,7 +450,7 @@ SystemMonitorBar::SystemMonitorBar(QWidget* parent)
     m_timer = new QTimer(this);
     m_timer->setInterval(1000);
     m_timer->setSingleShot(false);
-    connect(m_timer, &QTimer::timeout, this, &SystemMonitorBar::sampleFromProvider);
+    connect(m_timer, &QTimer::timeout, this, &SystemMonitorBar::onSampleTimerTimeout);
 
     connect(&Settings::instance(), &Settings::changed, this, [this](const QString& key) {
         if (key.startsWith(QStringLiteral("monitor/")))
@@ -461,11 +463,10 @@ SystemMonitorBar::SystemMonitorBar(QWidget* parent)
 
     // Take one baseline sample immediately (not added to the history and not
     // announced with updated()) so rate-based CPU/GPU values are valid on the
-    // very first timer tick instead of one interval later.
-    const bool anyEnabled = std::any_of(m_order.cbegin(), m_order.cend(), [this](const QString& metric) {
-        return m_enabled.value(metric, false);
-    });
-    if (anyEnabled)
+    // very first timer tick instead of one interval later. A hidden bar (e.g.
+    // placed in the layout but not shown yet) skips the baseline; its first
+    // sample happens when it is shown.
+    if (samplingActive())
     {
         m_lastSample = m_sampler.sample();
         m_hasSample = true;
@@ -516,21 +517,7 @@ void SystemMonitorBar::reloadConfig()
     }
 
     rebuildMetricWidgets();
-
-    const bool anyEnabled = std::any_of(m_order.cbegin(), m_order.cend(), [this](const QString& metric) {
-        return m_enabled.value(metric, false);
-    });
-    if (anyEnabled)
-    {
-        if (!m_timer->isActive())
-        {
-            m_timer->start();
-        }
-    }
-    else
-    {
-        m_timer->stop();
-    }
+    updateTimerState();
 
     updateGeometry();
     update();
@@ -628,6 +615,52 @@ QString SystemMonitorBar::metricToolTip(const QString& metric) const
         return tr("GPU load: %1%").arg(roundedPercent(sample.gpuPercent));
     }
     return {};
+}
+
+bool SystemMonitorBar::anyMetricEnabled() const
+{
+    return std::any_of(m_order.cbegin(), m_order.cend(), [this](const QString& metric) {
+        return m_enabled.value(metric, false);
+    });
+}
+
+bool SystemMonitorBar::samplesWhileHidden() const
+{
+    // "title" placement keeps the bar out of the layout, but its titleText()
+    // is shown in the window title, so the hidden bar must stay fresh.
+    return m_position == QStringLiteral("title");
+}
+
+bool SystemMonitorBar::samplingActive() const
+{
+    return anyMetricEnabled() && (isVisible() || samplesWhileHidden());
+}
+
+void SystemMonitorBar::updateTimerState()
+{
+    if (samplingActive())
+    {
+        if (!m_timer->isActive())
+        {
+            m_timer->start();
+        }
+    }
+    else
+    {
+        m_timer->stop();
+    }
+}
+
+void SystemMonitorBar::onSampleTimerTimeout()
+{
+    if (!isVisible() && !samplesWhileHidden())
+    {
+        // Visibility was lost without a hideEvent (e.g. a platform window
+        // state change): drop the tick and stop until the next show.
+        m_timer->stop();
+        return;
+    }
+    sampleFromProvider();
 }
 
 void SystemMonitorBar::sampleFromProvider()
@@ -729,6 +762,36 @@ void SystemMonitorBar::changeEvent(QEvent* event)
         break;
     default:
         break;
+    }
+}
+
+void SystemMonitorBar::hideEvent(QHideEvent* event)
+{
+    QWidget::hideEvent(event);
+    // Hidden bars (including a hidden parent or inactive tab) stop polling.
+    // "title" placement stays alive because it displays titleText() there.
+    if (!samplesWhileHidden())
+    {
+        m_timer->stop();
+    }
+}
+
+void SystemMonitorBar::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    // Sample right away so the bar neither waits a full second nor shows a
+    // stale reading from before it was hidden.
+    if (anyMetricEnabled())
+    {
+        sampleFromProvider();
+        if (!m_timer->isActive())
+        {
+            m_timer->start();
+        }
+    }
+    else
+    {
+        m_timer->stop();
     }
 }
 

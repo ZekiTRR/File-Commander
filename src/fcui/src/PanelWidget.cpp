@@ -48,6 +48,7 @@
 #include <QHBoxLayout>
 #include <QFontMetrics>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -1720,11 +1721,12 @@ PanelWidget::PanelWidget(IconService* icons, QWidget* parent)
     // overflow, network shares, a watch dropped while the folder was briefly
     // locked). Poll the directory's last-write stamp once a second instead;
     // a single GetFileAttributesExW call is far cheaper than an enumeration
-    // and only runs for the visible panel.
+    // and only runs for the visible panel. The timer is started in showEvent
+    // and stopped in hideEvent so hidden tabs never wake the GUI thread.
     m_directoryPollTimer = new QTimer(this);
+    m_directoryPollTimer->setObjectName(QStringLiteral("panelDirectoryPollTimer"));
     m_directoryPollTimer->setInterval(1000);
     connect(m_directoryPollTimer, &QTimer::timeout, this, &PanelWidget::refreshIfDirectoryChanged);
-    m_directoryPollTimer->start();
 
     // Rapid navigation debounce: when a read is already running (or a
     // debounce is pending), a new navigation only records its target; the
@@ -2458,6 +2460,10 @@ void PanelWidget::resizeEvent(QResizeEvent* event)
 void PanelWidget::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
+    if (m_directoryPollTimer != nullptr && !m_directoryPollTimer->isActive())
+    {
+        m_directoryPollTimer->start();
+    }
     refreshIfDirectoryChanged();
     if (m_firstSnapshotLoaded)
     {
@@ -2478,6 +2484,17 @@ void PanelWidget::showEvent(QShowEvent* event)
     }
     scheduleBreadcrumbUpdate();
     updateEmptyState();
+}
+
+void PanelWidget::hideEvent(QHideEvent* event)
+{
+    QWidget::hideEvent(event);
+    // A hidden panel (inactive tab, hidden window) does not need the polling
+    // fallback; showEvent restarts it and refreshes the directory right away.
+    if (m_directoryPollTimer != nullptr)
+    {
+        m_directoryPollTimer->stop();
+    }
 }
 
 bool PanelWidget::eventFilter(QObject* watched, QEvent* event)
