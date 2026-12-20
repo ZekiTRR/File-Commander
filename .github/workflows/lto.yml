@@ -3,16 +3,10 @@ name: lto
 # Experimental LTO profile (msvc-release-lto preset): Release + LTO, built
 # only for the application and its first-party libraries (BUILD_TESTING=OFF,
 # FC_BUILD_BENCHMARKS=OFF, FC_BUILD_FUZZ=OFF). Kept out of build.yml so
-# ordinary pushes/PRs never run an LTO build: this workflow runs nightly,
-# on version tags, and on manual dispatch.
+# ordinary pushes/PRs never run an LTO build: this workflow runs only on
+# manual dispatch.
+# Manual-only: do not run automatically on commits, tags or schedule.
 "on":
-  push:
-    tags:
-      # All tags, including names containing slashes (refs/tags/**).
-      - '**'
-  schedule:
-    # Nightly LTO smoke build catches toolchain/LTCG drift on an unchanged tree.
-    - cron: "43 2 * * *"
   workflow_dispatch:
 
 permissions:

@@ -8,11 +8,6 @@ name: quality
 # crash/smoke check, not a long-running fuzzing campaign.
 
 "on":
-  push:
-  pull_request:
-  schedule:
-    # Weekly re-run catches toolchain/runner drift on an unchanged tree.
-    - cron: "17 3 * * 1"
   workflow_dispatch:
 
 permissions:
