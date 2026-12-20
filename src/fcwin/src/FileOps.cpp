@@ -65,7 +65,7 @@ struct CopyContext
 COPYFILE2_MESSAGE_ACTION CALLBACK copyProgressRoutine(const COPYFILE2_MESSAGE* message, PVOID context)
 {
     const auto* copyContext = static_cast<const CopyContext*>(context);
-    if (copyContext == nullptr || copyContext->progress == nullptr)
+    if (copyContext == nullptr || copyContext->progress == nullptr || !*copyContext->progress)
     {
         return COPYFILE2_PROGRESS_CONTINUE;
     }
@@ -90,31 +90,6 @@ COPYFILE2_MESSAGE_ACTION CALLBACK copyProgressRoutine(const COPYFILE2_MESSAGE* m
     default:
         return COPYFILE2_PROGRESS_CONTINUE;
     }
-}
-
-struct MoveContext
-{
-    const ProgressFunction* progress = nullptr;
-};
-
-DWORD CALLBACK moveProgressRoutine(LARGE_INTEGER totalFileSize,
-                                   LARGE_INTEGER totalBytesTransferred,
-                                   LARGE_INTEGER /*streamSize*/,
-                                   LARGE_INTEGER /*streamBytesTransferred*/,
-                                   DWORD /*streamNumber*/,
-                                   DWORD /*callbackReason*/,
-                                   HANDLE /*sourceFile*/,
-                                   HANDLE /*destinationFile*/,
-                                   LPVOID data)
-{
-    const auto* moveContext = static_cast<const MoveContext*>(data);
-    if (moveContext == nullptr || moveContext->progress == nullptr)
-    {
-        return PROGRESS_CONTINUE;
-    }
-    const auto total = static_cast<std::uint64_t>(totalFileSize.QuadPart);
-    const auto transferred = static_cast<std::uint64_t>(totalBytesTransferred.QuadPart);
-    return (*moveContext->progress)(transferred, total) ? PROGRESS_CONTINUE : PROGRESS_CANCEL;
 }
 
 // Clears only the read-only bit (hidden/system/etc. are preserved).
@@ -712,8 +687,10 @@ std::expected<void, FileOpError> copyFile(const QString& source, const QString& 
     const bool targetExists =
         GetFileAttributesW(reinterpret_cast<LPCWSTR>(targetPath.utf16())) != INVALID_FILE_ATTRIBUTES;
     const QString destinationPath =
-        targetExists ? targetPath + QStringLiteral(".fctmp-") + QUuid::createUuid().toString(QUuid::WithoutBraces)
-                     : targetPath;
+        targetExists
+            ? toWin32Path(targetPath + QStringLiteral(".fctmp-")
+                          + QUuid::createUuid().toString(QUuid::WithoutBraces))
+            : targetPath;
 
     BOOL cancel = FALSE;
     CopyContext context{&progress};
@@ -845,9 +822,19 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
 {
     const QString sourceWin = toWin32Path(source);
     const QString targetWin = toWin32Path(target);
+    // An empty callback (callers that only commit a finished temp file, e.g.
+    // a cross-volume Move commit) behaves like "never cancel".
+    const ProgressFunction reportProgress =
+        progress ? progress : ProgressFunction([](std::uint64_t, std::uint64_t) { return true; });
     const QString partialDisplay = target + QStringLiteral(".fcpartial");
     const QString journalDisplay = target + QStringLiteral(".fcjournal");
-    const QString partialWin = targetWin + QStringLiteral(".fcpartial");
+    // Suffixes are appended on the display path and the full result is run
+    // through toWin32Path again so a long target still gets the extended
+    // prefix after the suffix was added (no-op for short paths). Sidecar
+    // deletion always goes through the Win32 paths: Qt's QFile::remove does
+    // not use the \\?\ prefix, so it cannot delete sidecars beyond MAX_PATH.
+    const QString partialWin = toWin32Path(partialDisplay);
+    const QString journalWin = toWin32Path(journalDisplay);
 
     WIN32_FILE_ATTRIBUTE_DATA sourceData{};
     if (GetFileAttributesExW(reinterpret_cast<LPCWSTR>(sourceWin.utf16()), GetFileExInfoStandard, &sourceData) == 0)
@@ -963,11 +950,30 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         partialHandle.release();
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
     }
+    // A non-resumable streamed copy leaves nothing behind on cancel/failure:
+    // close the partial handle (the file was opened without
+    // FILE_SHARE_DELETE, so removal needs it closed first) and delete both
+    // sidecars through their extended-length Win32 paths. Resumable copies
+    // keep <.fcpartial, .fcjournal> for a later resume, as before.
+    const auto discardPartial = [&]() {
+        if (options.resume)
+        {
+            return;
+        }
+        partialHandle.reset();
+        sourceHandle.reset();
+        DeleteFileW(reinterpret_cast<LPCWSTR>(partialWin.utf16()));
+        DeleteFileW(reinterpret_cast<LPCWSTR>(journalWin.utf16()));
+    };
     {
         BY_HANDLE_FILE_INFORMATION handleInfo{};
         if (GetFileInformationByHandle(partialHandle.get(), &handleInfo) == 0
             || (handleInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
+            // Do not leave the empty .fcpartial created by CREATE_ALWAYS for
+            // a non-resumable copy (for a reparse point DeleteFileW removes
+            // the link itself, never its target).
+            discardPartial();
             return std::unexpected(makeFileOpError(static_cast<long>(ERROR_ACCESS_DENIED), target));
         }
     }
@@ -1052,12 +1058,15 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
         DWORD readBytes = 0;
         if (ReadFile(sourceHandle.get(), buffer.data(), wanted, &readBytes, nullptr) == 0 || readBytes == 0)
         {
+            const DWORD readError = GetLastError();
             writeJournal();
-            return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+            discardPartial();
+            return std::unexpected(makeFileOpError(static_cast<long>(readError), source));
         }
-        if (!acquireRateLimit(readBytes, options.bytesPerSecond, progress, done, sourceSize))
+        if (!acquireRateLimit(readBytes, options.bytesPerSecond, reportProgress, done, sourceSize))
         {
             writeJournal();
+            discardPartial();
             return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
         }
         DWORD written = 0;
@@ -1073,6 +1082,7 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
                 SetEndOfFile(partialHandle.get());
             }
             writeJournal();
+            discardPartial();
             return std::unexpected(makeFileOpError(static_cast<long>(writeError), target));
         }
         if (options.resume && sampleBytesHashed < sampleBytes)
@@ -1083,9 +1093,10 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
             sampleHexDirty = true;
         }
         done += readBytes;
-        if (!progress(done, sourceSize))
+        if (!reportProgress(done, sourceSize))
         {
             writeJournal();
+            discardPartial();
             return std::unexpected(makeFileOpError(ERROR_REQUEST_ABORTED, source));
         }
         if (options.resume && done >= nextJournalAt)
@@ -1110,9 +1121,17 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
                     MOVEFILE_REPLACE_EXISTING | (options.resume ? MOVEFILE_WRITE_THROUGH : 0))
         == 0)
     {
-        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), target));
+        const DWORD moveError = GetLastError();
+        if (!options.resume)
+        {
+            // No resume will consume the complete partial: do not leave a
+            // stray .fcpartial next to the untouched target.
+            DeleteFileW(reinterpret_cast<LPCWSTR>(partialWin.utf16()));
+            DeleteFileW(reinterpret_cast<LPCWSTR>(journalWin.utf16()));
+        }
+        return std::unexpected(makeFileOpError(static_cast<long>(moveError), target));
     }
-    QFile::remove(journalDisplay);
+    DeleteFileW(reinterpret_cast<LPCWSTR>(journalWin.utf16()));
 
     const DWORD preserveMask = static_cast<DWORD>(~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
                                                     | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_TEMPORARY));
@@ -1149,26 +1168,99 @@ std::expected<void, FileOpError> copyFileStreamed(const QString& source, const Q
     return {};
 }
 
-std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress)
+std::expected<void, FileOpError> moveFileCrossVolume(const QString& source, const QString& target,
+                                                     const ProgressFunction& progress)
+{
+    return moveFileCrossVolume(source, target, progress, StreamedCopyOptions{0, false, false});
+}
+
+std::expected<void, FileOpError> moveFileCrossVolume(const QString& source, const QString& target,
+                                                     const ProgressFunction& progress,
+                                                     const StreamedCopyOptions& options)
+{
+    const QString sourceWin = toWin32Path(source);
+    const DWORD sourceAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(sourceWin.utf16()));
+    if (sourceAttributes == INVALID_FILE_ATTRIBUTES)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
+    }
+    if ((sourceAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        // Directories are copied tree-by-tree by the caller (Operation).
+        return std::unexpected(makeFileOpError(ERROR_NOT_SAME_DEVICE, source));
+    }
+
+    // The copy pipelines write an existing target through a sibling temp file
+    // + atomic rename and remove the temp on cancel/failure, so a cancelled or
+    // failed move never touches an existing target and never loses the source.
+    const bool useStreamed = options.resume || options.bytesPerSecond > 0 || options.copyAcl;
+    std::expected<void, FileOpError> copied =
+        useStreamed ? copyFileStreamed(source, target, progress, options) : copyFile(source, target, progress);
+    if (!copied)
+    {
+        return copied; // source untouched; target (if any) unchanged
+    }
+
+    // The target is fully published: only now remove the source. On failure
+    // the source stays and the complete target remains (no data is lost).
+    const auto removeSource = [&sourceWin]() -> DWORD {
+        return DeleteFileW(reinterpret_cast<LPCWSTR>(sourceWin.utf16())) != 0 ? ERROR_SUCCESS : GetLastError();
+    };
+    DWORD removeError = removeSource();
+    if (removeError == ERROR_ACCESS_DENIED && clearReadOnlyAttribute(sourceWin, sourceAttributes)
+        && removeSource() == ERROR_SUCCESS)
+    {
+        return {};
+    }
+    if (removeError != ERROR_SUCCESS)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(removeError), source));
+    }
+    return {};
+}
+
+std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress,
+                                          const StreamedCopyOptions& options)
 {
     const QString sourcePath = toWin32Path(source);
     const QString targetPath = toWin32Path(target);
 
-    MoveContext context{&progress};
-    if (MoveFileWithProgressW(reinterpret_cast<LPCWSTR>(sourcePath.utf16()),
-                              reinterpret_cast<LPCWSTR>(targetPath.utf16()),
-                              &moveProgressRoutine,
-                              &context,
-                              // The conflict policy has already picked this
-                              // target: Overwrite must actually replace an
-                              // existing file (MoveFileEx fails otherwise),
-                              // while Skip/Newer/Older/AutoRename never pass
-                              // an existing target here.
-                              MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) == 0)
+    // The conflict policy has already picked this target: Overwrite must
+    // actually replace an existing file (MoveFileEx fails otherwise), while
+    // Skip/Newer/Older/AutoRename never pass an existing target here. Never
+    // use MOVEFILE_COPY_ALLOWED: the Win32 copy+delete would lose the source
+    // semantics (no cancellation, non-atomic target replace).
+    if (MoveFileExW(reinterpret_cast<LPCWSTR>(sourcePath.utf16()),
+                    reinterpret_cast<LPCWSTR>(targetPath.utf16()), MOVEFILE_REPLACE_EXISTING)
+        != 0)
+    {
+        return {};
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_NOT_SAME_DEVICE)
+    {
+        return std::unexpected(makeFileOpError(static_cast<long>(error), source));
+    }
+
+    const DWORD sourceAttributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(sourcePath.utf16()));
+    if (sourceAttributes == INVALID_FILE_ATTRIBUTES)
     {
         return std::unexpected(makeFileOpError(static_cast<long>(GetLastError()), source));
     }
-    return {};
+    if ((sourceAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        // Cross-volume directory moves are not handled here; the caller falls
+        // back to copyTree + source delete (which keeps the source on error).
+        return std::unexpected(makeFileOpError(ERROR_NOT_SAME_DEVICE, source));
+    }
+    return moveFileCrossVolume(source, target, progress, options);
+}
+
+std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress)
+{
+    // Ordinary moves do not journal and use the plain CopyFile2 pipeline for
+    // the cross-volume fallback.
+    return moveFile(source, target, progress, StreamedCopyOptions{0, false, false});
 }
 
 std::expected<void, FileOpError> deletePath(const QString& path, const ProgressFunction& progress)

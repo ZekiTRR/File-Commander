@@ -41,15 +41,35 @@ struct StreamedCopyOptions
 // bytesPerSecond > 0, resumable via a "<target>.fcjournal" sidecar naming the
 // source identity (volume serial + file id), size/mtime, bytes done and a
 // prefix sample hash), then atomically renames it over the target and copies
-// attributes/timestamps. The partial file and journal are kept when the copy
-// is cancelled or fails.
+// attributes/timestamps. With resume == true the partial file and journal are
+// kept when the copy is cancelled or fails; with resume == false both
+// sidecars are deleted on cancel/failure.
 std::expected<void, FileOpError> copyFileStreamed(const QString& source, const QString& target,
                                                   const ProgressFunction& progress,
                                                   const StreamedCopyOptions& options = {});
 
-// Moves one file or directory through MoveFileWithProgressW (cross-volume
-// moves are allowed and internally copy).
+// Moves one entry with a single atomic same-volume rename (MoveFileExW).
+// When the source is a regular file on another volume, the file is copied
+// through the safe pipeline (CopyFile2 or the streamed writer according to
+// `options`) and the source is deleted only after the target was published,
+// so cancelling or failing never loses the source or an existing target.
+// A cross-volume directory is not handled here and returns
+// ERROR_NOT_SAME_DEVICE (callers fall back to a tree copy + delete).
 std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress);
+std::expected<void, FileOpError> moveFile(const QString& source, const QString& target, const ProgressFunction& progress,
+                                          const StreamedCopyOptions& options);
+
+// Cross-volume file move helper: copies source to target via the existing
+// atomic copy pipeline and only then deletes the source. A copy error or a
+// cancellation is returned as-is and leaves the source untouched and an
+// existing target unchanged. Rejects directories with ERROR_NOT_SAME_DEVICE.
+// The 3-argument form uses a plain non-resumable copy (StreamedCopyOptions{0,
+// false, false}), like the ordinary moveFile().
+std::expected<void, FileOpError> moveFileCrossVolume(const QString& source, const QString& target,
+                                                     const ProgressFunction& progress);
+std::expected<void, FileOpError> moveFileCrossVolume(const QString& source, const QString& target,
+                                                     const ProgressFunction& progress,
+                                                     const StreamedCopyOptions& options);
 
 // Recursively deletes a file or directory (permanent, clears read-only).
 // Reparse points (junctions/directory symlinks) are removed as links only:

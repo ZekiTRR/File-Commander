@@ -168,7 +168,7 @@ QString safeLeafComponent(const QString& rawName){
     return name;
 }
 
-// Win32 FILE_ATTRIBUTE_* bits used by the local delete walk (kept as plain
+// Win32 FILE_ATTRIBUTE_* bits used by the local tree walks (kept as plain
 // constants so this file does not pull in <windows.h>).
 constexpr std::uint32_t win32DirectoryAttribute = 0x00000010;
 constexpr std::uint32_t win32ReparsePointAttribute = 0x00000400;
@@ -182,44 +182,28 @@ bool isTraversableDirectory(const QFileInfo& info)
     return info.isDir() && !info.isSymLink() && !info.isJunction();
 }
 
+// The same decision from a Win32 listing entry (no extra stat): a directory
+// that is not a reparse point (junction/symlink/other).
+bool isTraversableDirectoryAttributes(std::uint32_t attributes)
+{
+    return (attributes & win32DirectoryAttribute) != 0 && (attributes & win32ReparsePointAttribute) == 0;
+}
+
+// Any non-directory entry is counted as a file for progress/preflight sizing,
+// including reparse-point files (symlinks, cloud placeholders, WOF): copyTree
+// hands those to copyOneFile as files too. Reparse-point directories are
+// directories (not counted, not entered).
+bool isFileAttributes(std::uint32_t attributes)
+{
+    return (attributes & win32DirectoryAttribute) == 0;
+}
+
 // True when an entry is still at `path`. A symlink/junction is present even
 // when its target is gone, which QFileInfo::exists() alone reports as missing.
 bool entryPresent(const QString& path)
 {
     const QFileInfo info(path);
     return info.exists() || info.isSymLink() || info.isJunction();
-}
-
-std::uint64_t treeSize(const QString& path)
-{
-    const QFileInfo info(path);
-    if (!isTraversableDirectory(info))
-    {
-        return static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
-    }
-    // Depth-first walk of our own instead of QDirIterator::Subdirectories:
-    // the iterator descends into junction targets on its own, which would
-    // count (and could loop over) entries that are not below `path`.
-    std::uint64_t total = 0;
-    QStringList pending{path};
-    while (!pending.isEmpty())
-    {
-        const QFileInfoList entries = QDir(pending.takeLast())
-                                          .entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System
-                                                         | QDir::NoDotAndDotDot);
-        for (const QFileInfo& entry : entries)
-        {
-            if (isTraversableDirectory(entry))
-            {
-                pending.append(entry.filePath());
-            }
-            else if (entry.isFile())
-            {
-                total += static_cast<std::uint64_t>(std::max<qint64>(entry.size(), 0));
-            }
-        }
-    }
-    return total;
 }
 
 QStringList effectiveTargetDirectories(const OperationRequest& request)
@@ -1166,6 +1150,44 @@ void Operation::endPauseInterval()
     m_pauseIntervalActive = false;
 }
 
+std::uint64_t Operation::treeSize(const QString& path)
+{
+    const QFileInfo info(path);
+    if (!isTraversableDirectory(info))
+    {
+        return static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0));
+    }
+    // Depth-first walk of our own instead of QDirIterator::Subdirectories:
+    // the iterator descends into junction targets on its own, which would
+    // count (and could loop over) entries that are not below `path`. The
+    // listing uses win::listDirectory, so an unreadable directory is recorded
+    // as an error instead of silently counting as empty.
+    std::uint64_t total = 0;
+    QStringList pending{path};
+    while (!pending.isEmpty())
+    {
+        const QString directory = pending.takeLast();
+        auto listed = win::listDirectory(directory);
+        if (!listed)
+        {
+            addStructuredError(OperationErrorInfo{directory, listed.error().message, listed.error().code, 1});
+            continue;
+        }
+        for (const win::DirectoryEntry& entry : *listed)
+        {
+            if (isTraversableDirectoryAttributes(entry.attributes))
+            {
+                pending.append(joinPath(directory, entry.name));
+            }
+            else if (isFileAttributes(entry.attributes))
+            {
+                total += entry.size;
+            }
+        }
+    }
+    return total;
+}
+
 std::optional<std::uint64_t> Operation::scanAheadTotalSize()
 {
     const std::uint64_t multiplier =
@@ -1215,32 +1237,36 @@ std::optional<std::uint64_t> Operation::scanAheadTotalSize()
         if (isTraversableDirectory(info))
         {
             // Manual walk: QDirIterator::Subdirectories would follow junction
-            // targets (and can loop on a self-referencing one).
+            // targets (and can loop on a self-referencing one). Listing goes
+            // through win::listDirectory so an empty directory and a listing
+            // failure (recorded as an error) are distinguished.
             QStringList pending{source};
             while (!pending.isEmpty())
             {
-                const QFileInfoList entries = QDir(pending.takeLast())
-                                                  .entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System
-                                                                 | QDir::NoDotAndDotDot);
-                for (const QFileInfo& entry : entries)
+                const QString directory = pending.takeLast();
+                auto listed = win::listDirectory(directory);
+                if (!listed)
                 {
-                    if (isTraversableDirectory(entry))
+                    addStructuredError(OperationErrorInfo{directory, listed.error().message,
+                                                          listed.error().code, 1});
+                    continue; // keep counting the rest; the operation will fail
+                }
+                for (const win::DirectoryEntry& entry : *listed)
+                {
+                    const QString entryPath = joinPath(directory, entry.name);
+                    if (isTraversableDirectoryAttributes(entry.attributes))
                     {
-                        pending.append(entry.filePath());
+                        pending.append(entryPath);
                         continue;
                     }
-                    if (!entry.isFile())
+                    if (!isFileAttributes(entry.attributes))
                     {
-                        continue; // link target: neither counted nor entered
+                        continue; // non-traversable directory (reparse): neither counted nor entered
                     }
-                    const QString entryPath = entry.filePath();
                     // Elements journaled by a previous run will be skipped by
                     // the worker, so they must not inflate the total either
                     // (accountEntry(0) still runs the periodic cancel check).
-                    const std::uint64_t entrySize =
-                        completedElementPaths.contains(entryPath)
-                            ? 0
-                            : static_cast<std::uint64_t>(std::max<qint64>(entry.size(), 0));
+                    const std::uint64_t entrySize = completedElementPaths.contains(entryPath) ? 0 : entry.size;
                     if (!accountEntry(entrySize))
                     {
                         return std::nullopt;
@@ -1388,11 +1414,14 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
             return;
         }
 
-        // Cross-volume moves copy bytes inside MoveFileWithProgressW and
-        // bypass the streamed-copy limiter, so throttle them here by the
-        // reported delta. Same-volume renames move no data and stay instant.
-        // The volume decision is made once per top-level source by the caller
-        // (a QStorageInfo query per file would cost more than the rename).
+        // Cross-volume moves copy the file through copyFile/copyFileStreamed,
+        // so throttle them here by the reported delta: every progress step
+        // (CopyFile2 chunk or streamed chunk) goes through waitForSpeedLimit,
+        // and win::moveFile is called with bytesPerSecond = 0 so the streamed
+        // writer does not apply a second token bucket. Same-volume renames
+        // move no data and stay instant. The volume decision is made once per
+        // top-level source by the caller (a QStorageInfo query per file would
+        // cost more than the rename).
         const bool throttle = move && throttleMove;
         std::uint64_t lastReported = 0;
         const auto progress = [this, base, sourceSize, throttle, &lastReported](std::uint64_t done,
@@ -1418,20 +1447,25 @@ void Operation::copyOneFile(const QString& source, const QString& target, bool t
         };
 
         std::expected<void, win::FileOpError> result;
+        // Journal only when it can pay off: a speed limit needs the streamed
+        // writer, resume needs a file large enough to amortise the
+        // journal/fsync/hash cost, and ACL copying only exists there. Small
+        // files go through CopyFile2 with atomic publication: it keeps
+        // attributes and the write time but not creation/access time
+        // (re-applying those would need another handle per file, exactly the
+        // fixed cost this path removes). A cross-volume Move uses the same
+        // pipeline (copy to target, then delete source) so cancellation
+        // never loses the source or an existing target.
+        const bool journaledCopy = m_resumeCopies && sourceSize >= resumeJournalMinFileBytes;
         if (move)
         {
-            result = win::moveFile(source, target, progress);
+            // bytesPerSecond = 0: the Move progress callback above is the only
+            // speed limiter for this path (CopyFile2 and streamed alike).
+            result = win::moveFile(source, target, progress,
+                                   win::StreamedCopyOptions{0, journaledCopy, m_copyAcl});
         }
         else
         {
-            // Journal only when it can pay off: a speed limit needs the
-            // streamed writer, resume needs a file large enough to amortise
-            // the journal/fsync/hash cost, and ACL copying only exists there.
-            // Small files go through CopyFile2 with atomic publication: it
-            // keeps attributes and the write time but not creation/access
-            // time (re-applying those would need another handle per file,
-            // exactly the fixed cost this path removes).
-            const bool journaledCopy = m_resumeCopies && sourceSize >= resumeJournalMinFileBytes;
             if (m_speedLimitBytesPerSecond > 0 || journaledCopy || m_copyAcl)
             {
                 result = win::copyFileStreamed(source, target, progress,
@@ -1601,23 +1635,28 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         checkCompletedElements = !m_completedElementSet.isEmpty();
     }
 
+    auto rootEntries = win::listDirectory(sourceDirectory);
+    if (!rootEntries)
+    {
+        addStructuredError(OperationErrorInfo{sourceDirectory, rootEntries.error().message,
+                                              rootEntries.error().code, 1});
+        return;
+    }
     // Manual depth-first walk instead of QDirIterator::Subdirectories: the
     // iterator descends into junction targets by itself (Qt does not report
     // junctions as symlinks), which would copy data from outside the tree.
+    // Entries come from win::listDirectory (one Win32 listing pass) so an
+    // unreadable directory is an error, not an empty directory.
     struct Frame
     {
         QString sourcePath;
         QString targetPath;
         bool targetFresh = false; // target dir created by this walk (cannot contain conflicts)
-        QFileInfoList entries;
-        qsizetype next = 0;
+        std::vector<win::DirectoryEntry> entries;
+        std::size_t next = 0;
     };
     QList<Frame> stack;
-    stack.append(Frame{sourceDirectory,
-                       targetDirectory,
-                       targetIsFresh,
-                       QDir(sourceDirectory).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System
-                                                           | QDir::NoDotAndDotDot)});
+    stack.append(Frame{sourceDirectory, targetDirectory, targetIsFresh, std::move(*rootEntries), 0});
     while (!stack.isEmpty())
     {
         if (m_cancel.load(std::memory_order_relaxed))
@@ -1635,11 +1674,11 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
             stack.removeLast();
             continue;
         }
-        const QFileInfo info = frame.entries.at(frame.next++);
-        const QString sourcePath = joinPath(frame.sourcePath, info.fileName());
-        const QString targetPath = joinPath(frame.targetPath, info.fileName());
+        win::DirectoryEntry entry = std::move(frame.entries[frame.next++]);
+        const QString sourcePath = joinPath(frame.sourcePath, entry.name);
+        const QString targetPath = joinPath(frame.targetPath, entry.name);
         const bool frameTargetFresh = frame.targetFresh;
-        if (isTraversableDirectory(info))
+        if (isTraversableDirectoryAttributes(entry.attributes))
         {
             // In a target directory created by this walk the child cannot
             // exist yet, so a restored "completed directory" check does not
@@ -1670,11 +1709,17 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
                     recordCompletedElement(sourcePath);
                 }
             }
+            // A directory that cannot be listed is an error (never treated as
+            // empty): its branch is skipped and a Move keeps the source.
+            auto listed = win::listDirectory(sourcePath);
+            if (!listed)
+            {
+                addStructuredError(OperationErrorInfo{sourcePath, listed.error().message, listed.error().code, 1});
+                continue;
+            }
             // Descend even for a completed directory: its children are
             // checked (and skipped) individually, as before.
-            stack.append(Frame{sourcePath, targetPath, childTargetFresh,
-                               QDir(sourcePath).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System
-                                                              | QDir::NoDotAndDotDot)});
+            stack.append(Frame{sourcePath, targetPath, childTargetFresh, std::move(*listed), 0});
             continue;
         }
 
@@ -1691,6 +1736,7 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         // directory was created by this walk (no merge) the candidate cannot
         // exist, so the stat-based resolution is skipped entirely.
         const qsizetype errorsBefore = errorCount();
+        const QFileInfo info(sourcePath);
         const QString resolved =
             frameTargetFresh ? targetPath : resolveTargetForCandidate(sourcePath, info, targetPath, targetDirectory);
         if (resolved.isEmpty())
@@ -1704,10 +1750,8 @@ void Operation::copyTree(const QString& sourceDirectory, const QString& targetDi
         }
         // The frame's target directory was created/existed before this file
         // (and AutoRename keeps the same parent), so no per-file mkpath.
-        // The entry's QFileInfo already has the size: do not stat again.
-        copyOneFile(sourcePath, resolved, false,
-                    static_cast<std::uint64_t>(std::max<qint64>(info.size(), 0)), throttleNestedMoves,
-                    frameTargetFresh);
+        // The size comes from the listing entry: do not stat again.
+        copyOneFile(sourcePath, resolved, false, entry.size, throttleNestedMoves, frameTargetFresh);
         if (trackElements && !m_cancel.load(std::memory_order_relaxed) && errorCount() == errorsBefore)
         {
             recordCompletedElement(sourcePath);

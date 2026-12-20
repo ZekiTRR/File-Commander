@@ -249,6 +249,9 @@ private:
     // (cancellable, pause-aware) accumulating the byte total and publishing
     // it progressively. nullopt when cancelled mid-scan.
     std::optional<std::uint64_t> scanAheadTotalSize();
+    // Byte size of a source tree, listed through win::listDirectory. Listing
+    // failures are recorded as structured errors (never treated as empty).
+    [[nodiscard]] std::uint64_t treeSize(const QString& path);
     QString resolveTarget(const QString& source, const QFileInfo& info, const QString& targetDirectory) const;
     QString resolveTargetForCandidate(const QString& source, const QFileInfo& info, const QString& candidate,
                                       const QString& fallbackDirectory) const;

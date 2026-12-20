@@ -10,6 +10,8 @@
 #include <windows.h>
 #include <aclapi.h>
 
+#include <vector>
+
 #undef CreateDirectory // windows.h macro would break OperationType::CreateDirectory below
 
 namespace {
@@ -20,6 +22,137 @@ void writeFile(const QString& path, const QByteArray& content)
     QVERIFY2(file.open(QIODevice::WriteOnly), qPrintable(path));
     file.write(content);
 }
+
+QByteArray readAllBytes(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return {};
+    }
+    return file.readAll();
+}
+
+QByteArray patternedBytes(qsizetype size)
+{
+    QByteArray content(size, '\0');
+    for (qsizetype i = 0; i < size; ++i)
+    {
+        content[i] = static_cast<char>('A' + (i % 26));
+    }
+    return content;
+}
+
+// True when any temp sidecar of the copy/move pipelines is left in `directory`.
+bool hasCopyLeftovers(const QString& directory)
+{
+    const QStringList entries = QDir(directory).entryList(QDir::Files | QDir::Hidden | QDir::System);
+    for (const QString& name : entries)
+    {
+        if (name.contains(QStringLiteral(".fctmp-")) || name.endsWith(QStringLiteral(".fcpartial"))
+            || name.endsWith(QStringLiteral(".fcjournal")))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Adds a DENY FILE_LIST_DIRECTORY ACE for the current user on one directory
+// and restores the original DACL on destruction, so QTemporaryDir can always
+// clean up. Listing the directory then fails with ERROR_ACCESS_DENIED even
+// though its attributes remain readable (GetFileAttributesW is not denied).
+class DenyListDirectoryGuard
+{
+public:
+    explicit DenyListDirectoryGuard(const QString& path)
+        : m_path(QDir::toNativeSeparators(path).toStdWString())
+    {
+        PSECURITY_DESCRIPTOR originalDescriptor = nullptr;
+        PACL originalDacl = nullptr;
+        if (GetNamedSecurityInfoW(m_path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  &originalDacl, nullptr, &originalDescriptor)
+            != ERROR_SUCCESS)
+        {
+            return;
+        }
+        m_originalDescriptor = originalDescriptor;
+        m_originalDacl = originalDacl; // points into m_originalDescriptor
+
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        {
+            return;
+        }
+        DWORD tokenSize = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &tokenSize);
+        std::vector<BYTE> buffer(tokenSize);
+        PSID userSid = nullptr;
+        if (tokenSize > 0 && GetTokenInformation(token, TokenUser, buffer.data(), tokenSize, &tokenSize))
+        {
+            userSid = reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid;
+        }
+        CloseHandle(token);
+        if (userSid == nullptr)
+        {
+            return;
+        }
+
+        EXPLICIT_ACCESS_W access{};
+        access.grfAccessPermissions = FILE_LIST_DIRECTORY;
+        access.grfAccessMode = DENY_ACCESS;
+        access.grfInheritance = NO_INHERITANCE;
+        access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(userSid);
+
+        PACL newDacl = nullptr;
+        if (SetEntriesInAclW(1, &access, originalDacl, &newDacl) != ERROR_SUCCESS || newDacl == nullptr)
+        {
+            return;
+        }
+        const DWORD setResult =
+            SetNamedSecurityInfoW(m_path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, newDacl,
+                                  nullptr);
+        LocalFree(newDacl);
+        m_installed = setResult == ERROR_SUCCESS;
+    }
+
+    ~DenyListDirectoryGuard()
+    {
+        restore();
+    }
+
+    DenyListDirectoryGuard(const DenyListDirectoryGuard&) = delete;
+    DenyListDirectoryGuard& operator=(const DenyListDirectoryGuard&) = delete;
+
+    [[nodiscard]] bool installed() const noexcept
+    {
+        return m_installed;
+    }
+
+    void restore()
+    {
+        if (m_installed && m_originalDescriptor != nullptr)
+        {
+            SetNamedSecurityInfoW(m_path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  m_originalDacl, nullptr);
+            m_installed = false;
+        }
+        if (m_originalDescriptor != nullptr)
+        {
+            LocalFree(m_originalDescriptor);
+            m_originalDescriptor = nullptr;
+            m_originalDacl = nullptr;
+        }
+    }
+
+private:
+    std::wstring m_path;
+    PSECURITY_DESCRIPTOR m_originalDescriptor = nullptr;
+    PACL m_originalDacl = nullptr;
+    bool m_installed = false;
+};
 
 } // namespace
 
@@ -44,6 +177,15 @@ private slots:
     void splitsAndCombines();
     void wipesFile();
     void listsAlternateStreams();
+    void crossVolumeMoveReplacesExistingTarget();
+    void crossVolumeMoveCancelKeepsExistingTarget();
+    void crossVolumeMoveCancelStreamedCleansUp();
+    void crossVolumeMoveNewTargetCancelLeavesNoTarget();
+    void copyReportsUnreadableSubdirectory();
+    void moveKeepsSourceWhenUnreadableSubdir();
+    void streamedCancelCleansLongPathSidecars();
+    void moveFileSameVolumeReplacesExistingTarget();
+    void moveFileRenamesDirectorySameVolume();
 };
 
 void FileOperationsTest::copiesFile()
@@ -536,6 +678,314 @@ void FileOperationsTest::listsAlternateStreams()
         }
     }
     QVERIFY(found);
+}
+
+void FileOperationsTest::crossVolumeMoveReplacesExistingTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("src.txt"));
+    const QString target = dir.filePath(QStringLiteral("dst.txt"));
+    writeFile(source, "A");
+    writeFile(target, "B");
+
+    fc::win::StreamedCopyOptions options;
+    options.resume = false;
+    const auto result = fc::win::moveFileCrossVolume(
+        source, target, [](std::uint64_t, std::uint64_t) { return true; }, options);
+    QVERIFY2(result.has_value(), qPrintable(result ? QString() : result.error().message));
+
+    QVERIFY(!QFile::exists(source));
+    QCOMPARE(readAllBytes(target), QByteArray("A"));
+    QVERIFY(!hasCopyLeftovers(dir.path()));
+}
+
+void FileOperationsTest::crossVolumeMoveCancelKeepsExistingTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("src.bin"));
+    const QString target = dir.filePath(QStringLiteral("dst.bin"));
+    const QByteArray content = patternedBytes(2 * 1024 * 1024);
+    writeFile(source, content);
+    writeFile(target, "B");
+
+    fc::win::StreamedCopyOptions options;
+    options.resume = false; // CopyFile2 pipeline (atomic sibling temp for the existing target)
+    bool cancelled = false;
+    const auto result = fc::win::moveFileCrossVolume(
+        source, target,
+        [&cancelled](std::uint64_t, std::uint64_t) {
+            if (!cancelled)
+            {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        },
+        options);
+    QVERIFY(!result.has_value());
+    QCOMPARE(result.error().code, static_cast<unsigned long>(ERROR_REQUEST_ABORTED));
+    QVERIFY(cancelled);
+    QVERIFY(QFile::exists(source));
+    QCOMPARE(readAllBytes(source), content);
+    QCOMPARE(readAllBytes(target), QByteArray("B"));
+    QVERIFY(!hasCopyLeftovers(dir.path()));
+}
+
+void FileOperationsTest::crossVolumeMoveCancelStreamedCleansUp()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("src.bin"));
+    const QString target = dir.filePath(QStringLiteral("dst.bin"));
+    const QByteArray content = patternedBytes(2 * 1024 * 1024);
+    writeFile(source, content);
+    writeFile(target, "B");
+
+    fc::win::StreamedCopyOptions options;
+    options.bytesPerSecond = 1000000000; // > 0 forces the streamed writer
+    options.resume = false;
+    options.copyAcl = false;
+    bool cancelled = false;
+    const auto result = fc::win::moveFileCrossVolume(
+        source, target,
+        [&cancelled](std::uint64_t, std::uint64_t) {
+            if (!cancelled)
+            {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        },
+        options);
+    QVERIFY(!result.has_value());
+    QCOMPARE(result.error().code, static_cast<unsigned long>(ERROR_REQUEST_ABORTED));
+    QVERIFY(cancelled);
+    QVERIFY(QFile::exists(source));
+    QCOMPARE(readAllBytes(source), content);
+    QCOMPARE(readAllBytes(target), QByteArray("B"));
+    QVERIFY(!QFile::exists(target + QStringLiteral(".fcpartial")));
+    QVERIFY(!QFile::exists(target + QStringLiteral(".fcjournal")));
+    QVERIFY(!hasCopyLeftovers(dir.path()));
+}
+
+void FileOperationsTest::crossVolumeMoveNewTargetCancelLeavesNoTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("src.bin"));
+    const QString target = dir.filePath(QStringLiteral("dst.bin"));
+    const QByteArray content = patternedBytes(2 * 1024 * 1024);
+    writeFile(source, content);
+    QVERIFY(!QFile::exists(target));
+
+    fc::win::StreamedCopyOptions options;
+    options.resume = false; // CopyFile2 writes the new target directly; failure must remove it
+    bool cancelled = false;
+    const auto result = fc::win::moveFileCrossVolume(
+        source, target,
+        [&cancelled](std::uint64_t, std::uint64_t) {
+            if (!cancelled)
+            {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        },
+        options);
+    QVERIFY(!result.has_value());
+    QCOMPARE(result.error().code, static_cast<unsigned long>(ERROR_REQUEST_ABORTED));
+    QVERIFY(cancelled);
+    QVERIFY(QFile::exists(source));
+    QCOMPARE(readAllBytes(source), content);
+    QVERIFY(!QFile::exists(target));
+    QVERIFY(!hasCopyLeftovers(dir.path()));
+}
+
+void FileOperationsTest::copyReportsUnreadableSubdirectory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("source"));
+    const QString locked = source + QStringLiteral("/locked");
+    QVERIFY(QDir().mkpath(locked));
+    writeFile(source + QStringLiteral("/ok.txt"), "ok");
+    writeFile(locked + QStringLiteral("/secret.txt"), "secret");
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    QVERIFY(QDir().mkpath(targetDir));
+
+    DenyListDirectoryGuard deny(locked);
+    if (!deny.installed())
+    {
+        QSKIP("cannot apply a deny ACE in this environment");
+    }
+    if (fc::win::listDirectory(locked).has_value())
+    {
+        QSKIP("DENY FILE_LIST_DIRECTORY is not enforced for this process");
+    }
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Copy;
+    request.sources = {source};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::AutoRename;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Failed);
+    const QStringList errors = operation.errors();
+    bool lockedError = false;
+    for (const QString& message : errors)
+    {
+        if (message.contains(locked))
+        {
+            lockedError = true;
+        }
+    }
+    QVERIFY2(lockedError, qPrintable(errors.join(QStringLiteral(" | "))));
+    // The scan-ahead and the tree copy each hit the unreadable branch.
+    QVERIFY2(operation.structuredErrors().size() >= 2,
+             qPrintable(QStringLiteral("expected listing errors from scan-ahead and copyTree, got %1")
+                            .arg(operation.structuredErrors().size())));
+    QVERIFY(QFile::exists(targetDir + QStringLiteral("/source/ok.txt")));
+    QVERIFY(!QFile::exists(targetDir + QStringLiteral("/source/locked/secret.txt")));
+}
+
+void FileOperationsTest::moveKeepsSourceWhenUnreadableSubdir()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("source"));
+    const QString locked = source + QStringLiteral("/locked");
+    QVERIFY(QDir().mkpath(locked));
+    writeFile(source + QStringLiteral("/ok.txt"), "ok");
+    writeFile(locked + QStringLiteral("/secret.txt"), "secret");
+    const QString targetDir = dir.filePath(QStringLiteral("target"));
+    // Pre-create a non-empty destination folder: the same-volume rename cannot
+    // replace it, so the Move takes the copyTree + delete fallback.
+    const QString target = targetDir + QStringLiteral("/source");
+    QVERIFY(QDir().mkpath(target));
+    writeFile(target + QStringLiteral("/keep.txt"), "existing");
+
+    DenyListDirectoryGuard deny(locked);
+    if (!deny.installed())
+    {
+        QSKIP("cannot apply a deny ACE in this environment");
+    }
+    if (fc::win::listDirectory(locked).has_value())
+    {
+        QSKIP("DENY FILE_LIST_DIRECTORY is not enforced for this process");
+    }
+
+    fc::OperationRequest request;
+    request.type = fc::OperationType::Move;
+    request.sources = {source};
+    request.targetDirectory = targetDir;
+    request.conflictPolicy = fc::ConflictPolicy::Overwrite;
+    fc::Operation operation(std::move(request));
+    operation.run();
+
+    QCOMPARE(operation.status(), fc::OperationStatus::Failed);
+    const QStringList errors = operation.errors();
+    bool lockedError = false;
+    for (const QString& message : errors)
+    {
+        if (message.contains(locked))
+        {
+            lockedError = true;
+        }
+    }
+    QVERIFY2(lockedError, qPrintable(errors.join(QStringLiteral(" | "))));
+    // The copy was incomplete, so the source directory must not have been
+    // removed. Files that were moved to the target before the error (ok.txt)
+    // are gone from the source as for any Move; the unreadable branch
+    // (locked/) stays untouched in the source.
+    QVERIFY(QDir().exists(source));
+    QVERIFY(QFile::exists(locked + QStringLiteral("/secret.txt")));
+    QCOMPARE(readAllBytes(locked + QStringLiteral("/secret.txt")), QByteArray("secret"));
+    QVERIFY(QFile::exists(target + QStringLiteral("/ok.txt")));
+    QCOMPARE(readAllBytes(target + QStringLiteral("/ok.txt")), QByteArray("ok"));
+    QVERIFY(QFile::exists(target + QStringLiteral("/keep.txt")));
+}
+
+void FileOperationsTest::streamedCancelCleansLongPathSidecars()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("long-src.bin"));
+    const QByteArray content = patternedBytes(2 * 1024 * 1024);
+    writeFile(source, content);
+
+    // Build a target whose own path fits MAX_PATH (259) but whose
+    // ".fcpartial"/".fcjournal" sidecars exceed it, so only extended-length
+    // Win32 paths can delete them.
+    const QString fileName = QStringLiteral("target.bin");
+    constexpr int maxPathLength = 259;
+    constexpr int desiredTargetLength = maxPathLength - 1; // 258: file itself is reachable
+    const int dirNameLength = desiredTargetLength - dir.path().size() - 1 - 1 - fileName.size();
+    QVERIFY2(dirNameLength > 10 && dirNameLength <= 250,
+             qPrintable(QStringLiteral("temp path too long for the test: %1").arg(dir.path())));
+    const QString longDir = dir.path() + u'/' + QString(dirNameLength, u'L');
+    QVERIFY(QDir().mkpath(longDir));
+    const QString target = longDir + u'/' + fileName;
+    QCOMPARE(target.size(), qsizetype{desiredTargetLength});
+    QVERIFY(target.size() + 10 > qsizetype{maxPathLength}); // + ".fcpartial" exceeds MAX_PATH
+
+    fc::win::StreamedCopyOptions options{0, false, false};
+    bool cancelled = false;
+    const auto result = fc::win::copyFileStreamed(
+        source, target,
+        [&cancelled](std::uint64_t, std::uint64_t) {
+            if (!cancelled)
+            {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        },
+        options);
+    QVERIFY(!result.has_value());
+    QCOMPARE(result.error().code, static_cast<unsigned long>(ERROR_REQUEST_ABORTED));
+    QVERIFY(cancelled);
+    QVERIFY(QFile::exists(source));
+    QCOMPARE(readAllBytes(source), content);
+
+    // QDir/QFile may not see long paths; list through the Win32 helper.
+    const auto listing = fc::win::listDirectory(longDir);
+    QVERIFY2(listing.has_value(), qPrintable(listing ? QString() : listing.error().message));
+    QVERIFY2(listing->empty(), qPrintable(QStringLiteral("leftover entries: %1").arg((*listing).size())));
+}
+
+void FileOperationsTest::moveFileSameVolumeReplacesExistingTarget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("move-src.txt"));
+    const QString target = dir.filePath(QStringLiteral("move-dst.txt"));
+    writeFile(source, "A");
+    writeFile(target, "B");
+
+    const auto result = fc::win::moveFile(source, target, [](std::uint64_t, std::uint64_t) { return true; });
+    QVERIFY2(result.has_value(), qPrintable(result ? QString() : result.error().message));
+    QVERIFY(!QFile::exists(source));
+    QCOMPARE(readAllBytes(target), QByteArray("A"));
+    QVERIFY(!hasCopyLeftovers(dir.path()));
+}
+
+void FileOperationsTest::moveFileRenamesDirectorySameVolume()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("move-dir-src"));
+    QVERIFY(QDir().mkpath(source + QStringLiteral("/inner")));
+    writeFile(source + QStringLiteral("/inner/data.txt"), "data");
+    const QString target = dir.filePath(QStringLiteral("move-dir-dst"));
+
+    const auto result = fc::win::moveFile(source, target, [](std::uint64_t, std::uint64_t) { return true; });
+    QVERIFY2(result.has_value(), qPrintable(result ? QString() : result.error().message));
+    QVERIFY(!QFileInfo::exists(source));
+    QCOMPARE(readAllBytes(target + QStringLiteral("/inner/data.txt")), QByteArray("data"));
 }
 
 QTEST_GUILESS_MAIN(FileOperationsTest)
