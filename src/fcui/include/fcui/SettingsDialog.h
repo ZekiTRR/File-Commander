@@ -327,14 +327,12 @@ private:
     QPushButton* m_moveContextUpButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_moveContextDownButton = nullptr; // NOLINT: Qt-parented widget
 
-    // System Monitor page state.
-    QComboBox* m_monitorPositionCombo = nullptr;    // NOLINT: Qt-parented widget
+    // System Monitor page state. The controls write monitor/order and
+    // monitor/<id>Enabled through previewSetValue(); the order list mirrors
+    // monitor/order.
     QCheckBox* m_monitorCpuEnabledCheck = nullptr;  // NOLINT: Qt-parented widget
     QCheckBox* m_monitorRamEnabledCheck = nullptr;  // NOLINT: Qt-parented widget
     QCheckBox* m_monitorGpuEnabledCheck = nullptr;  // NOLINT: Qt-parented widget
-    QComboBox* m_monitorCpuModeCombo = nullptr;     // NOLINT: Qt-parented widget
-    QComboBox* m_monitorRamModeCombo = nullptr;     // NOLINT: Qt-parented widget
-    QComboBox* m_monitorGpuModeCombo = nullptr;     // NOLINT: Qt-parented widget
     QListWidget* m_monitorOrderList = nullptr;      // NOLINT: Qt-parented widget
     QPushButton* m_monitorMoveUpButton = nullptr;   // NOLINT: Qt-parented widget
     QPushButton* m_monitorMoveDownButton = nullptr; // NOLINT: Qt-parented widget

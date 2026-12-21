@@ -28,7 +28,7 @@
 #include "fcui/GitStatusService.h"
 #include "fcui/PlaceholderExpander.h"
 #include "fcui/PreviewPane.h"
-#include "fcui/SystemMonitorBar.h"
+#include "fcui/SystemMonitor.h"
 #include "fcui/ToolbarDefinitions.h"
 #include "fcui/ToolbarHost.h"
 #include "fcui/ToolbarTcBar.h"
@@ -203,8 +203,15 @@ const QStringList& monitorSettingKeys()
     static const QStringList keys = {
         QStringLiteral("monitor/order"),      QStringLiteral("monitor/cpuEnabled"),
         QStringLiteral("monitor/ramEnabled"), QStringLiteral("monitor/gpuEnabled"),
-        QStringLiteral("monitor/cpuMode"),    QStringLiteral("monitor/ramMode"),
-        QStringLiteral("monitor/gpuMode"),    QStringLiteral("monitor/position"),
+    };
+    return keys;
+}
+
+const QStringList& legacyMonitorSettingKeys()
+{
+    static const QStringList keys = {
+        QStringLiteral("monitor/position"), QStringLiteral("monitor/cpuMode"),
+        QStringLiteral("monitor/ramMode"),  QStringLiteral("monitor/gpuMode"),
     };
     return keys;
 }
@@ -347,7 +354,7 @@ private slots:
     void functionKeysBarFollowsSettingAndMigration();
     void hotPathsBarFollowsSettingAndMigration();
     void settingsDialogTracksExternalFKeyBarChange();
-    void systemMonitorBarPlacementFollowsSetting();
+    void windowTitleAlwaysShowsMonitorSuffix();
     void settingsDialogSystemMonitorPageLivePreview();
     void middleBarMaterializesFromToggle();
     void placeholderExpanderCore();
@@ -4374,7 +4381,7 @@ void PanelWidgetTest::settingsDialogTracksExternalFKeyBarChange()
     });
 }
 
-void PanelWidgetTest::systemMonitorBarPlacementFollowsSetting()
+void PanelWidgetTest::windowTitleAlwaysShowsMonitorSuffix()
 {
     withTemporaryPanelProfile([] {
         fc::Settings& settings = fc::Settings::instance();
@@ -4384,39 +4391,68 @@ void PanelWidgetTest::systemMonitorBarPlacementFollowsSetting()
         {
             settings.remove(key);
         }
+        for (const QString& key : legacyMonitorSettingKeys())
+        {
+            settings.remove(key);
+        }
+        // Legacy placement/mode keys must be ignored: metrics always appear
+        // in the window title.
         settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("graph"));
 
         fc::MainWindow window;
+        // Before the window is shown/activated no sample has been taken, so
+        // the title carries no metric suffix.
+        QVERIFY2(!window.windowTitle().contains(QStringLiteral(" · ")), qPrintable(window.windowTitle()));
+        auto* monitor = window.findChild<fc::SystemMonitor*>();
+        QVERIFY(monitor != nullptr);
+        const fc::win::SystemMetricsSample sample = fixedMonitorSample();
+        monitor->setSampleProvider([sample] { return sample; });
+
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         QTest::qWait(50);
 
-        auto* bar = window.findChild<fc::SystemMonitorBar*>(QStringLiteral("systemMonitorBar"));
-        QVERIFY(bar != nullptr);
-        auto* centralLayout = qobject_cast<QBoxLayout*>(window.centralWidget()->layout());
-        QVERIFY(centralLayout != nullptr);
-        auto* topRule = window.findChild<QWidget*>(QStringLiteral("fcTopRule"));
-        QVERIFY(topRule != nullptr);
+        // Showing/activating takes an immediate sample and appends the
+        // enabled metrics (in order) to the window title.
+        QString title = window.windowTitle();
+        QVERIFY2(title.contains(QStringLiteral("CPU 23%")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("GPU 7%")), qPrintable(title));
+        QVERIFY(title.contains(QStringLiteral(" · ")));
+        QVERIFY(title.indexOf(QStringLiteral("CPU")) < title.indexOf(QStringLiteral("RAM")));
+        QVERIFY(title.indexOf(QStringLiteral("RAM")) < title.indexOf(QStringLiteral("GPU")));
 
-        // Default bottom placement: visible, last in the central layout.
-        QVERIFY(bar->isVisible());
-        QVERIFY(centralLayout->indexOf(bar) > centralLayout->indexOf(topRule));
-        QCOMPARE(centralLayout->indexOf(bar), centralLayout->count() - 1);
-
-        // Runtime change to top moves the strip above m_topRule.
-        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+        // Runtime order and enable changes update the suffix immediately.
+        settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("gpu,cpu,ram"));
+        settings.setValue(QStringLiteral("monitor/ramEnabled"), false);
         QCoreApplication::processEvents();
-        QVERIFY(bar->isVisible());
-        QCOMPARE(centralLayout->indexOf(bar), 0);
-        QVERIFY(centralLayout->indexOf(bar) < centralLayout->indexOf(topRule));
+        title = window.windowTitle();
+        QVERIFY2(!title.contains(QStringLiteral("RAM")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("GPU 7%")), qPrintable(title));
+        QVERIFY(title.indexOf(QStringLiteral("GPU")) < title.indexOf(QStringLiteral("CPU")));
 
-        // Runtime change back to bottom.
-        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        // Disabling every metric removes the suffix but keeps the base title.
+        settings.setValue(QStringLiteral("monitor/cpuEnabled"), false);
+        settings.setValue(QStringLiteral("monitor/gpuEnabled"), false);
         QCoreApplication::processEvents();
-        QVERIFY(bar->isVisible());
-        QCOMPARE(centralLayout->indexOf(bar), centralLayout->count() - 1);
+        title = window.windowTitle();
+        QVERIFY2(!title.contains(QStringLiteral(" · ")), qPrintable(title));
+        QVERIFY2(!title.contains(QStringLiteral("CPU ")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("FileCommander")), qPrintable(title));
 
-        // Compact mode hides the strip and leaving compact restores it.
+        // Re-enabling restores the suffix.
+        settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"));
+        settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
+        settings.setValue(QStringLiteral("monitor/ramEnabled"), true);
+        settings.setValue(QStringLiteral("monitor/gpuEnabled"), true);
+        QCoreApplication::processEvents();
+        title = window.windowTitle();
+        QVERIFY2(title.contains(QStringLiteral("CPU 23%")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
+        QVERIFY2(title.contains(QStringLiteral("GPU 7%")), qPrintable(title));
+
+        // Compact mode must not remove the title suffix.
         QAction* compactAction = nullptr;
         for (QAction* action : window.findChildren<QAction*>())
         {
@@ -4428,33 +4464,24 @@ void PanelWidgetTest::systemMonitorBarPlacementFollowsSetting()
         }
         QVERIFY(compactAction != nullptr);
         compactAction->trigger();
-        QVERIFY(!bar->isVisible());
+        QCoreApplication::processEvents();
+        QVERIFY2(window.windowTitle().contains(QStringLiteral("CPU 23%")), qPrintable(window.windowTitle()));
         compactAction->trigger();
-        QVERIFY(bar->isVisible());
-
-        // Title placement removes the bar from the layout and appends the
-        // enabled metrics (in order) to the window title.
-        const fc::win::SystemMetricsSample sample = fixedMonitorSample();
-        bar->setSampleProvider([sample] { return sample; });
-        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("title"));
         QCoreApplication::processEvents();
-        QVERIFY(!bar->isVisible());
-        QCOMPARE(centralLayout->indexOf(bar), -1);
-        bar->refreshNow();
-        QTest::qWait(10);
-        const QString title = window.windowTitle();
-        QVERIFY2(title.contains(QStringLiteral("CPU 23%")), qPrintable(title));
-        QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
-        QVERIFY2(title.contains(QStringLiteral("GPU 7%")), qPrintable(title));
-        QVERIFY(title.indexOf(QStringLiteral("CPU")) < title.indexOf(QStringLiteral("RAM")));
-        QVERIFY(title.indexOf(QStringLiteral("RAM")) < title.indexOf(QStringLiteral("GPU")));
+        QVERIFY2(window.windowTitle().contains(QStringLiteral("CPU 23%")), qPrintable(window.windowTitle()));
 
-        // Leaving title placement drops the suffix and shows the bar again.
-        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        // Hiding the window stops the monitor timer; showing it again resumes
+        // sampling and keeps the suffix in the title.
+        auto* monitorTimer = monitor->findChild<QTimer*>();
+        QVERIFY(monitorTimer != nullptr);
+        QVERIFY(monitorTimer->isActive());
+        window.hide();
         QCoreApplication::processEvents();
-        QVERIFY(bar->isVisible());
-        QVERIFY(centralLayout->indexOf(bar) >= 0);
-        QVERIFY(!window.windowTitle().contains(QStringLiteral("CPU")));
+        QVERIFY(!monitorTimer->isActive());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_VERIFY_WITH_TIMEOUT(monitorTimer->isActive(), 1000);
+        QVERIFY2(window.windowTitle().contains(QStringLiteral("CPU 23%")), qPrintable(window.windowTitle()));
     });
 }
 
@@ -4468,14 +4495,14 @@ void PanelWidgetTest::settingsDialogSystemMonitorPageLivePreview()
         {
             settings.remove(key);
         }
-        settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+        for (const QString& key : legacyMonitorSettingKeys())
+        {
+            settings.remove(key);
+        }
         settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"));
         settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
         settings.setValue(QStringLiteral("monitor/ramEnabled"), true);
         settings.setValue(QStringLiteral("monitor/gpuEnabled"), true);
-        settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("combo"));
-        settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("combo"));
-        settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo"));
 
         const auto orderIds = [](QListWidget* list) {
             QStringList ids;
@@ -4485,53 +4512,54 @@ void PanelWidgetTest::settingsDialogSystemMonitorPageLivePreview()
             }
             return ids;
         };
+        const QStringList defaultOrder = {QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")};
 
         {
             fc::SettingsDialog dialog;
             QSignalSpy appliedSpy(&dialog, &fc::SettingsDialog::settingsApplied);
 
-            auto* positionCombo = dialog.findChild<QComboBox*>(QStringLiteral("monitorPositionCombo"));
+            // Placement and display-mode controls are gone; the page has the
+            // enable checkboxes and the order list only.
+            QVERIFY(dialog.findChild<QComboBox*>(QStringLiteral("monitorPositionCombo")) == nullptr);
+            QVERIFY(dialog.findChild<QComboBox*>(QStringLiteral("monitorCpuModeCombo")) == nullptr);
+            QVERIFY(dialog.findChild<QComboBox*>(QStringLiteral("monitorRamModeCombo")) == nullptr);
+            QVERIFY(dialog.findChild<QComboBox*>(QStringLiteral("monitorGpuModeCombo")) == nullptr);
             auto* cpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorCpuEnabledCheck"));
             auto* ramCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorRamEnabledCheck"));
             auto* gpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorGpuEnabledCheck"));
-            auto* cpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorCpuModeCombo"));
-            auto* gpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorGpuModeCombo"));
             auto* orderList = dialog.findChild<QListWidget*>(QStringLiteral("monitorOrderList"));
             auto* upButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderUpButton"));
             auto* downButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderDownButton"));
-            QVERIFY(positionCombo != nullptr);
             QVERIFY(cpuCheck != nullptr);
             QVERIFY(ramCheck != nullptr);
             QVERIFY(gpuCheck != nullptr);
-            QVERIFY(cpuMode != nullptr);
-            QVERIFY(gpuMode != nullptr);
             QVERIFY(orderList != nullptr);
             QVERIFY(upButton != nullptr);
             QVERIFY(downButton != nullptr);
 
             // Loaded state from Settings.
-            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
             QVERIFY(cpuCheck->isChecked());
             QVERIFY(ramCheck->isChecked());
             QVERIFY(gpuCheck->isChecked());
-            QCOMPARE(cpuMode->currentData().toString(), QStringLiteral("combo"));
-            QCOMPARE(gpuMode->currentData().toString(), QStringLiteral("combo"));
-            QCOMPARE(orderIds(orderList),
-                     (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+            QCOMPARE(orderIds(orderList), defaultOrder);
 
             // External changes while the non-modal dialog is open are mirrored
             // into the controls (no stale overwrite on save).
+            settings.setValue(QStringLiteral("monitor/cpuEnabled"), false);
+            QVERIFY(!cpuCheck->isChecked());
+            settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
+            QVERIFY(cpuCheck->isChecked());
+            settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("gpu,ram,cpu"));
+            QCOMPARE(orderIds(orderList),
+                     (QStringList{QStringLiteral("gpu"), QStringLiteral("ram"), QStringLiteral("cpu")}));
+            settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"));
+            QCOMPARE(orderIds(orderList), defaultOrder);
+            // Legacy placement changes do not touch the page controls.
             settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
-            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("top"));
-            settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
-            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
+            QCOMPARE(orderIds(orderList), defaultOrder);
 
             // Live preview writes Settings immediately without triggering the
             // heavy settingsApplied() (toolbar rebuild) path.
-            positionCombo->setCurrentIndex(positionCombo->findData(QStringLiteral("title")));
-            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("title"));
-            cpuMode->setCurrentIndex(cpuMode->findData(QStringLiteral("percent")));
-            QCOMPARE(settings.value(QStringLiteral("monitor/cpuMode")).toString(), QStringLiteral("percent"));
             cpuCheck->setChecked(false);
             QCOMPARE(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool(), false);
             orderList->setCurrentRow(0);
@@ -4544,39 +4572,43 @@ void PanelWidgetTest::settingsDialogSystemMonitorPageLivePreview()
             upButton->click();
             QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
                      QStringLiteral("cpu,ram,gpu"));
+            QCOMPARE(orderIds(orderList), defaultOrder);
             QCOMPARE(appliedSpy.count(), 0);
 
-            // Cancel/Esc rolls back every monitor/* key and the controls.
+            // Cancel/Esc rolls back every monitor key the dialog edited and
+            // its controls; removed legacy keys are never written.
             dialog.reject();
-            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("bottom"));
-            QCOMPARE(settings.value(QStringLiteral("monitor/cpuMode")).toString(), QStringLiteral("combo"));
             QVERIFY(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool());
             QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
                      QStringLiteral("cpu,ram,gpu"));
-            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("bottom"));
-            QCOMPARE(cpuMode->currentData().toString(), QStringLiteral("combo"));
             QVERIFY(cpuCheck->isChecked());
-            QCOMPARE(orderIds(orderList),
-                     (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+            QCOMPARE(orderIds(orderList), defaultOrder);
+            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("top"));
+            QVERIFY(!settings.value(QStringLiteral("monitor/cpuMode")).isValid());
+            QVERIFY(!settings.value(QStringLiteral("monitor/ramMode")).isValid());
+            QVERIFY(!settings.value(QStringLiteral("monitor/gpuMode")).isValid());
         }
 
-        // OK persists every monitor/* key from the controls.
+        // OK persists monitor/<id>Enabled and monitor/order (and never writes
+        // the removed position/mode keys).
         {
+            settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("cpu,ram,gpu"));
+            settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
+            settings.setValue(QStringLiteral("monitor/ramEnabled"), true);
+            settings.setValue(QStringLiteral("monitor/gpuEnabled"), true);
             settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+            settings.remove(QStringLiteral("monitor/cpuMode"));
+            settings.remove(QStringLiteral("monitor/ramMode"));
+            settings.remove(QStringLiteral("monitor/gpuMode"));
+
             fc::SettingsDialog dialog;
-            auto* positionCombo = dialog.findChild<QComboBox*>(QStringLiteral("monitorPositionCombo"));
             auto* cpuCheck = dialog.findChild<QCheckBox*>(QStringLiteral("monitorCpuEnabledCheck"));
-            auto* gpuMode = dialog.findChild<QComboBox*>(QStringLiteral("monitorGpuModeCombo"));
             auto* orderList = dialog.findChild<QListWidget*>(QStringLiteral("monitorOrderList"));
             auto* upButton = dialog.findChild<QPushButton*>(QStringLiteral("monitorOrderUpButton"));
-            QVERIFY(positionCombo != nullptr);
             QVERIFY(cpuCheck != nullptr);
-            QVERIFY(gpuMode != nullptr);
             QVERIFY(orderList != nullptr);
             QVERIFY(upButton != nullptr);
-            QCOMPARE(positionCombo->currentData().toString(), QStringLiteral("top"));
-            positionCombo->setCurrentIndex(positionCombo->findData(QStringLiteral("bottom")));
-            gpuMode->setCurrentIndex(gpuMode->findData(QStringLiteral("graph")));
+            QVERIFY(cpuCheck->isChecked());
             cpuCheck->setChecked(false);
             orderList->setCurrentRow(2);
             upButton->click();
@@ -4588,11 +4620,15 @@ void PanelWidgetTest::settingsDialogSystemMonitorPageLivePreview()
             QPushButton* okButton = box->button(QDialogButtonBox::Ok);
             QVERIFY(okButton != nullptr);
             okButton->click();
-            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("bottom"));
-            QCOMPARE(settings.value(QStringLiteral("monitor/gpuMode")).toString(), QStringLiteral("graph"));
             QCOMPARE(settings.value(QStringLiteral("monitor/cpuEnabled")).toBool(), false);
+            QCOMPARE(settings.value(QStringLiteral("monitor/ramEnabled")).toBool(), true);
+            QCOMPARE(settings.value(QStringLiteral("monitor/gpuEnabled")).toBool(), true);
             QCOMPARE(settings.value(QStringLiteral("monitor/order")).toString(),
                      QStringLiteral("gpu,cpu,ram"));
+            QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("top"));
+            QVERIFY(!settings.value(QStringLiteral("monitor/cpuMode")).isValid());
+            QVERIFY(!settings.value(QStringLiteral("monitor/ramMode")).isValid());
+            QVERIFY(!settings.value(QStringLiteral("monitor/gpuMode")).isValid());
         }
     });
 }

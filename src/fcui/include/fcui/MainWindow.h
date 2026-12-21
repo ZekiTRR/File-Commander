@@ -17,12 +17,14 @@
 class QAction;
 class QBoxLayout;
 class QDockWidget;
+class QHideEvent;
 class QIcon;
 class QLabel;
 class QLineEdit;
 class QMenu;
 class QProgressDialog;
 class QListWidget;
+class QShowEvent;
 class QSplitter;
 class QSystemTrayIcon;
 class QTimer;
@@ -50,7 +52,7 @@ class PanelWidget;
 class QuickAccessPanel;
 struct ToolbarDef;
 struct ToolbarButtonDef;
-class SystemMonitorBar;
+class SystemMonitor;
 class ToolbarHost;
 class ViewerWindow;
 struct ArchiveProgress;
@@ -136,6 +138,8 @@ signals:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
@@ -187,10 +191,6 @@ private:
     void cyclePanelFocus(int direction);
     void showKeyboardShortcuts();
     void updateWindowTitle();
-    // Re-places the system monitor strip according to monitor/position,
-    // compact mode and whether any metric is enabled, and refreshes the
-    // window-title suffix (title position).
-    void applySystemMonitorPlacement();
     void updateItemCountLabel();
     void updateOperationStatus();
     // Asks for the master password once at startup and unlocks the
@@ -414,8 +414,7 @@ private:
     QSplitter* m_outerSplitter = nullptr;
     QBoxLayout* m_centralLayout = nullptr; // NOLINT: Qt-parented layout
     QWidget* m_topRule = nullptr; // 1px separator under the top toolbars (fcTopRule)
-    SystemMonitorBar* m_systemMonitorBar = nullptr; // NOLINT: Qt-parented widget
-    bool m_compactMode = false;
+    SystemMonitor* m_systemMonitor = nullptr; // NOLINT: Qt-parented QObject
     void updateTopRuleStyle();
     // Container holding the left column plus the middle strip at its
     // trailing edge (right edge side-by-side, bottom edge stacked), so

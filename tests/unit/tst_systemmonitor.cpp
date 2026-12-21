@@ -1,34 +1,33 @@
 #include "fccore/Settings.h"
-#include "fcui/SystemMonitorBar.h"
+#include "fcui/SystemMonitor.h"
 #include "fcwin/SystemMetrics.h"
 
-#include <QApplication>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
-#include <QLayout>
-#include <QPixmap>
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
-#include <QWidget>
 
 #include <cmath>
 #include <limits>
 
 namespace {
 
-const QStringList monitorSettingKeys()
+const QStringList& monitorSettingKeys()
 {
-    return {
+    static const QStringList keys = {
         QStringLiteral("monitor/order"),
         QStringLiteral("monitor/cpuEnabled"),
         QStringLiteral("monitor/ramEnabled"),
         QStringLiteral("monitor/gpuEnabled"),
+        // Legacy monitor-bar keys: must stay inert when present.
+        QStringLiteral("monitor/position"),
         QStringLiteral("monitor/cpuMode"),
         QStringLiteral("monitor/ramMode"),
         QStringLiteral("monitor/gpuMode"),
-        QStringLiteral("monitor/position"),
     };
+    return keys;
 }
 
 void clearMonitorSettings()
@@ -73,20 +72,22 @@ private slots:
     void memoryUsedPercentPureFunction();
     void gpuPercentAggregationPureFunction();
 
-    void barShowsDefaultMetricsFromProvider();
-    void barAppliesOrderEnablingAndModes();
-    void barNormalizesInvalidConfigAndPaintsAllModes();
-    void barReportsUnavailableGpu();
-    void barUpdatesTitleHistoryAndRingCapacity();
-    void barHandlesAllMetricsDisabledAndHidden();
-    void barSamplesOnlyWhileVisible();
+    void titleTextDefaultOrderAndFormat();
+    void orderAndEnablingChangeTitle();
+    void allMetricsDisabledStopsSamplingAndEmptiesTitle();
+    void invalidConfigIsNormalized();
+    void unavailableRamAndGpuReportNa();
+    void reloadConfigOnSettingsChangeUpdatesTitleAndEmitsUpdated();
+    void timerSamplesOnlyWhileActive();
+    void legacyPositionAndModeKeysAreIgnored();
 };
 
 void SystemMonitorTest::initTestCase()
 {
     // Settings is exe-local; the test target outputs into its own disposable
     // profile directory so the real application profile is never touched.
-    QCOMPARE(QDir(QApplication::applicationDirPath()).dirName(), QStringLiteral("systemmonitor-test-profile"));
+    QCOMPARE(QDir(QCoreApplication::applicationDirPath()).dirName(),
+             QStringLiteral("systemmonitor-test-profile"));
     QVERIFY(!QFile::exists(fc::Settings::profileBootstrapPath()));
     fc::Settings::instance().initialize();
 }
@@ -198,374 +199,310 @@ void SystemMonitorTest::gpuPercentAggregationPureFunction()
     QCOMPARE(SystemMetricsSampler::computeGpuPercentFromEngineValues(emptyNames), 18.0);
 }
 
-void SystemMonitorTest::barShowsDefaultMetricsFromProvider()
+void SystemMonitorTest::titleTextDefaultOrderAndFormat()
 {
-    fc::SystemMonitorBar bar;
-    QCOMPARE(bar.objectName(), QStringLiteral("systemMonitorBar"));
-    QCOMPARE(bar.orderedMetrics(),
+    fc::SystemMonitor monitor;
+    QCOMPARE(monitor.orderedMetrics(),
              (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("cpu")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("ram")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("gpu")));
-    QCOMPARE(bar.metricMode(QStringLiteral("cpu")), QStringLiteral("combo"));
-    QCOMPARE(bar.metricMode(QStringLiteral("ram")), QStringLiteral("combo"));
-    QCOMPARE(bar.metricMode(QStringLiteral("gpu")), QStringLiteral("combo"));
-    QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), 0);
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("cpu")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("ram")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("gpu")));
+    QVERIFY(!monitor.isMetricEnabled(QStringLiteral("unknown")));
 
-    auto* timer = bar.findChild<QTimer*>();
+    auto* timer = monitor.findChild<QTimer*>();
     QVERIFY(timer != nullptr);
-    // A bar that was never shown is hidden and must not poll.
-    QVERIFY(!timer->isActive());
     QCOMPARE(timer->interval(), 1000);
+    // Inactive by default (never-shown window): no polling.
+    QVERIFY(!timer->isActive());
+    // No sample has been taken yet.
+    QCOMPARE(monitor.titleText(), QString());
 
     int providerCalls = 0;
     const fc::win::SystemMetricsSample sample = makeSample(25.0, 10.0);
-    bar.setSampleProvider([&providerCalls, sample] {
+    monitor.setSampleProvider([&providerCalls, sample] {
         ++providerCalls;
         return sample;
     });
-
-    QSignalSpy updatedSpy(&bar, &fc::SystemMonitorBar::updated);
-    bar.refreshNow();
+    QSignalSpy updatedSpy(&monitor, &fc::SystemMonitor::updated);
+    monitor.refreshNow();
     QCOMPARE(providerCalls, 1);
     QCOMPARE(updatedSpy.count(), 1);
-
-    const QString title = bar.titleText();
-    QVERIFY2(title.contains(QStringLiteral("CPU 25%")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("GPU 10%")), qPrintable(title));
-    const int cpuPos = title.indexOf(QStringLiteral("CPU 25%"));
-    const int ramPos = title.indexOf(QStringLiteral("RAM 4.0"));
-    const int gpuPos = title.indexOf(QStringLiteral("GPU 10%"));
-    QVERIFY(cpuPos >= 0);
-    QVERIFY(ramPos > cpuPos);
-    QVERIFY(gpuPos > ramPos);
-    QVERIFY(title.contains(QStringLiteral(" · ")));
-
-    QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), 1);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("ram")), 1);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("gpu")), 1);
-
-    QCOMPARE(bar.layout()->count(), 3);
-    const QStringList objectNames = {QStringLiteral("systemMonitorCpu"), QStringLiteral("systemMonitorRam"),
-                                     QStringLiteral("systemMonitorGpu")};
-    const QStringList metrics = {QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")};
-    const QStringList accessibleNames = {QStringLiteral("CPU load"), QStringLiteral("Memory usage"),
-                                         QStringLiteral("GPU load")};
-    for (int index = 0; index < 3; ++index)
-    {
-        QWidget* metricWidget = bar.layout()->itemAt(index)->widget();
-        QVERIFY(metricWidget != nullptr);
-        QCOMPARE(metricWidget->objectName(), objectNames.at(index));
-        QCOMPARE(metricWidget->property("monitorMetric").toString(), metrics.at(index));
-        QCOMPARE(metricWidget->property("monitorMode").toString(), QStringLiteral("combo"));
-        QCOMPARE(metricWidget->accessibleName(), accessibleNames.at(index));
-        QVERIFY(!metricWidget->toolTip().isEmpty());
-    }
-    QVERIFY(bar.findChild<QWidget*>(QStringLiteral("systemMonitorCpu")) != nullptr);
-    QVERIFY(bar.findChild<QWidget*>(QStringLiteral("systemMonitorRam")) != nullptr);
-    QVERIFY(bar.findChild<QWidget*>(QStringLiteral("systemMonitorGpu")) != nullptr);
-
-    bar.resize(bar.sizeHint());
-    QVERIFY(bar.sizeHint().isValid());
-    QVERIFY(bar.sizeHint().width() > 0);
-    QVERIFY(!bar.grab().isNull());
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("CPU 25% · RAM 4.0 used / 12.0 free GB (25%) · GPU 10%"));
+    // Still inactive: an explicit refresh does not start polling.
+    QVERIFY(!timer->isActive());
 }
 
-void SystemMonitorTest::barAppliesOrderEnablingAndModes()
+void SystemMonitorTest::orderAndEnablingChangeTitle()
 {
-    fc::SystemMonitorBar bar;
+    auto& settings = fc::Settings::instance();
+    fc::SystemMonitor monitor;
     const fc::win::SystemMetricsSample sample = makeSample(25.0, 10.0);
-    bar.setSampleProvider([sample] { return sample; });
-    bar.refreshNow();
+    monitor.setSampleProvider([sample] { return sample; });
+    monitor.refreshNow();
 
-    auto& settings = fc::Settings::instance();
+    QSignalSpy updatedSpy(&monitor, &fc::SystemMonitor::updated);
+
+    // Settings::changed("monitor/*") reloads the configuration automatically.
     settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("gpu,cpu,ram"));
-    // Settings::changed("monitor/*") reloads the bar automatically.
-    QCOMPARE(bar.orderedMetrics(),
+    QCOMPARE(monitor.orderedMetrics(),
              (QStringList{QStringLiteral("gpu"), QStringLiteral("cpu"), QStringLiteral("ram")}));
-    QVERIFY(bar.layout()->itemAt(0) != nullptr);
-    QCOMPARE(bar.layout()->itemAt(0)->widget()->objectName(), QStringLiteral("systemMonitorGpu"));
+    QVERIFY(updatedSpy.count() >= 1);
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("GPU 10% · CPU 25% · RAM 4.0 used / 12.0 free GB (25%)"));
 
-    QSignalSpy updatedSpy(&bar, &fc::SystemMonitorBar::updated);
     settings.setValue(QStringLiteral("monitor/ramEnabled"), false);
-    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("percent"));
-    settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("graph"));
-    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("combo"));
-    bar.reloadConfig();
-    QVERIFY(updatedSpy.count() >= 4);
-
-    QCOMPARE(bar.orderedMetrics(),
-             (QStringList{QStringLiteral("gpu"), QStringLiteral("cpu"), QStringLiteral("ram")}));
-    QVERIFY(!bar.isMetricEnabled(QStringLiteral("ram")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("cpu")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("gpu")));
-    QCOMPARE(bar.metricMode(QStringLiteral("cpu")), QStringLiteral("percent"));
-    QCOMPARE(bar.metricMode(QStringLiteral("gpu")), QStringLiteral("graph"));
-    QCOMPARE(bar.metricMode(QStringLiteral("ram")), QStringLiteral("combo"));
-    QCOMPARE(bar.historySampleCount(QStringLiteral("ram")), 0);
-
-    QVERIFY(bar.findChild<QWidget*>(QStringLiteral("systemMonitorRam")) == nullptr);
-    QCOMPARE(bar.layout()->count(), 2);
-    QWidget* gpuWidget = bar.layout()->itemAt(0)->widget();
-    QWidget* cpuWidget = bar.layout()->itemAt(1)->widget();
-    QVERIFY(gpuWidget != nullptr);
-    QVERIFY(cpuWidget != nullptr);
-    QCOMPARE(gpuWidget->objectName(), QStringLiteral("systemMonitorGpu"));
-    QCOMPARE(gpuWidget->property("monitorMode").toString(), QStringLiteral("graph"));
-    QCOMPARE(cpuWidget->objectName(), QStringLiteral("systemMonitorCpu"));
-    QCOMPARE(cpuWidget->property("monitorMode").toString(), QStringLiteral("percent"));
-
-    const QString title = bar.titleText();
-    QVERIFY2(!title.contains(QStringLiteral("RAM")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("GPU 10%")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("CPU 25%")), qPrintable(title));
-    QVERIFY(title.indexOf(QStringLiteral("GPU 10%")) < title.indexOf(QStringLiteral("CPU 25%")));
-    QVERIFY(bar.historySampleCount(QStringLiteral("cpu")) >= 1);
-    QVERIFY(bar.historySampleCount(QStringLiteral("gpu")) >= 1);
-
-    bar.resize(bar.sizeHint());
-    QVERIFY(!bar.grab().isNull());
+    QVERIFY(!monitor.isMetricEnabled(QStringLiteral("ram")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("cpu")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("gpu")));
+    QCOMPARE(monitor.titleText(), QStringLiteral("GPU 10% · CPU 25%"));
+    QVERIFY(!monitor.titleText().contains(QStringLiteral("RAM")));
 }
 
-void SystemMonitorTest::barNormalizesInvalidConfigAndPaintsAllModes()
-{
-    auto& settings = fc::Settings::instance();
-    settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("foo, bar"));
-    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("bogus"));
-    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral(" GRAPH "));
-    settings.setValue(QStringLiteral("monitor/gpuMode"), QString());
-    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("sideways"));
-
-    fc::SystemMonitorBar bar;
-    QCOMPARE(bar.orderedMetrics(),
-             (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
-    QCOMPARE(bar.metricMode(QStringLiteral("cpu")), QStringLiteral("combo"));
-    QCOMPARE(bar.metricMode(QStringLiteral("ram")), QStringLiteral("graph"));
-    QCOMPARE(bar.metricMode(QStringLiteral("gpu")), QStringLiteral("combo"));
-    QCOMPARE(bar.metricMode(QStringLiteral("unknown")), QStringLiteral("combo"));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("cpu")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("ram")));
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("gpu")));
-    QVERIFY(!bar.isMetricEnabled(QStringLiteral("unknown")));
-    QCOMPARE(bar.historySampleCount(QStringLiteral("unknown")), 0);
-
-    // Duplicates and unknown ids are dropped; missing ids are appended.
-    settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("gpu, gpu, unknown, cpu"));
-    bar.reloadConfig();
-    QCOMPARE(bar.orderedMetrics(),
-             (QStringList{QStringLiteral("gpu"), QStringLiteral("cpu"), QStringLiteral("ram")}));
-    QCOMPARE(bar.layout()->count(), 3);
-
-    const fc::win::SystemMetricsSample sample = makeSample(55.0, 30.0);
-    bar.setSampleProvider([sample] { return sample; });
-    bar.refreshNow();
-
-    // Position changes (valid and invalid) must not break painting.
-    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
-    bar.reloadConfig();
-    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("sideways"));
-    bar.reloadConfig();
-    bar.resize(bar.sizeHint());
-    QVERIFY(!bar.grab().isNull());
-
-    // Exercise percent, graph and combo paint paths with populated history.
-    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("percent"));
-    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("graph"));
-    settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo"));
-    bar.reloadConfig();
-    for (int index = 0; index < 5; ++index)
-    {
-        bar.refreshNow();
-    }
-    bar.resize(bar.sizeHint());
-    QVERIFY(!bar.grab().isNull());
-}
-
-void SystemMonitorTest::barReportsUnavailableGpu()
-{
-    fc::SystemMonitorBar bar;
-    const fc::win::SystemMetricsSample sample = makeSample(25.0, 0.0, false);
-    bar.setSampleProvider([sample] { return sample; });
-    bar.refreshNow();
-
-    const QString title = bar.titleText();
-    QVERIFY2(title.contains(QStringLiteral("CPU 25%")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("RAM 4.0 used / 12.0 free GB (25%)")), qPrintable(title));
-    QVERIFY2(title.contains(QStringLiteral("GPU N/A")), qPrintable(title));
-    QVERIFY2(!title.contains(QStringLiteral("GPU 0%")), qPrintable(title));
-    QCOMPARE(bar.historySampleCount(QStringLiteral("gpu")), 1);
-
-    auto& settings = fc::Settings::instance();
-    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("graph"));
-    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("percent"));
-    settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo"));
-
-    fc::win::SystemMetricsSample zeroMemory;
-    zeroMemory.cpuPercent = 10.0;
-    zeroMemory.gpuAvailable = false;
-    bar.setSampleProvider([zeroMemory] { return zeroMemory; });
-    bar.refreshNow();
-
-    const QString zeroTitle = bar.titleText();
-    QVERIFY2(zeroTitle.contains(QStringLiteral("CPU 10%")), qPrintable(zeroTitle));
-    QVERIFY2(zeroTitle.contains(QStringLiteral("RAM N/A")), qPrintable(zeroTitle));
-    QVERIFY2(zeroTitle.contains(QStringLiteral("GPU N/A")), qPrintable(zeroTitle));
-
-    bar.resize(bar.sizeHint());
-    QVERIFY(!bar.grab().isNull());
-}
-
-void SystemMonitorTest::barUpdatesTitleHistoryAndRingCapacity()
-{
-    fc::SystemMonitorBar bar;
-    int callIndex = 0;
-    const fc::win::SystemMetricsSample first = makeSample(25.0, 10.0);
-    const fc::win::SystemMetricsSample second = makeSample(73.0, 55.0);
-    bar.setSampleProvider([&callIndex, first, second] { return callIndex++ == 0 ? first : second; });
-
-    QSignalSpy updatedSpy(&bar, &fc::SystemMonitorBar::updated);
-    bar.refreshNow();
-    QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 25%")), qPrintable(bar.titleText()));
-    QVERIFY2(bar.titleText().contains(QStringLiteral("GPU 10%")), qPrintable(bar.titleText()));
-
-    bar.refreshNow();
-    QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 73%")), qPrintable(bar.titleText()));
-    QVERIFY2(bar.titleText().contains(QStringLiteral("GPU 55%")), qPrintable(bar.titleText()));
-    QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), 2);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("ram")), 2);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("gpu")), 2);
-    QVERIFY(updatedSpy.count() >= 2);
-
-    for (int index = 0; index < 80; ++index)
-    {
-        bar.refreshNow();
-    }
-    QCOMPARE(fc::SystemMonitorBar::kHistorySampleCapacity, 60);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), fc::SystemMonitorBar::kHistorySampleCapacity);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("ram")), fc::SystemMonitorBar::kHistorySampleCapacity);
-    QCOMPARE(bar.historySampleCount(QStringLiteral("gpu")), fc::SystemMonitorBar::kHistorySampleCapacity);
-}
-
-void SystemMonitorTest::barHandlesAllMetricsDisabledAndHidden()
+void SystemMonitorTest::allMetricsDisabledStopsSamplingAndEmptiesTitle()
 {
     auto& settings = fc::Settings::instance();
     settings.setValue(QStringLiteral("monitor/cpuEnabled"), false);
     settings.setValue(QStringLiteral("monitor/ramEnabled"), false);
     settings.setValue(QStringLiteral("monitor/gpuEnabled"), false);
 
-    fc::SystemMonitorBar bar;
-    QCOMPARE(bar.layout()->count(), 0);
-    QCOMPARE(bar.titleText(), QString());
-    auto* timer = bar.findChild<QTimer*>();
+    fc::SystemMonitor monitor;
+    QCOMPARE(monitor.titleText(), QString());
+    auto* timer = monitor.findChild<QTimer*>();
     QVERIFY(timer != nullptr);
     QVERIFY(!timer->isActive());
 
     int providerCalls = 0;
-    bar.setSampleProvider([&providerCalls] {
+    monitor.setSampleProvider([&providerCalls] {
         ++providerCalls;
         return makeSample(12.0, 4.0);
     });
-    bar.refreshNow();
+    QSignalSpy updatedSpy(&monitor, &fc::SystemMonitor::updated);
+
+    // Activating with every metric disabled neither samples nor polls.
+    monitor.setActive(true);
+    QCOMPARE(providerCalls, 0);
+    QVERIFY(!timer->isActive());
+    QCOMPARE(monitor.titleText(), QString());
+
+    // refreshNow() is an explicit sample and announces it, but the title
+    // stays empty while every metric is disabled.
+    monitor.refreshNow();
     QCOMPARE(providerCalls, 1);
-    QCOMPARE(bar.titleText(), QString());
-    QCOMPARE(bar.historySampleCount(QStringLiteral("cpu")), 0);
-    QVERIFY(!bar.grab().isNull());
+    QCOMPARE(updatedSpy.count(), 1);
+    QCOMPARE(monitor.titleText(), QString());
 
-    // Re-enabling a metric rebuilds the bar; the hidden bar still does not
-    // poll, and showing it samples immediately and starts the timer.
+    // Re-enabling a metric while active starts polling; the title uses the
+    // last sample immediately.
     settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
-    QVERIFY(bar.isMetricEnabled(QStringLiteral("cpu")));
-    QCOMPARE(bar.layout()->count(), 1);
-    QVERIFY(!timer->isActive());
-    QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 12%")), qPrintable(bar.titleText()));
-    QVERIFY(!bar.titleText().contains(QStringLiteral(" · ")));
-
-    bar.show();
-    QVERIFY(bar.isVisible());
-    QCOMPARE(providerCalls, 2); // show takes an immediate sample
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("cpu")));
     QVERIFY(timer->isActive());
-    bar.hide();
-    QVERIFY(!timer->isActive());
-    QCOMPARE(providerCalls, 2);
+    QCOMPARE(monitor.titleText(), QStringLiteral("CPU 12%"));
 
-    // The "title" placement keeps the bar hidden but shows titleText() in the
-    // window title, so that mode still polls while hidden.
-    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("title"));
-    QVERIFY(timer->isActive());
-    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("bottom"));
+    // Disabling every metric again stops the timer and empties the title.
+    settings.setValue(QStringLiteral("monitor/cpuEnabled"), false);
     QVERIFY(!timer->isActive());
+    QCOMPARE(monitor.titleText(), QString());
+
+    // Deactivating stops polling as well.
+    settings.setValue(QStringLiteral("monitor/cpuEnabled"), true);
+    QVERIFY(timer->isActive());
+    monitor.setActive(false);
+    QVERIFY(!timer->isActive());
+    const int callsAfterDeactivate = providerCalls;
+    QTest::qWait(30);
+    QCOMPARE(providerCalls, callsAfterDeactivate);
 }
 
-void SystemMonitorTest::barSamplesOnlyWhileVisible()
+void SystemMonitorTest::invalidConfigIsNormalized()
 {
-    fc::SystemMonitorBar bar;
-    auto* timer = bar.findChild<QTimer*>();
+    auto& settings = fc::Settings::instance();
+    settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("foo, bar"));
+    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("sideways"));
+
+    fc::SystemMonitor monitor;
+    QCOMPARE(monitor.orderedMetrics(),
+             (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("cpu")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("ram")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("gpu")));
+    QVERIFY(!monitor.isMetricEnabled(QStringLiteral("unknown")));
+
+    // Duplicates and unknown ids are dropped; missing ids are appended.
+    settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("gpu, gpu, unknown, cpu"));
+    QCOMPARE(monitor.orderedMetrics(),
+             (QStringList{QStringLiteral("gpu"), QStringLiteral("cpu"), QStringLiteral("ram")}));
+
+    // An empty order falls back to the default order.
+    settings.setValue(QStringLiteral("monitor/order"), QString());
+    QCOMPARE(monitor.orderedMetrics(),
+             (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+
+    // Invalid/legacy mode and position values do not change the title format.
+    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("bogus"));
+    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral(" GRAPH "));
+    settings.setValue(QStringLiteral("monitor/gpuMode"), QString());
+    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("top"));
+    const fc::win::SystemMetricsSample sample = makeSample(55.0, 30.0);
+    monitor.setSampleProvider([sample] { return sample; });
+    monitor.refreshNow();
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("CPU 55% · RAM 4.0 used / 12.0 free GB (25%) · GPU 30%"));
+}
+
+void SystemMonitorTest::unavailableRamAndGpuReportNa()
+{
+    fc::SystemMonitor monitor;
+
+    const fc::win::SystemMetricsSample noGpu = makeSample(25.0, 0.0, false);
+    monitor.setSampleProvider([noGpu] { return noGpu; });
+    monitor.refreshNow();
+    QString title = monitor.titleText();
+    QCOMPARE(title, QStringLiteral("CPU 25% · RAM 4.0 used / 12.0 free GB (25%) · GPU N/A"));
+    QVERIFY(!title.contains(QStringLiteral("GPU 0%")));
+
+    fc::win::SystemMetricsSample zeroMemory;
+    zeroMemory.cpuPercent = 10.0;
+    zeroMemory.gpuAvailable = false;
+    const fc::win::SystemMetricsSample zeroMemorySample = zeroMemory;
+    monitor.setSampleProvider([zeroMemorySample] { return zeroMemorySample; });
+    monitor.refreshNow();
+    title = monitor.titleText();
+    QCOMPARE(title, QStringLiteral("CPU 10% · RAM N/A · GPU N/A"));
+}
+
+void SystemMonitorTest::reloadConfigOnSettingsChangeUpdatesTitleAndEmitsUpdated()
+{
+    auto& settings = fc::Settings::instance();
+    fc::SystemMonitor monitor;
+    const fc::win::SystemMetricsSample sample = makeSample(25.0, 10.0);
+    monitor.setSampleProvider([sample] { return sample; });
+    monitor.refreshNow();
+
+    QSignalSpy updatedSpy(&monitor, &fc::SystemMonitor::updated);
+    settings.setValue(QStringLiteral("monitor/order"), QStringLiteral("ram,cpu,gpu"));
+    QVERIFY(updatedSpy.count() >= 1);
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("RAM 4.0 used / 12.0 free GB (25%) · CPU 25% · GPU 10%"));
+
+    const int afterAutoReload = updatedSpy.count();
+    monitor.reloadConfig();
+    QCOMPARE(updatedSpy.count(), afterAutoReload + 1);
+
+    settings.setValue(QStringLiteral("monitor/gpuEnabled"), false);
+    QVERIFY(!monitor.titleText().contains(QStringLiteral("GPU")));
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("RAM 4.0 used / 12.0 free GB (25%) · CPU 25%"));
+}
+
+void SystemMonitorTest::timerSamplesOnlyWhileActive()
+{
+    fc::SystemMonitor monitor;
+    auto* timer = monitor.findChild<QTimer*>();
     QVERIFY(timer != nullptr);
-    QVERIFY(!timer->isActive());
+    QCOMPARE(timer->interval(), 1000);
 
     int providerCalls = 0;
     const fc::win::SystemMetricsSample sample = makeSample(31.0, 9.0);
-    bar.setSampleProvider([&providerCalls, sample] {
+    monitor.setSampleProvider([&providerCalls, sample] {
         ++providerCalls;
         return sample;
     });
+    QSignalSpy updatedSpy(&monitor, &fc::SystemMonitor::updated);
 
-    // A never-shown bar must not sample or poll.
-    QVERIFY(!bar.isVisible());
+    // Inactive by default: no sample and no polling.
     QCOMPARE(providerCalls, 0);
     QVERIFY(!timer->isActive());
 
-    // Showing takes one immediate sample and starts the 1 s poll.
-    bar.show();
-    QVERIFY(bar.isVisible());
+    // Activating takes one immediate sample and starts the timer.
+    monitor.setActive(true);
     QCOMPARE(providerCalls, 1);
+    QCOMPARE(updatedSpy.count(), 1);
     QVERIFY(timer->isActive());
-    QVERIFY2(bar.titleText().contains(QStringLiteral("CPU 31%")), qPrintable(bar.titleText()));
+    QCOMPARE(monitor.titleText(),
+             QStringLiteral("CPU 31% · RAM 4.0 used / 12.0 free GB (25%) · GPU 9%"));
 
-    // Hiding stops the timer.
-    bar.hide();
-    QVERIFY(!bar.isVisible());
+    // Timer ticks go through the sample provider and emit updated(). The
+    // interval is shortened here to keep the test fast while exercising the
+    // real timer->timeout connection.
+    timer->setInterval(10);
+    QTRY_VERIFY_WITH_TIMEOUT(providerCalls >= 2, 1000);
+    QVERIFY(updatedSpy.count() >= 2);
+
+    // Deactivating stops the timer; no stray sample arrives afterwards.
+    monitor.setActive(false);
     QVERIFY(!timer->isActive());
+    const int callsAfterDeactivate = providerCalls;
+    QTest::qWait(50);
+    QCOMPARE(providerCalls, callsAfterDeactivate);
 
-    // A stray tick while hidden is ignored: no sample, timer stopped again.
+    // A stray tick while inactive is dropped and stops the timer again.
     timer->start(0);
-    QTRY_VERIFY(!timer->isActive());
-    QCOMPARE(providerCalls, 1);
+    QTRY_VERIFY_WITH_TIMEOUT(!timer->isActive(), 1000);
+    QCOMPARE(providerCalls, callsAfterDeactivate);
+
+    // Reactivating samples immediately and restarts polling.
     timer->setInterval(1000);
-
-    // Showing again updates immediately and resumes polling.
-    bar.show();
-    QCOMPARE(providerCalls, 2);
+    monitor.setActive(true);
+    QCOMPARE(providerCalls, callsAfterDeactivate + 1);
     QVERIFY(timer->isActive());
-    bar.hide();
+    monitor.setActive(false);
     QVERIFY(!timer->isActive());
-
-    // A hidden parent hides the child bar too and stops its timer.
-    QWidget container;
-    auto* child = new fc::SystemMonitorBar(&container);
-    auto* childTimer = child->findChild<QTimer*>();
-    QVERIFY(childTimer != nullptr);
-    int childCalls = 0;
-    child->setSampleProvider([&childCalls, sample] {
-        ++childCalls;
-        return sample;
-    });
-    QVERIFY(!childTimer->isActive());
-    container.show();
-    QVERIFY(child->isVisible());
-    QCOMPARE(childCalls, 1);
-    QVERIFY(childTimer->isActive());
-    container.hide();
-    QVERIFY(!child->isVisible());
-    QVERIFY(!childTimer->isActive());
-    QCOMPARE(childCalls, 1);
-    container.show();
-    QCOMPARE(childCalls, 2);
-    QVERIFY(childTimer->isActive());
-    container.hide();
-    QVERIFY(!childTimer->isActive());
 }
 
-QTEST_MAIN(SystemMonitorTest)
+void SystemMonitorTest::legacyPositionAndModeKeysAreIgnored()
+{
+    auto& settings = fc::Settings::instance();
+    settings.setValue(QStringLiteral("monitor/position"), QStringLiteral("title"));
+    settings.setValue(QStringLiteral("monitor/cpuMode"), QStringLiteral("graph"));
+    settings.setValue(QStringLiteral("monitor/ramMode"), QStringLiteral("percent"));
+    settings.setValue(QStringLiteral("monitor/gpuMode"), QStringLiteral("combo"));
+
+    fc::SystemMonitor monitor;
+    QCOMPARE(monitor.orderedMetrics(),
+             (QStringList{QStringLiteral("cpu"), QStringLiteral("ram"), QStringLiteral("gpu")}));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("cpu")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("ram")));
+    QVERIFY(monitor.isMetricEnabled(QStringLiteral("gpu")));
+
+    auto* timer = monitor.findChild<QTimer*>();
+    QVERIFY(timer != nullptr);
+    // Legacy position="title" does not keep polling an inactive monitor.
+    QVERIFY(!timer->isActive());
+
+    int providerCalls = 0;
+    const fc::win::SystemMetricsSample sample = makeSample(25.0, 10.0);
+    monitor.setSampleProvider([&providerCalls, sample] {
+        ++providerCalls;
+        return sample;
+    });
+    monitor.setActive(true);
+    QCOMPARE(providerCalls, 1);
+    QVERIFY(timer->isActive());
+    const QString title = monitor.titleText();
+    QCOMPARE(title, QStringLiteral("CPU 25% · RAM 4.0 used / 12.0 free GB (25%) · GPU 10%"));
+    QVERIFY(!title.contains(QStringLiteral("Graph")));
+    QVERIFY(!title.contains(QStringLiteral("graph")));
+
+    // Hidden window with legacy position="title" must stop polling.
+    monitor.setActive(false);
+    QVERIFY(!timer->isActive());
+
+    // Disabling every metric still wins over legacy position="title".
+    settings.setValue(QStringLiteral("monitor/cpuEnabled"), false);
+    settings.setValue(QStringLiteral("monitor/ramEnabled"), false);
+    settings.setValue(QStringLiteral("monitor/gpuEnabled"), false);
+    monitor.setActive(true);
+    QVERIFY(!timer->isActive());
+    QCOMPARE(providerCalls, 1);
+    QCOMPARE(monitor.titleText(), QString());
+
+    // The monitor never writes the legacy keys.
+    QCOMPARE(settings.value(QStringLiteral("monitor/position")).toString(), QStringLiteral("title"));
+    QCOMPARE(settings.value(QStringLiteral("monitor/cpuMode")).toString(), QStringLiteral("graph"));
+    QCOMPARE(settings.value(QStringLiteral("monitor/ramMode")).toString(), QStringLiteral("percent"));
+    QCOMPARE(settings.value(QStringLiteral("monitor/gpuMode")).toString(), QStringLiteral("combo"));
+}
+
+QTEST_GUILESS_MAIN(SystemMonitorTest)
 #include "tst_systemmonitor.moc"
