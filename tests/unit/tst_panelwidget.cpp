@@ -39,6 +39,7 @@
 #include "fcwin/SystemMetrics.h"
 #include "fpfs/ArchiveProvider.h"
 
+#include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
 #include <QBoxLayout>
@@ -302,6 +303,7 @@ private slots:
     void selectionPreservedAcrossRefresh();
     void externalDeletionRefreshesPanel();
     void cursorFallbackAndToggleSelection();
+    void selectPathsNormalizeAndIgnoreStaleAfterNavigation();
     void spaceMarksFirstFileImmediately();
     void diskAnalyzerShowsLegendAndTables();
     void imageViewerWidgetZoomAndTransform();
@@ -2717,6 +2719,105 @@ void PanelWidgetTest::cursorFallbackAndToggleSelection()
     // Ctrl+Space (no advance) still un-marks the cursor row.
     panel.toggleCurrentSelection(false);
     QCOMPARE(panel.selectedPaths(), QStringList{aPath});
+}
+
+void PanelWidgetTest::selectPathsNormalizeAndIgnoreStaleAfterNavigation()
+{
+    // selectPaths() resolves caller spellings through the listing's one-pass
+    // index: case and separator differences select the same rows, repeated
+    // calls are stable, and paths from a previously shown directory never
+    // select same-named rows of the new one.
+    fc::IconService icons;
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString firstDir = QDir(temp.path()).filePath(QStringLiteral("one"));
+    const QString secondDir = QDir(temp.path()).filePath(QStringLiteral("two"));
+    QVERIFY(QDir().mkpath(firstDir));
+    QVERIFY(QDir().mkpath(secondDir));
+    for (const QString& dir : {firstDir, secondDir})
+    {
+        for (const auto* name : {"a.txt", "b.txt"})
+        {
+            QFile file(QDir(dir).filePath(QString::fromLatin1(name)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write("x") == 1);
+        }
+    }
+    const QString aPath = QDir::cleanPath(firstDir + QStringLiteral("/a.txt"));
+    const QString bPath = QDir::cleanPath(firstDir + QStringLiteral("/b.txt"));
+    const QString secondAPath = QDir::cleanPath(secondDir + QStringLiteral("/a.txt"));
+    const QString secondBPath = QDir::cleanPath(secondDir + QStringLiteral("/b.txt"));
+
+    fc::PanelWidget panel(&icons);
+    panel.resize(900, 500);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.navigateTo(firstDir);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.model()->rowCount(), 3, 5000); // ".." + a.txt + b.txt
+    QTRY_VERIFY_WITH_TIMEOUT(panel.model()->rowForPath(aPath) >= 0, 5000);
+
+#ifdef Q_OS_WIN
+    const QString spelledA = QDir::toNativeSeparators(aPath).toUpper();
+    const QString spelledB = (QDir::toNativeSeparators(firstDir) + QStringLiteral("\\b.txt")).toLower();
+#else
+    const QString spelledA = aPath;
+    const QString spelledB = bPath;
+#endif
+    QVERIFY(panel.selectPaths({spelledA}, false));
+    QCOMPARE(panel.selectedPaths(), QStringList{aPath});
+
+    // Repeating with both spellings and keepExisting preserves both marks.
+    QVERIFY(panel.selectPaths({spelledA, spelledB}, true));
+    QStringList selected = panel.selectedPaths();
+    selected.sort();
+    QStringList expected{aPath, bPath};
+    expected.sort();
+    QCOMPARE(selected, expected);
+
+    // An unavailable path fails without touching the existing marks.
+    QVERIFY(!panel.selectPaths({QDir::cleanPath(firstDir + QStringLiteral("/missing.txt"))}, false));
+    selected = panel.selectedPaths();
+    selected.sort();
+    QCOMPARE(selected, expected);
+
+    // Stale paths of the previous directory must not match same-named rows
+    // in the new one. Navigation itself may leave a mark on same-named rows
+    // (it restores the outgoing selection by path), so drop marks first:
+    // a stale-path hit would then be visible as a non-empty selection.
+    panel.navigateTo(secondDir);
+    QTRY_VERIFY_WITH_TIMEOUT(panel.model()->rowForPath(secondAPath) >= 0, 5000);
+    auto* table = panel.findChild<QTableView*>();
+    QVERIFY(table != nullptr);
+    table->selectionModel()->clearSelection();
+    const QStringList selectedBefore = panel.selectedPaths();
+    QVERIFY(selectedBefore.isEmpty());
+    QVERIFY(!selectedBefore.contains(aPath));
+    QVERIFY(!selectedBefore.contains(bPath));
+    QVERIFY(!panel.selectPaths({aPath, bPath}, false));
+    QCOMPARE(panel.selectedPaths(), selectedBefore);
+    QVERIFY(panel.selectedPaths().isEmpty());
+    QVERIFY(panel.selectPaths({secondAPath}, false));
+    QCOMPARE(panel.selectedPaths(), QStringList{secondAPath});
+
+    // Multiple marked rows survive a reload (restoreSelectionAfterLoad ->
+    // selectPathsExact). Add a file first so the snapshot changes and the
+    // reload really resets the model (an unchanged folder keeps its rows).
+    QVERIFY(panel.selectPaths({secondAPath, secondBPath}, false));
+    {
+        QFile extra(QDir(secondDir).filePath(QStringLiteral("c.txt")));
+        QVERIFY(extra.open(QIODevice::WriteOnly));
+        QVERIFY(extra.write("x") == 1);
+    }
+    QSignalSpy resetSpy(panel.model(), &QAbstractItemModel::modelReset);
+    panel.refresh();
+    QTRY_VERIFY_WITH_TIMEOUT(resetSpy.count() > 0, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(panel.model()->rowForPath(secondAPath) >= 0, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(panel.selectedPaths().size(), 2, 5000);
+    selected = panel.selectedPaths();
+    selected.sort();
+    QStringList expectedReloaded{secondAPath, secondBPath};
+    expectedReloaded.sort();
+    QCOMPARE(selected, expectedReloaded);
 }
 
 void PanelWidgetTest::spaceMarksFirstFileImmediately()

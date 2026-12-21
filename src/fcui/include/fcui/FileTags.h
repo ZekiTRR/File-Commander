@@ -3,6 +3,7 @@
 #include <QColor>
 #include <QHash>
 #include <QList>
+#include <QObject>
 #include <QString>
 #include <QStringList>
 
@@ -12,6 +13,24 @@ struct TagDefinition
 {
     QString name;
     QColor color;
+};
+
+// Emits changed() whenever tag definitions or path assignments change,
+// whether through FileTags itself or through Settings ("tags/" keys).
+// Models subscribe to it to rebuild cached tag text/colors without
+// re-normalizing paths on every data() call. GUI-thread only.
+class FileTagsNotifier final : public QObject
+{
+    Q_OBJECT
+
+public:
+    [[nodiscard]] static FileTagsNotifier& instance();
+
+signals:
+    void changed();
+
+private:
+    FileTagsNotifier() = default;
 };
 
 // Per-file colored tags, stored portably in Settings next to the
@@ -33,6 +52,15 @@ public:
     static TagDefinition addDefinition(const QString& name, const QColor& color);
 
     [[nodiscard]] static QStringList tagsForPath(const QString& path);
+    // Normalizes a path exactly like tagsForPath() does (forward slashes,
+    // cleanPath, lowercase). Exposed for callers that cache per-entry keys
+    // once per snapshot instead of re-normalizing on every lookup.
+    [[nodiscard]] static QString normalizedPathKey(const QString& path);
+    // Fast lookup for callers that already hold a normalizedPathKey() result.
+    [[nodiscard]] static QStringList tagsForNormalizedPath(const QString& key);
+    // True when at least one path carries tags: lets bulk rebuilds skip the
+    // per-entry key normalization entirely when no tags exist.
+    [[nodiscard]] static bool hasAnyAssignments();
     [[nodiscard]] static QColor colorForTag(const QString& name);
     static void setTagsForPath(const QString& path, const QStringList& tags);
 

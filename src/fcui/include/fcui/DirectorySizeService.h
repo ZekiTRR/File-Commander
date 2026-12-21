@@ -1,8 +1,9 @@
 #pragma once
 
-#include <QHash>
+#include <QCache>
 #include <QObject>
 #include <QSet>
+#include <QString>
 #include <QThreadPool>
 
 #include <cstddef>
@@ -22,6 +23,11 @@ namespace fc {
 // a limit is reported via sizeUnavailable() and is not cached as if it were
 // exact. The explicitly requested root itself is always read, even when it
 // is a reparse point. Policy setters apply to subsequent requests.
+//
+// Size results and failed (truncated) paths are kept in bounded LRU caches
+// so navigating many directories cannot grow them without limit. All cache
+// and request state is touched only on the service's thread (the GUI
+// thread); workers only compute and post their results via queued calls.
 class DirectorySizeService final : public QObject
 {
     Q_OBJECT
@@ -68,10 +74,17 @@ signals:
     void sizesCleared();
 
 private:
+    // Caches are bounded (OPT-M05): QCache evicts the least recently used
+    // entry. The size cache cost is an estimated footprint (fixed overhead
+    // plus 2 bytes per path character), which also caps its entry count.
+    static constexpr qsizetype kSizeCacheBudgetBytes = 4 * 1024 * 1024; // 4 MiB
+    static constexpr qsizetype kSizeEntryOverheadBytes = 512; // <= ~8192 size entries
+    static constexpr qsizetype kMaxFailedEntries = 4096;
+
     QThreadPool m_pool;
-    QHash<QString, std::uint64_t> m_cache;
+    QCache<QString, std::uint64_t> m_cache{kSizeCacheBudgetBytes};
     QSet<QString> m_inFlight;
-    QSet<QString> m_failed;
+    QCache<QString, char> m_failed{kMaxFailedEntries};
     bool m_enabled = true;
     bool m_followReparsePoints = false;
     std::size_t m_maxDepth = kDefaultMaxDepth;

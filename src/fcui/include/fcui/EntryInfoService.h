@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QHash>
+#include <QCache>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -25,7 +25,10 @@ struct EntryInfo
 
 // Computes owner/version/manufacturer/child-count and file hashes on small
 // worker pools and caches the results. Requests are deduplicated; the UI
-// never waits for a result.
+// never waits for a result. Caches are bounded (LRU eviction) so navigation
+// across many directories cannot grow them without limit. All cache and
+// request state is touched only on the service's thread (the GUI thread);
+// workers only compute and post their results via queued invocations.
 class EntryInfoService final : public QObject
 {
     Q_OBJECT
@@ -64,10 +67,19 @@ signals:
     void hashReady(const QString& path);
 
 private:
+    // Service caches are bounded (OPT-M05). QCache evicts the least recently
+    // used entry when the budget is exceeded; the per-entry cost is an
+    // estimate of its footprint (fixed node overhead plus 2 bytes per QString
+    // character), which also caps the entry count at budget/overhead.
+    static constexpr qsizetype kInfoCacheBudgetBytes = 8 * 1024 * 1024; // 8 MiB
+    static constexpr qsizetype kHashCacheBudgetBytes = 4 * 1024 * 1024; // 4 MiB
+    static constexpr qsizetype kInfoEntryOverheadBytes = 1024; // <= ~8192 info entries
+    static constexpr qsizetype kHashEntryOverheadBytes = 512;  // <= ~8192 hash entries
+
     QThreadPool m_pool;        // max 2 threads, info tasks
     QThreadPool m_hashPool;    // max 1 thread, hash tasks
-    QHash<QString, EntryInfo> m_cache;
-    QHash<QString, QString> m_hashCache;
+    QCache<QString, EntryInfo> m_cache{kInfoCacheBudgetBytes};
+    QCache<QString, QString> m_hashCache{kHashCacheBudgetBytes};
     QSet<QString> m_inFlight;
     QSet<QString> m_hashInFlight;
     QString m_hashAlgorithm = QStringLiteral("SHA256");

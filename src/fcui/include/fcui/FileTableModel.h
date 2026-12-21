@@ -226,6 +226,12 @@ private:
     // m_entryStyles), rebuilt on snapshot or rule changes.
     void rebuildEntryStyles();
     void rebuildCutFlags();
+    // Rebuilds cached tag text/suffix colors after FileTags changes.
+    void refreshTagStyles();
+    // Releases capacity of large per-entry containers when the current
+    // listing is much smaller than what they were sized for (e.g. 100k
+    // entries -> empty folder). Normal same-size refreshes are untouched.
+    void shrinkSparseContainers();
     void updateRecentHighlights(quint64 now, int maxAgeHours);
     // Sorted order of entries matching every filter except the live name
     // filter. The name filter is applied as a cheap pass over this already
@@ -299,6 +305,10 @@ private:
     std::vector<std::uint8_t> m_cutFlags;
     std::vector<std::uint16_t> m_entryStyleIndex; // 0 = none, else 1 + index into m_entryStyles
     QList<QBrush> m_entryStyles;                 // brushes for color rules/tag colors
+    // Tag annotation suffix per tagged entry ("Important, Work"), keyed by
+    // snapshot entry index and built once per snapshot/style rebuild, so
+    // data() never normalizes a path or consults FileTags per paint.
+    QHash<std::uint32_t, QString> m_entryTagSuffixes;
     ListingTotals m_listingTotals;
 };
 

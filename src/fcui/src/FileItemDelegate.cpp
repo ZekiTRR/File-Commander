@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPixmapCache>
 #include <QStyle>
 
 #include <algorithm>
@@ -40,6 +41,29 @@ const QIcon& upRowIcon()
 {
     static const QIcon icon = actionIcons::resolvedActionIcon(QStringLiteral("up"));
     return icon;
+}
+
+// upRowIcon().pixmap() renders the glyph for the requested size/DPR on every
+// paint of the ".." row. Cache the rendered pixmap in Qt's global pixmap
+// cache: it is bounded, and ThemeManager clears it on theme changes, so the
+// glyph still refreshes with the rest of the icon set (same key scheme as
+// IconResolver's rendered icons).
+QPixmap upRowPixmap(int logicalSize, qreal dpr)
+{
+    const QString key = QStringLiteral("icon:fcUpRow:%1:%2")
+                            .arg(logicalSize)
+                            .arg(qRound64(dpr * 1000.0));
+    QPixmap pixmap;
+    if (QPixmapCache::find(key, &pixmap))
+    {
+        return pixmap;
+    }
+    pixmap = upRowIcon().pixmap(QSize(logicalSize, logicalSize), dpr);
+    if (!pixmap.isNull())
+    {
+        QPixmapCache::insert(key, pixmap);
+    }
+    return pixmap;
 }
 
 // Badge anchored to the top-right corner of the item icon: a small blue
@@ -99,6 +123,23 @@ FileItemDelegate::FileItemDelegate(IconService* icons, QObject* parent)
     : QStyledItemDelegate(parent)
     , m_icons(icons)
 {
+}
+
+void FileItemDelegate::ensureMetrics(const QFont& font) const
+{
+    if (m_metricsCache.metrics.has_value() && m_metricsCache.font == font)
+    {
+        return;
+    }
+    m_metricsCache.font = font;
+    m_metricsCache.metrics.emplace(font);
+    QFont small = font;
+    if (small.pointSize() > 7)
+    {
+        small.setPointSize(small.pointSize() - 1);
+    }
+    m_metricsCache.smallFont = small;
+    m_metricsCache.smallMetrics.emplace(small);
 }
 
 QSize FileItemDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const
@@ -170,9 +211,11 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     }
 
     // Let the style paint background, selection and focus; the icon and text
-    // are painted here so nothing is allocated per cell.
-    const QString text = opt.text;
-    opt.text.clear();
+    // are painted here so nothing is allocated per cell. The text is moved
+    // out of the option (swap leaves opt.text empty for the style) instead of
+    // copied + cleared.
+    QString text;
+    text.swap(opt.text);
     opt.icon = QIcon();
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, widget);
 
@@ -208,17 +251,16 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
     // Fetches the icon/thumbnail pixmap for this cell at the requested
     // logical size, or a null pixmap when unavailable.
-    const auto fetchIcon = [this, model, entry, isUpRow, &opt, &index, widget, style](int logicalSize) {
-        const qreal upDpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
+    const auto fetchIcon = [this, model, entry, isUpRow, &index, widget](int logicalSize) {
+        const qreal dpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
         if (isUpRow)
         {
-            return upRowIcon().pixmap(QSize(logicalSize, logicalSize), upDpr);
+            return upRowPixmap(logicalSize, dpr);
         }
         if (m_icons == nullptr || model == nullptr || entry == nullptr)
         {
             return QPixmap{};
         }
-        const qreal dpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
         const bool thumbnailMode = widget != nullptr && widget->property("thumbnailMode").toBool();
         if (thumbnailMode)
         {
@@ -267,8 +309,10 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                                        ? opt.decorationSize.width()
                                        : style->pixelMetric(QStyle::PM_SmallIconSize, nullptr, widget);
         const QPixmap icon = fetchIcon(requestedSize);
-        const QFontMetrics metrics(opt.font);
-        const QString nameText = index.data(Qt::DisplayRole).toString();
+        ensureMetrics(opt.font);
+        const QFontMetrics& metrics = *m_metricsCache.metrics;
+        // opt.text already carries the Name column's DisplayRole text.
+        const QString& nameText = text;
         const auto siblingText = [&index](int column) {
             return index.sibling(index.row(), column).data(Qt::DisplayRole).toString();
         };
@@ -286,12 +330,8 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
             drawCloudBadge(painter, iconRect, entryAttributes);
             const int textX = rect.x() + 8 + iconBox + 8;
             const QRect textRect(textX, rect.y() + 4, std::max(0, rect.right() - textX - 4), rect.height() - 8);
-            QFont smallFont = opt.font;
-            if (smallFont.pointSize() > 7)
-            {
-                smallFont.setPointSize(smallFont.pointSize() - 1);
-            }
-            const QFontMetrics smallMetrics(smallFont);
+            const QFont& smallFont = m_metricsCache.smallFont;
+            const QFontMetrics& smallMetrics = *m_metricsCache.smallMetrics;
             const int lineHeight = std::max(metrics.height(), smallMetrics.height());
             const int blockHeight = lineHeight * 3;
             int y = rect.center().y() - blockHeight / 2 + metrics.ascent();
@@ -412,16 +452,19 @@ void FileItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     painter->setFont(opt.font);
     painter->setPen(textColor);
 
-    const QFontMetrics metrics(opt.font);
+    ensureMetrics(opt.font);
+    const QFontMetrics& metrics = *m_metricsCache.metrics;
 
     // TC date cell: date at the left edge, time right-aligned.
     if (index.column() == FileTableModel::ModifiedColumn)
     {
-        const QStringList parts = text.split(u' ');
-        if (parts.size() == 2)
+        // Equivalent to split(u' ') with exactly two parts, without building
+        // a QStringList per cell: the text must contain exactly one space.
+        const qsizetype space = text.indexOf(u' ');
+        if (space >= 0 && space == text.lastIndexOf(u' '))
         {
-            painter->drawText(textRect, static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter), parts.at(0));
-            painter->drawText(textRect, static_cast<int>(Qt::AlignRight | Qt::AlignVCenter), parts.at(1));
+            painter->drawText(textRect, static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter), text.left(space));
+            painter->drawText(textRect, static_cast<int>(Qt::AlignRight | Qt::AlignVCenter), text.mid(space + 1));
             painter->restore();
             return;
         }

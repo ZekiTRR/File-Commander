@@ -228,12 +228,12 @@ std::optional<std::uint64_t> DirectorySizeService::cachedSize(const QString& pat
     {
         return std::nullopt;
     }
-    const auto it = m_cache.constFind(path);
-    if (it == m_cache.constEnd())
+    // object() also refreshes the entry's LRU position on a hit.
+    if (const std::uint64_t* cached = m_cache.object(path))
     {
-        return std::nullopt;
+        return *cached;
     }
-    return *it;
+    return std::nullopt;
 }
 
 void DirectorySizeService::request(const QString& path)
@@ -262,13 +262,14 @@ void DirectorySizeService::onSizeComputed(const QString& path, quint64 size, boo
     {
         // A limit stopped the walk: keep the partial sum out of the cache
         // and remember the failure so repeated requests do not re-walk
-        // the same oversized tree for every repaint.
-        m_failed.insert(path);
+        // the same oversized tree for every repaint. Bounded LRU set.
+        m_failed.insert(path, new char(1));
         qWarning() << "DirectorySizeService: size computation truncated for" << path;
         emit sizeUnavailable(path);
         return;
     }
-    m_cache.insert(path, size);
+    const qsizetype cost = kSizeEntryOverheadBytes + 2 * path.size();
+    m_cache.insert(path, new std::uint64_t(static_cast<std::uint64_t>(size)), cost);
     emit sizeReady(path, size);
 }
 

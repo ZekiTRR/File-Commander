@@ -23,10 +23,21 @@ struct Cache
     QHash<QString, QStringList> assignments; // normalized path -> tag names
 };
 
+// True while persistDefinitions()/persistAssignments() writes Settings: the
+// in-memory cache already reflects the change and the mutation notifies
+// listeners itself, so the Settings::changed hook must not invalidate/reload
+// or emit a duplicate notification.
+bool internalWrite = false;
+
 Cache& cache()
 {
     static Cache instance;
     return instance;
+}
+
+void notifyTagsChanged()
+{
+    emit FileTagsNotifier::instance().changed();
 }
 
 QString normalizedKey(const QString& path)
@@ -52,9 +63,10 @@ void ensureLoaded()
     {
         c.hookInstalled = true;
         QObject::connect(&Settings::instance(), &Settings::changed, [](const QString& key) {
-            if (key.startsWith(QStringLiteral("tags/")))
+            if (key.startsWith(QStringLiteral("tags/")) && !internalWrite)
             {
                 cache().loaded = false;
+                notifyTagsChanged();
             }
         });
     }
@@ -115,8 +127,10 @@ void persistDefinitions()
         object.insert(QStringLiteral("color"), definition.color.name());
         array.append(object);
     }
+    internalWrite = true;
     Settings::instance().setValue(QLatin1String(definitionsKey),
                                   QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    internalWrite = false;
 }
 
 void persistAssignments()
@@ -131,11 +145,19 @@ void persistAssignments()
         }
         object.insert(it.key(), tags);
     }
+    internalWrite = true;
     Settings::instance().setValue(QLatin1String(assignmentsKey),
                                   QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact)));
+    internalWrite = false;
 }
 
 } // namespace
+
+FileTagsNotifier& FileTagsNotifier::instance()
+{
+    static FileTagsNotifier notifier;
+    return notifier;
+}
 
 QList<TagDefinition> FileTags::definitions()
 {
@@ -148,6 +170,7 @@ void FileTags::saveDefinitions(const QList<TagDefinition>& definitions)
     ensureLoaded();
     cache().definitions = definitions;
     persistDefinitions();
+    notifyTagsChanged();
 }
 
 TagDefinition FileTags::addDefinition(const QString& name, const QColor& color)
@@ -164,13 +187,31 @@ TagDefinition FileTags::addDefinition(const QString& name, const QColor& color)
     TagDefinition created{trimmed, color.isValid() ? color : QColor(QStringLiteral("#8a8f98"))};
     cache().definitions.append(created);
     persistDefinitions();
+    notifyTagsChanged();
     return created;
+}
+
+QString FileTags::normalizedPathKey(const QString& path)
+{
+    return normalizedKey(path);
 }
 
 QStringList FileTags::tagsForPath(const QString& path)
 {
     ensureLoaded();
     return cache().assignments.value(normalizedKey(path));
+}
+
+QStringList FileTags::tagsForNormalizedPath(const QString& key)
+{
+    ensureLoaded();
+    return cache().assignments.value(key);
+}
+
+bool FileTags::hasAnyAssignments()
+{
+    ensureLoaded();
+    return !cache().assignments.isEmpty();
 }
 
 QColor FileTags::colorForTag(const QString& name)
@@ -199,6 +240,7 @@ void FileTags::setTagsForPath(const QString& path, const QStringList& tags)
         cache().assignments.insert(key, tags);
     }
     persistAssignments();
+    notifyTagsChanged();
 }
 
 bool FileTags::hasTag(const QStringList& paths, const QString& tag)
@@ -251,6 +293,7 @@ void FileTags::toggleTag(const QStringList& paths, const QString& tag)
         }
     }
     persistAssignments();
+    notifyTagsChanged();
 }
 
 } // namespace fc

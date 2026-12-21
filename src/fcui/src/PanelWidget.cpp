@@ -4907,6 +4907,16 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
     {
         return;
     }
+    const bool virtualFolder = isVirtualFolderPath();
+    QString basePrefix;
+    if (!virtualFolder)
+    {
+        basePrefix = QDir::cleanPath(m_currentPath);
+        if (!basePrefix.isEmpty() && !basePrefix.endsWith(u'/'))
+        {
+            basePrefix += u'/';
+        }
+    }
     bool first = true;
     bool any = false;
     const auto selectMatch = [&](const QModelIndex& index) {
@@ -4920,26 +4930,55 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
         first = false;
         any = true;
     };
-    for (const QString& path : paths)
-    {
-        const QString target = QDir::cleanPath(path);
-        // O(1) path -> row lookup maintained by the model. The linear scan
-        // below stays only as a fallback (case-insensitive spellings) and for
-        // virtual folders, whose row names are full paths rather than leaves.
-        if (!isVirtualFolderPath())
+
+    // One-pass fallback lookup, built lazily on the first path that the
+    // model's exact index does not resolve. The former per-path linear scan
+    // joined and cleaned every row name (O(k*n) allocations on big folders);
+    // here a single pass fills the maps once per call. The index is local to
+    // this call, so nothing survives a listing change and can never point at
+    // a previous directory's rows.
+    // exactRows keeps exact-case priority (a case-sensitive share can hold
+    // both "readme" and "README"); foldedRows maps the case-insensitive
+    // spelling to the first matching row in display order, like the former
+    // scan did. Virtual-folder rows are full paths and were always compared
+    // case-insensitively, so only the folded map is used there.
+    QHash<QString, int> exactRows;
+    QHash<QString, int> foldedRows;
+    QHash<QString, int> foldedVirtualNames;
+    bool indexBuilt = false;
+    const auto ensureIndex = [&]() {
+        if (indexBuilt)
         {
-            const int matchRow = m_model->rowForPath(target);
-            if (matchRow >= 0)
+            return;
+        }
+        indexBuilt = true;
+        const int rows = m_model->rowCount();
+        if (virtualFolder)
+        {
+            foldedVirtualNames.reserve(rows);
+            for (int row = 0; row < rows; ++row)
             {
-                const QModelIndex match = m_model->index(matchRow, FileTableModel::NameColumn);
-                if (m_model->entryAt(match) != nullptr)
+                const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
+                if (m_model->entryAt(index) == nullptr)
                 {
-                    selectMatch(match);
                     continue;
                 }
+                const QStringView name = m_model->nameView(index);
+                if (name.isEmpty())
+                {
+                    continue;
+                }
+                const QString key = name.toString().toCaseFolded();
+                if (!foldedVirtualNames.contains(key))
+                {
+                    foldedVirtualNames.insert(key, row);
+                }
             }
+            return;
         }
-        for (int row = 0; row < m_model->rowCount(); ++row)
+        exactRows.reserve(rows);
+        foldedRows.reserve(rows);
+        for (int row = 0; row < rows; ++row)
         {
             const QModelIndex index = m_model->index(row, FileTableModel::NameColumn);
             if (m_model->entryAt(index) == nullptr)
@@ -4951,15 +4990,74 @@ void PanelWidget::selectPathsExact(const QStringList& paths)
             {
                 continue;
             }
-            const QString candidate = isVirtualFolderPath()
-                                          ? name.toString()
-                                          : QDir::cleanPath(joinPath(m_currentPath, name.toString()));
-            if (candidate.compare(target, Qt::CaseInsensitive) != 0)
+            const QString candidate = QDir::cleanPath(joinPath(m_currentPath, name.toString()));
+            if (!exactRows.contains(candidate))
             {
-                continue;
+                exactRows.insert(candidate, row);
             }
-            selectMatch(index);
-            break;
+            const QString folded = candidate.toCaseFolded();
+            if (!foldedRows.contains(folded))
+            {
+                foldedRows.insert(folded, row);
+            }
+        }
+    };
+    const auto rowInIndex = [&](const QString& target) -> int {
+        ensureIndex();
+        if (virtualFolder)
+        {
+            const auto found = foldedVirtualNames.constFind(target.toCaseFolded());
+            return found == foldedVirtualNames.cend() ? -1 : found.value();
+        }
+        const auto exact = exactRows.constFind(target);
+        if (exact != exactRows.cend())
+        {
+            return exact.value();
+        }
+        const auto folded = foldedRows.constFind(target.toCaseFolded());
+        return folded == foldedRows.cend() ? -1 : folded.value();
+    };
+
+    bool useLocalIndex = false;
+    for (const QString& path : paths)
+    {
+        const QString target = QDir::cleanPath(path);
+        if (!virtualFolder && !useLocalIndex)
+        {
+            // O(1) exact path -> row lookup maintained by the model. The model
+            // also resolves unambiguous case-insensitive spellings, but that
+            // path scans its whole row index; once that (or a miss) happens,
+            // the remaining paths use the local index so the model scans at
+            // most once per call.
+            const int matchRow = m_model->rowForPath(target);
+            if (matchRow >= 0)
+            {
+                const QModelIndex match = m_model->index(matchRow, FileTableModel::NameColumn);
+                if (m_model->entryAt(match) != nullptr)
+                {
+                    const QStringView name = m_model->nameView(match);
+                    // Exactness check without building the joined candidate:
+                    // the row's exact key is basePrefix + name for local
+                    // listings (names with path segments never hit rowForPath
+                    // exactly; a false negative only builds the index early).
+                    const bool exact = !name.isEmpty()
+                                       && target.size() == basePrefix.size() + name.size()
+                                       && target.startsWith(basePrefix)
+                                       && QStringView(target).mid(basePrefix.size()) == name;
+                    selectMatch(match);
+                    if (!exact)
+                    {
+                        useLocalIndex = true;
+                    }
+                    continue;
+                }
+            }
+            useLocalIndex = true;
+        }
+        const int row = rowInIndex(target);
+        if (row >= 0)
+        {
+            selectMatch(m_model->index(row, FileTableModel::NameColumn));
         }
     }
     if (any)

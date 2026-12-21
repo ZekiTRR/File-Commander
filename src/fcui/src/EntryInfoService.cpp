@@ -129,12 +129,12 @@ EntryInfoService::~EntryInfoService()
 
 std::optional<EntryInfo> EntryInfoService::cachedInfo(const QString& path) const
 {
-    const auto it = m_cache.constFind(path);
-    if (it == m_cache.constEnd())
+    // object() also refreshes the entry's LRU position on a hit.
+    if (const EntryInfo* cached = m_cache.object(path))
     {
-        return std::nullopt;
+        return *cached;
     }
-    return *it;
+    return std::nullopt;
 }
 
 void EntryInfoService::request(const QString& path)
@@ -184,12 +184,11 @@ QString EntryInfoService::hashAlgorithm() const
 
 std::optional<QString> EntryInfoService::cachedHash(const QString& path) const
 {
-    const auto it = m_hashCache.constFind(path);
-    if (it == m_hashCache.constEnd())
+    if (const QString* cached = m_hashCache.object(path))
     {
-        return std::nullopt;
+        return *cached;
     }
-    return *it;
+    return std::nullopt;
 }
 
 void EntryInfoService::requestHash(const QString& path)
@@ -206,7 +205,11 @@ void EntryInfoService::requestHash(const QString& path)
 void EntryInfoService::onInfoReady(const QString& path, const EntryInfo& info)
 {
     m_inFlight.remove(path);
-    m_cache.insert(path, info);
+    const qsizetype chars =
+        path.size() + info.owner.size() + info.version.size() + info.manufacturer.size();
+    const qsizetype cost = kInfoEntryOverheadBytes + 2 * chars;
+    // QCache takes ownership and deletes the entry on eviction.
+    m_cache.insert(path, new EntryInfo(info), cost);
     emit infoReady(path);
 }
 
@@ -221,7 +224,8 @@ void EntryInfoService::onHashReady(const QString& path, const QString& hash, con
     }
     // An empty hash means hashing failed; caching it avoids re-hashing on
     // every repaint.
-    m_hashCache.insert(path, hash);
+    const qsizetype cost = kHashEntryOverheadBytes + 2 * (path.size() + hash.size());
+    m_hashCache.insert(path, new QString(hash), cost);
     emit hashReady(path);
 }
 

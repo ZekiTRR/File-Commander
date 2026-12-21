@@ -1,6 +1,7 @@
 #include "fccore/PathUtils.h"
 #include "fcui/DirectorySizeService.h"
 #include "fcui/FileTableModel.h"
+#include "fcui/FileTags.h"
 
 #include <QElapsedTimer>
 #include <QHeaderView>
@@ -84,6 +85,8 @@ private slots:
     void nameFilterEmptyEqualityAndIncrementalReset();
     void nameFilterFlatLeafAndSmartModes();
     void nameFilterRedosTimeout();
+    void shrinksSparseContainersAfterLargeListing();
+    void tagsAppearInNameColumnAndRefreshOnChange();
 };
 
 void FileTableModelTest::filtersByName()
@@ -680,6 +683,94 @@ void FileTableModelTest::nameFilterRedosTimeout()
     timer.start();
     QVERIFY(!pathological.matches(name));
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QStringLiteral("match took %1 ms").arg(timer.elapsed())));
+}
+
+void FileTableModelTest::shrinksSparseContainersAfterLargeListing()
+{
+    // OPT-M06: replacing a large listing with an empty/small one must keep
+    // all model operations correct after the containers were shrunk.
+    constexpr int largeCount = 10000;
+    std::vector<QString> names;
+    names.reserve(largeCount);
+    std::vector<TestEntry> items;
+    items.reserve(largeCount);
+    for (int i = 0; i < largeCount; ++i)
+    {
+        names.push_back(QStringLiteral("file_%1.txt").arg(i, 6, 10, QLatin1Char('0')));
+        items.push_back({reinterpret_cast<const char16_t*>(names.back().utf16()), false,
+                         static_cast<std::uint64_t>(i + 1)});
+    }
+
+    const QString directory = QStringLiteral("C:/big");
+    const QString firstPath = fc::joinPath(directory, QStringLiteral("file_000000.txt"));
+    const QString lastPath = fc::joinPath(directory, QStringLiteral("file_009999.txt"));
+
+    fc::FileTableModel model;
+    model.setListing(directory, makeSnapshot(items), false);
+    QCOMPARE(model.rowCount(), largeCount);
+    const int firstRow = model.rowForPath(firstPath);
+    const int lastRow = model.rowForPath(lastPath);
+    QVERIFY(firstRow >= 0);
+    QVERIFY(lastRow >= 0);
+    QCOMPARE(nameAt(model, firstRow), QStringLiteral("file_000000.txt"));
+    QCOMPARE(nameAt(model, lastRow), QStringLiteral("file_009999.txt"));
+
+    // Same directory, now empty: shrink path must leave an empty, consistent model.
+    model.setListing(directory, makeSnapshot(std::vector<TestEntry>{}), false);
+    QCOMPARE(model.rowCount(), 0);
+    QCOMPARE(model.rowForPath(firstPath), -1);
+    QCOMPARE(model.rowForPath(lastPath), -1);
+    QVERIFY(!model.index(0, 0).isValid());
+    QVERIFY(!model.index(0, fc::FileTableModel::NameColumn).data().isValid());
+
+    // Loading a small listing afterwards must not resurrect any old rows.
+    model.setListing(directory, makeSnapshot({{u"fresh.txt", false, 7}}), false);
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(nameAt(model, 0), QStringLiteral("fresh.txt"));
+    QCOMPARE(model.index(0, fc::FileTableModel::SizeColumn).data().toString(), QStringLiteral("7 B"));
+    QCOMPARE(model.rowForPath(fc::joinPath(directory, QStringLiteral("fresh.txt"))), 0);
+    QCOMPARE(model.rowForPath(firstPath), -1);
+    QCOMPARE(model.rowForPath(lastPath), -1);
+    QCOMPARE(model.isUpRow(0), false);
+    QCOMPARE(model.isGroupRow(0), false);
+}
+
+void FileTableModelTest::tagsAppearInNameColumnAndRefreshOnChange()
+{
+    // OPT-G03: tags are cached per entry and refreshed through the FileTags
+    // notification, with the same rendered text/color as before.
+    const QString directory = QStringLiteral("C:/tagsdir");
+    const QString alphaPath = fc::joinPath(directory, QStringLiteral("alpha.txt"));
+    fc::FileTableModel model;
+    model.setDirectory(directory);
+    model.setSnapshot(makeSnapshot({{u"alpha.txt", false, 10}, {u"beta.txt", false, 20}}));
+    model.sort(fc::FileTableModel::NameColumn, Qt::AscendingOrder);
+
+    QCOMPARE(nameAt(model, 0), QStringLiteral("alpha.txt"));
+    QCOMPARE(nameAt(model, 1), QStringLiteral("beta.txt"));
+    const QModelIndex alphaName = model.index(0, fc::FileTableModel::NameColumn);
+    QVERIFY(!alphaName.data(Qt::ForegroundRole).isValid());
+
+    // Path normalization still applies: case/native separators hit the entry.
+    fc::FileTags::setTagsForPath(QStringLiteral("C:\\TAGSDIR\\Alpha.TXT"), {QStringLiteral("Important")});
+    QCOMPARE(nameAt(model, 0), QStringLiteral("alpha.txt [Important]"));
+    QCOMPARE(nameAt(model, 0), QStringLiteral("alpha.txt [Important]")); // cached, stable across calls
+    QCOMPARE(nameAt(model, 1), QStringLiteral("beta.txt"));
+    QVERIFY(alphaName.data(Qt::ForegroundRole).isValid());
+    QCOMPARE(alphaName.data(Qt::ForegroundRole).value<QBrush>().color(),
+             fc::FileTags::colorForTag(QStringLiteral("Important")));
+
+    // Editing tags refreshes text and the first-tag color in place.
+    fc::FileTags::setTagsForPath(alphaPath, {QStringLiteral("Work"), QStringLiteral("ToDo")});
+    QCOMPARE(nameAt(model, 0), QStringLiteral("alpha.txt [Work, ToDo]"));
+    QCOMPARE(alphaName.data(Qt::ForegroundRole).value<QBrush>().color(),
+             fc::FileTags::colorForTag(QStringLiteral("Work")));
+
+    // Removing all tags restores the plain name and default foreground.
+    fc::FileTags::setTagsForPath(alphaPath, {});
+    QCOMPARE(nameAt(model, 0), QStringLiteral("alpha.txt"));
+    QVERIFY(!alphaName.data(Qt::ForegroundRole).isValid());
+    QVERIFY(fc::FileTags::tagsForPath(alphaPath).isEmpty());
 }
 
 QTEST_MAIN(FileTableModelTest)

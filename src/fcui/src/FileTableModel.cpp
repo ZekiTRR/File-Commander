@@ -173,6 +173,28 @@ recent::Age recentAge(const Entry& entry, QStringView name, quint64 now, int max
     return recent::classify(static_cast<quint64>(entry.times.modified), now, maxAgeHours);
 }
 
+// Frees capacity when a container holds far fewer elements than it was sized
+// for (e.g. the model went from a 100k-entry folder to an empty one). Small
+// size differences and same-size refreshes keep their capacity untouched.
+template <typename Container>
+void shrinkIfSparse(Container& container, std::size_t threshold = 1024)
+{
+    const std::size_t current = static_cast<std::size_t>(container.size());
+    const std::size_t capacity = static_cast<std::size_t>(container.capacity());
+    if (capacity <= 4 * current + threshold)
+    {
+        return;
+    }
+    if constexpr (requires { container.squeeze(); })
+    {
+        container.squeeze();
+    }
+    else
+    {
+        container.shrink_to_fit();
+    }
+}
+
 } // namespace
 
 FileTableModel::FileTableModel(QObject* parent)
@@ -180,6 +202,7 @@ FileTableModel::FileTableModel(QObject* parent)
 {
     m_recentTimer.setInterval(60'000);
     connect(&m_recentTimer, &QTimer::timeout, this, [this] { refreshRecentHighlights(recent::nowTicks()); });
+    connect(&FileTagsNotifier::instance(), &FileTagsNotifier::changed, this, [this] { refreshTagStyles(); });
 }
 
 void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
@@ -193,6 +216,7 @@ void FileTableModel::setSnapshot(DirectorySnapshotPtr snapshot)
     rebuildCutFlags();
     m_recentNow = recent::nowTicks();
     endResetModel();
+    shrinkSparseContainers();
 }
 
 void FileTableModel::setListing(const QString& directory, const DirectorySnapshotPtr& snapshot,
@@ -225,6 +249,7 @@ void FileTableModel::setListing(const QString& directory, const DirectorySnapsho
     rebuildCutFlags();
     m_recentNow = recent::nowTicks();
     endResetModel();
+    shrinkSparseContainers();
 }
 
 DirectorySnapshotPtr FileTableModel::snapshot() const noexcept
@@ -1518,6 +1543,7 @@ void FileTableModel::rebuildEntryKeys()
 void FileTableModel::rebuildEntryStyles()
 {
     m_entryStyles.clear();
+    m_entryTagSuffixes.clear();
     m_entryStyleIndex.assign(m_entryKeys.size(), 0);
     if (m_snapshot == nullptr)
     {
@@ -1538,6 +1564,9 @@ void FileTableModel::rebuildEntryStyles()
         palette.insert(key, index);
         return index;
     };
+    // Without any assigned tag, skip the per-entry path normalization and
+    // lookup completely (the common case over large folders).
+    const bool anyTags = FileTags::hasAnyAssignments();
     const std::span<const Entry> entries = m_snapshot->entries();
     for (std::size_t i = 0; i < entries.size() && i < m_entryKeys.size(); ++i)
     {
@@ -1551,17 +1580,22 @@ void FileTableModel::rebuildEntryStyles()
                 break;
             }
         }
-        if (brush.style() == Qt::NoBrush)
+        if (anyTags)
         {
             // Tags are keyed by full path; m_entryKeys already holds it, so
-            // this costs one normalization per entry instead of one per
-            // painted cell.
-            const QStringList tags = FileTags::tagsForPath(m_entryKeys[i]);
+            // normalize once per entry here instead of per painted cell.
+            const QStringList tags =
+                FileTags::tagsForNormalizedPath(FileTags::normalizedPathKey(m_entryKeys[i]));
             if (!tags.isEmpty())
             {
-                if (const QColor tagColor = FileTags::colorForTag(tags.constFirst()); tagColor.isValid())
+                m_entryTagSuffixes.insert(static_cast<std::uint32_t>(i),
+                                          tags.join(QStringLiteral(", ")));
+                if (brush.style() == Qt::NoBrush)
                 {
-                    brush = QBrush(tagColor);
+                    if (const QColor tagColor = FileTags::colorForTag(tags.constFirst()); tagColor.isValid())
+                    {
+                        brush = QBrush(tagColor);
+                    }
                 }
             }
         }
@@ -1570,6 +1604,39 @@ void FileTableModel::rebuildEntryStyles()
             m_entryStyleIndex[i] = brushIndexFor(brush);
         }
     }
+}
+
+void FileTableModel::refreshTagStyles()
+{
+    if (m_snapshot == nullptr)
+    {
+        return;
+    }
+    rebuildEntryStyles();
+    if (!m_displayRows.isEmpty())
+    {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_displayRows.size()) - 1, ColumnCount - 1));
+    }
+}
+
+void FileTableModel::shrinkSparseContainers()
+{
+    shrinkIfSparse(m_baseOrder);
+    shrinkIfSparse(m_order);
+    shrinkIfSparse(m_displayRows);
+    shrinkIfSparse(m_rowByPath);
+    shrinkIfSparse(m_nameKeyArena);
+    shrinkIfSparse(m_nameKeyOffsets);
+    shrinkIfSparse(m_entryKeys);
+    shrinkIfSparse(m_cutFlags);
+    shrinkIfSparse(m_entryStyleIndex);
+    shrinkIfSparse(m_entryStyles);
+    shrinkIfSparse(m_entryTagSuffixes);
+    shrinkIfSparse(m_dirtySizeRows);
+    shrinkIfSparse(m_dirtyInfoRows);
+    shrinkIfSparse(m_dirtyHashRows);
+    shrinkIfSparse(m_dirtyGitRows);
+    shrinkIfSparse(m_unavailableSizePaths);
 }
 
 void FileTableModel::rebuildCutFlags()
@@ -1957,16 +2024,17 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const
         {
         case NameColumn: {
             // Zero-copy for untagged rows: wraps the arena pointer without
-            // allocating. Tagged rows append their tag names in brackets.
+            // allocating. Tagged rows append their cached tag names.
             QString nameText = QString::fromRawData(reinterpret_cast<const QChar*>(name.data()), name.size());
             if (m_dirBrackets && entry.isDirectory())
             {
                 nameText = u'[' + nameText + u']';
             }
-            const QStringList tags = FileTags::tagsForPath(joinPath(m_directory, nameText));
-            if (!tags.isEmpty())
+            const std::uint32_t entryIndex = entryIndexForRow(index.row());
+            const auto tagIt = m_entryTagSuffixes.constFind(entryIndex);
+            if (tagIt != m_entryTagSuffixes.cend())
             {
-                nameText += QStringLiteral(" [") + tags.join(QStringLiteral(", ")) + u']';
+                nameText += QStringLiteral(" [") + *tagIt + u']';
             }
             return nameText;
         }
