@@ -8671,7 +8671,7 @@ void MainWindow::createActions()
     connect(aboutAction, &QAction::triggered, this, [this] {
         QMessageBox::about(this,
                            tr("About FileCommander"),
-                           tr("FileCommander 1.1.0\nA fast native Windows file manager."));
+                           tr("FileCommander 1.2.0\nA fast native Windows file manager."));
     });
 
     auto* keyboardShortcutsAction = new QAction(tr("Keyboard Shortcuts"), this);
