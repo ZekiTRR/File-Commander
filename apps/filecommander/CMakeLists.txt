@@ -16,18 +16,23 @@ add_custom_command(TARGET filecommander POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/scintilla/License.txt"
             "$<TARGET_FILE_DIR:filecommander>/licenses/Lexilla-Scintilla.txt" VERBATIM)
 
-# Ship the bundled icon packs next to the executable. The portable bundle in
-# CI copies everything from the build output directory, so the 74 .icl packs
-# and the Miranda .dll icons are available immediately (and the Icon Pack
-# Browse dialog opens this folder by default).
-if(EXISTS "${CMAKE_SOURCE_DIR}/icons")
-    add_custom_command(TARGET filecommander POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
-                "${CMAKE_SOURCE_DIR}/icons"
-                "$<TARGET_FILE_DIR:filecommander>/icons"
-        COMMENT "Copying bundled icon packs next to filecommander.exe"
-        VERBATIM)
-endif()
+# Ship the user-selectable icon packs next to the executable. Only data that
+# cannot be embedded in the binary is copied: the 74 .icl packs and the
+# Miranda .dll icon libraries. The built-in icons (icons/app, icons/ui and
+# icons/tcicons) are compiled into the exe through the qrc files and the
+# Windows .rc icon, so they are not shipped as loose files. The portable
+# bundle in CI copies everything from the build output directory, and the
+# Icon Pack Browse dialog opens <exeDir>/icons/packs by default.
+foreach(_fc_icon_subdir packs Miranda)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/icons/${_fc_icon_subdir}")
+        add_custom_command(TARGET filecommander POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+                    "${CMAKE_SOURCE_DIR}/icons/${_fc_icon_subdir}"
+                    "$<TARGET_FILE_DIR:filecommander>/icons/${_fc_icon_subdir}"
+            COMMENT "Copying icons/${_fc_icon_subdir} next to filecommander.exe"
+            VERBATIM)
+    endif()
+endforeach()
 
 # Deploy the Qt runtime next to the executable so the installed app
 # launches from its shortcut without Qt being on PATH.

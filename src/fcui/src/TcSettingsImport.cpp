@@ -437,8 +437,8 @@ const QSet<QString>& skippedConfigurationKeys()
 {
     // Everything in [Configuration] that is TC-internal, per-resolution UI
     // state, a path into the TC installation, a history, or already handled
-    // by another FC mechanism. The full per-key reasoning is in
-    // docs/TC-SETTINGS-MATRIX.md.
+    // by another FC mechanism. The per-key reasoning is covered by
+    // tests/unit/tst_tcsettingsimport.cpp.
     static const QSet<QString> keys = stringSet({
         "adminshares",
         "admintimeout",

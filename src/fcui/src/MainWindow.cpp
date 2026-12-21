@@ -9290,7 +9290,7 @@ void MainWindow::showKeyboardShortcuts()
 void MainWindow::applyHotkeys()
 {
     // Defaults for actions that were created without a baked-in shortcut
-    // (see docs/HOTKEYS-FC-AUDIT.md §3; collision-checked against every
+    // (see the hotkey audit, §3; collision-checked against every
     // existing binding). A stored shortcuts/<id> value always wins.
     static const QHash<QString, QKeySequence> kDefaultHotkeys = {
         {QStringLiteral("copyMultiple"), QKeySequence(QStringLiteral("Ctrl+Alt+M"))},

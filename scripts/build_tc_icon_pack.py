@@ -3,9 +3,10 @@
 
 Reads TCClone/assets/wcmicons (WCMICONS.DLL extraction: idxNNN_idMMM_{16,24,32}.png
 + .ico) and TCClone/assets/maps/command_icon_map.json (cm_* -> 0-based WCMICONS
-index), copies the 16px and 32px PNGs into src/fcui/resources/tcicons/, writes
-tcicons.qrc and tc_icon_map.json ({FC action id: icon_index}) using the curated
-FC_ACTION_TO_CM table below. Stdlib only; rerunnable and deterministic.
+index), copies the 16px, 24px and 32px PNGs into icons/tcicons/, writes
+icons/tcicons/tcicons.qrc and tc_icon_map.json ({FC action id: icon_index})
+using the curated FC_ACTION_TO_CM table below. Stdlib only; rerunnable and
+deterministic.
 """
 import json
 import shutil
@@ -15,8 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC_ICONS = ROOT / "TCClone" / "assets" / "wcmicons"
 SRC_MAP = ROOT / "TCClone" / "assets" / "maps" / "command_icon_map.json"
-OUT_DIR = ROOT / "src" / "fcui" / "resources" / "tcicons"
-OUT_QRC = ROOT / "src" / "fcui" / "tcicons.qrc"
+OUT_DIR = ROOT / "icons" / "tcicons"
+OUT_QRC = OUT_DIR / "tcicons.qrc"
 OUT_MAP = ROOT / "src" / "fcui" / "resources" / "tc_icon_map.json"
 
 # FC action id (registerToolbarAction key) -> TC cm_* command name, or a
@@ -97,7 +98,9 @@ def main() -> int:
             dst = OUT_DIR / src.name
             shutil.copyfile(src, dst)
             copied += 1
-            qrc_entries.append(f"        <file>resources/tcicons/{src.name}</file>")
+            # Paths are relative to the qrc file itself (icons/tcicons/), so
+            # the runtime names stay :/tcicons/idxNNN_idMMM_NN.png.
+            qrc_entries.append(f"        <file>{src.name}</file>")
 
     icon_map = {}
     problems = []

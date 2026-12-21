@@ -4,6 +4,10 @@
 /portable/
 /fuzz-crashes/
 /out/
+# Local-only design/audit notes and packaging scaffolding: kept on developer
+# machines, never part of the repository.
+/docs/
+/packaging/
 .vs/
 .vscode/
 CMakeUserPresets.json

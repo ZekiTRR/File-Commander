@@ -1,87 +1,73 @@
 # FileCommander
 
-Быстрый нативный файловый менеджер для Windows: C++23, Qt 6 Widgets, MSVC.
+[![Release](https://img.shields.io/github/v/release/ZekiTRR/File-Commander?label=release)](https://github.com/ZekiTRR/File-Commander/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
+![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C)
+![Qt](https://img.shields.io/badge/Qt-6.6%2B-41CD52)
+![Tests](https://img.shields.io/badge/tests-21%2F21-brightgreen)
 
-## Документация
+Быстрый нативный файловый менеджер для Windows на C++23 и Qt 6 Widgets: две (или четыре) панели, вкладки, архивы и виртуальные файловые системы, встроенные просмотрщик, поиск и плагины.
 
-- [docs/README.md](docs/README.md) — индекс документации (русский).
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура и модули · [English](docs/en/ARCHITECTURE.md).
-- [docs/COMMANDS.md](docs/COMMANDS.md) — команды, кнопки, горячие клавиши и скрипты · [English](docs/en/COMMANDS.md).
-- [docs/STATUS.md](docs/STATUS.md) — текущий статус и ограничения · [English](docs/en/STATUS.md).
-- [docs/PLUGIN_SDK.md](docs/PLUGIN_SDK.md) — плагины WDX/WLX/WCX/WFX.
-- [docs/third_party.md](docs/third_party.md) — вендоренные библиотеки и лицензии.
-- [docs/BUILD_PERFORMANCE.md](docs/BUILD_PERFORMANCE.md) — скорость сборки: замеры до и после оптимизаций.
+## Скриншоты
 
-## Требования
+![Главное окно FileCommander: две панели, вкладки и быстрый доступ](screenshots/main-window.png)
 
-- Windows 10/11 x64
-- Visual Studio 2022 (MSVC v143+)
-- Qt **6.6+** для MSVC (Core, Gui, Widgets, Concurrent, Sql, Test, Network,
-  Xml; LinguistTools опционален). Пресеты указывают локальный путь
-  `E:\Qt\6.12.0\msvc2022_64` — поправьте `CMAKE_PREFIX_PATH` под свою установку.
-- CMake >= 3.30, Ninja
+*Две панели, вкладки и быстрый доступ.*
 
-## Сборка
+| ![Четыре панели в одном окне](screenshots/four-panels.png) | ![Колонки Миллера в режиме OneCommander](screenshots/column-mode.png) |
+| :---: | :---: |
+| Четыре панели в одном окне | Колонки Миллера в режиме OneCommander |
+
+## Возможности
+
+- **Две и четыре панели** в одном окне, вкладки в каждой панели, дерево каталогов и режим колонок Миллера.
+- **Файловые операции**: копирование, перемещение, удаление в корзину и мимо неё, переименование (в том числе групповое), очередь операций, отмена и повтор (undo/redo).
+- **Архивы**: ZIP, 7z, RAR, TAR, GZ, CAB, ISO и другие — просмотр и распаковка прямо в панели, плагины-упаковщики WCX и внешние архиваторы.
+- **Виртуальные файловые системы**: FTP, FTPS, WebDAV, SFTP, содержимое архивов и WFX-плагины.
+- **Просмотр и поиск**: встроенный просмотрщик с подсветкой синтаксиса (Lexilla/Scintilla), быстрый просмотр, поиск по маске и регулярным выражениям, индекс файлов.
+- **Настройка под себя**: плагины WDX/WLX/WCX/WFX, цветовые схемы Total Commander, наборы иконок (`.icl`/`.dll`), настраиваемые панели инструментов и встроенный терминал.
+- **Дополнительно**: git-история и статус, передача по локальной сети, синхронизация каталогов, анализ диска и монитор системы в заголовке окна.
+
+## Быстрый старт
+
+1. Скачайте `FileCommander-<версия>-portable.zip` (например, `FileCommander-1.2.0-portable.zip`) со [страницы релизов](https://github.com/ZekiTRR/File-Commander/releases).
+2. Распакуйте архив в доступную для записи папку (не в `Program Files`).
+3. Запустите `filecommander.exe`. Рядом с ним лежит `FileCommander.ini`: его наличие включает portable-режим, в котором настройки и все данные (индекс, история операций) хранятся в этой же папке.
+
+## Сборка из исходников
+
+Требования: Windows 10/11 x64, Visual Studio 2022/2026 (MSVC v143+), Qt 6.6+ для MSVC, CMake ≥ 3.30, Ninja. Пресеты указывают локальный путь `E:\Qt\6.12.0\msvc2022_64` — поправьте `CMAKE_PREFIX_PATH` под свою установку.
 
 ```powershell
 # из корня репозитория
-.\scripts\build.ps1 -Preset msvc-debug -Test
-.\scripts\build.ps1 -Preset msvc-release          # только приложение (app-only)
-.\scripts\build.ps1 -Preset msvc-release -Test    # все тесты
+.\scripts\build.ps1 -Preset msvc-release                        # только приложение
+.\scripts\build.ps1 -Preset msvc-release -Test                  # сборка и все тесты
 .\scripts\build.ps1 -Preset msvc-release -TestName panelwidget  # один тест
 ```
 
-Скрипт импортирует окружение `vcvars64`, добавляет `Qt\bin` в `PATH` и
-выставляет `VSLANG=1033` (английский вывод `cl.exe` для корректного
-`/showIncludes` в Ninja). Далее выполняются `cmake --preset` (по умолчанию
-пропускается, если `CMakeCache.txt` актуален: Ninja сам перегенерирует
-`build.ninja` при изменении `CMakeLists.txt`; `-Configure`/`-NoConfigure`
-принудительно включают/отключают), `cmake --build` и, при `-Test`/`-TestName`,
-`ctest`. Параметры: `-Preset`, `-App`, `-Target <цель>`, `-Test`,
-`-TestName <имя>` (`panelwidget` нормализуется в `tst_panelwidget`),
-`-Configure`/`-NoConfigure`. При ошибке скрипт завершается с ненулевым кодом
-возврата.
+Пресеты: `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release`, `msvc-release-lto`, `msvc-ci`, `msvc-asan`.
+Скрипт импортирует окружение `vcvars64`, добавляет Qt в `PATH` и при `-Test`/`-TestName` запускает `ctest`.
 
-Пресеты: `msvc-debug`, `msvc-relwithdebinfo`, `msvc-release` (Release с `/O2`
-без LTO), `msvc-release-lto` (экспериментальный Release + LTO, отдельная
-директория `build/msvc-release-lto`, app-only: без тестов и бенчмарков),
-`msvc-ci` (Debug с `/WX`), `msvc-asan` (Debug + AddressSanitizer). Тесты
-(`fc_tests`) и бенчмарки (`fc_benchmarks`) исключены из цели по умолчанию
-(`EXCLUDE_FROM_ALL`), но зарегистрированы в CTest; обычная сборка пресета
-`msvc-release` собирает только приложение.
+## Тесты
 
-Опции CMake:
+```powershell
+ctest --preset msvc-release                                         # все тесты
+ctest --preset msvc-release -LE "slow|external" --output-on-failure # без медленных и внешних
+```
 
-- `BUILD_TESTING` (стандартная опция CTest, по умолчанию `ON`) — регистрация
-  тестов; при `OFF` цели `fc_tests` нет.
-- `FC_BUILD_BENCHMARKS` (по умолчанию `ON`) — цели бенчмарков
-  (`fc_benchmarks`); независима от `BUILD_TESTING`.
-- `FC_ENABLE_PCH` (по умолчанию `ON`) — precompiled headers только для
-  `fcui`/`fcwin`; отключается `-DFC_ENABLE_PCH=OFF`.
-- `FC_ENABLE_LTO` (по умолчанию `OFF`) — экспериментальный LTO для
-  first-party целей; рассчитан на `BUILD_TESTING=OFF`,
-  `FC_BUILD_BENCHMARKS=OFF`, `FC_BUILD_FUZZ=OFF` (пресет `msvc-release-lto`).
-
-Тесты помечены CTest labels (`unit`, `gui`, `integration`, `external`,
-`slow`); ярлыки не фильтруют полный прогон `ctest --preset msvc-release`, а
-позволяют выбирать подмножества, например
-`ctest --preset msvc-release -LE "slow|external" --output-on-failure`.
+Набор — 21 тест; на пресете `msvc-release` проходят все (21/21).
 
 ## Структура
 
-```
-apps/filecommander  точка входа приложения
-src/fccore          Entry, DirectorySnapshot (UTF-16 арена), PathUtils,
-                    NaturalCompare, CancelToken, Settings
-src/fcwin           Win32/Shell + VFS-провайдеры (WebDAV/FTP/SFTP/MTP/
-                    Registry/SMB/WSL/Libraries)
-src/fpfs            архивы и archive://-пути
-src/fcops           Operation/OperationQueue: файловые операции, undo
-src/fcsearch        поиск и индекс SQLite FTS5 + USN
-src/fcui            Qt Widgets UI: окна, панели, диалоги, вьюверы, Lua
-third_party         вендоренные библиотеки (см. docs/third_party.md)
-tests               unit, bench, fuzz, fixtures
-docs                документация (русский + английские зеркала)
-scripts             build.ps1, tidy.ps1, fuzz.ps1
-packaging           portable-сборка
-```
+- `apps/filecommander` — исполняемый файл, ресурс `.rc` с иконкой приложения.
+- `src/fc*` — ядро и интерфейс: `fccore`, `fcwin`, `fcops`, `fpfs`, `fcsearch`, `fcui`.
+- `third_party` — вендорные зависимости: Scintilla, Lexilla 5.6.0 (`lexilla560`), Lua, libarchive, libssh2, miniz, zlib, bzip2, xz.
+- `icons` — `packs/` (.icl-паки), `Miranda/` (.dll), `app/`, `ui/`, `tcicons/` (встроенные в exe ресурсы).
+- `screenshots` — скриншоты для README.
+- `scripts` — вспомогательные скрипты: `build.ps1`, `build_tc_icon_pack.py`, `fuzz.ps1`, `tidy.ps1`.
+
+## Примечания
+
+- Лицензия проекта пока не выбрана.
+- RAR требует внешнюю `unrar64.dll` рядом с `filecommander.exe`; AES- и многотомные 7z — внешний `7z.exe`.
+- Переводов интерфейса нет.

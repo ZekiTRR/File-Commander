@@ -1,8 +1,10 @@
 <RCC>
     <qresource prefix="/">
-        <file>resources/sort-ascending.png</file>
-        <file>resources/sort-descending.png</file>
-        <file>resources/file_commander.png</file>
+        <!-- Shared UI/app bitmaps live in icons/ui and icons/app; the alias
+             keeps the runtime paths (:/resources/...) unchanged. -->
+        <file alias="resources/sort-ascending.png">../../icons/ui/sort-ascending.png</file>
+        <file alias="resources/sort-descending.png">../../icons/ui/sort-descending.png</file>
+        <file alias="resources/file_commander.png">../../icons/app/file_commander.png</file>
         <file>resources/tc_icon_map.json</file>
     </qresource>
     <qresource prefix="/tc_themes">

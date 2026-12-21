@@ -1,5 +1,6 @@
 # Match Lexilla's src/makefile: 139 modules share 125 lexer sources.
-set(lexilla_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../lexilla560/lexilla")
+# The local checkout lives under third_party/ (next to Scintilla).
+set(lexilla_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/lexilla560/lexilla")
 if(NOT IS_DIRECTORY "${lexilla_dir}")
     include(FetchContent)
     FetchContent_Declare(lexilla560
@@ -195,7 +196,7 @@ add_library(fcui STATIC
     src/ViewerWindow.cpp
     src/MainWindow.cpp
     resources.qrc
-    tcicons.qrc)
+    ../../icons/tcicons/tcicons.qrc)
 
 target_include_directories(fcui PUBLIC include)
 target_link_libraries(fcui PUBLIC fccore fcwin fcops fcsearch fpfs Qt6::Widgets Qt6::Concurrent PRIVATE Qt6::Xml)
@@ -206,8 +207,8 @@ target_link_libraries(fcui PRIVATE fclua fclexilla)
 
 fc_set_project_options(fcui)
 
-# Q_OBJECT/Q_GADGET headers require moc; resources.qrc and tcicons.qrc
-# require rcc. There are no .ui files.
+# Q_OBJECT/Q_GADGET headers require moc; resources.qrc and the TC icon pack
+# qrc (icons/tcicons/tcicons.qrc) require rcc. There are no .ui files.
 set_target_properties(fcui PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC ON)
 
 # Managed PRIVATE precompiled header for the heavy Qt/STL headers shared by

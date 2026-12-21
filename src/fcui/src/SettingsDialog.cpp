@@ -116,7 +116,7 @@ const ShortcutDefinition kShortcutDefinitions[] = {
     {"diskAnalyzer", "Disk Analyzer...", "Ctrl+Shift+G"},
     {"developerTools", "Developer Tools...", "Ctrl+F3"},
     {"userMenu", "User Menu...", "F9"},
-    // Extended registry (docs/HOTKEYS-FC-AUDIT.md): previously baked-in
+    // Extended registry (the hotkey audit): previously baked-in
     // bindings plus defaults for actions that had none.
     {"permanentDelete", "Delete Permanently", "Shift+Delete"},
     {"newFile", "New File", "Shift+F4"},
@@ -1671,8 +1671,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent)
 
     connect(browsePackButton, &QPushButton::clicked, this, [this] {
         const QString resolved = iconPackResolvedPath(m_iconPackEdit->text());
-        const QString iconsDir = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
-        const QString fallbackDir = QDir(iconsDir).exists() ? iconsDir : QCoreApplication::applicationDirPath();
+        const QString appDir = QCoreApplication::applicationDirPath();
+        const QString packsDir = QDir(appDir).filePath(QStringLiteral("icons/packs"));
+        const QString iconsDir = QDir(appDir).filePath(QStringLiteral("icons"));
+        const QString fallbackDir = QDir(packsDir).exists() ? packsDir
+                                                           : (QDir(iconsDir).exists() ? iconsDir : appDir);
         QString startDir = resolved.isEmpty() ? QString() : QFileInfo(resolved).absolutePath();
         if (startDir.isEmpty() || !QDir(startDir).exists())
         {
@@ -4755,7 +4758,26 @@ QString SettingsDialog::iconPackResolvedPath(const QString& path)
     {
         return QDir::cleanPath(native);
     }
-    return QDir::cleanPath(QDir(base).absoluteFilePath(native));
+    const QString resolved = QDir::cleanPath(QDir(base).absoluteFilePath(native));
+    // Backward compatibility with the old flat layout: bundled packs used to
+    // live directly in <exeDir>/icons and now live in <exeDir>/icons/packs.
+    // A stored "icons/<name>" whose file is gone resolves to the new
+    // "icons/packs/<name>" location when that file exists. An existing file
+    // at the stored path always wins, and "icons/packs/" and "icons/Miranda/"
+    // paths are already in their final layout.
+    const QString iconsPrefix = QStringLiteral("icons/");
+    if (!QFileInfo::exists(resolved) && native.startsWith(iconsPrefix, kIconPackPathCase)
+        && !native.startsWith(QStringLiteral("icons/packs/"), kIconPackPathCase)
+        && !native.startsWith(QStringLiteral("icons/Miranda/"), kIconPackPathCase))
+    {
+        const QString relocated = QDir::cleanPath(QDir(base).absoluteFilePath(
+            QStringLiteral("icons/packs/") + native.mid(iconsPrefix.size())));
+        if (QFileInfo::exists(relocated))
+        {
+            return relocated;
+        }
+    }
+    return resolved;
 }
 
 void SettingsDialog::applyIconPackToButtons(QList<ToolbarButtonDef>& buttons, const QString& packPath, int packCount)

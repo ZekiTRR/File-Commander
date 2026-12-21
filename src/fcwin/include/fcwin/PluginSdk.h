@@ -27,8 +27,8 @@ namespace fc::win {
 //
 // Runtime hosts: WdxPluginHost (WDX), WlxPluginHost (WLX),
 // WcxPluginHost (WCX) and WfxPluginHost (WFX). probePlugin() remains a
-// safe, load-free check of PE bitness and required exports. See
-// docs/PLUGIN_SDK.md for the full contract.
+// safe, load-free check of PE bitness and required exports. PluginSdk.cpp and
+// the per-kind hosts (Wdx/Wlx/Wcx/Wfx) define the full contract.
 //
 // Portability: configured plugin paths live in fc::Settings (the exe-local
 // FileCommander.ini), never in %APPDATA% or any other per-user location.
@@ -159,7 +159,7 @@ struct PluginProbeResult
     QStringList exports; // named exports found in the PE export directory
     // Preferred (wide where applicable) export names a host for this kind
     // looks for. An ANSI (A) alternative satisfies the same requirement;
-    // see docs/PLUGIN_SDK.md.
+    // see the per-kind host implementations.
     QStringList requiredExports;
     QStringList missingExports; // required names with no W or A match
     bool hasRequiredExports = false;

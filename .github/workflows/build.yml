@@ -206,7 +206,35 @@ jobs:
           if (-not (Test-Path "portable/FileCommander.ini")) {
             New-Item -ItemType File -Path "portable/FileCommander.ini" | Out-Null
           }
-          Copy-Item -Path "packaging/portable/README.md" -Destination "portable/README.md" -Force
+          @'
+          # FileCommander - portable distribution
+
+          This folder is the complete portable build: filecommander.exe with the Qt
+          runtime (DLLs and plugins) already deployed next to it. No installer and no
+          separate Qt installation are needed.
+
+          ## Portable mode
+
+          FileCommander.ini next to the exe switches on portable mode: the settings
+          are written into that file and all app data (search index, operation
+          history and queue) stays inside this folder. Keep the folder writable - do
+          not unpack it into a protected location such as Program Files.
+
+          ## RAR support (optional)
+
+          Drop unrar64.dll (the legacy unrar.dll name also works) next to
+          filecommander.exe to enable RAR archives. ZIP and the other supported
+          formats work without it.
+
+          ## Updating
+
+          1. Close FileCommander.
+          2. Replace filecommander.exe and the Qt DLLs/plugins with the new build
+             output.
+          3. Keep your FileCommander.ini, index\ and operations files - do not
+             overwrite FileCommander.ini with the empty template from a fresh
+             bundle, or the settings reset to defaults.
+          '@ | Set-Content -Path "portable/README.md" -Encoding UTF8
           Compress-Archive -Path "portable/*" -DestinationPath "FileCommander-portable.zip" -Force
           Get-ChildItem -Path "portable" | Select-Object Name
 

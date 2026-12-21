@@ -22,7 +22,13 @@ constexpr int kMaxGalleryIcons = 1024;
 
 QString iconsDirectory()
 {
-    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("icons"));
+    const QDir base(QCoreApplication::applicationDirPath());
+    const QString packs = base.filePath(QStringLiteral("icons/packs"));
+    if (QDir(packs).exists())
+    {
+        return packs;
+    }
+    return base.filePath(QStringLiteral("icons"));
 }
 
 } // namespace

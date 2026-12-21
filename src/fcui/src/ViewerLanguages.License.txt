@@ -1,5 +1,5 @@
 ViewerLanguages and ViewerKeywords use the lexer catalogue and examples
-from Lexilla 5.6.0 (lexilla560/lexilla/test/examples/*/SciTE.properties).
+from Lexilla 5.6.0 (third_party/lexilla560/lexilla/test/examples/*/SciTE.properties).
 
 License for Lexilla, Scintilla, and SciTE
 
